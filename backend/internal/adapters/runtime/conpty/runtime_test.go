@@ -101,12 +101,14 @@ func TestCreateReconcilesOnlyMatchingPriorBootGeneration(t *testing.T) {
 
 func TestConfirmRuntimeTreeReleasedRequiresExactPriorBootGeneration(t *testing.T) {
 	for _, tc := range []struct {
-		name       string
-		generation string
-		evidence   processidentity.Evidence
-		want       bool
+		name         string
+		generation   string
+		evidence     processidentity.Evidence
+		treeReleased bool
+		want         bool
 	}{
 		{name: "prior boot", generation: "launch-old", evidence: processidentity.PreviousBoot, want: true},
+		{name: "acknowledged teardown", generation: "launch-old", evidence: processidentity.Unknown, treeReleased: true, want: true},
 		{name: "same boot live", generation: "launch-old", evidence: processidentity.Exact},
 		{name: "missing evidence", generation: "launch-old", evidence: processidentity.Unknown},
 		{name: "replacement generation", generation: "launch-new", evidence: processidentity.PreviousBoot},
@@ -116,7 +118,8 @@ func TestConfirmRuntimeTreeReleasedRequiresExactPriorBootGeneration(t *testing.T
 			identity := processidentity.Identity{BootID: "boot-previous", StartTime: "11"}
 			if err := ptyregistry.Register(context.Background(), ptyregistry.Entry{
 				SessionID: "sess-confirm", PtyHostPID: 11, PipePath: "127.0.0.1:4111", LaunchID: "launch-old",
-				HostIdentity: identity, RegisteredAt: time.Now().UTC().Format(time.RFC3339),
+				HostIdentity: identity, TreeReleased: tc.treeReleased,
+				RegisteredAt: time.Now().UTC().Format(time.RFC3339),
 			}); err != nil {
 				t.Fatal(err)
 			}
@@ -132,8 +135,17 @@ func TestConfirmRuntimeTreeReleasedRequiresExactPriorBootGeneration(t *testing.T
 					t.Fatalf("ConfirmRuntimeTreeReleased = (%v, %v), want confirmed", confirmed, err)
 				}
 				entries, listErr := ptyregistry.List(context.Background())
+				if listErr != nil || len(entries) != 1 {
+					t.Fatalf("registry after confirmation = (%+v, %v), want retained proof", entries, listErr)
+				}
+				if err := rt.CommitRuntimeTreeReleased(context.Background(), ports.FencedRuntimeRef{
+					Handle: ports.RuntimeHandle{ID: "sess-confirm"}, SessionID: "sess-confirm", Generation: "launch-old",
+				}); err != nil {
+					t.Fatalf("CommitRuntimeTreeReleased: %v", err)
+				}
+				entries, listErr = ptyregistry.List(context.Background())
 				if listErr != nil || len(entries) != 0 {
-					t.Fatalf("prior-boot registry after reconciliation = (%+v, %v), want empty", entries, listErr)
+					t.Fatalf("registry after commit = (%+v, %v), want empty", entries, listErr)
 				}
 				return
 			}
@@ -145,6 +157,35 @@ func TestConfirmRuntimeTreeReleasedRequiresExactPriorBootGeneration(t *testing.T
 				t.Fatalf("unconfirmed registry = (%+v, %v), want retained entry", entries, listErr)
 			}
 		})
+	}
+}
+
+func TestDestroyFencedRuntimeLeavesReplacementGenerationUntouched(t *testing.T) {
+	isolateRegistry(t)
+	identity := processidentity.Identity{BootID: "boot-current", StartTime: "11"}
+	if err := ptyregistry.Register(context.Background(), ptyregistry.Entry{
+		SessionID: "sess-replacement", PtyHostPID: 11, PipePath: "127.0.0.1:4111", LaunchID: "launch-new",
+		HostIdentity: identity, RegisteredAt: time.Now().UTC().Format(time.RFC3339),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	oldInspect := inspectHostProcessIdentity
+	inspectHostProcessIdentity = func(int, processidentity.Identity) processidentity.Evidence { return processidentity.Exact }
+	t.Cleanup(func() { inspectHostProcessIdentity = oldInspect })
+	rt := New(Options{})
+	rt.killHost = func(string) (bool, error) {
+		t.Fatal("fenced destroy signaled a replacement generation")
+		return false, nil
+	}
+	released, err := rt.DestroyFencedRuntime(context.Background(), ports.FencedRuntimeRef{
+		Handle: ports.RuntimeHandle{ID: "sess-replacement"}, SessionID: "sess-replacement", Generation: "launch-old",
+	})
+	if released || !errors.Is(err, ports.ErrRuntimeProbeInconclusive) {
+		t.Fatalf("DestroyFencedRuntime replacement = (%v, %v), want inconclusive", released, err)
+	}
+	entries, listErr := ptyregistry.List(context.Background())
+	if listErr != nil || len(entries) != 1 || entries[0].LaunchID != "launch-new" {
+		t.Fatalf("registry after fenced replacement check = (%+v, %v), want launch-new retained", entries, listErr)
 	}
 }
 
@@ -1163,6 +1204,71 @@ func TestDestroy_KillsHostAndCleansUp(t *testing.T) {
 	// Second Destroy must be idempotent (returns nil).
 	if err := rt.Destroy(ctx, handle); err != nil {
 		t.Fatalf("second Destroy: expected nil, got %v", err)
+	}
+}
+
+func TestDestroyFencedRuntimeRetainsAcknowledgedReleaseUntilCommit(t *testing.T) {
+	isolateRegistry(t)
+	identity, err := processidentity.Capture(os.Getpid())
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldCapture, oldInspect := captureHostProcessIdentity, inspectHostProcessIdentity
+	captureHostProcessIdentity = func(int) (processidentity.Identity, error) { return identity, nil }
+	inspectCalls := 0
+	inspectHostProcessIdentity = func(int, processidentity.Identity) processidentity.Evidence {
+		inspectCalls++
+		if inspectCalls == 1 {
+			return processidentity.Exact
+		}
+		return processidentity.Missing
+	}
+	t.Cleanup(func() {
+		captureHostProcessIdentity = oldCapture
+		inspectHostProcessIdentity = oldInspect
+	})
+	hosts := map[string]*inProcHost{}
+	rt := New(Options{Spawner: fakeSpawnerFor(t, hosts, deadPID())})
+	ctx := context.Background()
+	handle, err := rt.Create(ctx, ports.RuntimeConfig{
+		SessionID: "sess-fenced-destroy", WorkspacePath: "/tmp/w", Argv: []string{"sh"},
+		Env: map[string]string{runtimeLaunchIDEnv: "launch-fenced"},
+	})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	released, err := rt.DestroyFencedRuntime(ctx, ports.FencedRuntimeRef{
+		Handle: handle, SessionID: "sess-fenced-destroy", Generation: "launch-fenced",
+	})
+	if err != nil || !released {
+		t.Fatalf("DestroyFencedRuntime = (%v, %v), want positive tree release", released, err)
+	}
+	select {
+	case <-hosts["sess-fenced-destroy"].done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("pty-host did not stop after acknowledged teardown")
+	}
+	entries, err := ptyregistry.List(ctx)
+	if err != nil || len(entries) != 1 || !entries[0].TreeReleased || entries[0].LaunchID != "launch-fenced" {
+		t.Fatalf("registry before database commit = (%+v, %v), want retained release proof", entries, err)
+	}
+
+	// A new adapter instance must recover the same proof after daemon restart.
+	recovered := New(Options{})
+	confirmed, err := recovered.ConfirmRuntimeTreeReleased(ctx, ports.FencedRuntimeRef{
+		Handle: handle, SessionID: "sess-fenced-destroy", Generation: "launch-fenced",
+	})
+	if err != nil || !confirmed {
+		t.Fatalf("ConfirmRuntimeTreeReleased after restart = (%v, %v), want confirmed", confirmed, err)
+	}
+	if err := recovered.CommitRuntimeTreeReleased(ctx, ports.FencedRuntimeRef{
+		Handle: handle, SessionID: "sess-fenced-destroy", Generation: "launch-fenced",
+	}); err != nil {
+		t.Fatalf("CommitRuntimeTreeReleased: %v", err)
+	}
+	entries, err = ptyregistry.List(ctx)
+	if err != nil || len(entries) != 0 {
+		t.Fatalf("registry after database commit = (%+v, %v), want empty", entries, err)
 	}
 }
 

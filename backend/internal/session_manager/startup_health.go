@@ -61,7 +61,7 @@ func (m *Manager) checkSessionHealth(ctx context.Context, rec domain.SessionReco
 		return err
 	}
 	if rec.RuntimeTreeReleased() {
-		return nil
+		return m.commitRuntimeTreeReleased(ctx, rec)
 	}
 	handle := runtimeHandle(rec.Metadata)
 	if handle.ID == "" {

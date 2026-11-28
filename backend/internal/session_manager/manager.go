@@ -3730,8 +3730,14 @@ func (m *Manager) exitAgent(ctx context.Context, id domain.SessionID, expected *
 			return domain.SessionRecord{}, fmt.Errorf("exit agent %s: record chat controller release: %w", id, err)
 		}
 	} else if runtimeTreeReleased {
-		if err := m.recordRuntimeTreeReleased(ctx, rec); err != nil {
+		durable, err := m.recordRuntimeTreeReleased(ctx, rec)
+		if err != nil {
 			return domain.SessionRecord{}, fmt.Errorf("exit agent %s: record runtime tree release: %w", id, err)
+		}
+		if durable {
+			if err := m.commitRuntimeTreeReleased(ctx, rec); err != nil {
+				return domain.SessionRecord{}, fmt.Errorf("exit agent %s: commit runtime tree release: %w", id, err)
+			}
 		}
 	}
 	exited, ok, err := m.store.GetSession(ctx, id)
@@ -3794,25 +3800,37 @@ func (m *Manager) releaseChatController(ctx context.Context, rec domain.SessionR
 	return nil
 }
 
-func (m *Manager) recordRuntimeTreeReleased(ctx context.Context, rec domain.SessionRecord) error {
+func (m *Manager) recordRuntimeTreeReleased(ctx context.Context, rec domain.SessionRecord) (bool, error) {
 	launchID := strings.TrimSpace(rec.Metadata.RuntimeLaunchID)
 	if domain.NormalizeSessionMode(rec.Mode) == domain.SessionModeChat || launchID == "" {
-		return nil
+		return false, nil
 	}
 	store, ok := m.store.(interface {
 		SetSessionRuntimeTreeReleased(context.Context, domain.SessionID, string) (bool, error)
 	})
 	if !ok {
-		return nil
+		return false, nil
 	}
 	released, err := store.SetSessionRuntimeTreeReleased(ctx, rec.ID, launchID)
 	if err != nil {
-		return fmt.Errorf("record runtime tree release: %w", err)
+		return false, fmt.Errorf("record runtime tree release: %w", err)
 	}
 	if !released {
-		return fmt.Errorf("record runtime tree release: launch %s is no longer the session's", launchID)
+		return false, fmt.Errorf("record runtime tree release: launch %s is no longer the session's", launchID)
 	}
-	return nil
+	return true, nil
+}
+
+func (m *Manager) commitRuntimeTreeReleased(ctx context.Context, rec domain.SessionRecord) error {
+	committer, ok := m.runtime.(ports.RuntimeTreeReleaseCommitter)
+	if !ok {
+		return nil
+	}
+	return committer.CommitRuntimeTreeReleased(ctx, ports.FencedRuntimeRef{
+		Handle:    ports.RuntimeHandle{ID: strings.TrimSpace(rec.Metadata.RuntimeHandleID)},
+		SessionID: rec.ID, Generation: strings.TrimSpace(rec.Metadata.RuntimeLaunchID),
+		NativeIdentity: strings.TrimSpace(rec.Metadata.AgentSessionID),
+	})
 }
 
 func (m *Manager) confirmRuntimeTreeReleasedAtStartup(ctx context.Context, rec domain.SessionRecord) error {
@@ -3834,7 +3852,11 @@ func (m *Manager) confirmRuntimeTreeReleasedAtStartup(ctx context.Context, rec d
 	if !confirmed {
 		return nil
 	}
-	return m.recordRuntimeTreeReleased(ctx, rec)
+	durable, err := m.recordRuntimeTreeReleased(ctx, rec)
+	if err != nil || !durable {
+		return err
+	}
+	return m.commitRuntimeTreeReleased(ctx, rec)
 }
 
 // stopAgentController is the single controller-stop primitive used by the
@@ -3882,13 +3904,15 @@ func (m *Manager) stopSourceRuntimeWithEvidence(ctx context.Context, ref ports.F
 	var errs []error
 	var probe ports.FencedProbeResult
 	for range 2 {
-		ownershipKnown := true
-		if prober, ok := m.runtime.(ports.FencedRuntimeProber); ok {
-			ownershipKnown = prober.ProbeFencedRuntime(ctx, ref).Liveness != ports.FencedUnknown
+		var treeReleased bool
+		var err error
+		if destroyer, ok := m.runtime.(ports.FencedRuntimeTreeDestroyer); ok {
+			treeReleased, err = destroyer.DestroyFencedRuntime(ctx, ref)
+		} else {
+			err = m.runtime.Destroy(ctx, ref.Handle)
 		}
-		err := m.runtime.Destroy(ctx, ref.Handle)
 		if err == nil {
-			return ownershipKnown, nil
+			return treeReleased, nil
 		}
 		errs = append(errs, err)
 		if ctx.Err() != nil {

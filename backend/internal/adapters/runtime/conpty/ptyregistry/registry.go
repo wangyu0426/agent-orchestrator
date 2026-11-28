@@ -21,6 +21,7 @@ type Entry struct {
 	PipePath     string                   `json:"pipePath"`
 	LaunchID     string                   `json:"launchId,omitempty"`
 	HostIdentity processidentity.Identity `json:"hostIdentity,omitempty"`
+	TreeReleased bool                     `json:"treeReleased,omitempty"`
 	RegisteredAt string                   `json:"registeredAt"` // RFC3339; set by caller
 }
 
@@ -322,6 +323,46 @@ func UnregisterMatching(ctx context.Context, expected Entry) (bool, error) {
 		return false, nil
 	}
 	if err := rewriteRegistry(ctx, next); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// MarkTreeReleasedMatching records positive process-tree teardown evidence
+// only while the registry still contains the exact host generation observed
+// by the caller. The entry remains available until the session store commits
+// the matching release marker.
+func MarkTreeReleasedMatching(ctx context.Context, expected Entry) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	registryMu.Lock()
+	defer registryMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	all, complete, err := scanLocked(ctx)
+	if err != nil || !complete {
+		return false, errors.Join(err, errors.New("conpty pty registry scan incomplete"))
+	}
+	found := false
+	for i := range all {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		entry := &all[i]
+		if entry.SessionID == expected.SessionID && entry.PtyHostPID == expected.PtyHostPID &&
+			entry.PipePath == expected.PipePath && entry.LaunchID == expected.LaunchID &&
+			entry.HostIdentity == expected.HostIdentity {
+			entry.TreeReleased = true
+			found = true
+			break
+		}
+	}
+	if !found {
+		return false, nil
+	}
+	if err := rewriteRegistry(ctx, all); err != nil {
 		return false, err
 	}
 	return true, nil

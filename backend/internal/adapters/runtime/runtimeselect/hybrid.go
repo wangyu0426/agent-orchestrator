@@ -43,6 +43,9 @@ var _ ports.SupervisedProcessInspector = (*hybridRuntime)(nil)
 var _ ports.ExactSupervisedProcessInspector = (*hybridRuntime)(nil)
 var _ ports.RuntimeProcessRootInspector = (*hybridRuntime)(nil)
 var _ ports.SupervisedProcessRecordInspector = (*hybridRuntime)(nil)
+var _ ports.FencedRuntimeTreeDestroyer = (*hybridRuntime)(nil)
+var _ ports.RuntimeTreeReleaseVerifier = (*hybridRuntime)(nil)
+var _ ports.RuntimeTreeReleaseCommitter = (*hybridRuntime)(nil)
 
 func newHybridRuntime(legacy, direct routedBackend, log *slog.Logger, platform string) *hybridRuntime {
 	if log == nil {
@@ -106,6 +109,45 @@ func (r *hybridRuntime) ProbeFencedRuntime(ctx context.Context, ref ports.Fenced
 	backend, raw := r.route(ref.Handle)
 	ref.Handle = raw
 	return backend.ProbeFencedRuntime(ctx, ref)
+}
+
+// DestroyFencedRuntime reports tree-release evidence only when the routed
+// adapter supplies it. Legacy tmux Destroy remains useful for stopping a
+// session, but its best-effort pane reaper cannot certify the entire tree.
+func (r *hybridRuntime) DestroyFencedRuntime(ctx context.Context, ref ports.FencedRuntimeRef) (bool, error) {
+	backend, raw := r.route(ref.Handle)
+	ref.Handle = raw
+	if destroyer, ok := backend.(ports.FencedRuntimeTreeDestroyer); ok {
+		return destroyer.DestroyFencedRuntime(ctx, ref)
+	}
+	if err := backend.Destroy(ctx, raw); err != nil {
+		return false, err
+	}
+	return false, nil
+}
+
+// ConfirmRuntimeTreeReleased routes a startup proof request to the owning
+// backend. Backends without exact tree-release evidence fail closed.
+func (r *hybridRuntime) ConfirmRuntimeTreeReleased(ctx context.Context, ref ports.FencedRuntimeRef) (bool, error) {
+	backend, raw := r.route(ref.Handle)
+	ref.Handle = raw
+	verifier, ok := backend.(ports.RuntimeTreeReleaseVerifier)
+	if !ok {
+		return false, nil
+	}
+	return verifier.ConfirmRuntimeTreeReleased(ctx, ref)
+}
+
+// CommitRuntimeTreeReleased removes routed adapter evidence only after the
+// daemon has persisted its matching release marker.
+func (r *hybridRuntime) CommitRuntimeTreeReleased(ctx context.Context, ref ports.FencedRuntimeRef) error {
+	backend, raw := r.route(ref.Handle)
+	ref.Handle = raw
+	committer, ok := backend.(ports.RuntimeTreeReleaseCommitter)
+	if !ok {
+		return nil
+	}
+	return committer.CommitRuntimeTreeReleased(ctx, ref)
 }
 
 func (r *hybridRuntime) Attach(ctx context.Context, handle ports.RuntimeHandle, rows, cols uint16) (ports.Stream, error) {
