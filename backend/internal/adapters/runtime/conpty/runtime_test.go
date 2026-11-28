@@ -370,6 +370,82 @@ func TestPartialCreateCleanupFailureReturnsRuntimeEffectEvidence(t *testing.T) {
 	}
 }
 
+func TestCreateIdentityCaptureFailureFailsAndCleansUpByHostAcknowledgement(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		acknowledge bool
+		wantCleanup ports.RuntimeCleanupOutcome
+	}{
+		{name: "acknowledged tree cleanup", acknowledge: true, wantCleanup: ports.RuntimeCleanupSucceeded},
+		{name: "unconfirmed cleanup retains ownership", acknowledge: false, wantCleanup: ports.RuntimeCleanupFailed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			isolateRegistry(t)
+			captureErr := errors.New("process identity unavailable")
+			oldCapture := captureHostProcessIdentity
+			captureHostProcessIdentity = func(int) (processidentity.Identity, error) {
+				return processidentity.Identity{}, captureErr
+			}
+			t.Cleanup(func() { captureHostProcessIdentity = oldCapture })
+
+			hosts := map[string]*inProcHost{}
+			rt := New(Options{Spawner: fakeSpawnerFor(t, hosts, livePID())})
+			var killCalls int
+			rt.killHost = func(addr string) (bool, error) {
+				killCalls++
+				if !tc.acknowledge {
+					return false, errors.New("tree acknowledgement unavailable")
+				}
+				return clientKillWithAck(addr)
+			}
+
+			handle, err := rt.Create(context.Background(), ports.RuntimeConfig{
+				SessionID: "sess-identity-capture", WorkspacePath: "/tmp/ws", Argv: []string{"codex"},
+				Env: map[string]string{runtimeLaunchIDEnv: "launch-identity-capture"},
+			})
+			if handle.ID != "" || err == nil || !errors.Is(err, captureErr) {
+				t.Fatalf("Create identity capture failure = (%+v, %v), want an error wrapping %v", handle, err, captureErr)
+			}
+			var effect ports.RuntimeEffectError
+			if !errors.As(err, &effect) || effect.PossibleHandle().ID != "sess-identity-capture" ||
+				effect.EffectOutcome() != ports.RuntimeEffectPossible || effect.CleanupOutcome() != tc.wantCleanup {
+				t.Fatalf("Create identity capture effect = %v, want possible/%s cleanup", err, tc.wantCleanup)
+			}
+			if killCalls != 1 {
+				t.Fatalf("identity-less cleanup made %d host-protocol calls, want 1", killCalls)
+			}
+
+			entries, listErr := ptyregistry.List(context.Background())
+			if listErr != nil {
+				t.Fatal(listErr)
+			}
+			var found *ptyregistry.Entry
+			for i := range entries {
+				if entries[i].SessionID == "sess-identity-capture" {
+					found = &entries[i]
+					break
+				}
+			}
+			if tc.acknowledge {
+				if found != nil {
+					t.Fatalf("cleaned host ownership remains registered: %+v", found)
+				}
+				select {
+				case <-hosts["sess-identity-capture"].done:
+				case <-time.After(time.Second):
+					t.Fatal("acknowledged host did not exit")
+				}
+				return
+			}
+			if found == nil || found.PtyHostPID != livePID() || found.PipePath == unresolvedHostAddress ||
+				found.LaunchID != "launch-identity-capture" || !found.HostIdentity.Empty() {
+				t.Fatalf("retained pty-host ownership = %+v, want exact PID/address/generation with unknown identity", found)
+			}
+			hosts["sess-identity-capture"].cleanup(t)
+		})
+	}
+}
+
 func TestRuntimeProvidesStyledRenderedTerminalOutput(t *testing.T) {
 	isolateRegistry(t)
 	hosts := map[string]*inProcHost{}

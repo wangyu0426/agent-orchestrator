@@ -227,11 +227,22 @@ func (r *Runtime) Create(ctx context.Context, cfg ports.RuntimeConfig) (ports.Ru
 	addr, pid, err := r.spawner(ctx, id, cfg.WorkspacePath, cfg.Argv, cfg.Env,
 		HostOptions{StartOnAttach: cfg.StartOnAttach, LazySurface: cfg.LazyStyledOutput, Cols: cfg.InitialCols, Rows: cfg.InitialRows})
 	processIdentity := processidentity.Identity{}
+	var identityErr error
 	if pid > 0 {
-		processIdentity, _ = captureHostProcessIdentity(pid)
+		processIdentity, identityErr = captureHostProcessIdentity(pid)
+		if identityErr == nil && processIdentity.Empty() {
+			identityErr = errors.New("captured process identity is empty")
+		}
+		if identityErr != nil {
+			identityErr = fmt.Errorf("conpty: capture pty-host process identity for %q: %w", id, identityErr)
+		}
 	}
-	if err != nil {
-		cause := fmt.Errorf("conpty: spawn pty-host for %q: %w", id, err)
+	if err != nil || identityErr != nil {
+		var cause error
+		if err != nil {
+			cause = fmt.Errorf("conpty: spawn pty-host for %q: %w", id, err)
+		}
+		cause = errors.Join(cause, identityErr)
 		handle := ports.RuntimeHandle{ID: id}
 		if addr == "" && pid == 0 {
 			if unregisterErr := r.unregisterHost(ctx, id); unregisterErr != nil {
@@ -270,9 +281,13 @@ func (r *Runtime) Create(ctx context.Context, cfg ports.RuntimeConfig) (ports.Ru
 			// absence; a later exact owner may replace or explicitly clear it.
 			return ports.RuntimeHandle{}, conptyPartialCreateFailure(cause, handle, ports.RuntimeCleanupFailed)
 		}
+		sess := &hostSession{addr: addr, pid: pid, processIdentity: processIdentity, launchID: cfg.Env[runtimeLaunchIDEnv], currentOwner: true}
 		r.mu.Lock()
-		r.sessions[id] = &hostSession{addr: addr, pid: pid, processIdentity: processIdentity, launchID: cfg.Env[runtimeLaunchIDEnv], currentOwner: true}
+		r.sessions[id] = sess
 		r.mu.Unlock()
+		if registryErr := r.registerHost(ctx, registryEntry(id, sess)); registryErr != nil {
+			cause = errors.Join(cause, fmt.Errorf("retain pty-host ownership for %q before cleanup: %w", id, registryErr))
+		}
 		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
 		cleanupErr := r.destroy(cleanupCtx, handle)
 		cancel()
@@ -381,6 +396,42 @@ func (r *Runtime) destroy(ctx context.Context, handle ports.RuntimeHandle) error
 		r.mu.Unlock()
 		return nil
 	}
+	if sess.processIdentity.Empty() {
+		if !sess.currentOwner || sess.pid <= 0 || sess.addr == unresolvedHostAddress {
+			return fmt.Errorf("conpty: pty-host process identity is missing: %w", ports.ErrRuntimeProbeInconclusive)
+		}
+		// Create just received this address from its own spawner. When process
+		// identity capture failed, the only safe cleanup available is the host's
+		// process-tree acknowledgement over that exact endpoint; never signal its
+		// PID. If the host cannot confirm teardown and exit, retain ownership.
+		treeStopped, killErr := r.killHost(sess.addr)
+		r.mu.Lock()
+		if r.sessions[handle.ID] == sess {
+			// The endpoint was used for one cleanup attempt. Without process
+			// identity, do not retry against an address that could later be reused.
+			sess.currentOwner = false
+		}
+		r.mu.Unlock()
+		if !treeStopped {
+			return errors.Join(killErr, fmt.Errorf("conpty: pty-host %q did not confirm process-tree teardown without a process identity: %w", handle.ID, ports.ErrRuntimeProbeInconclusive))
+		}
+		if err := r.waitForHostUnavailable(ctx, sess.addr); err != nil {
+			return errors.Join(killErr, fmt.Errorf("conpty: wait for identity-less pty-host %q to exit: %w", handle.ID, err))
+		}
+		removed, err := r.unregisterMatchingHost(ctx, registryEntry(handle.ID, sess))
+		if err != nil {
+			return fmt.Errorf("conpty: unregister cleaned identity-less host %q: %w", handle.ID, err)
+		}
+		if !removed {
+			return fmt.Errorf("conpty: ownership for identity-less host %q changed during cleanup: %w", handle.ID, ports.ErrRuntimeProbeInconclusive)
+		}
+		r.mu.Lock()
+		if r.sessions[handle.ID] == sess {
+			delete(r.sessions, handle.ID)
+		}
+		r.mu.Unlock()
+		return nil
+	}
 	if sess.pid > 0 {
 		identityState := inspectHostProcessIdentity(sess.pid, sess.processIdentity)
 		if identityState == processidentity.PreviousBoot {
@@ -478,6 +529,30 @@ func (r *Runtime) waitForPIDExit(ctx context.Context, pid int) (bool, error) {
 			if !r.pidIsAlive(pid) {
 				return true, nil
 			}
+		}
+	}
+}
+
+func (r *Runtime) waitForHostUnavailable(ctx context.Context, addr string) error {
+	poll := r.destroyPoll
+	if poll <= 0 {
+		poll = 25 * time.Millisecond
+	}
+	ticker := time.NewTicker(poll)
+	defer ticker.Stop()
+	var lastErr error
+	for {
+		_, hostAlive, err := clientStatusContext(ctx, addr)
+		if err == nil && !hostAlive {
+			return nil
+		}
+		if err != nil {
+			lastErr = err
+		}
+		select {
+		case <-ctx.Done():
+			return errors.Join(ctx.Err(), lastErr)
+		case <-ticker.C:
 		}
 	}
 }
@@ -853,6 +928,7 @@ func registryEntry(sessionID string, sess *hostSession) ptyregistry.Entry {
 	return ptyregistry.Entry{
 		SessionID: sessionID, PtyHostPID: sess.pid, PipePath: sess.addr,
 		LaunchID: sess.launchID, HostIdentity: sess.processIdentity,
+		RegisteredAt: time.Now().UTC().Format(time.RFC3339),
 	}
 }
 
