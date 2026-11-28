@@ -117,8 +117,8 @@ jobs:
       - name: Test Docker Agent Windows admission and native config
         run: go test -race -count=1 -run '^(TestProbeChecksPlatformWithoutRequiringDaemonConfig|TestContextualConfigValidation)$' ./internal/adapters/chatdriver/dockeragentacp/
 
-      - name: Test Windows shell terminal start grid (pty-host --size)
-        run: go test -race -count=3 -v -run '^(TestConPTYStartsAtRequestedGrid|TestHostStartGrid|TestPtyHostArgsCarryInitialGrid|TestPtyHostArgsCarryHostOptions)$' ./internal/adapters/runtime/conpty/
+      - name: Test Windows shell terminal teardown and start grid
+        run: go test -race -count=3 -v -run '^(TestConPTYCloseVerifiesDescendantTeardownAndPreservesForeignProcess|TestConPTYStartsAtRequestedGrid|TestHostStartGrid|TestPtyHostArgsCarryInitialGrid|TestPtyHostArgsCarryHostOptions)$' ./internal/adapters/runtime/conpty/
 
       - name: Test Windows Cue shell readiness and command delivery
         run: go test -race -count=1 -timeout=10m -run '^TestCue' ./internal/service/shellterm
