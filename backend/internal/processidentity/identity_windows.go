@@ -12,15 +12,22 @@ import (
 )
 
 func currentBootID() (string, error) {
-	var buf [128]byte
+	// SYSTEM_BOOT_ENVIRONMENT_INFORMATION contains an 8-byte-aligned field.
+	// A byte array has alignment 1, which can make NtQuerySystemInformation
+	// raise STATUS_DATATYPE_MISALIGNMENT on Windows hosts that enforce it.
+	var buf [16]uint64
 	var returned uint32
 	if err := windows.NtQuerySystemInformation(
 		int32(windows.SystemBootEnvironmentInformation),
-		unsafe.Pointer(&buf[0]), uint32(len(buf)), &returned,
+		unsafe.Pointer(&buf[0]), uint32(unsafe.Sizeof(buf)), &returned,
 	); err != nil {
 		return "", err
 	}
-	return hex.EncodeToString(buf[:16]), nil
+	bootID := (*[16]byte)(unsafe.Pointer(&buf[0]))
+	if *bootID == [16]byte{} {
+		return "", errors.New("windows boot identifier is empty")
+	}
+	return hex.EncodeToString(bootID[:]), nil
 }
 
 func processStartTime(pid int) (string, error) {
