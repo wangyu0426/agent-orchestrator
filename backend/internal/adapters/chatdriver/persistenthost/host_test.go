@@ -1024,28 +1024,24 @@ func awaitSilentHandshake(t *testing.T, accepted <-chan silentHandshake) net.Con
 func TestReconcileKeepsDurableSessionAndStopsOrphan(t *testing.T) {
 	dataDir := t.TempDir()
 	workdir := t.TempDir()
-	start := func(sessionID string) <-chan error {
-		done := make(chan error, 1)
+	start := func(sessionID string) {
 		cfg := Config{SessionID: sessionID, DataDir: dataDir, Workdir: workdir,
 			Env:  append(os.Environ(), "AO_CHAT_HOST_PROVIDER_HELPER=1"),
 			Argv: []string{os.Args[0], "-test.run=TestProviderHelper"}}
-		go func() { done <- Run(context.Background(), cfg) }()
-		_ = awaitDescriptor(t, dataDir, sessionID)
-		return done
+		transport, err := ConnectOrStart(context.Background(), cfg)
+		if err != nil {
+			t.Fatalf("start detached host %s: %v", sessionID, err)
+		}
+		_ = transport.Stdin.Close()
 	}
-	keepDone := start("keep")
-	orphanDone := start("orphan")
+	start("keep")
+	start("orphan")
 
 	if err := Reconcile(context.Background(), dataDir, map[string]struct{}{"keep": {}}); err != nil {
 		t.Fatalf("reconcile: %v", err)
 	}
-	select {
-	case err := <-orphanDone:
-		if err != nil {
-			t.Fatalf("orphan host exit: %v", err)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("orphan host survived reconciliation")
+	if _, err := readDescriptor(dataDir, "orphan"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("orphan host descriptor after reconciliation: %v", err)
 	}
 
 	d := awaitDescriptor(t, dataDir, "keep")
@@ -1057,7 +1053,6 @@ func TestReconcileKeepsDurableSessionAndStopsOrphan(t *testing.T) {
 	if err := Shutdown(context.Background(), dataDir, "keep"); err != nil {
 		t.Fatalf("shutdown kept host: %v", err)
 	}
-	<-keepDone
 }
 
 func TestHostLaunchLockFencesConcurrentProvider(t *testing.T) {

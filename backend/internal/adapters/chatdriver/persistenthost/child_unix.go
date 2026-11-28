@@ -1,10 +1,11 @@
-//go:build !windows
+//go:build !windows && !linux
 
 package persistenthost
 
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"syscall"
@@ -22,7 +23,10 @@ func startProviderProcess(cmd *exec.Cmd) (func() error, error) {
 		return nil, err
 	}
 	return func() error {
-		return aoprocess.TerminateGroup(cmd.Process.Pid, 2*time.Second)
+		if err := aoprocess.TerminateGroup(cmd.Process.Pid, 2*time.Second); err != nil {
+			return err
+		}
+		return fmt.Errorf("%w: process group is empty but escaped provider descendants cannot be verified on this platform", ErrOwnershipInconclusive)
 	}, nil
 }
 

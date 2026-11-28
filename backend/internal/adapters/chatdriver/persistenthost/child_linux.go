@@ -1,0 +1,350 @@
+//go:build linux
+
+package persistenthost
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+	"unsafe"
+
+	aoprocess "github.com/aoagents/agent-orchestrator/backend/internal/process"
+	"golang.org/x/sys/unix"
+)
+
+const providerStopGrace = 2 * time.Second
+
+// A detached chat host owns exactly one provider tree. Linux subreaper state is
+// process-wide, so reject overlapping providers in one process instead of
+// risking that one cleanup signals another session's adopted descendants.
+var providerSubreaperMu sync.Mutex
+
+type linuxProcessKey struct {
+	pid       int
+	startTime string
+}
+
+type adoptedProviderProcess struct {
+	pidfd    int
+	termAt   time.Time
+	killedAt time.Time
+}
+
+func configureProviderProcess(cmd *exec.Cmd) {
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+}
+
+func startProviderProcess(cmd *exec.Cmd) (func() error, error) {
+	if !providerSubreaperMu.TryLock() {
+		return nil, errors.New("chat provider process tree is already active in this host process")
+	}
+
+	wasSubreaper, err := getChildSubreaper()
+	if err != nil {
+		providerSubreaperMu.Unlock()
+		return nil, fmt.Errorf("read Linux child-subreaper state: %w", err)
+	}
+	if wasSubreaper == 0 {
+		if err := unix.Prctl(unix.PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0); err != nil {
+			providerSubreaperMu.Unlock()
+			return nil, fmt.Errorf("enable Linux child subreaper: %w", err)
+		}
+	}
+
+	baseline, err := directChildIdentities(os.Getpid())
+	if err != nil {
+		restoreSubreaper(wasSubreaper)
+		providerSubreaperMu.Unlock()
+		return nil, fmt.Errorf("capture Linux host child baseline: %w", err)
+	}
+	if err := cmd.Start(); err != nil {
+		restoreSubreaper(wasSubreaper)
+		providerSubreaperMu.Unlock()
+		return nil, err
+	}
+
+	var cleanupOnce sync.Once
+	var cleanupErr error
+	return func() error {
+		cleanupOnce.Do(func() {
+			groupErr := aoprocess.TerminateGroup(cmd.Process.Pid, providerStopGrace)
+			descendantsErr := terminateAdoptedProviderProcesses(os.Getpid(), cmd.Process.Pid, baseline, providerStopGrace)
+			cleanupErr = errors.Join(groupErr, descendantsErr)
+			if cleanupErr != nil {
+				cleanupErr = fmt.Errorf("%w: %w", ErrOwnershipInconclusive, cleanupErr)
+			}
+			restoreSubreaper(wasSubreaper)
+			providerSubreaperMu.Unlock()
+		})
+		return cleanupErr
+	}, nil
+}
+
+func getChildSubreaper() (int, error) {
+	var value int32
+	_, _, errno := unix.Syscall6(unix.SYS_PRCTL, uintptr(unix.PR_GET_CHILD_SUBREAPER), uintptr(unsafe.Pointer(&value)), 0, 0, 0, 0)
+	runtime.KeepAlive(&value)
+	if errno != 0 {
+		return 0, errno
+	}
+	return int(value), nil
+}
+
+func restoreSubreaper(wasSubreaper int) {
+	if wasSubreaper == 0 {
+		_ = unix.Prctl(unix.PR_SET_CHILD_SUBREAPER, 0, 0, 0, 0)
+	}
+}
+
+func terminateAdoptedProviderProcesses(hostPID, providerPID int, baseline map[linuxProcessKey]struct{}, grace time.Duration) error {
+	tracked := make(map[int]*adoptedProviderProcess)
+	defer func() {
+		for _, child := range tracked {
+			_ = unix.Close(child.pidfd)
+		}
+	}()
+	for {
+		pids, err := directChildPIDs(hostPID)
+		if err != nil {
+			return fmt.Errorf("enumerate Linux chat-host children: %w", err)
+		}
+		for _, pid := range pids {
+			if pid == providerPID || tracked[pid] != nil {
+				continue
+			}
+			ppid, startTime, statErr := linuxProcessStat(pid)
+			if errors.Is(statErr, os.ErrNotExist) {
+				continue
+			}
+			if statErr != nil {
+				return fmt.Errorf("inspect adopted Linux chat child %d: %w", pid, statErr)
+			}
+			if ppid != hostPID {
+				// The children file can briefly outlive a child that exited and had
+				// its PID reused. Never signal an entry that is no longer ours.
+				continue
+			}
+			key := linuxProcessKey{pid: pid, startTime: startTime}
+			if _, existedBeforeProvider := baseline[key]; existedBeforeProvider {
+				continue
+			}
+			pidfd, err := unix.PidfdOpen(pid, 0)
+			if errors.Is(err, unix.ESRCH) {
+				continue
+			}
+			if err != nil {
+				return fmt.Errorf("open pidfd for adopted Linux chat child %d: %w", pid, err)
+			}
+			// Recheck through the pinned pid before signaling. PidfdSendSignal
+			// cannot be redirected to an unrelated process by PID reuse.
+			checkPPID, checkStart, checkErr := linuxProcessStat(pid)
+			if errors.Is(checkErr, os.ErrNotExist) {
+				_ = unix.Close(pidfd)
+				continue
+			}
+			if checkErr != nil {
+				_ = unix.Close(pidfd)
+				return fmt.Errorf("recheck adopted Linux chat child %d: %w", pid, checkErr)
+			}
+			if checkPPID != hostPID || checkStart != startTime {
+				_ = unix.Close(pidfd)
+				continue
+			}
+			child := &adoptedProviderProcess{pidfd: pidfd, termAt: time.Now()}
+			if err := signalAdoptedProviderChild(pidfd, unix.SIGTERM); err != nil && !errors.Is(err, unix.ESRCH) {
+				_ = unix.Close(pidfd)
+				return fmt.Errorf("terminate adopted Linux chat child %d: %w", pid, err)
+			}
+			tracked[pid] = child
+		}
+
+		for pid, child := range tracked {
+			var status unix.WaitStatus
+			var waited int
+			var err error
+			for {
+				waited, err = unix.Wait4(pid, &status, unix.WNOHANG, nil)
+				if !errors.Is(err, unix.EINTR) {
+					break
+				}
+			}
+			if errors.Is(err, unix.ECHILD) {
+				// A pidfd pinned to an exited process is also safe evidence; this
+				// can occur if another host-owned waiter reaped it first.
+				if err := signalAdoptedProviderChild(child.pidfd, 0); errors.Is(err, unix.ESRCH) {
+					_ = unix.Close(child.pidfd)
+					delete(tracked, pid)
+					continue
+				} else if err != nil {
+					_ = unix.Close(child.pidfd)
+					return fmt.Errorf("verify adopted Linux chat child %d after wait: %w", pid, err)
+				}
+			} else if err != nil {
+				_ = unix.Close(child.pidfd)
+				return fmt.Errorf("wait for adopted Linux chat child %d: %w", pid, err)
+			} else if waited == pid {
+				_ = unix.Close(child.pidfd)
+				delete(tracked, pid)
+				continue
+			}
+
+			now := time.Now()
+			if child.killedAt.IsZero() && now.Sub(child.termAt) >= grace {
+				if err := signalAdoptedProviderChild(child.pidfd, unix.SIGKILL); err != nil && !errors.Is(err, unix.ESRCH) {
+					_ = unix.Close(child.pidfd)
+					return fmt.Errorf("kill adopted Linux chat child %d: %w", pid, err)
+				}
+				child.killedAt = now
+			} else if !child.killedAt.IsZero() && now.Sub(child.killedAt) >= grace {
+				_ = unix.Close(child.pidfd)
+				return fmt.Errorf("adopted Linux chat child %d remains after SIGKILL", pid)
+			}
+		}
+
+		if len(tracked) == 0 {
+			// Recheck after reaping: an exited provider descendant may just have
+			// orphaned another generation that is now adopted by this host.
+			remaining, err := directChildPIDs(hostPID)
+			if err != nil {
+				return fmt.Errorf("verify Linux chat-host children after teardown: %w", err)
+			}
+			foundOwnedCandidate := false
+			for _, pid := range remaining {
+				if pid == providerPID {
+					continue
+				}
+				ppid, startTime, statErr := linuxProcessStat(pid)
+				if errors.Is(statErr, os.ErrNotExist) {
+					continue
+				}
+				if statErr != nil {
+					return fmt.Errorf("verify Linux chat child %d after teardown: %w", pid, statErr)
+				}
+				if ppid == hostPID {
+					if _, wasPresent := baseline[linuxProcessKey{pid: pid, startTime: startTime}]; !wasPresent {
+						foundOwnedCandidate = true
+						break
+					}
+				}
+			}
+			if !foundOwnedCandidate {
+				return nil
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func signalAdoptedProviderChild(pidfd int, signal unix.Signal) error {
+	return unix.PidfdSendSignal(pidfd, signal, nil, 0)
+}
+
+func directChildIdentities(pid int) (map[linuxProcessKey]struct{}, error) {
+	pids, err := directChildPIDs(pid)
+	if err != nil {
+		return nil, err
+	}
+	identities := make(map[linuxProcessKey]struct{}, len(pids))
+	for _, childPID := range pids {
+		ppid, start, err := linuxProcessStat(childPID)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		if ppid == pid {
+			identities[linuxProcessKey{pid: childPID, startTime: start}] = struct{}{}
+		}
+	}
+	return identities, nil
+}
+
+func directChildPIDs(pid int) ([]int, error) {
+	tasks, err := os.ReadDir(filepath.Join("/proc", strconv.Itoa(pid), "task"))
+	if err != nil {
+		return nil, err
+	}
+	pids := make(map[int]struct{})
+	for _, task := range tasks {
+		if !task.IsDir() {
+			continue
+		}
+		childrenPath := filepath.Join("/proc", strconv.Itoa(pid), "task", task.Name(), "children")
+		data, err := os.ReadFile(childrenPath)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		for _, field := range strings.Fields(string(data)) {
+			childPID, err := strconv.Atoi(field)
+			if err != nil || childPID <= 0 {
+				return nil, fmt.Errorf("parse Linux child PID %q", field)
+			}
+			pids[childPID] = struct{}{}
+		}
+	}
+	result := make([]int, 0, len(pids))
+	for childPID := range pids {
+		result = append(result, childPID)
+	}
+	return result, nil
+}
+
+func linuxProcessStat(pid int) (ppid int, startTime string, err error) {
+	data, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "stat"))
+	if err != nil {
+		return 0, "", err
+	}
+	end := strings.LastIndexByte(string(data), ')')
+	if end < 0 {
+		return 0, "", errors.New("malformed Linux process stat record")
+	}
+	fields := strings.Fields(string(data[end+1:]))
+	if len(fields) <= 19 || len(fields[0]) != 1 {
+		return 0, "", errors.New("malformed Linux process stat fields")
+	}
+	parentPID, err := strconv.Atoi(fields[1])
+	if err != nil || parentPID < 0 {
+		return 0, "", fmt.Errorf("parse Linux process parent PID %q", fields[1])
+	}
+	if _, err := strconv.ParseUint(fields[19], 10, 64); err != nil {
+		return 0, "", fmt.Errorf("parse Linux process start time %q: %w", fields[19], err)
+	}
+	return parentPID, fields[19], nil
+}
+
+func killProviderProcess(_ context.Context, cmd *exec.Cmd) error {
+	if cmd.Process == nil {
+		return nil
+	}
+	return aoprocess.TerminateGroup(cmd.Process.Pid, providerStopGrace)
+}
+
+func terminateProviderProcess(cmd *exec.Cmd) error {
+	if cmd.Process == nil {
+		return nil
+	}
+	err := syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
+	if errors.Is(err, syscall.ESRCH) {
+		return nil
+	}
+	return err
+}
+
+func openHostFile(path string) (*os.File, error) {
+	return os.Open(path) //nolint:gosec // AO-owned path derived from validated session id.
+}
+
+func hostFileBusy(error) bool { return false }

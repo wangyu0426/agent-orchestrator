@@ -891,9 +891,14 @@ func Run(ctx context.Context, cfg Config) (runErr error) {
 	if err != nil {
 		return err
 	}
-	// The job owns descendants even if the direct provider exits first. Close
-	// it and confirm the tree is empty before releasing host ownership.
-	closeProviderTreeOnce = sync.OnceValue(closeProviderTree)
+	wait := sync.OnceValue(child.Wait)
+	// Reap the direct child before tree verification even when startup fails.
+	// Its descendants can hold the stdout-copy goroutine open, but Wait reaps
+	// the process before waiting for that copy to finish.
+	closeProviderTreeOnce = sync.OnceValue(func() error {
+		go func() { _ = wait() }()
+		return closeProviderTree()
+	})
 
 	d := Descriptor{
 		Version: ProtocolVersion, SessionID: cfg.SessionID, Protocol: cfg.Protocol,
@@ -933,7 +938,6 @@ func Run(ctx context.Context, cfg Config) (runErr error) {
 	acceptDone := make(chan error, 1)
 	go func() { acceptDone <- h.accept() }()
 
-	wait := sync.OnceValue(child.Wait)
 	// reapProvider waits up to a second for the provider to exit once its
 	// output ended, so its zombie does not hold the process group open while
 	// the group is asked to exit. A provider still running is left to the kill.
