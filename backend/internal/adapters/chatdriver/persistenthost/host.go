@@ -654,8 +654,9 @@ func ownershipInconclusive(pid int, identity processidentity.Identity, evidence 
 }
 
 // Shutdown terminates current session ownership and waits for it to end.
-// Missing/dead hosts are harmless; unknown live owners fail closed.
-// The protocol acknowledgement only confirms that shutdown was requested.
+// Missing descriptors are considered released only when the launch lock proves
+// that the last host belonged to a prior boot. Unknown owners fail closed. The
+// protocol acknowledgement only confirms that shutdown was requested.
 func Shutdown(ctx context.Context, dataDir, sessionID string) error {
 	return shutdown(ctx, dataDir, sessionID, false)
 }
@@ -701,7 +702,7 @@ func readShutdownDescriptor(ctx context.Context, dataDir, sessionID string) (Des
 func shutdown(ctx context.Context, dataDir, sessionID string, quick bool) error {
 	d, err := readShutdownDescriptor(ctx, dataDir, sessionID)
 	if errors.Is(err, os.ErrNotExist) {
-		return nil
+		return confirmMissingHostReleased(ctx, dataDir, sessionID)
 	}
 	if err != nil {
 		return err
@@ -778,6 +779,43 @@ func shutdown(ctx context.Context, dataDir, sessionID string, quick bool) error 
 		case <-ticker.C:
 		}
 	}
+}
+
+// confirmMissingHostReleased uses the per-session lock as the durable identity
+// record when a host has not published (or has already removed) its descriptor.
+// A missing descriptor alone says nothing about provider descendants left by a
+// legacy or failed host. Claiming the lock also fences a concurrent launch while
+// the descriptor is checked again.
+func confirmMissingHostReleased(ctx context.Context, dataDir, sessionID string) error {
+	owner, lockExists, err := readHostLockOwner(dataDir, sessionID)
+	if err != nil {
+		return err
+	}
+	if !lockExists {
+		return fmt.Errorf("%w: no saved host descriptor or launch lock", ErrOwnershipInconclusive)
+	}
+	state := inspectProcessIdentity(owner.PID, owner.HostIdentity)
+	if state != processidentity.PreviousBoot {
+		return ownershipInconclusive(owner.PID, owner.HostIdentity, state)
+	}
+
+	release, err := acquireHostLock(dataDir, sessionID)
+	if err != nil {
+		return fmt.Errorf("%w: fence prior-boot chat host release: %w", ErrOwnershipInconclusive, err)
+	}
+	defer release()
+
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	_, err = readShutdownDescriptor(ctx, dataDir, sessionID)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("%w: recheck chat host descriptor after fencing launch: %w", ErrOwnershipInconclusive, err)
+	}
+	return fmt.Errorf("%w: chat host descriptor appeared while confirming prior-boot release", ErrOwnershipInconclusive)
 }
 
 // Run owns the provider until it exits or an authenticated shutdown arrives.
