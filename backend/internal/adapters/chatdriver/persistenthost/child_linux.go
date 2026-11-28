@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -17,8 +16,9 @@ import (
 	"time"
 	"unsafe"
 
-	aoprocess "github.com/aoagents/agent-orchestrator/backend/internal/process"
 	"golang.org/x/sys/unix"
+
+	aoprocess "github.com/aoagents/agent-orchestrator/backend/internal/process"
 )
 
 const providerStopGrace = 2 * time.Second
@@ -91,6 +91,7 @@ func startProviderProcess(cmd *exec.Cmd) (func() error, error) {
 
 func getChildSubreaper() (int, error) {
 	var value int32
+	// #nosec G103 -- PR_GET_CHILD_SUBREAPER requires an output pointer in arg2; the syscall is synchronous and value stays live through it.
 	_, _, errno := unix.Syscall6(unix.SYS_PRCTL, uintptr(unix.PR_GET_CHILD_SUBREAPER), uintptr(unsafe.Pointer(&value)), 0, 0, 0, 0)
 	runtime.KeepAlive(&value)
 	if errno != 0 {
@@ -270,7 +271,7 @@ func directChildIdentities(pid int) (map[linuxProcessKey]struct{}, error) {
 }
 
 func directChildPIDs(pid int) ([]int, error) {
-	tasks, err := os.ReadDir(filepath.Join("/proc", strconv.Itoa(pid), "task"))
+	tasks, err := os.ReadDir(fmt.Sprintf("/proc/%d/task", pid))
 	if err != nil {
 		return nil, err
 	}
@@ -279,7 +280,7 @@ func directChildPIDs(pid int) ([]int, error) {
 		if !task.IsDir() {
 			continue
 		}
-		childrenPath := filepath.Join("/proc", strconv.Itoa(pid), "task", task.Name(), "children")
+		childrenPath := fmt.Sprintf("/proc/%d/task/%s/children", pid, task.Name())
 		data, err := os.ReadFile(childrenPath)
 		if errors.Is(err, os.ErrNotExist) {
 			continue
@@ -303,7 +304,7 @@ func directChildPIDs(pid int) ([]int, error) {
 }
 
 func linuxProcessStat(pid int) (ppid int, startTime string, err error) {
-	data, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "stat"))
+	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
 	if err != nil {
 		return 0, "", err
 	}
