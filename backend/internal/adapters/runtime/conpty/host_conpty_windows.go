@@ -100,7 +100,11 @@ func (c *conptyConn) Close() error {
 	// Best-effort kill: a child that ignores ConPTY EOF still gets terminated
 	// so Done() fires. Mirrors pty.kill() in pty-host.ts.
 	if c.cmd.Process != nil {
-		_ = c.cmd.Process.Kill()
+		killErr := c.cmd.Process.Kill()
+		// go-pty exposes only the direct child process handle on Windows. Killing
+		// that handle does not prove grandchildren have exited, so the shared PTY
+		// host must not acknowledge process-tree teardown on this platform.
+		return errors.Join(c.disposeErr, killErr, errors.New("windows ConPTY descendant teardown cannot be confirmed"))
 	}
 	return c.disposeErr
 }

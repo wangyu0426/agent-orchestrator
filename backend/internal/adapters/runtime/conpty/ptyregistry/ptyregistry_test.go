@@ -10,15 +10,9 @@ import (
 	"sync"
 	"testing"
 	"time"
-)
 
-// withFakePidAlive replaces the pidAlive var for the duration of the test.
-func withFakePidAlive(t *testing.T, fn func(pid int) bool) {
-	t.Helper()
-	orig := pidAlive
-	pidAlive = fn
-	t.Cleanup(func() { pidAlive = orig })
-}
+	"github.com/aoagents/agent-orchestrator/backend/internal/processidentity"
+)
 
 func withRegistryRewrite(t *testing.T, fn func(context.Context, []Entry) error) {
 	t.Helper()
@@ -37,8 +31,7 @@ func setupHome(t *testing.T) string {
 }
 
 // withRunFilePath sets the instance-scoped registry override for the
-// duration of the test and restores the previous value on cleanup, mirroring
-// withFakePidAlive above.
+// duration of the test and restores the previous value on cleanup.
 func withRunFilePath(t *testing.T, path string) {
 	t.Helper()
 	orig := overrideDir
@@ -52,7 +45,6 @@ func nowRFC3339() string {
 
 func TestRegisterThenList(t *testing.T) {
 	setupHome(t)
-	withFakePidAlive(t, func(int) bool { return true })
 
 	e := Entry{SessionID: "s1", PtyHostPID: 1234, PipePath: `\\.\pipe\ao-s1`, RegisteredAt: nowRFC3339()}
 	if err := Register(context.Background(), e); err != nil {
@@ -70,7 +62,6 @@ func TestRegisterThenList(t *testing.T) {
 
 func TestRegisterReplaceSameID(t *testing.T) {
 	setupHome(t)
-	withFakePidAlive(t, func(int) bool { return true })
 
 	e1 := Entry{SessionID: "s1", PtyHostPID: 111, PipePath: `\\.\pipe\ao-s1-a`, RegisteredAt: nowRFC3339()}
 	e2 := Entry{SessionID: "s1", PtyHostPID: 222, PipePath: `\\.\pipe\ao-s1-b`, RegisteredAt: nowRFC3339()}
@@ -95,7 +86,6 @@ func TestRegisterReplaceSameID(t *testing.T) {
 
 func TestConcurrentRegistersPreserveEveryHost(t *testing.T) {
 	setupHome(t)
-	withFakePidAlive(t, func(int) bool { return true })
 
 	const count = 16
 	var wg sync.WaitGroup
@@ -131,7 +121,6 @@ func TestConcurrentRegistersPreserveEveryHost(t *testing.T) {
 
 func TestUnregisterRemoves(t *testing.T) {
 	setupHome(t)
-	withFakePidAlive(t, func(int) bool { return true })
 
 	e := Entry{SessionID: "s1", PtyHostPID: 1234, PipePath: `\\.\pipe\ao-s1`, RegisteredAt: nowRFC3339()}
 	if err := Register(context.Background(), e); err != nil {
@@ -151,7 +140,6 @@ func TestUnregisterRemoves(t *testing.T) {
 
 func TestUnregisterNoOpWhenAbsent(t *testing.T) {
 	setupHome(t)
-	withFakePidAlive(t, func(int) bool { return true })
 
 	if err := Unregister(context.Background(), "nonexistent"); err != nil {
 		t.Fatal(err)
@@ -160,7 +148,6 @@ func TestUnregisterNoOpWhenAbsent(t *testing.T) {
 
 func TestRegisterAndUnregisterHonorCanceledContext(t *testing.T) {
 	regPath := setupHome(t)
-	withFakePidAlive(t, func(int) bool { return true })
 	entry := Entry{SessionID: "s1", PtyHostPID: 1234, PipePath: `\\.\pipe\ao-s1`, RegisteredAt: nowRFC3339()}
 
 	cancelled, cancel := context.WithCancel(context.Background())
@@ -184,15 +171,10 @@ func TestRegisterAndUnregisterHonorCanceledContext(t *testing.T) {
 	}
 }
 
-func TestListPrunesDeadPIDs(t *testing.T) {
+func TestListRetainsPreviousBootOwnershipUntilExplicitUnregister(t *testing.T) {
 	regPath := setupHome(t)
-
-	// PID 1 alive, PID 2 dead.
-	alive := map[int]bool{1: true, 2: false}
-	withFakePidAlive(t, func(pid int) bool { return alive[pid] })
-
-	e1 := Entry{SessionID: "s1", PtyHostPID: 1, PipePath: `\\.\pipe\ao-s1`, RegisteredAt: nowRFC3339()}
-	e2 := Entry{SessionID: "s2", PtyHostPID: 2, PipePath: `\\.\pipe\ao-s2`, RegisteredAt: nowRFC3339()}
+	e1 := Entry{SessionID: "s1", PtyHostPID: 1, PipePath: `\\.\pipe\ao-s1`, HostIdentity: processidentity.Identity{BootID: "current-boot", StartTime: "10"}, RegisteredAt: nowRFC3339()}
+	e2 := Entry{SessionID: "s2", PtyHostPID: 2, PipePath: `\\.\pipe\ao-s2`, HostIdentity: processidentity.Identity{BootID: "old-boot", StartTime: "20"}, RegisteredAt: nowRFC3339()}
 	if err := Register(context.Background(), e1); err != nil {
 		t.Fatal(err)
 	}
@@ -204,11 +186,22 @@ func TestListPrunesDeadPIDs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(got) != 1 || got[0].SessionID != "s1" {
-		t.Fatalf("expected [s1], got %v", got)
+	if len(got) != 2 || got[0].SessionID != "s1" || got[1].SessionID != "s2" {
+		t.Fatalf("previous-boot identity was discarded before reconciliation: %v", got)
 	}
 
-	// Verify the on-disk file was rewritten with only the live entry.
+	// Keep the boot identity durable until the session manager commits its
+	// release fact, then allow its exact owner to consume the stale entry.
+	removed, err := UnregisterMatching(context.Background(), e2)
+	if err != nil || !removed {
+		t.Fatalf("unregister prior-boot identity: removed=%v err=%v", removed, err)
+	}
+	got, err = List(context.Background())
+	if err != nil || len(got) != 1 || got[0].SessionID != "s1" {
+		t.Fatalf("after exact unregister = %v, %v; want [s1]", got, err)
+	}
+
+	// Verify the on-disk file now contains only the remaining owner.
 	data, err := os.ReadFile(regPath)
 	if err != nil {
 		t.Fatal(err)
@@ -222,9 +215,23 @@ func TestListPrunesDeadPIDs(t *testing.T) {
 	}
 }
 
+func TestScanRetainsSameBootMissingAndReusedPIDs(t *testing.T) {
+	setupHome(t)
+	entries := []Entry{
+		{SessionID: "missing", PtyHostPID: 41, PipePath: "127.0.0.1:4001", HostIdentity: processidentity.Identity{BootID: "current", StartTime: "missing"}},
+		{SessionID: "reused", PtyHostPID: 42, PipePath: "127.0.0.1:4002", HostIdentity: processidentity.Identity{BootID: "current", StartTime: "original"}},
+	}
+	if err := writeRaw(context.Background(), entries); err != nil {
+		t.Fatal(err)
+	}
+	got, complete, err := Scan(context.Background())
+	if err != nil || !complete || len(got) != 2 {
+		t.Fatalf("Scan ambiguous owners = (%v, %v, %v), want two retained entries", got, complete, err)
+	}
+}
+
 func TestEmptyResultDeletesFile(t *testing.T) {
 	regPath := setupHome(t)
-	withFakePidAlive(t, func(int) bool { return true })
 
 	e := Entry{SessionID: "s1", PtyHostPID: 1, PipePath: `\\.\pipe\ao-s1`, RegisteredAt: nowRFC3339()}
 	if err := Register(context.Background(), e); err != nil {
@@ -241,7 +248,6 @@ func TestEmptyResultDeletesFile(t *testing.T) {
 
 func TestClearDeletesFile(t *testing.T) {
 	regPath := setupHome(t)
-	withFakePidAlive(t, func(int) bool { return true })
 
 	e := Entry{SessionID: "s1", PtyHostPID: 1, PipePath: `\\.\pipe\ao-s1`, RegisteredAt: nowRFC3339()}
 	if err := Register(context.Background(), e); err != nil {
@@ -257,7 +263,6 @@ func TestClearDeletesFile(t *testing.T) {
 
 func TestRegistryMalformedIsUnknown(t *testing.T) {
 	setupHome(t)
-	withFakePidAlive(t, func(int) bool { return true })
 
 	// Write malformed JSON directly.
 	path, _ := registryFile()
@@ -279,7 +284,6 @@ func TestRegistryMalformedIsUnknown(t *testing.T) {
 
 func TestRegistryMissingFileIsComplete(t *testing.T) {
 	setupHome(t)
-	withFakePidAlive(t, func(int) bool { return true })
 
 	got, complete, err := Scan(context.Background())
 	if err != nil || !complete || len(got) != 0 {
@@ -289,7 +293,6 @@ func TestRegistryMissingFileIsComplete(t *testing.T) {
 
 func TestRegistryUnreadableIsUnknown(t *testing.T) {
 	path := setupHome(t)
-	withFakePidAlive(t, func(int) bool { return true })
 	if err := os.MkdirAll(path, 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -300,16 +303,15 @@ func TestRegistryUnreadableIsUnknown(t *testing.T) {
 	}
 }
 
-func TestRegistryPruneWritePermissionFailureIsUnknown(t *testing.T) {
+func TestUnregisterMatchingWriteFailureKeepsOwnership(t *testing.T) {
 	path := setupHome(t)
-	withFakePidAlive(t, func(int) bool { return false })
 	permissionErr := errors.New("permission denied")
 	withRegistryRewrite(t, func(context.Context, []Entry) error { return permissionErr })
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	data, err := json.Marshal([]Entry{{
-		SessionID: "dead", PtyHostPID: 99, PipePath: `\\.\pipe\dead`, RegisteredAt: nowRFC3339(),
+		SessionID: "dead", PtyHostPID: 99, PipePath: `\\.\pipe\dead`, HostIdentity: processidentity.Identity{BootID: "old-boot", StartTime: "1"}, RegisteredAt: nowRFC3339(),
 	}})
 	if err != nil {
 		t.Fatal(err)
@@ -318,50 +320,46 @@ func TestRegistryPruneWritePermissionFailureIsUnknown(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	entry := Entry{SessionID: "dead", PtyHostPID: 99, PipePath: `\\.\pipe\dead`, HostIdentity: processidentity.Identity{BootID: "old-boot", StartTime: "1"}}
+	removed, err := UnregisterMatching(context.Background(), entry)
+	if !errors.Is(err, permissionErr) || removed {
+		t.Fatalf("UnregisterMatching write failure = (%v, %v), want permission error without removal", removed, err)
+	}
 	got, complete, err := Scan(context.Background())
-	if !errors.Is(err, permissionErr) || complete || len(got) != 0 {
-		t.Fatalf("Scan prune write failure = (%v, %v, %v), want empty incomplete permission error", got, complete, err)
+	if err != nil || !complete || len(got) != 1 || got[0].SessionID != "dead" {
+		t.Fatalf("failed unregister changed ownership evidence: (%v, %v, %v)", got, complete, err)
 	}
 }
 
-func TestScanCancellationStopsBeforePruneWrite(t *testing.T) {
-	path := setupHome(t)
+func TestUnregisterMatchingPreservesReplacementLaunch(t *testing.T) {
+	setupHome(t)
+	old := Entry{SessionID: "same-session", PtyHostPID: 41, PipePath: "127.0.0.1:4100", LaunchID: "launch-old", HostIdentity: processidentity.Identity{BootID: "boot-old", StartTime: "1"}}
+	current := Entry{SessionID: "same-session", PtyHostPID: 42, PipePath: "127.0.0.1:4200", LaunchID: "launch-new", HostIdentity: processidentity.Identity{BootID: "boot-current", StartTime: "2"}}
+	if err := writeRaw(context.Background(), []Entry{current}); err != nil {
+		t.Fatal(err)
+	}
+	removed, err := UnregisterMatching(context.Background(), old)
+	if err != nil || removed {
+		t.Fatalf("stale unregister = (%v, %v), want replacement preserved", removed, err)
+	}
+	got, err := List(context.Background())
+	if err != nil || len(got) != 1 || got[0] != current {
+		t.Fatalf("replacement registry = (%v, %v), want current generation", got, err)
+	}
+}
+
+func TestScanCancellationStopsBeforeRead(t *testing.T) {
+	setupHome(t)
 	ctx, cancel := context.WithCancel(context.Background())
-	withFakePidAlive(t, func(int) bool {
-		cancel()
-		return false
-	})
-	rewriteCalled := false
-	withRegistryRewrite(t, func(context.Context, []Entry) error {
-		rewriteCalled = true
-		return nil
-	})
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	data, err := json.Marshal([]Entry{{
-		SessionID: "dead", PtyHostPID: 99, PipePath: `\\.\pipe\dead`, RegisteredAt: nowRFC3339(),
-	}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(path, data, 0o600); err != nil {
-		t.Fatal(err)
-	}
-
+	cancel()
 	got, complete, err := Scan(ctx)
-
 	if !errors.Is(err, context.Canceled) || complete || len(got) != 0 {
-		t.Fatalf("Scan cancelled during PID probe = (%v, %v, %v), want empty incomplete context cancellation", got, complete, err)
-	}
-	if rewriteCalled {
-		t.Fatal("cancelled registry scan performed a prune write")
+		t.Fatalf("Scan cancelled before read = (%v, %v, %v), want incomplete cancellation", got, complete, err)
 	}
 }
 
 func TestAtomicWriteProducesValidJSON(t *testing.T) {
 	regPath := setupHome(t)
-	withFakePidAlive(t, func(int) bool { return true })
 
 	e := Entry{SessionID: "s1", PtyHostPID: 99, PipePath: `\\.\pipe\ao-s1`, RegisteredAt: nowRFC3339()}
 	if err := Register(context.Background(), e); err != nil {
@@ -386,7 +384,6 @@ func TestAtomicWriteProducesValidJSON(t *testing.T) {
 // though HOME still resolves to a different temp dir.
 func TestSetRunFilePathScopesRegistryToInstanceDir(t *testing.T) {
 	homeRegPath := setupHome(t)
-	withFakePidAlive(t, func(int) bool { return true })
 
 	instanceDir := t.TempDir()
 	withRunFilePath(t, filepath.Join(instanceDir, "running.json"))
@@ -412,7 +409,6 @@ func TestSetRunFilePathScopesRegistryToInstanceDir(t *testing.T) {
 // even though both resolve to one registry file today.
 func TestTwoInstancesWithDifferentRunFilePathsDoNotShareRegistry(t *testing.T) {
 	setupHome(t)
-	withFakePidAlive(t, func(int) bool { return true })
 
 	instanceA := t.TempDir()
 	instanceB := t.TempDir()
@@ -446,7 +442,6 @@ func TestTwoInstancesWithDifferentRunFilePathsDoNotShareRegistry(t *testing.T) {
 // resolution regardless of what an earlier test configured.
 func TestSetRunFilePathEmptyClearsOverride(t *testing.T) {
 	regPath := setupHome(t)
-	withFakePidAlive(t, func(int) bool { return true })
 
 	withRunFilePath(t, filepath.Join(t.TempDir(), "running.json"))
 	withRunFilePath(t, "")

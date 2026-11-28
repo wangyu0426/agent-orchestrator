@@ -4,113 +4,91 @@ package persistenthost
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
-	"net"
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
+
+	"github.com/aoagents/agent-orchestrator/backend/internal/processidentity"
 )
 
-// Two daemons can observe the same dead descriptor before either starts its
-// replacement. A stale observer must never delete ownership published by the
-// winner; the host's O_EXCL launch lock is the only replacement authority.
-func TestConnectOrStartConcurrentStaleProbeDoesNotStartRivalHost(t *testing.T) {
+// Concurrent daemons can observe the same prior-boot descriptor before either
+// starts its replacement. The launch lock admits one provider host, and the
+// second daemon attaches after the first controller releases it.
+func TestConcurrentPriorBootRecoveryStartsOneHost(t *testing.T) {
+	oldInspector := inspectProcessIdentity
+	inspectProcessIdentity = func(pid int, identity processidentity.Identity) processidentity.Evidence {
+		if identity.BootID == "previous-test-boot" {
+			return processidentity.PreviousBoot
+		}
+		return oldInspector(pid, identity)
+	}
+	t.Cleanup(func() { inspectProcessIdentity = oldInspector })
+
 	dataDir := t.TempDir()
 	sessionID := "stale-race"
-	dir, _ := hostDir(dataDir, sessionID)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = ln.Close() })
 	startLog := filepath.Join(t.TempDir(), "providers.log")
 	cfg := Config{SessionID: sessionID, DataDir: dataDir, Workdir: t.TempDir(),
 		Env:  append(os.Environ(), "AO_START_LOG="+startLog),
 		Argv: []string{"/bin/sh", "-c", `echo $$ >> "$AO_START_LOG"; exec cat`}}
 	stale := Descriptor{
-		Version: ProtocolVersion, SessionID: sessionID, OwnershipFingerprint: cfg.OwnershipFingerprint,
-		Address: ln.Addr().String(), Token: "stale", PID: 2147483647, StartedAt: time.Now(),
+		Version: ProtocolVersion, SessionID: sessionID,
+		Address: "127.0.0.1:1", Token: "stale", PID: 2147483647,
+		HostIdentity: processidentity.Identity{BootID: "previous-test-boot", StartTime: "1"},
 	}
 	if err := writeDescriptor(dataDir, stale); err != nil {
 		t.Fatal(err)
 	}
 
-	accepted := make(chan net.Conn, 2)
-	go func() {
-		for i := 0; i < 2; i++ {
-			conn, acceptErr := ln.Accept()
-			if acceptErr != nil {
-				return
-			}
-			var req hello
-			if json.NewDecoder(conn).Decode(&req) != nil {
-				_ = conn.Close()
-				return
-			}
-			accepted <- conn
-		}
-	}()
-
+	type result struct {
+		transport *Transport
+		err       error
+	}
+	results := make(chan result, 2)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	results := make(chan *Transport, 2)
 	for i := 0; i < 2; i++ {
 		go func() {
-			tr, connectErr := ConnectOrStart(ctx, cfg)
-			if connectErr == nil {
-				results <- tr
-			}
+			transport, err := ConnectOrStart(ctx, cfg)
+			results <- result{transport: transport, err: err}
 		}()
 	}
 
-	firstProbe, secondProbe := <-accepted, <-accepted
-	_ = json.NewEncoder(firstProbe).Encode(helloResponse{Error: ErrUnauthorized.Error()})
-	_ = firstProbe.Close()
-	var firstHost int
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		if current, readErr := readDescriptor(dataDir, sessionID); readErr == nil && current.PID != stale.PID {
-			firstHost = current.PID
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
+	var first result
+	select {
+	case first = <-results:
+	case <-time.After(5 * time.Second):
+		t.Fatal("first recovery did not attach to replacement host")
 	}
-	if firstHost == 0 {
-		t.Fatal("first recovery never published a replacement host")
+	if first.err != nil {
+		t.Fatalf("first recovery: %v", first.err)
 	}
-	t.Cleanup(func() { _ = syscall.Kill(-firstHost, syscall.SIGKILL) })
+	d := awaitDescriptor(t, dataDir, sessionID)
+	t.Cleanup(func() { _ = Shutdown(context.Background(), dataDir, sessionID) })
+	_ = first.transport.Stdin.Close()
 
-	// Release the second stale probe only after the first host owns the lock and
-	// has published its descriptor. The old code deleted both files here.
-	_ = json.NewEncoder(secondProbe).Encode(helloResponse{Error: ErrUnauthorized.Error()})
-	_ = secondProbe.Close()
-	time.Sleep(300 * time.Millisecond)
-	secondHost := awaitDescriptor(t, dataDir, sessionID).PID
-	if secondHost != firstHost {
-		t.Cleanup(func() { _ = syscall.Kill(-secondHost, syscall.SIGKILL) })
+	var second result
+	select {
+	case second = <-results:
+	case <-time.After(5 * time.Second):
+		t.Fatal("second recovery did not attach after controller release")
+	}
+	if second.err != nil {
+		t.Fatalf("second recovery: %v", second.err)
+	}
+	_ = second.transport.Stdin.Close()
+	if current := awaitDescriptor(t, dataDir, sessionID); current.PID != d.PID {
+		t.Fatalf("replacement host changed during recovery: first=%d second=%d", d.PID, current.PID)
 	}
 
-	cancel()
-	for i := 0; i < 2; i++ {
-		select {
-		case tr := <-results:
-			_ = tr.Stdin.Close()
-		case <-time.After(100 * time.Millisecond):
-		}
-	}
 	b, readErr := os.ReadFile(startLog)
 	if readErr != nil && !errors.Is(readErr, os.ErrNotExist) {
 		t.Fatal(readErr)
 	}
 	starts := strings.Fields(string(b))
-	if firstHost != secondHost || len(starts) != 1 {
-		t.Fatalf("stale cleanup launched rival hosts: host_pids=%d,%d provider_starts=%v", firstHost, secondHost, starts)
+	if len(starts) != 1 {
+		t.Fatalf("concurrent recovery launched %d provider hosts, want 1: %v", len(starts), starts)
 	}
 }

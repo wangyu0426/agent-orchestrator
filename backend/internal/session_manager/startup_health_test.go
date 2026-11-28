@@ -32,7 +32,7 @@ func TestStartupHealthNeverLaunchesStoppedSessions(t *testing.T) {
 	m.chat = launcher
 	st.sessions["mer-chat"] = domain.SessionRecord{
 		ID: "mer-chat", ProjectID: "mer", Kind: domain.KindWorker, Harness: domain.HarnessCodex, Mode: domain.SessionModeChat,
-		Metadata: domain.SessionMetadata{WorkspacePath: "/ws/chat", Branch: "ao/chat/root", ProviderConversationID: "thread-1"},
+		Metadata: domain.SessionMetadata{WorkspacePath: "/ws/chat", Branch: "ao/chat/root", ProviderConversationID: "thread-1", ControllerGeneration: "chat-generation"},
 		Activity: domain.Activity{State: domain.ActivityIdle},
 	}
 	st.sessions["mer-tui"] = domain.SessionRecord{
@@ -60,8 +60,51 @@ func TestStartupHealthNeverLaunchesStoppedSessions(t *testing.T) {
 			t.Fatalf("%s must stay stopped and resumable: %+v", id, st.sessions[id])
 		}
 	}
+	if got := st.sessions["mer-chat"].Metadata.ControllerReleasedGeneration; got != "chat-generation" {
+		t.Fatalf("confirmed absent chat generation release = %q, want chat-generation", got)
+	}
 	if !st.sessions["mer-saved"].IsTerminated || len(st.worktrees["mer-saved"]) != 1 {
 		t.Fatal("startup changed a shutdown-saved session or its restore marker")
+	}
+}
+
+func TestStartupHealthDoesNotReattachReleasedChatGeneration(t *testing.T) {
+	m, st, _, _ := newLifecycleManager()
+	launcher := &healthCheckLauncher{}
+	m.chat = launcher
+	rec := startupChatRecord()
+	rec.Metadata.ControllerGeneration = "chat-generation"
+	rec.Metadata.ControllerReleasedGeneration = "chat-generation"
+	rec.Activity.State = domain.ActivityExited
+	st.sessions[rec.ID] = rec
+	if err := m.checkSessionHealth(context.Background(), rec); err != nil {
+		t.Fatal(err)
+	}
+	if len(launcher.checks) != 0 {
+		t.Fatalf("released chat generation was reconnected: %+v", launcher.checks)
+	}
+	if st.sessions[rec.ID].Metadata.ControllerReleasedGeneration != "chat-generation" || st.sessions[rec.ID].Activity.State != domain.ActivityExited {
+		t.Fatalf("released chat state changed: %+v", st.sessions[rec.ID])
+	}
+}
+
+func TestStartupHealthDoesNotReprobeReleasedRuntimeLaunch(t *testing.T) {
+	m, st, rt, _ := newLifecycleManager()
+	rt.aliveErr = ports.ErrRuntimeUnavailable
+	rec := domain.SessionRecord{
+		ID: "mer-tui", ProjectID: "mer", Kind: domain.KindWorker, Harness: domain.HarnessClaudeCode,
+		Metadata: domain.SessionMetadata{
+			WorkspacePath: "/ws/tui", Branch: "ao/tui/root", RuntimeHandleID: "mer-tui",
+			RuntimeLaunchID: "launch-1", RuntimeTreeReleasedLaunchID: "launch-1",
+		},
+		Activity: domain.Activity{State: domain.ActivityExited},
+	}
+	st.sessions[rec.ID] = rec
+	if err := m.checkSessionHealth(context.Background(), rec); err != nil {
+		t.Fatalf("check released runtime health: %v", err)
+	}
+	if st.sessions[rec.ID].Activity.State != domain.ActivityExited {
+		t.Fatalf("released runtime activity changed: %+v", st.sessions[rec.ID].Activity)
 	}
 }
 

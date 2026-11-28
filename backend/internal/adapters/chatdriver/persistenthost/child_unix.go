@@ -17,11 +17,13 @@ func configureProviderProcess(cmd *exec.Cmd) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 }
 
-func startProviderProcess(cmd *exec.Cmd) (func(), error) {
+func startProviderProcess(cmd *exec.Cmd) (func() error, error) {
 	if err := cmd.Start(); err != nil {
 		return nil, err
 	}
-	return func() {}, nil
+	return func() error {
+		return aoprocess.TerminateGroup(cmd.Process.Pid, 2*time.Second)
+	}, nil
 }
 
 // killProviderProcess asks the provider's process group to exit before it

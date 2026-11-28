@@ -10,8 +10,11 @@ import (
 	"net"
 	"os"
 	"strconv"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/aoagents/agent-orchestrator/backend/internal/processidentity"
 )
 
 func TestMain(m *testing.M) {
@@ -679,6 +682,19 @@ func TestShutdownHonorsContextAfterDial(t *testing.T) {
 }
 
 func TestShutdownPreservesUnknownOwnerButAcceptsConclusiveDeath(t *testing.T) {
+	oldInspector := inspectProcessIdentity
+	inspectProcessIdentity = func(pid int, identity processidentity.Identity) processidentity.Evidence {
+		switch identity.BootID {
+		case "previous-test-boot":
+			return processidentity.PreviousBoot
+		case "current-test-boot":
+			return processidentity.Missing
+		default:
+			return oldInspector(pid, identity)
+		}
+	}
+	t.Cleanup(func() { inspectProcessIdentity = oldInspector })
+
 	dataDir := t.TempDir()
 	if err := Shutdown(context.Background(), dataDir, "missing"); err != nil {
 		t.Fatalf("missing host: %v", err)
@@ -690,17 +706,19 @@ func TestShutdownPreservesUnknownOwnerButAcceptsConclusiveDeath(t *testing.T) {
 	address := listener.Addr().String()
 	_ = listener.Close()
 	for _, tc := range []struct {
-		name    string
-		version int
-		pid     int
-		want    error
+		name     string
+		version  int
+		pid      int
+		identity processidentity.Identity
+		want     error
 	}{
-		{"dead", ProtocolVersion, 2147483647, nil},
-		{"incompatible", ProtocolVersion + 1, os.Getpid(), ErrIncompatible},
+		{"dead after reboot", ProtocolVersion, 2147483647, processidentity.Identity{BootID: "previous-test-boot", StartTime: "1"}, nil},
+		{"missing on same boot", ProtocolVersion, 2147483647, processidentity.Identity{BootID: "current-test-boot", StartTime: "1"}, ErrOwnershipInconclusive},
+		{"incompatible", ProtocolVersion + 1, os.Getpid(), processidentity.Identity{}, ErrIncompatible},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if err := writeDescriptor(dataDir, Descriptor{
-				Version: tc.version, SessionID: tc.name, Address: address, PID: tc.pid, Token: "test",
+				Version: tc.version, SessionID: tc.name, Address: address, PID: tc.pid, Token: "test", HostIdentity: tc.identity,
 			}); err != nil {
 				t.Fatal(err)
 			}
@@ -708,6 +726,65 @@ func TestShutdownPreservesUnknownOwnerButAcceptsConclusiveDeath(t *testing.T) {
 				t.Fatalf("shutdown = %v, want %v", err, tc.want)
 			}
 		})
+	}
+}
+
+func TestShutdownDoesNotReleaseOwnershipWhenHostExitsWithoutTreeConfirmation(t *testing.T) {
+	dataDir := t.TempDir()
+	const sessionID = "unconfirmed-provider-tree"
+	identity := processidentity.Identity{BootID: "current-test-boot", StartTime: "44"}
+	if err := writeDescriptor(dataDir, Descriptor{
+		Version: ProtocolVersion, SessionID: sessionID, Address: "127.0.0.1:1", PID: 44,
+		Token: "test-token", HostIdentity: identity,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = listener.Close() }()
+	d, err := readDescriptor(dataDir, sessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.Address = listener.Addr().String()
+	if err := writeDescriptor(dataDir, d); err != nil {
+		t.Fatal(err)
+	}
+	var inspections atomic.Int32
+	oldInspector := inspectProcessIdentity
+	inspectProcessIdentity = func(int, processidentity.Identity) processidentity.Evidence {
+		if inspections.Add(1) == 1 {
+			return processidentity.Exact
+		}
+		return processidentity.Missing
+	}
+	t.Cleanup(func() { inspectProcessIdentity = oldInspector })
+	serverDone := make(chan error, 1)
+	go func() {
+		conn, err := listener.Accept()
+		if err != nil {
+			serverDone <- err
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		var request hello
+		if err := json.NewDecoder(conn).Decode(&request); err != nil {
+			serverDone <- err
+			return
+		}
+		serverDone <- json.NewEncoder(conn).Encode(helloResponse{OK: true})
+	}()
+
+	if err := Shutdown(context.Background(), dataDir, sessionID); !errors.Is(err, ErrOwnershipInconclusive) {
+		t.Fatalf("Shutdown = %v, want inconclusive after host exit without tree confirmation", err)
+	}
+	if err := <-serverDone; err != nil {
+		t.Fatalf("shutdown peer: %v", err)
+	}
+	if _, err := readDescriptor(dataDir, sessionID); err != nil {
+		t.Fatalf("unconfirmed descriptor was removed: %v", err)
 	}
 }
 
@@ -885,6 +962,24 @@ func TestAcquireHostLockReclaimsDeadOwner(t *testing.T) {
 	if err := os.WriteFile(path, []byte("2147483647\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := acquireHostLock(dataDir, sessionID); !errors.Is(err, ErrOwnershipInconclusive) {
+		t.Fatalf("legacy lock error = %v, want inconclusive ownership", err)
+	}
+	oldInspector := inspectProcessIdentity
+	inspectProcessIdentity = func(pid int, identity processidentity.Identity) processidentity.Evidence {
+		if identity.BootID == "previous-test-boot" {
+			return processidentity.PreviousBoot
+		}
+		return oldInspector(pid, identity)
+	}
+	t.Cleanup(func() { inspectProcessIdentity = oldInspector })
+	owner, err := json.Marshal(hostLockOwner{PID: 2147483647, HostIdentity: processidentity.Identity{BootID: "previous-test-boot", StartTime: "1"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, owner, 0o600); err != nil {
+		t.Fatal(err)
+	}
 
 	release, err := acquireHostLock(dataDir, sessionID)
 	if err != nil {
@@ -999,8 +1094,8 @@ func TestReconnectOnlyNeverPreparesOrStartsMissingHost(t *testing.T) {
 		t.Fatal("health check prepared a provider launch")
 		return PreparedProvider{}, nil
 	}
-	if _, err := ConnectOrStart(context.Background(), cfg); !errors.Is(err, ErrNotRunning) {
-		t.Fatalf("error = %v, want stopped host", err)
+	if _, err := ConnectOrStart(context.Background(), cfg); !errors.Is(err, ErrOwnershipInconclusive) {
+		t.Fatalf("error = %v, want inconclusive missing host evidence", err)
 	}
 	if _, err := readDescriptor(cfg.DataDir, cfg.SessionID); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("health check wrote a descriptor: %v", err)

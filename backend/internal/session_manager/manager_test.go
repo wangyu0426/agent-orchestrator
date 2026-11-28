@@ -160,7 +160,8 @@ func (f *fakeStore) UpdateSession(_ context.Context, rec domain.SessionRecord) e
 		return f.updateSessionErr
 	}
 	// Like the real store, a full-row update never writes the title,
-	// artifact_dir, session_output_type, runtime_released_launch_id or branch
+	// artifact_dir, session_output_type, runtime_released_launch_id, controller_released_generation,
+	// runtime_tree_released_launch_id or branch
 	// naming facts; only their narrow writes do. Nor does it put back a
 	// renamed task's temporary branch.
 	if existing, ok := f.sessions[rec.ID]; ok {
@@ -168,6 +169,8 @@ func (f *fakeStore) UpdateSession(_ context.Context, rec domain.SessionRecord) e
 		rec.Metadata.ArtifactDir = existing.Metadata.ArtifactDir
 		rec.OutputType = existing.OutputType
 		rec.Metadata.RuntimeReleasedLaunchID = existing.Metadata.RuntimeReleasedLaunchID
+		rec.Metadata.ControllerReleasedGeneration = existing.Metadata.ControllerReleasedGeneration
+		rec.Metadata.RuntimeTreeReleasedLaunchID = existing.Metadata.RuntimeTreeReleasedLaunchID
 		rec.BranchNaming, rec.TemporaryBranch = existing.BranchNaming, existing.TemporaryBranch
 		if existing.TemporaryBranch != "" && rec.Metadata.Branch == existing.TemporaryBranch {
 			rec.Metadata.Branch = existing.Metadata.Branch
@@ -211,6 +214,24 @@ func (f *fakeStore) SetSessionRuntimeReleased(_ context.Context, id domain.Sessi
 		return false, nil
 	}
 	rec.Metadata.RuntimeReleasedLaunchID = launchID
+	f.sessions[id] = rec
+	return true, nil
+}
+func (f *fakeStore) SetSessionControllerReleased(_ context.Context, id domain.SessionID, generation string) (bool, error) {
+	rec, ok := f.sessions[id]
+	if !ok || domain.NormalizeSessionMode(rec.Mode) != domain.SessionModeChat || rec.Metadata.ControllerGeneration != generation {
+		return false, nil
+	}
+	rec.Metadata.ControllerReleasedGeneration = generation
+	f.sessions[id] = rec
+	return true, nil
+}
+func (f *fakeStore) SetSessionRuntimeTreeReleased(_ context.Context, id domain.SessionID, launchID string) (bool, error) {
+	rec, ok := f.sessions[id]
+	if !ok || rec.Metadata.RuntimeLaunchID != launchID {
+		return false, nil
+	}
+	rec.Metadata.RuntimeTreeReleasedLaunchID = launchID
 	f.sessions[id] = rec
 	return true, nil
 }
@@ -2387,8 +2408,37 @@ func TestExitAgentStopsOnlyControllerAndPreservesSessionIdentity(t *testing.T) {
 	if got.Metadata.RuntimeReleasedLaunchID != "launch-current" {
 		t.Fatalf("released launch = %q, want launch-current", got.Metadata.RuntimeReleasedLaunchID)
 	}
+	if got.Metadata.RuntimeTreeReleasedLaunchID != "launch-current" {
+		t.Fatalf("tree-released launch = %q, want launch-current after successful Destroy", got.Metadata.RuntimeTreeReleasedLaunchID)
+	}
 	if releasedAtDestroy != "launch-current" {
 		t.Fatalf("released launch when the runtime was destroyed = %q, want it recorded first", releasedAtDestroy)
+	}
+}
+
+func TestExitAgentDoesNotTreatDeadChildProbeAsTreeRelease(t *testing.T) {
+	m, st, runtime, _ := newManager()
+	st.sessions["mer-1"] = domain.SessionRecord{
+		ID: "mer-1", ProjectID: "mer", Kind: domain.KindWorker, Harness: domain.HarnessCodex,
+		Activity: domain.Activity{State: domain.ActivityIdle},
+		Metadata: domain.SessionMetadata{
+			WorkspacePath: "/ws/mer-1", Branch: "ao/mer-1", RuntimeHandleID: "tmux-mer-1",
+			RuntimeLaunchID: "launch-current", AgentSessionID: "native-thread-1",
+		},
+	}
+	runtime.aliveByHandle = map[string]bool{"tmux-mer-1": true}
+	runtime.exitedLaunches = map[string]bool{"launch-current": true}
+	runtime.destroyErrSequence = []error{errors.New("host teardown unavailable"), errors.New("host teardown unavailable")}
+
+	got, err := m.ExitAgent(ctx, "mer-1")
+	if err != nil {
+		t.Fatalf("ExitAgent after confirmed child exit: %v", err)
+	}
+	if got.Activity.State != domain.ActivityExited || got.Metadata.RuntimeReleasedLaunchID != "launch-current" {
+		t.Fatalf("exited session did not preserve intentional stop: %+v", got)
+	}
+	if got.Metadata.RuntimeTreeReleasedLaunchID != "" {
+		t.Fatalf("dead child probe was promoted to process-tree release: %q", got.Metadata.RuntimeTreeReleasedLaunchID)
 	}
 }
 

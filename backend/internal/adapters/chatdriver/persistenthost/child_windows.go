@@ -9,15 +9,12 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"syscall"
 	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
-
-	aoprocess "github.com/aoagents/agent-orchestrator/backend/internal/process"
 )
 
 func configureProviderProcess(cmd *exec.Cmd) {
@@ -31,7 +28,7 @@ func configureProviderProcess(cmd *exec.Cmd) {
 // before its first instruction can spawn descendants. The host is not in the
 // job. Closing it before Run's final child.Wait terminates descendants whose
 // bridge already exited, releasing inherited pipes so host cleanup can finish.
-func startProviderProcess(cmd *exec.Cmd) (func(), error) {
+func startProviderProcess(cmd *exec.Cmd) (func() error, error) {
 	job, err := windows.CreateJobObject(nil, nil)
 	if err != nil {
 		return nil, fmt.Errorf("create provider job: %w", err)
@@ -47,11 +44,10 @@ func startProviderProcess(cmd *exec.Cmd) (func(), error) {
 		_ = windows.CloseHandle(job)
 		return nil, err
 	}
-	abort := func(err error) (func(), error) {
+	abort := func(err error) (func() error, error) {
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
-		_ = windows.CloseHandle(job)
-		return nil, err
+		return nil, errors.Join(err, windows.CloseHandle(job))
 	}
 	process, err := windows.OpenProcess(windows.PROCESS_SET_QUOTA|windows.PROCESS_TERMINATE,
 		false, uint32(cmd.Process.Pid))
@@ -66,7 +62,40 @@ func startProviderProcess(cmd *exec.Cmd) (func(), error) {
 	if err := resumeProviderProcess(cmd.Process.Pid); err != nil {
 		return abort(fmt.Errorf("resume provider process: %w", err))
 	}
-	return func() { _ = windows.CloseHandle(job) }, nil
+	return func() error {
+		defer func() { _ = windows.CloseHandle(job) }()
+		terminateErr := windows.TerminateJobObject(job, 1)
+		deadline := time.NewTimer(3 * time.Second)
+		defer deadline.Stop()
+		ticker := time.NewTicker(10 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			var accounting jobBasicAccountingInformation
+			if err := windows.QueryInformationJobObject(job, windows.JobObjectBasicAccountingInformation,
+				uintptr(unsafe.Pointer(&accounting)), uint32(unsafe.Sizeof(accounting)), nil); err != nil {
+				return errors.Join(terminateErr, fmt.Errorf("query provider job after termination: %w", err))
+			}
+			if accounting.ActiveProcesses == 0 {
+				return nil
+			}
+			select {
+			case <-deadline.C:
+				return errors.Join(terminateErr, errors.New("provider job still has active processes after termination"))
+			case <-ticker.C:
+			}
+		}
+	}, nil
+}
+
+type jobBasicAccountingInformation struct {
+	TotalUserTime             windows.Filetime
+	TotalKernelTime           windows.Filetime
+	ThisPeriodTotalUserTime   windows.Filetime
+	ThisPeriodTotalKernelTime windows.Filetime
+	TotalPageFaults           uint32
+	TotalProcesses            uint32
+	ActiveProcesses           uint32
+	TotalTerminatedProcesses  uint32
 }
 
 func resumeProviderProcess(pid int) error {
@@ -101,17 +130,14 @@ func resumeProviderProcess(pid int) error {
 	return err
 }
 
-func killProviderProcess(ctx context.Context, cmd *exec.Cmd) error {
+func killProviderProcess(_ context.Context, cmd *exec.Cmd) error {
 	if cmd.Process == nil {
 		return nil
 	}
-	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
-	defer cancel()
-	kill := aoprocess.CommandContext(ctx, "taskkill", "/PID", strconv.Itoa(cmd.Process.Pid), "/T", "/F")
-	if err := kill.Run(); err != nil {
-		return cmd.Process.Kill()
-	}
-	return nil
+	// Process.Kill uses the owned process handle. The caller's verified job
+	// teardown closes descendants; do not target a possibly reused PID via
+	// taskkill after the bridge has exited.
+	return cmd.Process.Kill()
 }
 
 // terminateProviderProcess has no graceful equivalent on Windows; the stop

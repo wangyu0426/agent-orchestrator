@@ -48,14 +48,12 @@ func TestDriverForwardsIsolatedForkIdentityAndPolicy(t *testing.T) {
 	}
 }
 
-func TestReconnectWithoutHostReportsNotRunning(t *testing.T) {
+func TestReconnectWithoutOwnershipEvidenceRemainsInconclusive(t *testing.T) {
 	d := New(reconnectPlugin{}, nil, nil).(ports.ChatDriverReconnector)
 	_, err := d.Reconnect(context.Background(), ports.ChatResumeConfig{
 		SessionID: "stopped", ProviderConversationID: "native", DataDir: t.TempDir(), WorkspacePath: t.TempDir(),
 	})
-	if err == nil || !isNotRunning(err) {
-		t.Fatalf("err = %v, want ErrChatHostNotRunning", err)
+	if err == nil || !errors.Is(err, ports.ErrChatRecoveryInconclusive) {
+		t.Fatalf("err = %v, want inconclusive chat ownership", err)
 	}
 }
-
-func isNotRunning(err error) bool { return errors.Is(err, ports.ErrChatHostNotRunning) }

@@ -297,6 +297,51 @@ func TestArchiveMergedSessionRequiresConfirmedExitForExitedWorker(t *testing.T) 
 	}
 }
 
+func TestArchiveMergedSessionAcceptsExactReleasedRuntimeGeneration(t *testing.T) {
+	f := newMergeArchiveFixture(t, mergedPR(1))
+	rec := f.store.sessions[f.record.ID]
+	rec.Activity.State = domain.ActivityExited
+	rec.Metadata.RuntimeReleasedLaunchID = rec.Metadata.RuntimeLaunchID
+	rec.Metadata.RuntimeTreeReleasedLaunchID = rec.Metadata.RuntimeLaunchID
+	f.store.sessions[rec.ID] = rec
+	// A tree-released generation is proof that this exact process tree was
+	// confirmed absent. Current probes can be unavailable after that
+	// release; archival must continue through the existing idempotent teardown.
+	f.runtime.fencedResult = ports.FencedProbeResult{Liveness: ports.FencedUnknown, Reason: ports.FencedReasonProbeFailed}
+	f.runtime.commands = 4
+
+	freed, err := f.manager.ArchiveMergedSession(context.Background(), rec.ID)
+	if err != nil || !freed || !f.store.sessions[rec.ID].IsTerminated {
+		t.Fatalf("archive exact released generation = freed %v err %v session=%+v", freed, err, f.store.sessions[rec.ID])
+	}
+	if len(f.runtime.fencedRefs) != 0 || f.runtime.destroyed != 1 {
+		t.Fatalf("released runtime repeated liveness/workload probes or skipped cleanup: probes=%d workload=%d destroys=%d", len(f.runtime.fencedRefs), f.runtime.commands, f.runtime.destroyed)
+	}
+	archived := f.store.sessions[rec.ID]
+	if archived.DisplayName != rec.DisplayName || archived.Metadata.Prompt != rec.Metadata.Prompt {
+		t.Fatalf("archive did not preserve session history: %+v", archived)
+	}
+}
+
+func TestArchiveMergedSessionDoesNotTrustLegacyRuntimeReleaseMarker(t *testing.T) {
+	f := newMergeArchiveFixture(t, mergedPR(1))
+	rec := f.store.sessions[f.record.ID]
+	rec.Activity.State = domain.ActivityExited
+	rec.Metadata.RuntimeReleasedLaunchID = rec.Metadata.RuntimeLaunchID
+	f.store.sessions[rec.ID] = rec
+	f.runtime.fencedResult = ports.FencedProbeResult{Liveness: ports.FencedUnknown, Reason: ports.FencedReasonProbeFailed}
+	f.runtime.commands = 4
+
+	_, err := f.manager.ArchiveMergedSession(context.Background(), rec.ID)
+	var deferred *MergeArchiveDeferredError
+	if !errors.As(err, &deferred) || !strings.Contains(err.Error(), "runtime_process_liveness_unknown") {
+		t.Fatalf("archive with legacy release marker = %v; want inconclusive runtime ownership", err)
+	}
+	if f.runtime.destroyed != 0 || f.store.sessions[rec.ID].IsTerminated {
+		t.Fatal("legacy release marker bypassed fresh process-tree checks")
+	}
+}
+
 func TestMergedArchivePreviewAndExplicitBatchApply(t *testing.T) {
 	f := newMergeArchiveFixture(t, mergedPR(1), domain.PullRequest{Number: 2, URL: "https://example.test/repo/pull/2", Closed: true, ObservedAt: time.Now().UTC()})
 	candidates, err := f.manager.PreviewMergedArchive(context.Background(), "mer")

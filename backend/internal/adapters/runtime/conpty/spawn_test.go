@@ -86,20 +86,12 @@ func TestStartedHostKillFailureRetainsPartialCreateEvidence(t *testing.T) {
 	if !strings.Contains(err.Error(), "kill access denied") {
 		t.Fatalf("Create error lost cleanup outcome: %v", err)
 	}
-	runtime.pidIsAlive = func(int) bool { return true }
-	runtime.destroyWait = 0
-	currentKillCalls := 0
-	runtime.processFinder = func(int) (processKiller, error) {
-		return processKillerFunc(func() error {
-			currentKillCalls++
-			return errors.New("current-owner force kill denied")
-		}), nil
+	runtime.pidIsAlive = func(int) bool {
+		t.Fatal("Destroy must not infer process-tree state from PID-only liveness")
+		return false
 	}
-	if destroyErr := runtime.Destroy(context.Background(), effect.PossibleHandle()); destroyErr == nil || !strings.Contains(destroyErr.Error(), "current-owner force kill denied") {
-		t.Fatalf("Destroy current-owned partial create = %v, want controlled cleanup failure", destroyErr)
-	}
-	if currentKillCalls != 1 {
-		t.Fatalf("current-owned partial create force-kill calls = %d, want 1", currentKillCalls)
+	if destroyErr := runtime.Destroy(context.Background(), effect.PossibleHandle()); destroyErr == nil || !errors.Is(destroyErr, ports.ErrRuntimeProbeInconclusive) {
+		t.Fatalf("Destroy current-owned partial create = %v, want inconclusive without READY host", destroyErr)
 	}
 
 	// The possible handle must remain fenceable even after a daemon restart.
@@ -115,17 +107,7 @@ func TestStartedHostKillFailureRetainsPartialCreateEvidence(t *testing.T) {
 	}
 
 	recoveredKillCalls := 0
-	recovered.killHost = func(string) error {
-		recoveredKillCalls++
-		return nil
-	}
-	recovered.processFinder = func(int) (processKiller, error) {
-		recoveredKillCalls++
-		return processKillerFunc(func() error {
-			recoveredKillCalls++
-			return nil
-		}), nil
-	}
+	recovered.killHost = func(string) (bool, error) { recoveredKillCalls++; return true, nil }
 	if destroyErr := recovered.Destroy(context.Background(), effect.PossibleHandle()); destroyErr == nil || !errors.Is(destroyErr, ports.ErrRuntimeProbeInconclusive) {
 		t.Fatalf("Destroy recovered partial create = %v, want retained inconclusive error", destroyErr)
 	}
@@ -200,13 +182,13 @@ func TestDefinitiveSpawnFailureRetainsCleanupAuthorityUntilUnregisterSucceeds(t 
 		unregisterCalls++
 		return nil
 	}
+	runtime.unregisterMatchingHost = func(context.Context, ptyregistry.Entry) (bool, error) {
+		unregisterCalls++
+		return true, nil
+	}
 	runtime.pidIsAlive = func(int) bool {
 		t.Fatal("PID-zero reservation cleanup must not probe OS process liveness")
 		return false
-	}
-	runtime.processFinder = func(int) (processKiller, error) {
-		t.Fatal("PID-zero reservation cleanup must not resolve or kill an OS process")
-		return nil, errors.New("unreachable")
 	}
 	if err := runtime.Destroy(context.Background(), ports.RuntimeHandle{ID: "sess-cleanup-retry"}); err != nil {
 		t.Fatalf("Destroy retrying reservation cleanup: %v", err)

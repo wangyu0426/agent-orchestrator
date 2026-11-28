@@ -102,6 +102,7 @@ type clientState struct {
 	drained   chan struct{} // signalled when the writer frees queue space
 	done      chan struct{}
 	closeOnce sync.Once
+	writeMu   sync.Mutex
 }
 
 func newClientState() *clientState {
@@ -250,15 +251,22 @@ func (h *host) runAcceptLoop() {
 // (conpty_console_list_agent.exe) time to release cleanly; avoids the
 // 0x800700e8 error dialog on Windows.
 func (h *host) shutdown() {
+	h.shutdownWithAck(nil)
+}
+
+func (h *host) shutdownWithAck(ackConn net.Conn) {
 	h.shutdownOnce.Do(func() {
 		close(h.shutdownC)
 		h.surface.stop()
 
 		// 1. Dispose the PTY first (critical ordering).
-		_ = h.cfg.PTY.Close()
+		ptyCloseErr := h.cfg.PTY.Close()
 
 		// 2. Brief grace so the OS ConPTY helper can clean up.
 		time.Sleep(50 * time.Millisecond)
+		if ackConn != nil && ptyCloseErr == nil {
+			h.sendKillAck(ackConn)
+		}
 
 		// 3. Close all client connections.
 		h.mu.Lock()
@@ -272,6 +280,24 @@ func (h *host) shutdown() {
 		// 4. Close the listener to unblock Accept.
 		_ = h.cfg.Listener.Close()
 	})
+}
+
+// sendKillAck runs only after PTY.Close has settled the owned process tree.
+// The per-client write lock keeps the acknowledgement from interleaving with
+// terminal frames queued by the replay/writer goroutine.
+func (h *host) sendKillAck(conn net.Conn) {
+	h.mu.Lock()
+	client := h.clients[conn]
+	h.mu.Unlock()
+	if client == nil {
+		return
+	}
+	frame, _ := EncodeMessage(MsgKillAck, nil)
+	client.writeMu.Lock()
+	_ = conn.SetWriteDeadline(time.Now().Add(time.Second))
+	_, _ = conn.Write(frame)
+	_ = conn.SetWriteDeadline(time.Time{})
+	client.writeMu.Unlock()
 }
 
 // pumpPTY reads PTY output continuously, appends to the ring, and broadcasts
@@ -508,7 +534,10 @@ func (h *host) writeClient(conn net.Conn, client *clientState) {
 			case client.drained <- struct{}{}:
 			default:
 			}
-			if _, err := batch.WriteTo(conn); err != nil {
+			client.writeMu.Lock()
+			_, err := batch.WriteTo(conn)
+			client.writeMu.Unlock()
+			if err != nil {
 				h.removeClient(conn, client)
 				return
 			}
@@ -687,8 +716,9 @@ func (h *host) handleClientMsg(conn net.Conn, msgType byte, payload []byte) {
 		h.mu.Unlock()
 
 	case MsgKillReq:
-		// Trigger graceful shutdown; returns immediately (idempotent).
-		go h.shutdown()
+		// Acknowledgement is sent only after PTY.Close has settled the owned
+		// process tree. This distinguishes graceful teardown from host loss.
+		go h.shutdownWithAck(conn)
 	}
 }
 

@@ -10,34 +10,34 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/adapters/runtime/conpty/ptyregistry"
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
+	"github.com/aoagents/agent-orchestrator/backend/internal/processidentity"
 )
 
 // livePID returns a PID that is guaranteed to be alive (the current process).
-// Using this as the fake pty-host PID means ptyregistry.List() will not prune
-// the entry during tests. Do NOT use this for the Destroy test: Destroy calls
-// Kill on the pid, so use deadPID() there instead.
+// Tests use it when they need exact same-boot process identity evidence.
 func livePID() int { return os.Getpid() }
 
 // deadPID returns a PID that is guaranteed to be dead (no process). This is
-// used in Destroy tests so the force-kill step is a safe no-op.
+// used in tests that simulate an absent process identity.
 // ponytail: PID 2147483647 (MaxInt32) is never a real process; signal-0 returns ESRCH.
 func deadPID() int { return 2147483647 }
 
-func TestProbeFencedRuntimeCompleteRegistryAbsentIsDead(t *testing.T) {
+func TestProbeFencedRuntimeMissingRegistryIsUnknown(t *testing.T) {
 	isolateRegistry(t)
 	rt := New(Options{})
 
 	got := rt.ProbeFencedRuntime(context.Background(), ports.FencedRuntimeRef{
 		Handle: ports.RuntimeHandle{ID: "sess-absent"}, SessionID: "sess-absent", Generation: "launch-1",
 	})
-	if got.Liveness != ports.FencedDead || got.Reason != ports.FencedReasonExactAbsent {
-		t.Fatalf("ProbeFencedRuntime absent = %+v, want dead/exact_absent", got)
+	if got.Liveness != ports.FencedUnknown || got.Reason != ports.FencedReasonIdentityMissing {
+		t.Fatalf("ProbeFencedRuntime absent = %+v, want unknown/identity_missing", got)
 	}
 }
 
@@ -57,6 +57,193 @@ func TestProbeFencedRuntimeRegistryMalformedIsUnknown(t *testing.T) {
 	})
 	if got.Liveness != ports.FencedUnknown || got.Reason != ports.FencedReasonRegistryMalformed {
 		t.Fatalf("ProbeFencedRuntime malformed = %+v, want unknown/registry_malformed", got)
+	}
+}
+
+func TestCreateReconcilesOnlyMatchingPriorBootGeneration(t *testing.T) {
+	isolateRegistry(t)
+	oldIdentity := processidentity.Identity{BootID: "boot-previous", StartTime: "11"}
+	newIdentity := processidentity.Identity{BootID: "boot-current", StartTime: "22"}
+	if err := ptyregistry.Register(context.Background(), ptyregistry.Entry{
+		SessionID: "sess-restart", PtyHostPID: 11, PipePath: "127.0.0.1:4111", LaunchID: "launch-old",
+		HostIdentity: oldIdentity, RegisteredAt: time.Now().UTC().Format(time.RFC3339),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	oldInspect, oldCapture := inspectHostProcessIdentity, captureHostProcessIdentity
+	inspectHostProcessIdentity = func(_ int, identity processidentity.Identity) processidentity.Evidence {
+		if identity.BootID == oldIdentity.BootID {
+			return processidentity.PreviousBoot
+		}
+		return processidentity.Exact
+	}
+	captureHostProcessIdentity = func(int) (processidentity.Identity, error) { return newIdentity, nil }
+	t.Cleanup(func() { inspectHostProcessIdentity, captureHostProcessIdentity = oldInspect, oldCapture })
+	spawns := 0
+	rt := New(Options{Spawner: func(context.Context, string, string, []string, map[string]string, HostOptions) (string, int, error) {
+		spawns++
+		return "127.0.0.1:4222", 22, nil
+	}})
+	if _, err := rt.Create(context.Background(), ports.RuntimeConfig{
+		SessionID: "sess-restart", WorkspacePath: t.TempDir(), Argv: []string{"codex"},
+		Env: map[string]string{runtimeLaunchIDEnv: "launch-new"},
+	}); err != nil {
+		t.Fatalf("create after prior-boot reconciliation: %v", err)
+	}
+	entries, err := ptyregistry.List(context.Background())
+	if err != nil || len(entries) != 1 || entries[0].LaunchID != "launch-new" || entries[0].HostIdentity != newIdentity {
+		t.Fatalf("registry after replacement = (%+v, %v), want only new exact generation", entries, err)
+	}
+	if spawns != 1 {
+		t.Fatalf("spawn calls = %d, want one", spawns)
+	}
+}
+
+func TestConfirmRuntimeTreeReleasedRequiresExactPriorBootGeneration(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		generation string
+		evidence   processidentity.Evidence
+		want       bool
+	}{
+		{name: "prior boot", generation: "launch-old", evidence: processidentity.PreviousBoot, want: true},
+		{name: "same boot live", generation: "launch-old", evidence: processidentity.Exact},
+		{name: "missing evidence", generation: "launch-old", evidence: processidentity.Unknown},
+		{name: "replacement generation", generation: "launch-new", evidence: processidentity.PreviousBoot},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			isolateRegistry(t)
+			identity := processidentity.Identity{BootID: "boot-previous", StartTime: "11"}
+			if err := ptyregistry.Register(context.Background(), ptyregistry.Entry{
+				SessionID: "sess-confirm", PtyHostPID: 11, PipePath: "127.0.0.1:4111", LaunchID: "launch-old",
+				HostIdentity: identity, RegisteredAt: time.Now().UTC().Format(time.RFC3339),
+			}); err != nil {
+				t.Fatal(err)
+			}
+			oldInspect := inspectHostProcessIdentity
+			inspectHostProcessIdentity = func(int, processidentity.Identity) processidentity.Evidence { return tc.evidence }
+			t.Cleanup(func() { inspectHostProcessIdentity = oldInspect })
+			rt := New(Options{})
+			confirmed, err := rt.ConfirmRuntimeTreeReleased(context.Background(), ports.FencedRuntimeRef{
+				Handle: ports.RuntimeHandle{ID: "sess-confirm"}, SessionID: "sess-confirm", Generation: tc.generation,
+			})
+			if tc.want {
+				if err != nil || !confirmed {
+					t.Fatalf("ConfirmRuntimeTreeReleased = (%v, %v), want confirmed", confirmed, err)
+				}
+				entries, listErr := ptyregistry.List(context.Background())
+				if listErr != nil || len(entries) != 0 {
+					t.Fatalf("prior-boot registry after reconciliation = (%+v, %v), want empty", entries, listErr)
+				}
+				return
+			}
+			if confirmed || !errors.Is(err, ports.ErrRuntimeProbeInconclusive) {
+				t.Fatalf("ConfirmRuntimeTreeReleased = (%v, %v), want inconclusive", confirmed, err)
+			}
+			entries, listErr := ptyregistry.List(context.Background())
+			if listErr != nil || len(entries) != 1 {
+				t.Fatalf("unconfirmed registry = (%+v, %v), want retained entry", entries, listErr)
+			}
+		})
+	}
+}
+
+func TestCreatePreservesOwnershipChangedDuringPriorBootReconciliation(t *testing.T) {
+	isolateRegistry(t)
+	oldIdentity := processidentity.Identity{BootID: "boot-previous", StartTime: "11"}
+	if err := ptyregistry.Register(context.Background(), ptyregistry.Entry{
+		SessionID: "sess-race", PtyHostPID: 11, PipePath: "127.0.0.1:4111", LaunchID: "launch-old",
+		HostIdentity: oldIdentity, RegisteredAt: time.Now().UTC().Format(time.RFC3339),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	oldInspect := inspectHostProcessIdentity
+	inspectHostProcessIdentity = func(int, processidentity.Identity) processidentity.Evidence { return processidentity.PreviousBoot }
+	t.Cleanup(func() { inspectHostProcessIdentity = oldInspect })
+	spawns := 0
+	rt := New(Options{
+		Spawner: func(context.Context, string, string, []string, map[string]string, HostOptions) (string, int, error) {
+			spawns++
+			return "127.0.0.1:4222", 22, nil
+		},
+		UnregisterMatchingHost: func(context.Context, ptyregistry.Entry) (bool, error) { return false, nil },
+	})
+	_, err := rt.Create(context.Background(), ports.RuntimeConfig{
+		SessionID: "sess-race", WorkspacePath: t.TempDir(), Argv: []string{"codex"},
+		Env: map[string]string{runtimeLaunchIDEnv: "launch-new"},
+	})
+	if !errors.Is(err, ports.ErrRuntimeProbeInconclusive) || spawns != 0 {
+		t.Fatalf("Create after concurrent owner replacement = %v spawns=%d, want inconclusive/no launch", err, spawns)
+	}
+}
+
+func TestDestroyWaitsForConcurrentCreateToPublishOwnedHost(t *testing.T) {
+	isolateRegistry(t)
+	identity := processidentity.Identity{BootID: "boot-current", StartTime: "4242"}
+	oldCapture, oldInspect := captureHostProcessIdentity, inspectHostProcessIdentity
+	captureHostProcessIdentity = func(int) (processidentity.Identity, error) { return identity, nil }
+	var stateMu sync.Mutex
+	exited := false
+	inspectHostProcessIdentity = func(int, processidentity.Identity) processidentity.Evidence {
+		stateMu.Lock()
+		defer stateMu.Unlock()
+		if exited {
+			return processidentity.Missing
+		}
+		return processidentity.Exact
+	}
+	t.Cleanup(func() { captureHostProcessIdentity, inspectHostProcessIdentity = oldCapture, oldInspect })
+
+	spawnStarted := make(chan struct{})
+	finishSpawn := make(chan struct{})
+	rt := New(Options{Spawner: func(context.Context, string, string, []string, map[string]string, HostOptions) (string, int, error) {
+		close(spawnStarted)
+		<-finishSpawn
+		return "127.0.0.1:4242", 4242, nil
+	}})
+	rt.killHost = func(string) (bool, error) {
+		stateMu.Lock()
+		exited = true
+		stateMu.Unlock()
+		return true, nil
+	}
+	rt.pidIsAlive = func(int) bool {
+		stateMu.Lock()
+		defer stateMu.Unlock()
+		return !exited
+	}
+
+	createDone := make(chan error, 1)
+	go func() {
+		_, err := rt.Create(context.Background(), ports.RuntimeConfig{
+			SessionID: "launch-race", WorkspacePath: t.TempDir(), Argv: []string{"codex"},
+			Env: map[string]string{runtimeLaunchIDEnv: "launch-current"},
+		})
+		createDone <- err
+	}()
+	<-spawnStarted
+	destroyStarted := make(chan struct{})
+	destroyDone := make(chan error, 1)
+	go func() {
+		close(destroyStarted)
+		destroyDone <- rt.Destroy(context.Background(), ports.RuntimeHandle{ID: "launch-race"})
+	}()
+	<-destroyStarted
+	select {
+	case err := <-destroyDone:
+		t.Fatalf("Destroy returned while Create was still spawning: %v", err)
+	case <-time.After(30 * time.Millisecond):
+	}
+	close(finishSpawn)
+	if err := <-createDone; err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if err := <-destroyDone; err != nil {
+		t.Fatalf("Destroy after published host: %v", err)
+	}
+	entries, err := ptyregistry.List(context.Background())
+	if err != nil || len(entries) != 0 {
+		t.Fatalf("registry after serialized create/destroy = (%+v, %v), want empty", entries, err)
 	}
 }
 
@@ -92,12 +279,30 @@ func TestRegistryResolutionHonorsCallerCancellation(t *testing.T) {
 
 func TestCreateAndDestroyPassCallerContextToRegistryMutations(t *testing.T) {
 	isolateRegistry(t)
+	identity, err := processidentity.Capture(os.Getpid())
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldCapture, oldInspect := captureHostProcessIdentity, inspectHostProcessIdentity
+	captureHostProcessIdentity = func(int) (processidentity.Identity, error) { return identity, nil }
+	inspectCalls := 0
+	inspectHostProcessIdentity = func(int, processidentity.Identity) processidentity.Evidence {
+		inspectCalls++
+		if inspectCalls == 1 {
+			return processidentity.Exact
+		}
+		return processidentity.Missing
+	}
+	t.Cleanup(func() {
+		captureHostProcessIdentity = oldCapture
+		inspectHostProcessIdentity = oldInspect
+	})
 	type contextKey struct{}
 	ctx := context.WithValue(context.Background(), contextKey{}, "registry-mutation")
 	rt := New(Options{Spawner: func(context.Context, string, string, []string, map[string]string, HostOptions) (string, int, error) {
-		return "127.0.0.1:1", livePID(), nil
+		return "127.0.0.1:1", 2147483647, nil
 	}})
-	rt.killHost = func(string) error { return nil }
+	rt.killHost = func(string) (bool, error) { return true, nil }
 	rt.pidIsAlive = func(int) bool { return false }
 	registerCalls := 0
 	rt.registerHost = func(got context.Context, _ ptyregistry.Entry) error {
@@ -107,11 +312,11 @@ func TestCreateAndDestroyPassCallerContextToRegistryMutations(t *testing.T) {
 		}
 		return nil
 	}
-	rt.unregisterHost = func(got context.Context, _ string) error {
+	rt.unregisterMatchingHost = func(got context.Context, _ ptyregistry.Entry) (bool, error) {
 		if got.Value(contextKey{}) != "registry-mutation" {
 			t.Fatalf("Unregister context value = %v, want caller context", got.Value(contextKey{}))
 		}
-		return nil
+		return true, nil
 	}
 
 	handle, err := rt.Create(ctx, ports.RuntimeConfig{
@@ -148,10 +353,7 @@ func TestPartialCreateCleanupFailureReturnsRuntimeEffectEvidence(t *testing.T) {
 	rt := New(Options{Spawner: func(context.Context, string, string, []string, map[string]string, HostOptions) (string, int, error) {
 		return "127.0.0.1:1", livePID(), createErr
 	}})
-	rt.killHost = func(string) error { return errors.New("cleanup denied") }
-	rt.pidIsAlive = func(int) bool { return true }
-	rt.processFinder = func(int) (processKiller, error) { return nil, errors.New("permission denied") }
-	rt.destroyWait = 0
+	rt.killHost = func(string) (bool, error) { return false, errors.New("cleanup denied") }
 
 	handle, err := rt.Create(context.Background(), ports.RuntimeConfig{
 		SessionID: "sess-partial", WorkspacePath: "/tmp/ws", Argv: []string{"codex"},
@@ -703,12 +905,38 @@ func TestIsAlive_TrueWhileServing_FalseAfterClose(t *testing.T) {
 	// Give the listener a moment to close.
 	time.Sleep(100 * time.Millisecond)
 
+	oldInspect := inspectHostProcessIdentity
+	inspectHostProcessIdentity = func(int, processidentity.Identity) processidentity.Evidence { return processidentity.Missing }
+	t.Cleanup(func() { inspectHostProcessIdentity = oldInspect })
 	alive2, err2 := rt.IsAlive(ctx, handle)
-	if err2 != nil {
-		t.Fatalf("IsAlive after close: %v", err2)
+	if alive2 || !errors.Is(err2, ports.ErrRuntimeProbeInconclusive) {
+		t.Fatalf("IsAlive after same-boot host disappearance = (%v, %v), want inconclusive", alive2, err2)
 	}
-	if alive2 {
-		t.Fatal("expected IsAlive=false after host closed")
+}
+
+func TestIsAliveDoesNotTrustListenerWhenPIDWasReused(t *testing.T) {
+	f := startServe(t, 121)
+	t.Cleanup(func() {
+		f.cancel()
+		f.waitDone(t)
+	})
+	oldInspect := inspectHostProcessIdentity
+	inspectHostProcessIdentity = func(int, processidentity.Identity) processidentity.Evidence {
+		return processidentity.PIDReused
+	}
+	t.Cleanup(func() { inspectHostProcessIdentity = oldInspect })
+
+	rt := New(Options{Spawner: fakeSpawnerFor(t, nil, livePID())})
+	rt.mu.Lock()
+	rt.sessions["reused"] = &hostSession{
+		addr: f.addr, pid: 121,
+		processIdentity: processidentity.Identity{BootID: "boot", StartTime: "original"},
+	}
+	rt.mu.Unlock()
+
+	alive, err := rt.IsAlive(context.Background(), ports.RuntimeHandle{ID: "reused"})
+	if alive || !errors.Is(err, ports.ErrRuntimeProbeInconclusive) {
+		t.Fatalf("IsAlive accepted listener with reused PID = (%v, %v), want inconclusive", alive, err)
 	}
 }
 
@@ -766,19 +994,19 @@ func TestSupervisedProcessExitKeepsHostAlive(t *testing.T) {
 	}
 }
 
-// TestIsAlive_FalseForUnknownSession verifies IsAlive returns (false, nil) for
-// a session not in the map or registry.
-func TestIsAlive_FalseForUnknownSession(t *testing.T) {
+// An absent registry entry is missing ownership evidence for a persisted
+// session handle, not proof its process tree has stopped.
+func TestIsAliveMissingRegistryIsInconclusive(t *testing.T) {
 	isolateRegistry(t)
 	rt := New(Options{Spawner: fakeSpawnerFor(t, nil, livePID())})
 	ctx := context.Background()
 
 	alive, err := rt.IsAlive(ctx, ports.RuntimeHandle{ID: "ghost-session"})
-	if err != nil {
-		t.Fatalf("IsAlive: unexpected error: %v", err)
+	if !errors.Is(err, ports.ErrRuntimeProbeInconclusive) {
+		t.Fatalf("IsAlive missing ownership = (%v, %v), want inconclusive", alive, err)
 	}
 	if alive {
-		t.Fatal("expected IsAlive=false for unknown session")
+		t.Fatal("expected missing ownership not to report a live runtime")
 	}
 }
 
@@ -788,6 +1016,24 @@ func TestIsAlive_FalseForUnknownSession(t *testing.T) {
 // has no real OS process; clientKill already shut it down via the loopback).
 func TestDestroy_KillsHostAndCleansUp(t *testing.T) {
 	isolateRegistry(t)
+	identity, err := processidentity.Capture(os.Getpid())
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldCapture, oldInspect := captureHostProcessIdentity, inspectHostProcessIdentity
+	captureHostProcessIdentity = func(int) (processidentity.Identity, error) { return identity, nil }
+	inspectCalls := 0
+	inspectHostProcessIdentity = func(int, processidentity.Identity) processidentity.Evidence {
+		inspectCalls++
+		if inspectCalls == 1 {
+			return processidentity.Exact
+		}
+		return processidentity.Missing
+	}
+	t.Cleanup(func() {
+		captureHostProcessIdentity = oldCapture
+		inspectHostProcessIdentity = oldInspect
+	})
 	hosts := map[string]*inProcHost{}
 	rt := New(Options{Spawner: fakeSpawnerFor(t, hosts, deadPID())})
 	ctx := context.Background()
@@ -844,24 +1090,26 @@ func TestDestroy_KillsHostAndCleansUp(t *testing.T) {
 	}
 }
 
-type processKillerFunc func() error
-
-func (f processKillerFunc) Kill() error { return f() }
-
-func TestDestroyRetainsSessionWhenPIDCannotBeStopped(t *testing.T) {
+func TestDestroyRetainsSessionWithoutProcessTreeAcknowledgement(t *testing.T) {
 	isolateRegistry(t)
 	rt := New(Options{})
-	rt.sessions["sess-stuck"] = &hostSession{addr: "127.0.0.1:1", pid: 424242}
-	rt.killHost = func(string) error { return errors.New("graceful transport failed") }
-	rt.pidIsAlive = func(int) bool { return true }
-	rt.processFinder = func(int) (processKiller, error) {
-		return processKillerFunc(func() error { return errors.New("access denied") }), nil
+	identity, err := processidentity.Capture(os.Getpid())
+	if err != nil {
+		t.Fatal(err)
 	}
-	rt.destroyWait = 0
+	rt.sessions["sess-stuck"] = &hostSession{addr: "127.0.0.1:1", pid: 424242, processIdentity: identity}
+	rt.killHost = func(string) (bool, error) { return false, errors.New("graceful transport failed") }
+	rt.pidIsAlive = func(int) bool {
+		t.Fatal("Destroy must not infer process-tree state from PID-only liveness")
+		return false
+	}
+	oldInspect := inspectHostProcessIdentity
+	inspectHostProcessIdentity = func(int, processidentity.Identity) processidentity.Evidence { return processidentity.Exact }
+	t.Cleanup(func() { inspectHostProcessIdentity = oldInspect })
 
-	err := rt.Destroy(context.Background(), ports.RuntimeHandle{ID: "sess-stuck"})
-	if err == nil || !strings.Contains(err.Error(), "still alive") || !strings.Contains(err.Error(), "access denied") {
-		t.Fatalf("Destroy error = %v, want force-kill and final-liveness evidence", err)
+	err = rt.Destroy(context.Background(), ports.RuntimeHandle{ID: "sess-stuck"})
+	if err == nil || !strings.Contains(err.Error(), "graceful transport failed") || !errors.Is(err, ports.ErrRuntimeProbeInconclusive) {
+		t.Fatalf("Destroy error = %v, want inconclusive process-tree ownership", err)
 	}
 	rt.mu.Lock()
 	_, retained := rt.sessions["sess-stuck"]
@@ -927,12 +1175,17 @@ func TestResolveViaRegistry(t *testing.T) {
 	// ptyregistry.List() does not prune the entry as dead.
 	h := startInProcHost(t, "sess-reg", livePID())
 	defer h.cleanup(t)
+	hostIdentity, err := processidentity.Capture(h.pid)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	// Manually register the host in the registry.
-	err := ptyregistry.Register(context.Background(), ptyregistry.Entry{
+	err = ptyregistry.Register(context.Background(), ptyregistry.Entry{
 		SessionID:    "sess-reg",
 		PtyHostPID:   h.pid,
 		PipePath:     h.addr, // addr stored in PipePath field
+		HostIdentity: hostIdentity,
 		RegisteredAt: fmt.Sprintf("%d", time.Now().Unix()),
 	})
 	if err != nil {
@@ -1095,13 +1348,13 @@ func TestClientIsAlive_TrueAndFalse(t *testing.T) {
 	}
 }
 
-// TestIsAlive_RefusedIsGone_TimeoutIsTransient is the reaper-safety regression
-// test. It asserts the dead-vs-transient split that keeps a single transient
-// loopback hiccup from spuriously reaping a live idle session:
+// TestIsAlive_RefusedOwnerIsUnknown_TimeoutIsTransient is the reaper-safety
+// regression test. A refused port alone cannot prove the old process tree is
+// gone, and a timeout remains transient:
 //
-//	(a) a resolved-but-REFUSED host -> IsAlive == (false, nil)  [ProbeDead]
+//	(a) a resolved-but-REFUSED host with no identity -> inconclusive
 //	(b) a resolved host whose probe TIMES OUT -> (false, non-nil) [ProbeFailed]
-func TestIsAlive_RefusedIsGone_TimeoutIsTransient(t *testing.T) {
+func TestIsAlive_RefusedOwnerIsUnknown_TimeoutIsTransient(t *testing.T) {
 	isolateRegistry(t)
 
 	// (a) Refused: bind+close a listener to obtain a port nothing listens on.
@@ -1118,8 +1371,8 @@ func TestIsAlive_RefusedIsGone_TimeoutIsTransient(t *testing.T) {
 	rtRefused.mu.Unlock()
 
 	alive, err := rtRefused.IsAlive(context.Background(), ports.RuntimeHandle{ID: "gone"})
-	if alive || err != nil {
-		t.Fatalf("IsAlive(refused) = (%v, %v), want (false, nil) definitively gone", alive, err)
+	if alive || !errors.Is(err, ports.ErrRuntimeProbeInconclusive) {
+		t.Fatalf("IsAlive(refused without identity) = (%v, %v), want inconclusive ownership", alive, err)
 	}
 
 	// (b) Transient timeout: a listener that Accepts but never replies. The

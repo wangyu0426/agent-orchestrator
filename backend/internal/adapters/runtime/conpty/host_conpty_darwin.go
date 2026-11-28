@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/creack/pty"
+	"golang.org/x/sys/unix"
 )
 
 // darwinPTYConn is a native macOS pseudoterminal owned by the detached host.
@@ -20,8 +21,10 @@ import (
 // does this), so teardown can reap the whole launched process tree rather than
 // leaving dev servers or other descendants behind.
 type darwinPTYConn struct {
-	pty *os.File
-	cmd *exec.Cmd
+	pty               *os.File
+	cmd               *exec.Cmd
+	processGroupToken uintptr
+	processGroupErr   error
 
 	closeOnce sync.Once
 	doneC     chan struct{}
@@ -49,6 +52,9 @@ func newConPTY(cwd, shellCmd string, shellArgs []string, cols, rows uint16) (pty
 	}
 
 	c := &darwinPTYConn{pty: f, cmd: cmd, doneC: make(chan struct{})}
+	if cmd.Process != nil {
+		c.processGroupToken, c.processGroupErr = darwinProcessGroupToken(cmd.Process.Pid)
+	}
 	go c.wait()
 	return c, nil
 }
@@ -81,30 +87,85 @@ func (c *darwinPTYConn) Resize(cols, rows int) error {
 func (c *darwinPTYConn) Close() error {
 	var closeErr error
 	c.closeOnce.Do(func() {
-		if c.cmd.Process != nil {
-			select {
-			case <-c.doneC:
-			default:
-				// The PTY child is a session leader. Signal its process group so
-				// descendants cannot outlive a terminal AO explicitly destroys.
-				// SIGHUP first, as a closing terminal would: an interactive shell
-				// ignores SIGTERM, so without it every close waited out the full
-				// grace before SIGKILL.
-				pgid := c.cmd.Process.Pid
+		if c.cmd.Process == nil || c.processGroupToken == 0 {
+			closeErr = errors.Join(errors.New("darwin PTY process-group identity is unavailable"), c.processGroupErr)
+		} else {
+			pgid := c.cmd.Process.Pid
+			alive, err := darwinOwnedProcessGroupAlive(pgid, c.processGroupToken)
+			if err != nil {
+				closeErr = fmt.Errorf("inspect owned PTY process group %d: %w", pgid, err)
+			} else if alive {
+				// The PTY child is a session leader. Its kernel process-group token
+				// distinguishes this group from an unrelated group that later reuses
+				// the numeric pgid after the shell exits.
 				_ = syscall.Kill(-pgid, syscall.SIGHUP)
 				_ = syscall.Kill(-pgid, syscall.SIGTERM)
-				if !waitForDarwinProcessGroupExit(pgid, darwinPTYCloseGrace) {
-					_ = syscall.Kill(-pgid, syscall.SIGKILL)
-					select {
-					case <-c.doneC:
-					case <-time.After(darwinPTYCloseGrace):
+				if !waitForDarwinOwnedProcessGroupExit(pgid, c.processGroupToken, darwinPTYCloseGrace) {
+					stillOwned, inspectErr := darwinOwnedProcessGroupAlive(pgid, c.processGroupToken)
+					if inspectErr != nil {
+						closeErr = errors.Join(closeErr, fmt.Errorf("recheck owned PTY process group %d: %w", pgid, inspectErr))
+					} else if stillOwned {
+						_ = syscall.Kill(-pgid, syscall.SIGKILL)
+						_ = waitForDarwinOwnedProcessGroupExit(pgid, c.processGroupToken, darwinPTYCloseGrace)
 					}
+				}
+				stillOwned, inspectErr := darwinOwnedProcessGroupAlive(pgid, c.processGroupToken)
+				if inspectErr != nil {
+					closeErr = errors.Join(closeErr, fmt.Errorf("confirm owned PTY process group %d teardown: %w", pgid, inspectErr))
+				} else if stillOwned {
+					closeErr = errors.Join(closeErr, fmt.Errorf("owned PTY process group %d remains after teardown", pgid))
 				}
 			}
 		}
-		closeErr = c.pty.Close()
+		closeErr = errors.Join(closeErr, c.pty.Close())
 	})
 	return closeErr
+}
+
+func darwinProcessGroupToken(pid int) (uintptr, error) {
+	info, err := unix.SysctlKinfoProc("kern.proc.pid", pid)
+	if err != nil {
+		return 0, err
+	}
+	if int(info.Proc.P_pid) != pid || int(info.Eproc.Pgid) != pid || info.Proc.P_pgrp == 0 {
+		return 0, fmt.Errorf("process %d is not the expected PTY session leader", pid)
+	}
+	return info.Proc.P_pgrp, nil
+}
+
+func darwinOwnedProcessGroupAlive(pgid int, token uintptr) (bool, error) {
+	if pgid <= 0 || token == 0 {
+		return false, errors.New("invalid PTY process-group identity")
+	}
+	procs, err := unix.SysctlKinfoProcSlice("kern.proc.all")
+	if err != nil {
+		return false, err
+	}
+	for _, info := range procs {
+		if int(info.Eproc.Pgid) == pgid && info.Proc.P_pgrp == token {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func waitForDarwinOwnedProcessGroupExit(pgid int, token uintptr, timeout time.Duration) bool {
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		alive, err := darwinOwnedProcessGroupAlive(pgid, token)
+		if err != nil || !alive {
+			return err == nil
+		}
+		select {
+		case <-deadline.C:
+			alive, err := darwinOwnedProcessGroupAlive(pgid, token)
+			return err == nil && !alive
+		case <-ticker.C:
+		}
+	}
 }
 
 func waitForDarwinProcessGroupExit(pgid int, timeout time.Duration) bool {

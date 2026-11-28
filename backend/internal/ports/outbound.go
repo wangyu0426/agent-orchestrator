@@ -144,6 +144,13 @@ type FencedRuntimeProber interface {
 	ProbeFencedRuntime(context.Context, FencedRuntimeRef) FencedProbeResult
 }
 
+// RuntimeTreeReleaseVerifier can positively confirm the complete owned
+// runtime tree is absent without terminating a live generation. It is used at
+// startup to distinguish a prior-boot runtime from unknown legacy ownership.
+type RuntimeTreeReleaseVerifier interface {
+	ConfirmRuntimeTreeReleased(context.Context, FencedRuntimeRef) (bool, error)
+}
+
 // RuntimeEffectOutcome describes whether a failed runtime operation may have
 // applied an external side effect.
 type RuntimeEffectOutcome string

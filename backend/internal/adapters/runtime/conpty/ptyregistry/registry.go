@@ -1,6 +1,5 @@
-// Package ptyregistry is a sideband JSON list of live Windows pty-host
-// processes so ao stop can find and graceful-kill them even when session
-// metadata is lost. Ported from agent-orchestrator's windows-pty-registry.ts.
+// Package ptyregistry persists PTY-host process ownership records so a daemon
+// restart can recover exact process identity before reconciling a session.
 package ptyregistry
 
 import (
@@ -11,24 +10,22 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+
+	"github.com/aoagents/agent-orchestrator/backend/internal/processidentity"
 )
 
 // Entry is one registered pty-host process.
 type Entry struct {
-	SessionID    string `json:"sessionId"`
-	PtyHostPID   int    `json:"ptyHostPid"`
-	PipePath     string `json:"pipePath"`
-	LaunchID     string `json:"launchId,omitempty"`
-	RegisteredAt string `json:"registeredAt"` // RFC3339; set by caller
+	SessionID    string                   `json:"sessionId"`
+	PtyHostPID   int                      `json:"ptyHostPid"`
+	PipePath     string                   `json:"pipePath"`
+	LaunchID     string                   `json:"launchId,omitempty"`
+	HostIdentity processidentity.Identity `json:"hostIdentity,omitempty"`
+	RegisteredAt string                   `json:"registeredAt"` // RFC3339; set by caller
 }
 
-// pidAlive is the PID-liveness probe. Tests replace it with a fake.
-// defaultPidAlive is provided in build-tagged files (pidalive_unix.go /
-// pidalive_windows.go).
-var pidAlive = defaultPidAlive
-
-// rewriteRegistry is the prune-write seam. Tests replace it to prove a write
-// or permission failure cannot be reported as a complete empty scan.
+// rewriteRegistry is the exact-unregister write seam. Tests replace it to
+// prove a failed ownership update cannot be reported as complete.
 var rewriteRegistry = writeRaw
 
 // ErrRegistryMalformed indicates that the durable ConPTY registry cannot be parsed safely.
@@ -264,9 +261,10 @@ func Unregister(ctx context.Context, sessionID string) error {
 	return writeRaw(ctx, next)
 }
 
-// Scan returns the live registry entries and whether the scan is complete.
-// Dead entries are pruned only after a complete read and parse. Any read,
-// parse, or prune-write failure returns incomplete evidence.
+// Scan returns all persisted ownership entries and whether the scan is
+// complete. Entries remain until their owner explicitly unregisters them so a
+// daemon restart cannot erase prior-boot evidence before it is committed to
+// the session row.
 func Scan(ctx context.Context) (entries []Entry, complete bool, err error) {
 	if err := ctx.Err(); err != nil {
 		return nil, false, err
@@ -284,34 +282,49 @@ func scanLocked(ctx context.Context) (entries []Entry, complete bool, err error)
 	if err != nil || !complete {
 		return all, false, err
 	}
-	live := make([]Entry, 0, len(all))
-	for _, e := range all {
-		if err := ctx.Err(); err != nil {
-			return live, false, err
-		}
-		if e.PtyHostPID == 0 && e.PipePath == UnresolvedPipePath {
-			// A prelaunch reservation has no PID to probe. Retain it until an
-			// exact owner replaces or explicitly unregisters the reservation.
-			live = append(live, e)
-		} else if pidAlive(e.PtyHostPID) {
-			live = append(live, e)
-		}
-		if err := ctx.Err(); err != nil {
-			return live, false, err
-		}
+	if err := ctx.Err(); err != nil {
+		return all, false, err
 	}
-	if len(live) != len(all) {
-		if err := ctx.Err(); err != nil {
-			return live, false, err
-		}
-		if err := rewriteRegistry(ctx, live); err != nil {
-			return live, false, err
-		}
-		if err := ctx.Err(); err != nil {
-			return live, false, err
-		}
+	return all, true, nil
+}
+
+// UnregisterMatching removes an entry only while it still names the exact
+// launch identity observed by the caller. A concurrent replacement launch is
+// preserved.
+func UnregisterMatching(ctx context.Context, expected Entry) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
 	}
-	return live, true, nil
+	registryMu.Lock()
+	defer registryMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	all, complete, err := scanLocked(ctx)
+	if err != nil || !complete {
+		return false, errors.Join(err, errors.New("conpty pty registry scan incomplete"))
+	}
+	removed := false
+	next := make([]Entry, 0, len(all))
+	for _, entry := range all {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		if entry.SessionID == expected.SessionID && entry.PtyHostPID == expected.PtyHostPID &&
+			entry.PipePath == expected.PipePath && entry.LaunchID == expected.LaunchID &&
+			entry.HostIdentity == expected.HostIdentity {
+			removed = true
+			continue
+		}
+		next = append(next, entry)
+	}
+	if !removed {
+		return false, nil
+	}
+	if err := rewriteRegistry(ctx, next); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // List preserves the ordinary registry consumer API while surfacing every

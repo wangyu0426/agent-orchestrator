@@ -301,9 +301,10 @@ func TestLinuxPTYCloseDoesNotKillUnrelatedProcessAfterPIDReuse(t *testing.T) {
 	}
 	close(conn.doneC)
 
-	// Close() must detect the start-time mismatch and send NO signals to dummyPID.
-	if err := conn.Close(); err != nil {
-		t.Fatalf("Close: %v", err)
+	// Close() must detect the start-time mismatch, send NO signals to dummyPID,
+	// and leave teardown unacknowledged because ownership is inconclusive.
+	if err := conn.Close(); err == nil {
+		t.Fatal("Close succeeded with a reused leader PID; want inconclusive ownership")
 	}
 
 	// Verify the dummy process is still running and unharmed.
@@ -373,8 +374,8 @@ func TestLinuxPTYCloseFailsClosedWhenLeaderStartTimeIsZero(t *testing.T) {
 	close(conn.doneC)
 
 	// Close() must fail closed: send NO signals to dummyPID or its process group.
-	if err := conn.Close(); err != nil {
-		t.Fatalf("Close: %v", err)
+	if err := conn.Close(); err == nil {
+		t.Fatal("Close succeeded without a leader start identity; want inconclusive ownership")
 	}
 
 	// Verify the dummy process is still running and unharmed.

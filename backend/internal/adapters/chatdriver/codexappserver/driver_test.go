@@ -1758,7 +1758,7 @@ func TestEnvSliceWithNoOverlayStillInheritsTheEnvironment(t *testing.T) {
 	}
 }
 
-func TestReconnectMissingHostNeverLaunchesProvider(t *testing.T) {
+func TestReconnectMissingOwnershipEvidenceNeverLaunchesProvider(t *testing.T) {
 	driver := New(fakePlugin{binErr: errors.New("provider installation is unavailable")}, nil)
 	_, err := driver.Reconnect(context.Background(), ports.ChatResumeConfig{
 		SessionID: "stopped", ProviderConversationID: "thread", DataDir: t.TempDir(), WorkspacePath: t.TempDir(),
@@ -1767,7 +1767,7 @@ func TestReconnectMissingHostNeverLaunchesProvider(t *testing.T) {
 			return nil, nil
 		},
 	})
-	if !errors.Is(err, ports.ErrChatHostNotRunning) {
+	if !errors.Is(err, ports.ErrChatRecoveryInconclusive) {
 		t.Fatalf("error=%v", err)
 	}
 }

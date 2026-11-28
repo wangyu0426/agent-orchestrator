@@ -38,6 +38,9 @@ func (m *Manager) checkSessionHealth(ctx context.Context, rec domain.SessionReco
 		return nil
 	}
 	if domain.NormalizeSessionMode(rec.Mode) == domain.SessionModeChat {
+		if rec.ChatControllerReleased() {
+			return nil
+		}
 		if m.chat == nil {
 			return ports.ErrChatUnsupported
 		}
@@ -50,9 +53,15 @@ func (m *Manager) checkSessionHealth(ctx context.Context, rec domain.SessionReco
 		_, err = m.resumeChatController(ctx, "check session", rec, project,
 			workspaceInfo(rec), false, true, "", domain.SessionInterfaceTransitionHistoryStrict)
 		if errors.Is(err, ports.ErrChatHostNotRunning) {
-			return m.recordAgentExited(ctx, rec)
+			if err := m.recordAgentExited(ctx, rec); err != nil {
+				return err
+			}
+			return m.releaseChatController(ctx, rec)
 		}
 		return err
+	}
+	if rec.RuntimeTreeReleased() {
+		return nil
 	}
 	handle := runtimeHandle(rec.Metadata)
 	if handle.ID == "" {
@@ -78,7 +87,13 @@ func (m *Manager) recordTerminalStoppedAtStartup(ctx context.Context, rec domain
 	if err := m.releaseTerminalRuntime(ctx, rec); err != nil {
 		return fmt.Errorf("check session %s: %w", rec.ID, err)
 	}
-	return m.recordAgentExited(ctx, rec)
+	if err := m.recordAgentExited(ctx, rec); err != nil {
+		return err
+	}
+	if err := m.confirmRuntimeTreeReleasedAtStartup(ctx, rec); err != nil {
+		return fmt.Errorf("check session %s: %w", rec.ID, err)
+	}
+	return nil
 }
 
 // defaultStartupChatRetryDelays spaces the reattach attempts for a Chat whose
