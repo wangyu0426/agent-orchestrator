@@ -238,7 +238,7 @@ func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord
 	failedRoots := make(map[int]bool)
 	for _, snapshot := range snapshots {
 		counts := map[State]int{}
-		for issue := range snapshot.children {
+		for _, issue := range sortedIssueNumbers(snapshot.children) {
 			result := classify(issue, repo.Native, cfg.NoPRCompletionPolicy, snapshot.graph, active, map[int]bool{}, map[int]Result{})
 			if rootIDs[issue] {
 				result = Result{State: StateError, Reason: "configured root issues are discovery scopes and are not released"}
@@ -258,7 +258,7 @@ func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord
 	}
 
 	for _, snapshot := range snapshots {
-		for issue := range snapshot.children {
+		for _, issue := range sortedIssueNumbers(snapshot.children) {
 			if failedRoots[snapshot.root] || rootIDs[issue] || len(owners[issue]) != 1 {
 				continue
 			}
@@ -337,16 +337,21 @@ func buildRootSnapshot(ctx context.Context, dependencies ports.GitHubDependencyT
 			queue = append(queue, treeParent{issue: ref.Number, depth: depth})
 		}
 	}
-	starts := make([]int, 0, len(children))
-	for issue := range children {
-		starts = append(starts, issue)
-	}
-	sort.Ints(starts)
+	starts := sortedIssueNumbers(children)
 	graph, err := loadGraph(ctx, dependencies, repo, starts, expectedBase)
 	if err != nil {
 		return rootSnapshot{}, err
 	}
 	return rootSnapshot{root: root, snapshot: snapshot, children: children, graph: graph}, nil
+}
+
+func sortedIssueNumbers(issues map[int]bool) []int {
+	numbers := make([]int, 0, len(issues))
+	for issue := range issues {
+		numbers = append(numbers, issue)
+	}
+	sort.Ints(numbers)
+	return numbers
 }
 
 func loadGraph(ctx context.Context, dependencies ports.GitHubDependencyTracker, repo domain.TrackerRepo, starts []int, expectedBase string) (map[int]ports.GitHubDependencyObservation, error) {
