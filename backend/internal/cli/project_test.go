@@ -75,7 +75,7 @@ func TestProjectSetConfig_TrackerIntakeJSON(t *testing.T) {
 
 	_, errOut, err := executeCLI(t, Deps{
 		ProcessAlive: func(int) bool { return true },
-	}, "project", "set-config", "demo", "--config-json", `{"worker":{"agent":"amp","agentConfig":{"mode":"ultra"}},"trackerIntake":{"enabled":true,"provider":"github","assignee":"alice"}}`)
+	}, "project", "set-config", "demo", "--config-json", `{"worker":{"agent":"amp","agentConfig":{"mode":"ultra"}},"trackerIntake":{"enabled":true,"provider":"github","assignee":"alice","noPRCompletionPolicy":"never","dependencyRoots":[{"issue":100,"releaseAssignee":"alice"}]}}`)
 	if err != nil {
 		t.Fatalf("unexpected error: %v\nstderr=%s", err, errOut)
 	}
@@ -83,8 +83,11 @@ func TestProjectSetConfig_TrackerIntakeJSON(t *testing.T) {
 	if err := json.Unmarshal(capture.body, &got); err != nil {
 		t.Fatalf("decode request: %v\nbody=%s", err, capture.body)
 	}
-	if !got.Config.TrackerIntake.Enabled || got.Config.TrackerIntake.Provider != "github" || got.Config.TrackerIntake.Assignee != "alice" {
+	if !got.Config.TrackerIntake.Enabled || got.Config.TrackerIntake.Provider != "github" || got.Config.TrackerIntake.Assignee != "alice" || got.Config.TrackerIntake.NoPRCompletionPolicy != "never" {
 		t.Fatalf("tracker intake request = %#v", got.Config.TrackerIntake)
+	}
+	if len(got.Config.TrackerIntake.DependencyRoots) != 1 || got.Config.TrackerIntake.DependencyRoots[0] != (trackerDependencyRoot{Issue: 100, ReleaseAssignee: "alice"}) {
+		t.Fatalf("tracker dependency roots = %#v", got.Config.TrackerIntake.DependencyRoots)
 	}
 	if got.Config.Worker.Agent != "amp" || got.Config.Worker.AgentConfig.Mode != "ultra" {
 		t.Fatalf("worker config = %#v, want preserved amp ultra mode", got.Config.Worker)
@@ -249,7 +252,8 @@ func TestProjectConfigFlagsListsEveryFieldFlag(t *testing.T) {
 
 const storedProjectConfig = `{"sessionPrefix":"old","env":{"KEEP":"1"},"preRemove":["make clean"],"terminateOnPrMerge":false,` +
 	`"agentConfig":{"model":"m1","effort":"high"},"worker":{"agent":"codex","agentConfig":{"effort":"medium"}},` +
-	`"reviewers":[{"harness":"claude-code","agentConfig":{"effort":"max"}}],"workersRequestReview":true}`
+	`"reviewers":[{"harness":"claude-code","agentConfig":{"effort":"max"}}],"workersRequestReview":true,` +
+	`"trackerIntake":{"enabled":true,"assignee":"alice","dependencyRoots":[{"issue":100,"releaseAssignee":"alice"}]}}`
 
 type projectConfigCapture struct {
 	requests []string

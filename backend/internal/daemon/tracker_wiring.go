@@ -196,6 +196,66 @@ func (t *lazyTracker) Preflight(ctx context.Context) error {
 	return tracker.Preflight(ctx)
 }
 
+func (t *lazyTracker) dependencyAdapter() (ports.GitHubDependencyTracker, error) {
+	tracker, err := t.resolve()
+	if err != nil {
+		return nil, err
+	}
+	dependencies, ok := tracker.(ports.GitHubDependencyTracker)
+	if !ok {
+		return nil, errors.New("tracker: GitHub dependency capability is unavailable")
+	}
+	return dependencies, nil
+}
+
+func (t *lazyTracker) ListSubIssues(ctx context.Context, repo domain.TrackerRepo, parentIssue int) ([]ports.GitHubIssueReference, error) {
+	dependencies, err := t.dependencyAdapter()
+	if err != nil {
+		return nil, err
+	}
+	return dependencies.ListSubIssues(ctx, repo, parentIssue)
+}
+
+func (t *lazyTracker) GetDependencyIssue(ctx context.Context, repo domain.TrackerRepo, issue int) (ports.GitHubDependencyIssue, error) {
+	dependencies, err := t.dependencyAdapter()
+	if err != nil {
+		return ports.GitHubDependencyIssue{}, err
+	}
+	return dependencies.GetDependencyIssue(ctx, repo, issue)
+}
+
+func (t *lazyTracker) ObserveDependencyIssue(ctx context.Context, repo domain.TrackerRepo, issue int, expectedBase string) (ports.GitHubDependencyObservation, error) {
+	dependencies, err := t.dependencyAdapter()
+	if err != nil {
+		return ports.GitHubDependencyObservation{}, err
+	}
+	return dependencies.ObserveDependencyIssue(ctx, repo, issue, expectedBase)
+}
+
+func (t *lazyTracker) DefaultBranch(ctx context.Context, repo domain.TrackerRepo) (string, error) {
+	dependencies, err := t.dependencyAdapter()
+	if err != nil {
+		return "", err
+	}
+	return dependencies.DefaultBranch(ctx, repo)
+}
+
+func (t *lazyTracker) ValidateAssignee(ctx context.Context, repo domain.TrackerRepo, login string) error {
+	dependencies, err := t.dependencyAdapter()
+	if err != nil {
+		return err
+	}
+	return dependencies.ValidateAssignee(ctx, repo, login)
+}
+
+func (t *lazyTracker) AddAssignee(ctx context.Context, repo domain.TrackerRepo, issue int, login string) (ports.GitHubDependencyIssue, error) {
+	dependencies, err := t.dependencyAdapter()
+	if err != nil {
+		return ports.GitHubDependencyIssue{}, err
+	}
+	return dependencies.AddAssignee(ctx, repo, issue, login)
+}
+
 func (t *lazyTracker) resolve() (ports.Tracker, error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -214,6 +274,7 @@ func (t *lazyTracker) resolve() (ports.Tracker, error) {
 }
 
 var _ ports.Tracker = (*lazyTracker)(nil)
+var _ ports.GitHubDependencyTracker = (*lazyTracker)(nil)
 
 func logTrackerDisabled(logger *slog.Logger, provider string, err error) {
 	if errors.Is(err, trackergithub.ErrNoToken) || errors.Is(err, trackergitlab.ErrNoToken) {

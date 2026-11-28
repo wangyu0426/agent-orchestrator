@@ -480,6 +480,115 @@ func TestGitHubAppWiring_ThreadsAPIBaseURLAndGraphQL(t *testing.T) {
 	}
 }
 
+func TestGitHubAppTrackerDependencyOperationsUseScopedAppToken(t *testing.T) {
+	t.Setenv("AO_GITHUB_TOKEN", "ghp_personal_must_not_be_used")
+	t.Setenv("GITHUB_TOKEN", "ghp_personal_fallback_must_not_be_used")
+	keyPath := writeTempAppKey(t)
+	var exchangeCalls, dependencyCalls, denied atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path == "/app/installations/888/access_tokens" {
+			exchangeCalls.Add(1)
+			var req struct {
+				Repositories []string `json:"repositories"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Errorf("decode scoped token request: %v", err)
+			}
+			if len(req.Repositories) != 1 || req.Repositories[0] != "repo" {
+				t.Errorf("App repository scope = %v, want [repo]", req.Repositories)
+			}
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{"token": "ghs_dependency_app_token", "expires_at": time.Now().Add(time.Hour).Format(time.RFC3339)})
+			return
+		}
+		if r.Header.Get("Authorization") != "Bearer ghs_dependency_app_token" {
+			t.Errorf("GitHub dependency request auth = %q, want scoped App token", r.Header.Get("Authorization"))
+			http.Error(w, "wrong token", http.StatusUnauthorized)
+			return
+		}
+		dependencyCalls.Add(1)
+		if denied.Load() != 0 {
+			http.Error(w, "Resource not accessible by integration", http.StatusForbidden)
+			return
+		}
+		writeIssue := func(assignees ...string) {
+			users := make([]map[string]string, 0, len(assignees))
+			for _, login := range assignees {
+				users = append(users, map[string]string{"login": login})
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"number": 12, "repository_url": "https://api.github.com/repos/acme/repo", "state": "open", "body": "", "assignees": users})
+		}
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/repo/issues/100/sub_issues":
+			_ = json.NewEncoder(w).Encode([]any{})
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/repo/issues/12":
+			writeIssue()
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/repo/issues/12/dependencies/blocked_by":
+			_ = json.NewEncoder(w).Encode([]map[string]any{{"number": 5, "repository_url": "https://api.github.com/repos/acme/repo"}})
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/repo/issues/12/timeline":
+			_ = json.NewEncoder(w).Encode([]any{})
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/repo/assignees/alice":
+			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodPost && r.URL.Path == "/repos/acme/repo/issues/12/assignees":
+			var req struct {
+				Assignees []string `json:"assignees"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Errorf("decode assignment request: %v", err)
+			}
+			if len(req.Assignees) != 1 || req.Assignees[0] != "alice" {
+				t.Errorf("assignment request = %v, want additive alice", req.Assignees)
+			}
+			writeIssue("alice")
+		default:
+			http.Error(w, "unexpected route", http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	auth, err := newGitHubAuthWiring(config.GitHubAppConfig{
+		Enabled: true, AppID: 111, InstallationID: 888, PrivateKeyPath: keyPath,
+		APIBaseURL: srv.URL, Repositories: []string{"repo"},
+	}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatalf("newGitHubAuthWiring: %v", err)
+	}
+	tracker := newMultiTrackerWithAuth(auth, config.GitLabConfig{}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	dependencies, ok := tracker.(ports.GitHubDependencyTracker)
+	if !ok {
+		t.Fatalf("multi tracker %T does not expose dependency operations", tracker)
+	}
+	repo := domain.TrackerRepo{Provider: domain.TrackerProviderGitHub, Native: "acme/repo"}
+	if _, err := dependencies.ListSubIssues(context.Background(), repo, 100); err != nil {
+		t.Fatalf("ListSubIssues: %v", err)
+	}
+	observation, err := dependencies.ObserveDependencyIssue(context.Background(), repo, 12, "main")
+	if err != nil {
+		t.Fatalf("ObserveDependencyIssue: %v", err)
+	}
+	if len(observation.BlockedBy) != 1 || observation.BlockedBy[0].Number != 5 {
+		t.Fatalf("blocked-by observation = %+v, want issue #5", observation.BlockedBy)
+	}
+	if err := dependencies.ValidateAssignee(context.Background(), repo, "alice"); err != nil {
+		t.Fatalf("ValidateAssignee: %v", err)
+	}
+	updated, err := dependencies.AddAssignee(context.Background(), repo, 12, "alice")
+	if err != nil || len(updated.Assignees) != 1 || updated.Assignees[0] != "alice" {
+		t.Fatalf("AddAssignee = %+v, %v", updated, err)
+	}
+
+	denied.Store(1)
+	if _, err := dependencies.ObserveDependencyIssue(context.Background(), repo, 12, "main"); err == nil {
+		t.Fatal("dependency read unexpectedly succeeded after App permission denial")
+	}
+	if got := exchangeCalls.Load(); got != 1 {
+		t.Fatalf("App token exchanges = %d, want one scoped token and no personal fallback", got)
+	}
+	if dependencyCalls.Load() < 6 {
+		t.Fatalf("App-authenticated dependency calls = %d, want all read/write operations", dependencyCalls.Load())
+	}
+}
+
 func TestGitHubApp_SCM403PreservesTokenAnd401Refreshes(t *testing.T) {
 	keyPath := writeTempAppKey(t)
 	var exchanges atomic.Int32

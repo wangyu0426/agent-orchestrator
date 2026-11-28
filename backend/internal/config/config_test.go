@@ -14,7 +14,7 @@ import (
 func TestLoadDefaults(t *testing.T) {
 	// Clear every recognised var so we observe pure defaults regardless of the
 	// surrounding environment.
-	for _, k := range []string{"AO_TELEMETRY_RETENTION", "AO_PORT", "AO_REQUEST_TIMEOUT", "AO_SHUTDOWN_TIMEOUT", "AO_INSTALLER_SHUTDOWN_TIMEOUT", "AO_RUN_FILE", "AO_DATA_DIR", "AO_TEMP_ROOT", "AO_TEMP_RETENTION", "AO_AGENT", "AO_ALLOWED_ORIGINS", "AO_TELEMETRY_EVENTS", "AO_TELEMETRY_METRICS", "AO_TELEMETRY_REMOTE", "AO_TELEMETRY_POSTHOG_KEY", "AO_TELEMETRY_POSTHOG_HOST", "AO_TELEMETRY_DISABLED_EVENTS", "AO_TELEMETRY_APP_VERSION", "AO_HARNESS_UPDATE_CHECKS", "AO_HARNESS_UPDATE_INTERVAL"} {
+	for _, k := range []string{"AO_TELEMETRY_RETENTION", "AO_PORT", "AO_REQUEST_TIMEOUT", "AO_SHUTDOWN_TIMEOUT", "AO_INSTALLER_SHUTDOWN_TIMEOUT", "AO_RUN_FILE", "AO_DATA_DIR", "AO_TEMP_ROOT", "AO_TEMP_RETENTION", "AO_AGENT", "AO_ALLOWED_ORIGINS", "AO_TELEMETRY_EVENTS", "AO_TELEMETRY_METRICS", "AO_TELEMETRY_REMOTE", "AO_TELEMETRY_POSTHOG_KEY", "AO_TELEMETRY_POSTHOG_HOST", "AO_TELEMETRY_DISABLED_EVENTS", "AO_TELEMETRY_APP_VERSION", "AO_HARNESS_UPDATE_CHECKS", "AO_HARNESS_UPDATE_INTERVAL", "AO_TRACKER_DEPENDENCY_RESOLVER_INTERVAL"} {
 		t.Setenv(k, "")
 	}
 
@@ -607,6 +607,24 @@ func TestLoadTrackerIntakeRejectsGarbage(t *testing.T) {
 	t.Setenv("AO_TRACKER_INTAKE", "maybe")
 	if _, err := Load(); err == nil {
 		t.Fatal("Load() = nil error, want error for malformed AO_TRACKER_INTAKE")
+	}
+}
+
+func TestLoadTrackerDependencyResolverInterval(t *testing.T) {
+	t.Setenv("AO_TRACKER_DEPENDENCY_RESOLVER_INTERVAL", "")
+	cfg, err := Load()
+	if err != nil || cfg.TrackerDependencyResolverInterval != DefaultTrackerDependencyResolverInterval {
+		t.Fatalf("default interval = %s, err=%v; want %s", cfg.TrackerDependencyResolverInterval, err, DefaultTrackerDependencyResolverInterval)
+	}
+	t.Setenv("AO_TRACKER_DEPENDENCY_RESOLVER_INTERVAL", "10m")
+	if cfg, err = Load(); err != nil || cfg.TrackerDependencyResolverInterval != 10*time.Minute {
+		t.Fatalf("10m interval = %s, err=%v", cfg.TrackerDependencyResolverInterval, err)
+	}
+	for _, raw := range []string{"30s", "25h", "0s", "-1m", "later"} {
+		t.Setenv("AO_TRACKER_DEPENDENCY_RESOLVER_INTERVAL", raw)
+		if _, err := Load(); err == nil {
+			t.Fatalf("AO_TRACKER_DEPENDENCY_RESOLVER_INTERVAL=%q was accepted", raw)
+		}
 	}
 }
 

@@ -6051,6 +6051,53 @@ func TestSpawn_FetchesQualifiedDefaultBranchRemote(t *testing.T) {
 	}
 }
 
+func TestSpawnDependencyAdmissionPinsFreshBaseAndFailsClosed(t *testing.T) {
+	const mergeSHA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	t.Run("pins verified commit", func(t *testing.T) {
+		m, st, _, ws := newManager()
+		st.projects["mer"] = domain.ProjectRecord{ID: "mer", Path: "/repo/mer", Config: testRoleAgents()}
+		strict := &commitCheckingWorkspace{fakeWorkspace: ws, commitSHA: mergeSHA}
+		m.workspace = strict
+		if _, _, _, err := m.Spawn(ctx, ports.SpawnConfig{ProjectID: "mer", Kind: domain.KindWorker, RequireFreshDefaultBranch: true, RequiredBaseBranch: "main", RequiredBaseCommits: []string{mergeSHA}}); err != nil {
+			t.Fatalf("Spawn: %v", err)
+		}
+		if ws.createCount != 1 || ws.lastCfg.BaseRef != mergeSHA {
+			t.Fatalf("workspace create count/base = %d/%q, want pinned %q", ws.createCount, ws.lastCfg.BaseRef, mergeSHA)
+		}
+		if !reflect.DeepEqual(strict.required, []string{mergeSHA}) {
+			t.Fatalf("required commits = %v, want %q", strict.required, mergeSHA)
+		}
+		if got := ws.resolves[0].configuredBranch; got != "main" {
+			t.Fatalf("resolved branch = %q, want expected target branch main", got)
+		}
+	})
+
+	t.Run("does not create workspace when prerequisite is absent", func(t *testing.T) {
+		m, st, _, ws := newManager()
+		st.projects["mer"] = domain.ProjectRecord{ID: "mer", Path: "/repo/mer", Config: testRoleAgents()}
+		strict := &commitCheckingWorkspace{fakeWorkspace: ws, commitErr: errors.New("prerequisite is not reachable")}
+		m.workspace = strict
+		if _, _, _, err := m.Spawn(ctx, ports.SpawnConfig{ProjectID: "mer", Kind: domain.KindWorker, RequireFreshDefaultBranch: true, RequiredBaseBranch: "main"}); err == nil {
+			t.Fatal("Spawn unexpectedly succeeded without verified prerequisite")
+		}
+		if ws.createCount != 0 {
+			t.Fatalf("workspace created %d times after base verification failed", ws.createCount)
+		}
+	})
+}
+
+type commitCheckingWorkspace struct {
+	*fakeWorkspace
+	commitSHA string
+	commitErr error
+	required  []string
+}
+
+func (w *commitCheckingWorkspace) ResolveDefaultBranchCommit(_ context.Context, _ string, _ string, required []string) (string, error) {
+	w.required = append([]string(nil), required...)
+	return w.commitSHA, w.commitErr
+}
+
 func TestSpawn_SlashDefaultBranchWithoutKnownRemoteFetchesFromOrigin(t *testing.T) {
 	m, st, _, ws := newManager()
 	cfg := testRoleAgents()

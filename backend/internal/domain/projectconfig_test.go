@@ -1,6 +1,9 @@
 package domain
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestProjectConfigValidate(t *testing.T) {
 	tests := []struct {
@@ -66,6 +69,14 @@ func TestProjectConfigValidate(t *testing.T) {
 		{"empty reviewer harness", ProjectConfig{Reviewers: []ReviewerConfig{{Harness: ""}}}, true},
 		{"tracker intake assignee rule", ProjectConfig{TrackerIntake: TrackerIntakeConfig{Enabled: true, Assignee: "alice"}}, false},
 		{"tracker intake explicit github", ProjectConfig{TrackerIntake: TrackerIntakeConfig{Enabled: true, Provider: TrackerProviderGitHub, Assignee: "alice"}}, false},
+		{"tracker dependency root", ProjectConfig{TrackerIntake: TrackerIntakeConfig{Enabled: true, Provider: TrackerProviderGitHub, Assignee: "alice", DependencyRoots: []TrackerDependencyRoot{{Issue: 100, ReleaseAssignee: "alice"}}}}, false},
+		{"tracker dependency root under wildcard", ProjectConfig{TrackerIntake: TrackerIntakeConfig{Enabled: true, Assignee: "*", DependencyRoots: []TrackerDependencyRoot{{Issue: 100, ReleaseAssignee: "alice"}}}}, false},
+		{"tracker dependency root requires explicit intake", ProjectConfig{TrackerIntake: TrackerIntakeConfig{Assignee: "alice", DependencyRoots: []TrackerDependencyRoot{{Issue: 100, ReleaseAssignee: "alice"}}}}, true},
+		{"tracker dependency root assignee must match", ProjectConfig{TrackerIntake: TrackerIntakeConfig{Enabled: true, Assignee: "bob", DependencyRoots: []TrackerDependencyRoot{{Issue: 100, ReleaseAssignee: "alice"}}}}, true},
+		{"tracker dependency root requires github", ProjectConfig{TrackerIntake: TrackerIntakeConfig{Enabled: true, Provider: TrackerProviderGitLab, Assignee: "alice", DependencyRoots: []TrackerDependencyRoot{{Issue: 100, ReleaseAssignee: "alice"}}}}, true},
+		{"tracker dependency root issue must be positive", ProjectConfig{TrackerIntake: TrackerIntakeConfig{Enabled: true, Assignee: "alice", DependencyRoots: []TrackerDependencyRoot{{Issue: 0, ReleaseAssignee: "alice"}}}}, true},
+		{"tracker dependency roots must be unique", ProjectConfig{TrackerIntake: TrackerIntakeConfig{Enabled: true, Assignee: "alice", DependencyRoots: []TrackerDependencyRoot{{Issue: 100, ReleaseAssignee: "alice"}, {Issue: 100, ReleaseAssignee: "alice"}}}}, true},
+		{"tracker no-PR completion policy", ProjectConfig{TrackerIntake: TrackerIntakeConfig{Enabled: true, Assignee: "alice", NoPRCompletionPolicy: "unknown"}}, true},
 		{"tracker intake no rule", ProjectConfig{TrackerIntake: TrackerIntakeConfig{Enabled: true}}, true},
 		{"tracker intake unknown provider", ProjectConfig{TrackerIntake: TrackerIntakeConfig{Enabled: true, Provider: "linear", Assignee: "alice"}}, true},
 		{"tracker intake repo with whitespace", ProjectConfig{TrackerIntake: TrackerIntakeConfig{Enabled: true, Repo: " acme/demo", Assignee: "alice"}}, true},
@@ -130,10 +141,24 @@ func TestProjectConfigWithDefaults(t *testing.T) {
 	if got.TrackerIntake.Provider != "" {
 		t.Fatalf("TrackerIntake.Provider = %q, want empty (inferred at use time)", got.TrackerIntake.Provider)
 	}
+	if got.TrackerIntake.NoPRCompletionPolicy != TrackerNoPRCompletionClosedCompleted {
+		t.Fatalf("TrackerIntake.NoPRCompletionPolicy = %q, want documented default", got.TrackerIntake.NoPRCompletionPolicy)
+	}
 
 	got = (ProjectConfig{}).WithDefaults()
 	if got.TrackerIntake.Provider != "" {
 		t.Fatalf("disabled TrackerIntake.Provider = %q, want empty", got.TrackerIntake.Provider)
+	}
+}
+
+func TestTrackerDependencyRootsHaveBoundedConfiguration(t *testing.T) {
+	roots := make([]TrackerDependencyRoot, MaxTrackerDependencyRoots+1)
+	for i := range roots {
+		roots[i] = TrackerDependencyRoot{Issue: i + 1, ReleaseAssignee: "alice"}
+	}
+	cfg := ProjectConfig{TrackerIntake: TrackerIntakeConfig{Enabled: true, Assignee: "alice", DependencyRoots: roots}}
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "maximum is") {
+		t.Fatalf("Validate() error = %v, want root limit error", err)
 	}
 }
 

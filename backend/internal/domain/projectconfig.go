@@ -13,10 +13,7 @@ import (
 // validated; there is no free-form map.
 //
 // Only fields with a live consumer are modeled: DefaultBranch, Env, Symlinks,
-// PostCreate, AgentConfig, prompt rules, and the role overrides are consumed at
-// spawn; SessionPrefix feeds the display prefix. Settings whose consumers do not
-// yet exist (tracker/SCM per-project config) are intentionally absent and land in
-// focused follow-up PRs alongside the code that reads them.
+// PostCreate, AgentConfig, prompt rules, role overrides, and tracker intake.
 type ProjectConfig struct {
 	// CanonicalRepoURL explicitly trusts one upstream repository for PR claims.
 	// Numeric PR references use this repository when set; checkout/push stays on origin.
@@ -62,9 +59,9 @@ type ProjectConfig struct {
 	// triggered. It is configured independently of the Worker override; an empty
 	// list falls back to claude-code (see ResolveReviewerHarness).
 	Reviewers []ReviewerConfig `json:"reviewers,omitempty"`
-	// TrackerIntake controls issue-driven worker spawning. It is opt-in and
-	// read-only toward the tracker in v1: matching issues spawn sessions, but the
-	// tracker is not commented on or transitioned.
+	// TrackerIntake controls issue-driven worker spawning. Dependency roots add
+	// an explicit assignment release signal; tracker writes are limited to
+	// adding the configured human assignee to a ready issue.
 	TrackerIntake TrackerIntakeConfig `json:"trackerIntake,omitempty"`
 
 	// ContainerReap controls whether AO reaps a worker session's ao.session-

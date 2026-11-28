@@ -1510,6 +1510,38 @@ func TestFetchDefaultBranchRefreshesRemoteTrackingRef(t *testing.T) {
 	}
 }
 
+func TestResolveDefaultBranchCommitPinsFreshBaseAndChecksPrerequisites(t *testing.T) {
+	git := requireGit(t)
+	tmp := t.TempDir()
+	repo := setupOriginClone(t, git, tmp)
+	ws, err := New(Options{Binary: git, ManagedRoot: filepath.Join(tmp, "managed"), RepoResolver: StaticRepoResolver{"proj": repo}})
+	if err != nil {
+		t.Fatalf("new: %v", err)
+	}
+	target, err := ws.ResolveDefaultBranch(context.Background(), repo, "main")
+	if err != nil {
+		t.Fatalf("resolve default branch: %v", err)
+	}
+	ancestor := gitOutput(t, git, repo, "rev-parse", "refs/remotes/origin/main")
+	if err := ws.FetchDefaultBranch(context.Background(), repo, target); err != nil {
+		t.Fatalf("fetch default branch: %v", err)
+	}
+	base, err := ws.ResolveDefaultBranchCommit(context.Background(), repo, target.BaseRef, []string{ancestor})
+	if err != nil {
+		t.Fatalf("verify reachable prerequisite: %v", err)
+	}
+	if base != ancestor {
+		t.Fatalf("resolved base = %s, want fetched target %s", base, ancestor)
+	}
+
+	runGit(t, git, repo, "checkout", "--orphan", "unrelated")
+	runGit(t, git, repo, "commit", "--allow-empty", "-m", "unrelated")
+	unrelated := gitOutput(t, git, repo, "rev-parse", "HEAD")
+	if _, err := ws.ResolveDefaultBranchCommit(context.Background(), repo, target.BaseRef, []string{unrelated}); err == nil {
+		t.Fatal("expected a prerequisite outside the base history to fail closed")
+	}
+}
+
 func TestResolveDefaultBranchKeepsSlashBranchOnOriginWithoutMatchingRemote(t *testing.T) {
 	git := requireGit(t)
 	tmp := t.TempDir()

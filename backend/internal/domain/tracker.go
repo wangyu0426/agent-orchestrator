@@ -114,6 +114,34 @@ type TrackerIntakeConfig struct {
 	// Assignee narrows eligible issues to one assignee. Provider-specific values
 	// such as "*" are passed through unchanged.
 	Assignee string `json:"assignee,omitempty"`
+	// NoPRCompletionPolicy controls whether a closed-as-completed issue with no
+	// linked implementation PR can complete dependencies. Empty defaults to
+	// closed_completed for opted-in intake; never requires merged PR evidence.
+	NoPRCompletionPolicy TrackerNoPRCompletionPolicy `json:"noPRCompletionPolicy,omitempty" enum:"closed_completed,never"`
+	// DependencyRoots opts this project into bounded GitHub sub-issue
+	// reconciliation. Each root is a discovery scope and names the human account
+	// to add when a descendant is ready. Roots never imply dependency edges.
+	DependencyRoots []TrackerDependencyRoot `json:"dependencyRoots,omitempty"`
+}
+
+// TrackerNoPRCompletionPolicy controls whether completed issues without an
+// implementation PR can satisfy dependency edges.
+type TrackerNoPRCompletionPolicy string
+
+const (
+	// TrackerNoPRCompletionClosedCompleted allows a closed-as-completed issue without a linked PR to satisfy dependencies.
+	TrackerNoPRCompletionClosedCompleted TrackerNoPRCompletionPolicy = "closed_completed"
+	// TrackerNoPRCompletionNever requires verified merged-PR evidence for every completed dependency.
+	TrackerNoPRCompletionNever TrackerNoPRCompletionPolicy = "never"
+	// MaxTrackerDependencyRoots bounds opt-in root scans per project.
+	MaxTrackerDependencyRoots = 20
+)
+
+// TrackerDependencyRoot opts one GitHub issue into dependency resolution and
+// configures the human account used as the assignment-driven release signal.
+type TrackerDependencyRoot struct {
+	Issue           int    `json:"issue"`
+	ReleaseAssignee string `json:"releaseAssignee"`
 }
 
 // WithDefaults leaves the provider empty when not explicitly set so the
@@ -121,6 +149,9 @@ type TrackerIntakeConfig struct {
 // InferTrackerProvider). Disabled intake leaves the zero value untouched so
 // empty project configs still store as NULL.
 func (c TrackerIntakeConfig) WithDefaults() TrackerIntakeConfig {
+	if c.Enabled && c.NoPRCompletionPolicy == "" {
+		c.NoPRCompletionPolicy = TrackerNoPRCompletionClosedCompleted
+	}
 	return c
 }
 
@@ -158,11 +189,41 @@ func (c TrackerIntakeConfig) Validate() error {
 	if c.Enabled && c.Disabled {
 		return fmt.Errorf("trackerIntake: cannot be both enabled and disabled")
 	}
+	seenRoots := make(map[int]bool, len(c.DependencyRoots))
+	for i, root := range c.DependencyRoots {
+		if root.Issue <= 0 {
+			return fmt.Errorf("trackerIntake.dependencyRoots[%d].issue: must be positive", i)
+		}
+		if seenRoots[root.Issue] {
+			return fmt.Errorf("trackerIntake.dependencyRoots[%d].issue: duplicate root %d", i, root.Issue)
+		}
+		seenRoots[root.Issue] = true
+		login := strings.TrimSpace(root.ReleaseAssignee)
+		if login == "" || login != root.ReleaseAssignee || strings.ContainsAny(login, " \t\n\r") {
+			return fmt.Errorf("trackerIntake.dependencyRoots[%d].releaseAssignee: GitHub login is required without whitespace", i)
+		}
+		assignee := strings.TrimSpace(c.Assignee)
+		if assignee == "" || strings.EqualFold(assignee, "none") || assignee != "*" && !strings.EqualFold(assignee, login) {
+			return fmt.Errorf("trackerIntake.dependencyRoots[%d].releaseAssignee: must match trackerIntake.assignee or use assignee=*", i)
+		}
+	}
+	if len(c.DependencyRoots) > 0 && (!c.Enabled || c.Disabled) {
+		return fmt.Errorf("trackerIntake.dependencyRoots: requires tracker intake to be explicitly enabled")
+	}
+	if len(c.DependencyRoots) > MaxTrackerDependencyRoots {
+		return fmt.Errorf("trackerIntake.dependencyRoots: maximum is %d roots", MaxTrackerDependencyRoots)
+	}
 	if !c.Enabled || c.Disabled {
 		return nil
 	}
 	if c.Provider != "" && c.Provider != TrackerProviderGitHub && c.Provider != TrackerProviderGitLab {
 		return fmt.Errorf("trackerIntake.provider: unsupported provider %q", c.Provider)
+	}
+	if c.NoPRCompletionPolicy != "" && c.NoPRCompletionPolicy != TrackerNoPRCompletionClosedCompleted && c.NoPRCompletionPolicy != TrackerNoPRCompletionNever {
+		return fmt.Errorf("trackerIntake.noPRCompletionPolicy: unsupported policy %q", c.NoPRCompletionPolicy)
+	}
+	if len(c.DependencyRoots) > 0 && c.Provider == TrackerProviderGitLab {
+		return fmt.Errorf("trackerIntake.dependencyRoots: supported only for GitHub")
 	}
 	if err := validateNoWhitespaceField("trackerIntake.repo", c.Repo); err != nil {
 		return err

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -16,6 +17,7 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/apierr"
 	"github.com/aoagents/agent-orchestrator/backend/internal/observe"
+	"github.com/aoagents/agent-orchestrator/backend/internal/observe/dependencyresolver"
 	"github.com/aoagents/agent-orchestrator/backend/internal/observe/sentryobs"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 	"github.com/aoagents/agent-orchestrator/backend/internal/telemetrymeta"
@@ -154,6 +156,7 @@ func (o *Observer) Poll(ctx context.Context) error {
 		return err
 	}
 	seen := seenIssueIDs(sessions)
+	activeDependencies := dependencyresolver.ActiveIssueKeys(sessions)
 	for _, project := range enabledProjects {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -162,7 +165,7 @@ func (o *Observer) Poll(ctx context.Context) error {
 			o.logger.Debug("tracker intake: project in failure backoff", "project", project.ID, "until", until)
 			continue
 		}
-		if failed := o.pollProject(ctx, project, seen); failed {
+		if failed := o.pollProject(ctx, project, seen, activeDependencies); failed {
 			o.backoffUntil[project.ID] = now.Add(o.failureBackoff)
 		} else {
 			delete(o.backoffUntil, project.ID)
@@ -173,7 +176,7 @@ func (o *Observer) Poll(ctx context.Context) error {
 
 // pollProject returns failed=true for conditions that should be retried after a
 // backoff window rather than logged on every poll.
-func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord, seen map[domain.IssueID]bool) (failed bool) {
+func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord, seen map[domain.IssueID]bool, activeDependencies map[string]bool) (failed bool) {
 	eff, _ := project.Config.EffectiveTrackerIntake(o.projectDefaults)
 	cfg := eff.WithDefaults()
 	if !cfg.Enabled {
@@ -192,6 +195,32 @@ func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord
 	if err != nil {
 		o.logger.Warn("tracker intake: no adapter for provider", "project", project.ID, "provider", cfg.Provider, "err", err)
 		return true
+	}
+	var dependencyTracker ports.GitHubDependencyTracker
+	var expectedBase string
+	rootIssues := make(map[int]bool, len(cfg.DependencyRoots))
+	if len(cfg.DependencyRoots) > 0 {
+		if repo.Provider != domain.TrackerProviderGitHub {
+			o.logger.Error("tracker intake: dependency roots require GitHub", "project", project.ID, "provider", repo.Provider)
+			return true
+		}
+		var ok bool
+		dependencyTracker, ok = tracker.(ports.GitHubDependencyTracker)
+		if !ok {
+			o.logger.Error("tracker intake: GitHub dependency admission capability unavailable", "project", project.ID)
+			return true
+		}
+		expectedBase = strings.TrimSpace(project.Config.DefaultBranch)
+		if expectedBase == "" || strings.EqualFold(expectedBase, domain.DefaultBranchAuto) {
+			expectedBase, err = dependencyTracker.DefaultBranch(ctx, repo)
+			if err != nil {
+				o.logger.Error("tracker intake: resolve dependency target branch failed", "project", project.ID, "repo", repo.Native, "err", err)
+				return true
+			}
+		}
+		for _, root := range cfg.DependencyRoots {
+			rootIssues[root.Issue] = true
+		}
 	}
 	issues, err := tracker.List(ctx, repo, domain.ListFilter{
 		State:    domain.ListOpen,
@@ -216,12 +245,48 @@ func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord
 		if issueID == "" || seen[issueID] {
 			continue
 		}
+		var requiredBaseCommits []string
+		if len(cfg.DependencyRoots) > 0 {
+			number, ok := issueNumberForRepo(issue.ID.Native, repo.Native)
+			if !ok {
+				o.logger.Error("tracker intake: dependency admission issue identity is malformed", "project", project.ID, "issue", issueID)
+				spawnFailed = true
+				continue
+			}
+			if rootIssues[number] {
+				o.logger.Info("tracker intake: configured root is discovery-only", "project", project.ID, "issue", issueID)
+				continue
+			}
+			admission, err := dependencyresolver.CheckAdmissionWithPolicy(ctx, dependencyTracker, repo, number, expectedBase, activeDependencies, cfg.NoPRCompletionPolicy)
+			if err != nil {
+				o.logger.Error("tracker intake: dependency admission check failed", "project", project.ID, "issue", issueID, "err", err)
+				spawnFailed = true
+				continue
+			}
+			if admission.State != dependencyresolver.StateReady {
+				attrs := []any{"project", project.ID, "issue", issueID, "state", admission.State, "reason", admission.Reason}
+				if len(admission.Blockers) > 0 {
+					attrs = append(attrs, "blockers", admission.Blockers)
+				}
+				if admission.State == dependencyresolver.StateError {
+					o.logger.Warn("tracker intake: issue denied by dependency gate", attrs...)
+					spawnFailed = true
+				} else {
+					o.logger.Info("tracker intake: issue not ready under dependency gate", attrs...)
+				}
+				continue
+			}
+			requiredBaseCommits = admission.RequiredMergeCommits
+		}
 		if _, _, _, err := o.spawner.Spawn(ctx, ports.SpawnConfig{
-			ProjectID: domain.ProjectID(project.ID),
-			IssueID:   issueID,
-			Kind:      domain.KindWorker,
-			Prompt:    BuildIssuePrompt(issue),
-			CreatedBy: domain.SessionCreatedByAutomation,
+			ProjectID:                 domain.ProjectID(project.ID),
+			IssueID:                   issueID,
+			Kind:                      domain.KindWorker,
+			Prompt:                    BuildIssuePrompt(issue),
+			CreatedBy:                 domain.SessionCreatedByAutomation,
+			RequireFreshDefaultBranch: len(cfg.DependencyRoots) > 0,
+			RequiredBaseBranch:        expectedBase,
+			RequiredBaseCommits:       requiredBaseCommits,
 		}); err != nil {
 			var apiErr *apierr.Error
 			if errors.As(err, &apiErr) && apiErr.Code == "WORKER_QUOTA_DEFERRED" {
@@ -256,6 +321,15 @@ func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord
 		seen[issueID] = true
 	}
 	return spawnFailed
+}
+
+func issueNumberForRepo(native, repo string) (int, bool) {
+	issueRepo, numberText, ok := strings.Cut(strings.TrimSpace(native), "#")
+	if !ok || !strings.EqualFold(issueRepo, repo) {
+		return 0, false
+	}
+	number, err := strconv.Atoi(numberText)
+	return number, err == nil && number > 0
 }
 
 func issueMatchesConfig(issue domain.Issue, cfg domain.TrackerIntakeConfig) bool {

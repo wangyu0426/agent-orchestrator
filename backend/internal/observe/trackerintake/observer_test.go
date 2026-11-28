@@ -65,6 +65,52 @@ func TestPollSpawnsWorkerForEligibleIssue(t *testing.T) {
 	}
 }
 
+func TestPollDependencyGateRejectsManualAssignmentUntilBlockerCompletes(t *testing.T) {
+	const mergedSHA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	store := &fakeStore{projects: []domain.ProjectRecord{{
+		ID: "demo", RepoOriginURL: "https://github.com/acme/demo.git",
+		Config: domain.ProjectConfig{DefaultBranch: "main", TrackerIntake: domain.TrackerIntakeConfig{
+			Enabled: true, Assignee: "alice",
+			DependencyRoots: []domain.TrackerDependencyRoot{{Issue: 100, ReleaseAssignee: "alice"}},
+		}},
+	}}}
+	tracker := &dependencyAdmissionTracker{
+		fakeTracker: &fakeTracker{issues: []domain.Issue{
+			{ID: domain.TrackerID{Provider: domain.TrackerProviderGitHub, Native: "acme/demo#100"}, State: domain.IssueOpen, Assignees: []string{"alice"}},
+			{ID: domain.TrackerID{Provider: domain.TrackerProviderGitHub, Native: "acme/demo#101"}, State: domain.IssueOpen, Assignees: []string{"alice"}},
+		}},
+		observations: map[int]ports.GitHubDependencyObservation{
+			101: {Issue: ports.GitHubDependencyIssue{Number: 101, State: "open", Assignees: []string{"alice"}}, BlockedBy: []ports.GitHubIssueReference{{Repository: "acme/demo", Number: 99}}},
+			99:  {Issue: ports.GitHubDependencyIssue{Number: 99, State: "open"}},
+		},
+	}
+	spawner := &fakeSpawner{}
+	observer := New(singleResolver(tracker), store, spawner, Config{Logger: discardLogger()})
+
+	if err := observer.Poll(context.Background()); err != nil {
+		t.Fatalf("Poll while blocker is open: %v", err)
+	}
+	if len(spawner.calls) != 0 {
+		t.Fatalf("spawn calls while manually assigned issue is blocked = %d, want 0", len(spawner.calls))
+	}
+
+	blocker := tracker.observations[99]
+	blocker.Issue.State = "closed"
+	blocker.Issue.StateReason = "completed"
+	blocker.Completion = ports.GitHubCompletionEvidence{Completed: true, MergeCommitSHA: mergedSHA}
+	tracker.observations[99] = blocker
+	if err := observer.Poll(context.Background()); err != nil {
+		t.Fatalf("Poll after blocker merge: %v", err)
+	}
+	if len(spawner.calls) != 1 {
+		t.Fatalf("spawn calls after blocker merge = %d, want 1", len(spawner.calls))
+	}
+	call := spawner.calls[0]
+	if !call.RequireFreshDefaultBranch || call.RequiredBaseBranch != "main" || len(call.RequiredBaseCommits) != 1 || call.RequiredBaseCommits[0] != mergedSHA {
+		t.Fatalf("spawn base verification = fresh:%v branch:%q commits:%v, want expected branch and merged prerequisite pinned", call.RequireFreshDefaultBranch, call.RequiredBaseBranch, call.RequiredBaseCommits)
+	}
+}
+
 func TestPollSkipsExistingIssueSessionsAfterRestart(t *testing.T) {
 	store := &fakeStore{
 		projects: []domain.ProjectRecord{{
@@ -394,6 +440,38 @@ type fakeTracker struct {
 	failRepos    map[string]error
 	repos        []domain.TrackerRepo
 	filters      []domain.ListFilter
+}
+
+type dependencyAdmissionTracker struct {
+	*fakeTracker
+	observations map[int]ports.GitHubDependencyObservation
+}
+
+func (*dependencyAdmissionTracker) ListSubIssues(context.Context, domain.TrackerRepo, int) ([]ports.GitHubIssueReference, error) {
+	return nil, nil
+}
+
+func (*dependencyAdmissionTracker) GetDependencyIssue(context.Context, domain.TrackerRepo, int) (ports.GitHubDependencyIssue, error) {
+	return ports.GitHubDependencyIssue{}, nil
+}
+
+func (f *dependencyAdmissionTracker) ObserveDependencyIssue(_ context.Context, _ domain.TrackerRepo, issue int, _ string) (ports.GitHubDependencyObservation, error) {
+	observation, ok := f.observations[issue]
+	if !ok {
+		return ports.GitHubDependencyObservation{}, errors.New("missing dependency observation")
+	}
+	return observation, nil
+}
+
+func (*dependencyAdmissionTracker) DefaultBranch(context.Context, domain.TrackerRepo) (string, error) {
+	return "main", nil
+}
+func (*dependencyAdmissionTracker) ValidateAssignee(context.Context, domain.TrackerRepo, string) error {
+	return nil
+}
+
+func (*dependencyAdmissionTracker) AddAssignee(context.Context, domain.TrackerRepo, int, string) (ports.GitHubDependencyIssue, error) {
+	return ports.GitHubDependencyIssue{}, errors.New("assignment is not used by intake")
 }
 
 func (f *fakeTracker) Get(context.Context, domain.TrackerID) (domain.Issue, error) {

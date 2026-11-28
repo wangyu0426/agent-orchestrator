@@ -1362,7 +1362,7 @@ func (m *Manager) Spawn(ctx context.Context, cfg ports.SpawnConfig) (result doma
 	asyncChat := cfg.Async && mode == domain.SessionModeChat && m.chat != nil && (cfg.Kind == domain.KindOrchestrator || cfg.Kind == domain.KindWorker)
 
 	var prep *taskPreparation
-	if remainingRoutes == nil && cfg.AutomationRunID == nil && cfg.Branch == "" {
+	if remainingRoutes == nil && cfg.AutomationRunID == nil && cfg.Branch == "" && !cfg.RequireFreshDefaultBranch {
 		prep = m.claimTaskPreparation(cfg.TaskPreparation, cfg.ProjectID)
 	}
 	var rec domain.SessionRecord
@@ -1610,10 +1610,20 @@ func (m *Manager) Spawn(ctx context.Context, cfg ports.SpawnConfig) (result doma
 	}
 	if ws.Path == "" {
 		fetched := BeginSpawnStep(ctx, SpawnStepBranchFetch)
-		baseRefs := m.refreshDefaultBranchesBestEffort(ctx, project)
-		fetched(nil)
+		var baseRefs map[string]string
+		if cfg.RequireFreshDefaultBranch {
+			baseRefs, err = m.refreshDefaultBranchesStrict(ctx, project, cfg.RequiredBaseBranch, cfg.RequiredBaseCommits)
+		} else {
+			baseRefs = m.refreshDefaultBranchesBestEffort(ctx, project)
+			// A failed asynchronous task preparation is a signal to create a fresh
+			// workspace below; it must not suppress that fallback.
+			err = nil
+		}
+		fetched(err)
 		created := BeginSpawnStep(ctx, SpawnStepWorktree)
-		ws, workspaceProject, err = m.createSessionWorkspace(ctx, project, cfg, id, branch, baseRefs)
+		if err == nil {
+			ws, workspaceProject, err = m.createSessionWorkspace(ctx, project, cfg, id, branch, baseRefs)
+		}
 		created(err)
 	}
 	if err != nil {
@@ -2232,6 +2242,80 @@ type defaultBranchRefreshTarget struct {
 	repoPath         string
 	configuredBranch string
 	resolved         ports.WorkspaceDefaultBranch
+}
+
+// refreshDefaultBranchesStrict fetches every repository default branch and
+// returns immutable commit IDs for workspace creation. Dependency-gated work
+// uses this path so its prerequisite merge evidence is checked against the
+// exact base commit the worker receives.
+func (m *Manager) refreshDefaultBranchesStrict(ctx context.Context, project domain.ProjectRecord, requiredBranch string, requiredCommits []string) (map[string]string, error) {
+	if project.Kind.WithDefault() == domain.ProjectKindScratch {
+		return nil, errors.New("fresh default branch verification requires a Git project")
+	}
+	if strings.TrimSpace(project.Path) == "" {
+		return nil, errors.New("fresh default branch verification requires a project path")
+	}
+	refresher, ok := m.workspace.(ports.WorkspaceDefaultBranchRefresher)
+	if !ok {
+		return nil, errors.New("workspace adapter cannot refresh the default branch")
+	}
+	commitResolver, ok := m.workspace.(ports.WorkspaceDefaultBranchCommitResolver)
+	if !ok {
+		return nil, errors.New("workspace adapter cannot verify prerequisite commits against the default branch")
+	}
+	rootBranch := strings.TrimSpace(requiredBranch)
+	if rootBranch == "" {
+		rootBranch = project.Config.WorktreeBaseBranch()
+	}
+	targets := []defaultBranchRefreshTarget{{
+		repoPath:         project.Path,
+		configuredBranch: rootBranch,
+	}}
+	if project.Kind.WithDefault() == domain.ProjectKindWorkspace {
+		repos, err := m.store.ListWorkspaceRepos(ctx, project.ID)
+		if err != nil {
+			return nil, fmt.Errorf("list workspace repositories for fresh base verification: %w", err)
+		}
+		for _, repo := range repos {
+			if repo.GitStatus == domain.GitStatusNeedsInit {
+				continue
+			}
+			targets = append(targets, defaultBranchRefreshTarget{
+				repoPath:         filepath.Join(project.Path, filepath.FromSlash(repo.RelativePath)),
+				configuredBranch: repo.DefaultBranch,
+			})
+		}
+	}
+
+	fetchCtx, cancel := context.WithTimeout(ctx, m.defaultBranchRefreshTimeout)
+	defer cancel()
+	for i := range targets {
+		resolved, err := refresher.ResolveDefaultBranch(fetchCtx, targets[i].repoPath, targets[i].configuredBranch)
+		if err != nil {
+			return nil, fmt.Errorf("resolve default branch for %q: %w", targets[i].repoPath, err)
+		}
+		if resolved.BaseRef == "" || !strings.HasPrefix(resolved.BaseRef, "refs/remotes/") {
+			return nil, fmt.Errorf("default branch for %q is not a remote tracking ref: %q", targets[i].repoPath, resolved.BaseRef)
+		}
+		targets[i].resolved = resolved
+	}
+
+	baseCommits := make(map[string]string, len(targets))
+	for i, target := range targets {
+		if err := refresher.FetchDefaultBranch(fetchCtx, target.repoPath, target.resolved); err != nil {
+			return nil, fmt.Errorf("fetch default branch %s/%s for %q: %w", target.resolved.Remote, target.resolved.Branch, target.repoPath, err)
+		}
+		required := []string(nil)
+		if i == 0 {
+			required = requiredCommits
+		}
+		sha, err := commitResolver.ResolveDefaultBranchCommit(fetchCtx, target.repoPath, target.resolved.BaseRef, required)
+		if err != nil {
+			return nil, fmt.Errorf("verify default branch %q for %q: %w", target.resolved.BaseRef, target.repoPath, err)
+		}
+		baseCommits[filepath.Clean(target.repoPath)] = sha
+	}
+	return baseCommits, nil
 }
 
 func (m *Manager) refreshDefaultBranchesBestEffort(ctx context.Context, project domain.ProjectRecord) map[string]string {

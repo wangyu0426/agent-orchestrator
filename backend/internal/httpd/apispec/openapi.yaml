@@ -26470,14 +26470,33 @@ components:
       - default
       - shells
       type: object
+    TrackerDependencyRoot:
+      properties:
+        issue:
+          type: integer
+        releaseAssignee:
+          type: string
+      required:
+      - issue
+      - releaseAssignee
+      type: object
     TrackerIntakeConfig:
       properties:
         assignee:
           type: string
+        dependencyRoots:
+          items:
+            $ref: '#/components/schemas/TrackerDependencyRoot'
+          type: array
         disabled:
           type: boolean
         enabled:
           type: boolean
+        noPRCompletionPolicy:
+          enum:
+          - closed_completed
+          - never
+          type: string
         provider:
           enum:
           - github

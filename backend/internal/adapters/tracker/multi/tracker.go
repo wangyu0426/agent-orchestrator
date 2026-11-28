@@ -86,5 +86,72 @@ func (m *Tracker) Preflight(ctx context.Context) error {
 	return firstErr
 }
 
+func (m *Tracker) githubDependencies() (ports.GitHubDependencyTracker, error) {
+	t, err := m.resolve(string(domain.TrackerProviderGitHub))
+	if err != nil {
+		return nil, err
+	}
+	dependencies, ok := t.(ports.GitHubDependencyTracker)
+	if !ok {
+		return nil, errors.New("tracker multi: GitHub tracker does not support dependency resolution")
+	}
+	return dependencies, nil
+}
+
+// ListSubIssues delegates native GitHub child listing when the GitHub tracker is configured.
+func (m *Tracker) ListSubIssues(ctx context.Context, repo domain.TrackerRepo, parentIssue int) ([]ports.GitHubIssueReference, error) {
+	dependencies, err := m.githubDependencies()
+	if err != nil {
+		return nil, err
+	}
+	return dependencies.ListSubIssues(ctx, repo, parentIssue)
+}
+
+// GetDependencyIssue delegates a GitHub issue read when the GitHub tracker is configured.
+func (m *Tracker) GetDependencyIssue(ctx context.Context, repo domain.TrackerRepo, issue int) (ports.GitHubDependencyIssue, error) {
+	dependencies, err := m.githubDependencies()
+	if err != nil {
+		return ports.GitHubDependencyIssue{}, err
+	}
+	return dependencies.GetDependencyIssue(ctx, repo, issue)
+}
+
+// ObserveDependencyIssue delegates a GitHub dependency and completion observation.
+func (m *Tracker) ObserveDependencyIssue(ctx context.Context, repo domain.TrackerRepo, issue int, expectedBase string) (ports.GitHubDependencyObservation, error) {
+	dependencies, err := m.githubDependencies()
+	if err != nil {
+		return ports.GitHubDependencyObservation{}, err
+	}
+	return dependencies.ObserveDependencyIssue(ctx, repo, issue, expectedBase)
+}
+
+// DefaultBranch delegates a GitHub repository default-branch lookup.
+func (m *Tracker) DefaultBranch(ctx context.Context, repo domain.TrackerRepo) (string, error) {
+	dependencies, err := m.githubDependencies()
+	if err != nil {
+		return "", err
+	}
+	return dependencies.DefaultBranch(ctx, repo)
+}
+
+// ValidateAssignee delegates a GitHub repository assignment-permission check.
+func (m *Tracker) ValidateAssignee(ctx context.Context, repo domain.TrackerRepo, login string) error {
+	dependencies, err := m.githubDependencies()
+	if err != nil {
+		return err
+	}
+	return dependencies.ValidateAssignee(ctx, repo, login)
+}
+
+// AddAssignee delegates the additive GitHub issue-assignment operation.
+func (m *Tracker) AddAssignee(ctx context.Context, repo domain.TrackerRepo, issue int, login string) (ports.GitHubDependencyIssue, error) {
+	dependencies, err := m.githubDependencies()
+	if err != nil {
+		return ports.GitHubDependencyIssue{}, err
+	}
+	return dependencies.AddAssignee(ctx, repo, issue, login)
+}
+
 // Statically assert Tracker satisfies the port.
 var _ ports.Tracker = (*Tracker)(nil)
+var _ ports.GitHubDependencyTracker = (*Tracker)(nil)

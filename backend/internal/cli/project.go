@@ -100,11 +100,18 @@ type roleOverride struct {
 
 // trackerIntakeConfig mirrors domain.TrackerIntakeConfig.
 type trackerIntakeConfig struct {
-	Enabled  bool   `json:"enabled,omitempty"`
-	Disabled bool   `json:"disabled,omitempty"`
-	Provider string `json:"provider,omitempty"`
-	Repo     string `json:"repo,omitempty"`
-	Assignee string `json:"assignee,omitempty"`
+	Enabled              bool                    `json:"enabled,omitempty"`
+	Disabled             bool                    `json:"disabled,omitempty"`
+	Provider             string                  `json:"provider,omitempty"`
+	Repo                 string                  `json:"repo,omitempty"`
+	Assignee             string                  `json:"assignee,omitempty"`
+	NoPRCompletionPolicy string                  `json:"noPRCompletionPolicy,omitempty"`
+	DependencyRoots      []trackerDependencyRoot `json:"dependencyRoots,omitempty"`
+}
+
+type trackerDependencyRoot struct {
+	Issue           int    `json:"issue"`
+	ReleaseAssignee string `json:"releaseAssignee"`
 }
 
 // reviewerConfig mirrors domain.ReviewerConfig.
