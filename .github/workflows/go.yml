@@ -56,6 +56,25 @@ jobs:
           test -n "$selected"
           printf '%s\n' "$selected" | xargs go test -race -count=1 -timeout=10m
 
+  # Darwin has no Linux child-subreaper support. Exercise the chat-host process
+  # tree verifier on its native OS so escaped descendants and normal shutdown
+  # release are tested with Darwin's process table and signal behavior.
+  chat-provider-darwin:
+    runs-on: macos-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: ./.github/actions/setup-go-cached
+        with:
+          name: chat-provider-darwin
+
+      - name: Test Darwin Chat provider tree release
+        run: go test -race -count=1 -timeout=10m ./internal/adapters/chatdriver/persistenthost
+
   # These packages run their tests serially inside one test binary, for minutes
   # each, so this job splits each across processes to use the runner's cores.
   storage-race:
