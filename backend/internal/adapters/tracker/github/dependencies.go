@@ -65,6 +65,12 @@ type ghRepository struct {
 	DefaultBranch string `json:"default_branch"`
 }
 
+type ghPullRequestReference struct {
+	repository string
+	number     int
+	linked     bool
+}
+
 var _ ports.GitHubDependencyTracker = (*Tracker)(nil)
 
 // ListSubIssues follows every page of GitHub's native sub-issue endpoint. A
@@ -281,55 +287,56 @@ func (t *Tracker) completionEvidence(ctx context.Context, owner, repo string, is
 	if strings.TrimSpace(expectedBase) == "" {
 		return ports.GitHubCompletionEvidence{}, fmt.Errorf("github tracker: expected target branch is unknown")
 	}
-	refs, hadPullRequestReference, err := t.pullRequestReferences(ctx, owner, repo, issue)
+	refs, err := t.pullRequestReferences(ctx, owner, repo, issue)
 	if err != nil {
 		return ports.GitHubCompletionEvidence{}, err
 	}
 	if len(refs) == 0 {
-		if hadPullRequestReference {
-			return ports.GitHubCompletionEvidence{Error: "issue has no current linked pull request but has pull request reference history"}, nil
-		}
-		switch {
-		case strings.EqualFold(raw.State, "open"):
-			return ports.GitHubCompletionEvidence{Reason: "issue is open with no linked implementation PR"}, nil
-		case strings.EqualFold(raw.State, "closed") && strings.EqualFold(raw.StateReason, "completed"):
-			return ports.GitHubCompletionEvidence{Completed: true, Reason: "issue closed as completed without a linked PR"}, nil
-		case strings.EqualFold(raw.State, "closed") && strings.EqualFold(raw.StateReason, "not_planned"):
-			return ports.GitHubCompletionEvidence{Error: "issue closed as not planned"}, nil
-		default:
-			return ports.GitHubCompletionEvidence{Error: "issue has an unknown state or completion reason"}, nil
-		}
+		return noPRCompletionEvidence(raw), nil
 	}
 
 	var closing []ghPullRequest
-	var activeRefs int
-	for _, number := range refs {
-		body, err := t.do(ctx, http.MethodGet, fmt.Sprintf("/repos/%s/%s/pulls/%d", owner, repo, number), nil)
+	hadDisconnectedClosingReference := false
+	for _, reference := range refs {
+		prOwner, prRepo, err := parseGitHubRepo(reference.repository)
 		if err != nil {
-			return ports.GitHubCompletionEvidence{}, fmt.Errorf("github tracker: read linked pull request %s/%s#%d: %w", owner, repo, number, err)
+			return ports.GitHubCompletionEvidence{}, fmt.Errorf("github tracker: invalid pull request reference repository %q: %w", reference.repository, err)
+		}
+		body, err := t.do(ctx, http.MethodGet, fmt.Sprintf("/repos/%s/%s/pulls/%d", prOwner, prRepo, reference.number), nil)
+		if err != nil {
+			return ports.GitHubCompletionEvidence{}, fmt.Errorf("github tracker: read referenced pull request %s/%s#%d: %w", prOwner, prRepo, reference.number, err)
 		}
 		var pr ghPullRequest
 		if err := json.Unmarshal(body, &pr); err != nil {
-			return ports.GitHubCompletionEvidence{}, fmt.Errorf("github tracker: decode linked pull request: %w", err)
+			return ports.GitHubCompletionEvidence{}, fmt.Errorf("github tracker: decode referenced pull request: %w", err)
 		}
-		if pr.Number != number {
-			return ports.GitHubCompletionEvidence{}, fmt.Errorf("github tracker: pull request response number does not match %d", number)
+		if pr.Number != reference.number {
+			return ports.GitHubCompletionEvidence{}, fmt.Errorf("github tracker: pull request response number does not match %d", reference.number)
 		}
-		if strings.EqualFold(pr.State, "open") && !pr.Merged {
-			activeRefs++
+		targetRepository := owner + "/" + repo
+		defaultRepository := strings.TrimSpace(pr.Base.Repo.FullName)
+		if defaultRepository == "" {
+			// Preserve fail-closed behavior for a PR with a missing base when its
+			// body purports to close this issue; the base is validated below.
+			defaultRepository = targetRepository
 		}
-		if closesIssueReference(pr.Body, owner+"/"+repo, issue) {
-			closing = append(closing, pr)
+		if !closesIssueReferenceInRepo(pr.Body, targetRepository, defaultRepository, issue) {
+			continue
 		}
+		if !reference.linked {
+			hadDisconnectedClosingReference = true
+			continue
+		}
+		closing = append(closing, pr)
 	}
 	if len(closing) != 1 {
-		if activeRefs > 0 && len(closing) == 0 {
-			return ports.GitHubCompletionEvidence{Running: true, Reason: "linked pull request is open but has no verified closing reference"}, nil
+		if hadDisconnectedClosingReference && len(closing) == 0 {
+			return ports.GitHubCompletionEvidence{Error: "issue has no current linked pull request but has pull request reference history"}, nil
 		}
 		if len(closing) > 1 {
 			return ports.GitHubCompletionEvidence{Error: "multiple pull requests claim to close this issue"}, nil
 		}
-		return ports.GitHubCompletionEvidence{Error: "issue has pull request references but no verified closing pull request"}, nil
+		return noPRCompletionEvidence(raw), nil
 	}
 	pr := closing[0]
 	if !sameRepository(pr.Base.Repo.FullName, owner+"/"+repo) {
@@ -356,24 +363,23 @@ func (t *Tracker) completionEvidence(ctx context.Context, owner, repo string, is
 	return ports.GitHubCompletionEvidence{Error: "linked pull request closed without merging", PRNumber: pr.Number}, nil
 }
 
-func (t *Tracker) pullRequestReferences(ctx context.Context, owner, repo string, issue int) ([]int, bool, error) {
+func (t *Tracker) pullRequestReferences(ctx context.Context, owner, repo string, issue int) ([]ghPullRequestReference, error) {
 	path := fmt.Sprintf("/repos/%s/%s/issues/%d/timeline?per_page=%d", owner, repo, issue, dependencyPageSize)
-	refs := make(map[int]bool)
-	hadReference := false
+	refs := make(map[string]ghPullRequestReference)
 	for page := 0; path != ""; page++ {
 		if page >= maxDependencyPages {
-			return nil, hadReference, fmt.Errorf("github tracker: issue timeline pagination exceeded %d pages", maxDependencyPages)
+			return nil, fmt.Errorf("github tracker: issue timeline pagination exceeded %d pages", maxDependencyPages)
 		}
 		body, _, next, notModified, err := t.roundTrip(ctx, http.MethodGet, path, nil, "")
 		if err != nil {
-			return nil, hadReference, fmt.Errorf("github tracker: list timeline for %s/%s#%d: %w", owner, repo, issue, err)
+			return nil, fmt.Errorf("github tracker: list timeline for %s/%s#%d: %w", owner, repo, issue, err)
 		}
 		if notModified {
-			return nil, hadReference, fmt.Errorf("github tracker: unexpected 304 for uncached issue timeline")
+			return nil, fmt.Errorf("github tracker: unexpected 304 for uncached issue timeline")
 		}
 		var events []ghTimelineEvent
 		if err := json.Unmarshal(body, &events); err != nil {
-			return nil, hadReference, fmt.Errorf("github tracker: decode issue timeline: %w", err)
+			return nil, fmt.Errorf("github tracker: decode issue timeline: %w", err)
 		}
 		for _, event := range events {
 			if event.Event != "cross-referenced" && event.Event != "disconnected" {
@@ -383,28 +389,32 @@ func (t *Tracker) pullRequestReferences(ctx context.Context, owner, repo string,
 			if source.PullRequest == nil || source.Number <= 0 {
 				continue
 			}
-			hadReference = true
 			ref, err := dependencyRef(source.Repository, source.Number)
 			if err != nil {
-				return nil, hadReference, fmt.Errorf("github tracker: incomplete pull request reference for %s/%s#%d: %w", owner, repo, issue, err)
+				return nil, fmt.Errorf("github tracker: incomplete pull request reference for %s/%s#%d: %w", owner, repo, issue, err)
 			}
-			if !sameRepository(ref.Repository, owner+"/"+repo) {
-				return nil, hadReference, fmt.Errorf("github tracker: cross-repository pull request reference %s#%d is unsupported", ref.Repository, ref.Number)
-			}
+			key := strings.ToLower(ref.Repository) + "#" + strconv.Itoa(ref.Number)
+			reference := ghPullRequestReference{repository: ref.Repository, number: ref.Number}
 			if event.Event == "disconnected" {
-				delete(refs, ref.Number)
+				refs[key] = reference
 			} else {
-				refs[ref.Number] = true
+				reference.linked = true
+				refs[key] = reference
 			}
 		}
 		path = next
 	}
-	out := make([]int, 0, len(refs))
-	for number := range refs {
-		out = append(out, number)
+	out := make([]ghPullRequestReference, 0, len(refs))
+	for _, reference := range refs {
+		out = append(out, reference)
 	}
-	sort.Ints(out)
-	return out, hadReference, nil
+	sort.Slice(out, func(i, j int) bool {
+		if !strings.EqualFold(out[i].repository, out[j].repository) {
+			return strings.ToLower(out[i].repository) < strings.ToLower(out[j].repository)
+		}
+		return out[i].number < out[j].number
+	})
+	return out, nil
 }
 
 func parseBodyDependencies(repository, body string) ([]ports.GitHubIssueReference, error) {
@@ -442,10 +452,19 @@ func parseBodyDependencies(repository, body string) ([]ports.GitHubIssueReferenc
 	return dedupeDependencyRefs(refs), nil
 }
 
-func closesIssueReference(body, repository string, issue int) bool {
+func closesIssueReferenceInRepo(body, issueRepository, defaultRepository string, issue int) bool {
 	for _, match := range closingIssueRef.FindAllStringSubmatch(body, -1) {
 		repoPart, numberPart, _ := strings.Cut(match[1], "#")
-		if repoPart != "" && !sameRepository(repoPart, repository) {
+		if repoPart == "" {
+			repoPart = defaultRepository
+		} else {
+			owner, repo, err := parseGitHubRepo(repoPart)
+			if err != nil {
+				continue
+			}
+			repoPart = owner + "/" + repo
+		}
+		if !sameRepository(repoPart, issueRepository) {
 			continue
 		}
 		number, err := strconv.Atoi(numberPart)
@@ -454,6 +473,19 @@ func closesIssueReference(body, repository string, issue int) bool {
 		}
 	}
 	return false
+}
+
+func noPRCompletionEvidence(raw ghDependencyIssue) ports.GitHubCompletionEvidence {
+	switch {
+	case strings.EqualFold(raw.State, "open"):
+		return ports.GitHubCompletionEvidence{Reason: "issue is open with no linked implementation PR"}
+	case strings.EqualFold(raw.State, "closed") && strings.EqualFold(raw.StateReason, "completed"):
+		return ports.GitHubCompletionEvidence{Completed: true, Reason: "issue closed as completed without a linked PR"}
+	case strings.EqualFold(raw.State, "closed") && strings.EqualFold(raw.StateReason, "not_planned"):
+		return ports.GitHubCompletionEvidence{Error: "issue closed as not planned"}
+	default:
+		return ports.GitHubCompletionEvidence{Error: "issue has an unknown state or completion reason"}
+	}
 }
 
 func dependencyRef(repositoryURL string, number int) (ports.GitHubIssueReference, error) {
