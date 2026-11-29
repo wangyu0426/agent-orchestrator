@@ -131,8 +131,9 @@ func TestDarwinDefaultSpawnHostEndToEnd(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 
-	if err := clientKill(addr); err != nil {
-		t.Fatalf("kill host: %v", err)
+	acked, killErr := clientKillWithAck(addr)
+	if killErr == nil || acked {
+		t.Fatalf("kill host = (acked=%v, err=%v), want no acknowledgement while fork evidence is unresolved", acked, killErr)
 	}
 	deadline = time.Now().Add(3 * time.Second)
 	for pidAlive(hostPID) && time.Now().Before(deadline) {
@@ -250,7 +251,7 @@ func TestDarwinPTYCloseReapsProcessGroupAfterLeaderExit(t *testing.T) {
 	if alive, err := darwinConn.processTree.ownedProcessGroupAlive(darwinConn.processGroup); err != nil || !alive {
 		t.Fatalf("owned process group before cleanup = (%v, %v), want live", alive, err)
 	}
-	if err := conn.Close(); err == nil || !strings.Contains(err.Error(), "PTY leader exited before teardown preflight") {
+	if err := conn.Close(); err == nil || !strings.Contains(err.Error(), "escaped descendants may still be running") {
 		t.Fatalf("Close after leader exit = %v, want inconclusive ancestry evidence", err)
 	}
 	if alive, err := darwinConn.processTree.ownedProcessGroupAlive(darwinConn.processGroup); err != nil || alive {
@@ -315,7 +316,7 @@ func TestDarwinPTYCloseReapsEscapedDescendantAfterLeaderExit(t *testing.T) {
 	if alive, err := darwinConn.processTree.ownedProcessGroupAlive(darwinConn.processGroup); err != nil || alive {
 		t.Fatalf("original PTY process group after leader exit = (%v, %v), want empty", alive, err)
 	}
-	if err := conn.Close(); err == nil || !strings.Contains(err.Error(), "PTY leader exited before teardown preflight") {
+	if err := conn.Close(); err == nil || !strings.Contains(err.Error(), "escaped descendants may still be running") {
 		t.Fatalf("Close with escaped descendant = %v, want inconclusive ancestry evidence", err)
 	}
 	if evidence := processidentity.Inspect(childPID, childIdentity); evidence == processidentity.Exact {
@@ -463,7 +464,7 @@ func TestDarwinPTYProcessTreeKeepsForkEvidenceWhenRootExitsAfterTeardownPrefligh
 	if err := tree.observe(); err != nil {
 		t.Fatalf("observe after PTY root exit: %v", err)
 	}
-	if got := tree.observationError(); got == nil || !strings.Contains(got.Error(), "exited with unreconciled fork events") {
+	if got := tree.observationError(); got == nil || !strings.Contains(got.Error(), "escaped descendants may still be running") {
 		t.Fatalf("PTY tree observation error = %v, want retained fork evidence after root exit", got)
 	}
 	if evidence := processidentity.Inspect(childPID, childIdentity); evidence != processidentity.Exact {

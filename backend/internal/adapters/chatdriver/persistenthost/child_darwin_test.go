@@ -162,8 +162,8 @@ func TestDarwinProviderTreeKeepsUnobservedDescendantInconclusiveAfterRootExit(t 
 	if !errors.Is(err, ErrOwnershipInconclusive) {
 		t.Fatalf("close provider tree = %v, want inconclusive while the unobserved child is live", err)
 	}
-	if !strings.Contains(err.Error(), "exited before pending fork events could be reconciled") {
-		t.Fatalf("close provider tree = %v, want the root-exit inventory reason", err)
+	if !strings.Contains(err.Error(), "escaped descendants may still be running") {
+		t.Fatalf("close provider tree = %v, want unresolved descendant evidence", err)
 	}
 }
 
@@ -312,8 +312,8 @@ func TestDarwinProviderTreeKeepsTrackedChildForkInconclusiveAfterChildExit(t *te
 	tree.mu.Lock()
 	forkEvidenceErr := tree.forkEvidenceErr
 	tree.mu.Unlock()
-	if forkEvidenceErr == nil || !strings.Contains(forkEvidenceErr.Error(), "exited or changed identity before its fork could be reconciled") {
-		t.Fatalf("tracked child fork evidence = %v, want sticky unresolved source identity", forkEvidenceErr)
+	if forkEvidenceErr == nil || !strings.Contains(forkEvidenceErr.Error(), "escaped descendants may still be running") {
+		t.Fatalf("tracked child fork evidence = %v, want sticky unresolved ownership", forkEvidenceErr)
 	}
 
 	if err := os.WriteFile(rootExitFile, []byte("exit"), 0o600); err != nil {
@@ -322,7 +322,7 @@ func TestDarwinProviderTreeKeepsTrackedChildForkInconclusiveAfterChildExit(t *te
 	if err := cmd.Wait(); err != nil {
 		t.Fatalf("wait for provider root: %v", err)
 	}
-	if err := closeTree(); !errors.Is(err, ErrOwnershipInconclusive) || !strings.Contains(err.Error(), "exited or changed identity before its fork could be reconciled") {
+	if err := closeTree(); !errors.Is(err, ErrOwnershipInconclusive) || !strings.Contains(err.Error(), "escaped descendants may still be running") {
 		t.Fatalf("close provider tree = %v, want inconclusive tracked-child fork evidence", err)
 	}
 }
