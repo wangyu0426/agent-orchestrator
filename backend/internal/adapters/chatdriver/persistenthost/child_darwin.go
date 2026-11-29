@@ -25,6 +25,12 @@ type darwinProcessKey struct {
 	startTime string
 }
 
+type darwinForkEvent struct {
+	pid      int
+	identity processidentity.Identity
+	watched  bool
+}
+
 type darwinProviderTree struct {
 	rootPID      int
 	rootIdentity processidentity.Identity
@@ -32,12 +38,13 @@ type darwinProviderTree struct {
 	forkQueue    int
 	forkWatchErr error
 
+	observeMu        sync.Mutex
 	mu               sync.Mutex
 	forkMu           sync.Mutex
+	forkWatchers     map[int]processidentity.Identity
 	descendants      map[darwinProcessKey]processidentity.Identity
 	observationErr   error
-	rootExitErr      error
-	stopping         bool
+	forkEvidenceErr  error
 	providerReleased bool
 	stop             chan struct{}
 	done             chan struct{}
@@ -62,6 +69,7 @@ func startProviderProcessWithPollInterval(cmd *exec.Cmd, pollInterval time.Durat
 		rootPID:      cmd.Process.Pid,
 		pollInterval: pollInterval,
 		forkQueue:    -1,
+		forkWatchers: make(map[int]processidentity.Identity),
 		descendants:  make(map[darwinProcessKey]processidentity.Identity),
 		stop:         make(chan struct{}),
 		done:         make(chan struct{}),
@@ -76,6 +84,9 @@ func startProviderProcessWithPollInterval(cmd *exec.Cmd, pollInterval time.Durat
 		tree.recordObservationError(fmt.Errorf("capture Darwin provider process identity: %w", identityErr))
 	} else {
 		tree.rootIdentity = identity
+		tree.forkMu.Lock()
+		tree.forkWatchers[cmd.Process.Pid] = identity
+		tree.forkMu.Unlock()
 		if err := tree.observe(); err != nil {
 			tree.recordObservationError(fmt.Errorf("capture initial Darwin provider process tree: %w", err))
 		}
@@ -92,10 +103,6 @@ func startProviderProcessWithPollInterval(cmd *exec.Cmd, pollInterval time.Durat
 			if err := tree.observe(); err != nil {
 				tree.recordObservationError(err)
 			}
-			tree.mu.Lock()
-			tree.stopping = true
-			tree.mu.Unlock()
-
 			var groupErr error
 			if processidentity.Inspect(tree.rootPID, tree.rootIdentity) == processidentity.Exact || tree.rootIdentity.Empty() {
 				groupErr = aoprocess.TerminateGroup(cmd.Process.Pid, 2*time.Second)
@@ -184,6 +191,9 @@ func (tree *darwinProviderTree) monitor() {
 }
 
 func (tree *darwinProviderTree) observe() error {
+	tree.observeMu.Lock()
+	defer tree.observeMu.Unlock()
+
 	if tree.rootIdentity.Empty() {
 		return errors.New("provider root process identity is unavailable")
 	}
@@ -205,7 +215,7 @@ func (tree *darwinProviderTree) observe() error {
 			children[parentPID] = append(children[parentPID], pid)
 		}
 	}
-	forkEvent, err := tree.drainForkEvents()
+	forkEvents, err := tree.drainForkEvents()
 	if err != nil {
 		return err
 	}
@@ -216,11 +226,8 @@ func (tree *darwinProviderTree) observe() error {
 		// have been reparented before the ancestry scan could record it.
 		tree.mu.Lock()
 		defer tree.mu.Unlock()
-		if !tree.stopping && tree.providerReleased && (forkEvent || tree.forkWatchErr != nil) {
-			if tree.rootExitErr == nil {
-				tree.rootExitErr = fmt.Errorf("Darwin provider root pid %d exited before a complete descendant inventory was captured", tree.rootPID)
-			}
-			return nil
+		if tree.providerReleased && (len(forkEvents) > 0 || tree.forkWatchErr != nil) {
+			tree.recordForkEvidenceErrorLocked(fmt.Errorf("Darwin provider root pid %d exited before pending fork events could be reconciled; detached descendants may still be running", tree.rootPID))
 		}
 		return nil
 	}
@@ -228,7 +235,7 @@ func (tree *darwinProviderTree) observe() error {
 	queue := []int{tree.rootPID}
 	seen := map[int]struct{}{tree.rootPID: {}}
 	observed := make(map[darwinProcessKey]processidentity.Identity)
-	directChildren := make(map[darwinProcessKey]struct{})
+	directChildren := make(map[int]map[darwinProcessKey]struct{})
 	for len(queue) > 0 {
 		parentPID := queue[0]
 		queue = queue[1:]
@@ -246,29 +253,47 @@ func (tree *darwinProviderTree) observe() error {
 			}
 			key := darwinProcessKey{pid: pid, startTime: startTime}
 			observed[key] = processidentity.Identity{BootID: tree.rootIdentity.BootID, StartTime: startTime}
-			if parentPID == tree.rootPID {
-				directChildren[key] = struct{}{}
+			if directChildren[parentPID] == nil {
+				directChildren[parentPID] = make(map[darwinProcessKey]struct{})
 			}
+			directChildren[parentPID][key] = struct{}{}
 		}
 	}
 
 	tree.mu.Lock()
-	if tree.providerReleased && forkEvent && tree.rootExitErr == nil {
-		matchedDirectChild := false
-		for key := range directChildren {
-			if _, previouslyObserved := tree.descendants[key]; !previouslyObserved {
-				matchedDirectChild = true
-				break
+	if tree.providerReleased {
+		for _, event := range forkEvents {
+			if !event.watched || event.identity.Empty() {
+				tree.recordForkEvidenceErrorLocked(fmt.Errorf("Darwin process pid %d produced a fork event without a saved process identity; detached descendants may still be running", event.pid))
+				continue
 			}
-		}
-		if !matchedDirectChild {
-			tree.rootExitErr = fmt.Errorf("Darwin provider root pid %d forked without a newly observed direct-child identity; escaped descendants may still be running", tree.rootPID)
+			source, sourcePresent := byPID[event.pid]
+			if !sourcePresent || darwinProcessStartTime(source) != event.identity.StartTime {
+				tree.recordForkEvidenceErrorLocked(fmt.Errorf("Darwin process pid %d exited or changed identity before its fork could be reconciled; detached descendants may still be running", event.pid))
+				continue
+			}
+			matchedNewChild := false
+			for key := range directChildren[event.pid] {
+				if _, previouslyObserved := tree.descendants[key]; !previouslyObserved {
+					matchedNewChild = true
+					break
+				}
+			}
+			if !matchedNewChild {
+				tree.recordForkEvidenceErrorLocked(fmt.Errorf("Darwin process pid %d forked without a newly observed direct-child identity; escaped descendants may still be running", event.pid))
+			}
 		}
 	}
 	for key, identity := range observed {
 		tree.descendants[key] = identity
 	}
 	tree.mu.Unlock()
+
+	for key, identity := range observed {
+		if err := tree.watchDescendantForks(key.pid, identity); err != nil {
+			return fmt.Errorf("watch Darwin provider descendant pid %d forks: %w", key.pid, err)
+		}
+	}
 	return nil
 }
 
@@ -278,49 +303,76 @@ func watchDarwinProcessForks(pid int) (int, error) {
 		return -1, err
 	}
 	unix.CloseOnExec(fd)
+	if err := registerDarwinProcessForks(fd, pid); err != nil {
+		_ = unix.Close(fd)
+		return -1, err
+	}
+	return fd, nil
+}
+
+func registerDarwinProcessForks(fd int, pid int) error {
 	change := unix.Kevent_t{
 		Ident:  uint64(pid),
 		Filter: unix.EVFILT_PROC,
 		Flags:  unix.EV_ADD | unix.EV_CLEAR,
-		Fflags: unix.NOTE_FORK,
+		Fflags: unix.NOTE_FORK | unix.NOTE_EXIT,
 	}
 	registered := make([]unix.Kevent_t, 1)
 	noWait := unix.Timespec{}
 	n, err := unix.Kevent(fd, []unix.Kevent_t{change}, registered, &noWait)
 	if err != nil {
-		_ = unix.Close(fd)
-		return -1, err
+		return err
 	}
 	if n > 0 && registered[0].Flags&unix.EV_ERROR != 0 {
-		_ = unix.Close(fd)
-		return -1, syscall.Errno(registered[0].Data)
+		return syscall.Errno(registered[0].Data)
 	}
-	return fd, nil
+	return nil
 }
 
-func (tree *darwinProviderTree) drainForkEvents() (bool, error) {
-	if tree.forkWatchErr != nil {
-		return false, nil
+func (tree *darwinProviderTree) watchDescendantForks(pid int, identity processidentity.Identity) error {
+	if tree.forkQueue < 0 {
+		return errors.New("provider fork watcher is unavailable")
 	}
 	tree.forkMu.Lock()
 	defer tree.forkMu.Unlock()
-	var sawFork bool
+	if existing, ok := tree.forkWatchers[pid]; ok {
+		if existing != identity {
+			return errors.New("process PID was already registered with a different identity")
+		}
+		return nil
+	}
+	if err := registerDarwinProcessForks(tree.forkQueue, pid); err != nil {
+		return err
+	}
+	tree.forkWatchers[pid] = identity
+	return nil
+}
+
+func (tree *darwinProviderTree) drainForkEvents() ([]darwinForkEvent, error) {
+	if tree.forkWatchErr != nil {
+		return nil, nil
+	}
+	tree.forkMu.Lock()
+	defer tree.forkMu.Unlock()
+	var forkEvents []darwinForkEvent
 	events := make([]unix.Kevent_t, 8)
 	noWait := unix.Timespec{}
 	for {
 		n, err := unix.Kevent(tree.forkQueue, nil, events, &noWait)
 		if err != nil {
-			return sawFork, fmt.Errorf("read Darwin provider fork notifications: %w", err)
+			return forkEvents, fmt.Errorf("read Darwin provider fork notifications: %w", err)
 		}
 		if n == 0 {
-			return sawFork, nil
+			return forkEvents, nil
 		}
 		for _, event := range events[:n] {
 			if event.Flags&unix.EV_ERROR != 0 {
-				return sawFork, fmt.Errorf("read Darwin provider fork notification: %w", syscall.Errno(event.Data))
+				return forkEvents, fmt.Errorf("read Darwin provider fork notification: %w", syscall.Errno(event.Data))
 			}
 			if event.Filter == unix.EVFILT_PROC && event.Fflags&unix.NOTE_FORK != 0 {
-				sawFork = true
+				pid := int(event.Ident)
+				identity, watched := tree.forkWatchers[pid]
+				forkEvents = append(forkEvents, darwinForkEvent{pid: pid, identity: identity, watched: watched})
 			}
 		}
 	}
@@ -339,6 +391,12 @@ func (tree *darwinProviderTree) recordObservationError(err error) {
 	defer tree.mu.Unlock()
 	if tree.observationErr == nil {
 		tree.observationErr = err
+	}
+}
+
+func (tree *darwinProviderTree) recordForkEvidenceErrorLocked(err error) {
+	if tree.forkEvidenceErr == nil {
+		tree.forkEvidenceErr = err
 	}
 }
 
@@ -363,8 +421,8 @@ func (tree *darwinProviderTree) stopAndVerify() error {
 	if tree.observationErr != nil {
 		errs = append(errs, tree.observationErr)
 	}
-	if tree.rootExitErr != nil {
-		errs = append(errs, tree.rootExitErr)
+	if tree.forkEvidenceErr != nil {
+		errs = append(errs, tree.forkEvidenceErr)
 	}
 	if tree.providerReleased && tree.forkWatchErr != nil {
 		errs = append(errs, tree.forkWatchErr)

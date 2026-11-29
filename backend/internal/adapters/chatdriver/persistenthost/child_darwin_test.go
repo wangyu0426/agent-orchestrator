@@ -162,7 +162,7 @@ func TestDarwinProviderTreeKeepsUnobservedDescendantInconclusiveAfterRootExit(t 
 	if !errors.Is(err, ErrOwnershipInconclusive) {
 		t.Fatalf("close provider tree = %v, want inconclusive while the unobserved child is live", err)
 	}
-	if !strings.Contains(err.Error(), "exited before a complete descendant inventory") {
+	if !strings.Contains(err.Error(), "exited before pending fork events could be reconciled") {
 		t.Fatalf("close provider tree = %v, want the root-exit inventory reason", err)
 	}
 }
@@ -233,7 +233,7 @@ func TestDarwinProviderTreeKeepsUnmatchedForkInconclusiveWithTrackedDescendant(t
 		t.Fatalf("observe after short-lived child exited: %v", err)
 	}
 	tree.mu.Lock()
-	rootExitErr := tree.rootExitErr
+	rootExitErr := tree.forkEvidenceErr
 	tree.mu.Unlock()
 	if rootExitErr == nil || !strings.Contains(rootExitErr.Error(), "without a newly observed direct-child identity") {
 		t.Fatalf("unmatched fork error = %v, want sticky inconclusive evidence despite tracked descendant", rootExitErr)
@@ -247,6 +247,89 @@ func TestDarwinProviderTreeKeepsUnmatchedForkInconclusiveWithTrackedDescendant(t
 	}
 	if err := closeTree(); !errors.Is(err, ErrOwnershipInconclusive) || !strings.Contains(err.Error(), "without a newly observed direct-child identity") {
 		t.Fatalf("close provider tree = %v, want inconclusive unmatched fork", err)
+	}
+}
+
+func TestDarwinProviderTreeKeepsTrackedChildForkInconclusiveAfterChildExit(t *testing.T) {
+	dir := t.TempDir()
+	trackedPIDFile := filepath.Join(dir, "tracked-child.pid")
+	escapedPIDFile := filepath.Join(dir, "escaped-grandchild.pid")
+	rootReadyFile := filepath.Join(dir, "root-ready")
+	forkReleaseFile := filepath.Join(dir, "fork-release")
+	childDoneFile := filepath.Join(dir, "child-done")
+	childExitFile := filepath.Join(dir, "child-exit")
+	rootExitFile := filepath.Join(dir, "root-exit")
+	cmd := exec.Command(os.Args[0], "-test.run=^TestDarwinProviderTreeFixture$")
+	cmd.Env = darwinFixtureEnv(
+		"AO_DARWIN_PROVIDER_FIXTURE=root-with-tracked-child-fork",
+		"AO_DARWIN_PROVIDER_TRACKED_PID_FILE="+trackedPIDFile,
+		"AO_DARWIN_PROVIDER_ESCAPED_PID_FILE="+escapedPIDFile,
+		"AO_DARWIN_PROVIDER_READY_FILE="+rootReadyFile,
+		"AO_DARWIN_PROVIDER_FORK_RELEASE_FILE="+forkReleaseFile,
+		"AO_DARWIN_PROVIDER_CHILD_DONE_FILE="+childDoneFile,
+		"AO_DARWIN_PROVIDER_CHILD_EXIT_FILE="+childExitFile,
+		"AO_DARWIN_PROVIDER_ROOT_EXIT_FILE="+rootExitFile,
+	)
+	configureProviderProcess(cmd)
+	closeTree, tree, err := startProviderProcessWithPollInterval(cmd, time.Hour)
+	if err != nil {
+		t.Fatalf("start provider fixture: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = os.WriteFile(forkReleaseFile, []byte("cleanup"), 0o600)
+		_ = os.WriteFile(childExitFile, []byte("cleanup"), 0o600)
+		_ = os.WriteFile(rootExitFile, []byte("cleanup"), 0o600)
+		_ = closeTree()
+		if cmd.ProcessState == nil && cmd.Process != nil {
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+		}
+		killDarwinFixtureIdentityFile(trackedPIDFile)
+		killDarwinFixtureIdentityFile(escapedPIDFile)
+	})
+
+	waitForFile(t, rootReadyFile)
+	trackedPID, trackedIdentity := readEscapedChildIdentity(t, trackedPIDFile)
+	if err := tree.observe(); err != nil {
+		t.Fatalf("observe tracked child before its fork: %v", err)
+	}
+	tree.forkMu.Lock()
+	watchIdentity, trackedChildWatched := tree.forkWatchers[trackedPID]
+	tree.forkMu.Unlock()
+	if !trackedChildWatched || watchIdentity != trackedIdentity {
+		t.Fatalf("tracked child watcher = (%v, %t), want exact identity %v", watchIdentity, trackedChildWatched, trackedIdentity)
+	}
+
+	if err := os.WriteFile(forkReleaseFile, []byte("fork"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	waitForFile(t, childDoneFile)
+	waitForFile(t, childExitFile)
+	escapedPID, escapedIdentity := readEscapedChildIdentity(t, escapedPIDFile)
+	t.Cleanup(func() {
+		if inspectProcessIdentity(escapedPID, escapedIdentity) == processidentity.Exact {
+			_ = syscall.Kill(escapedPID, syscall.SIGKILL)
+		}
+	})
+
+	if err := tree.observe(); err != nil {
+		t.Fatalf("observe after tracked child exited: %v", err)
+	}
+	tree.mu.Lock()
+	forkEvidenceErr := tree.forkEvidenceErr
+	tree.mu.Unlock()
+	if forkEvidenceErr == nil || !strings.Contains(forkEvidenceErr.Error(), "exited or changed identity before its fork could be reconciled") {
+		t.Fatalf("tracked child fork evidence = %v, want sticky unresolved source identity", forkEvidenceErr)
+	}
+
+	if err := os.WriteFile(rootExitFile, []byte("exit"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Wait(); err != nil {
+		t.Fatalf("wait for provider root: %v", err)
+	}
+	if err := closeTree(); !errors.Is(err, ErrOwnershipInconclusive) || !strings.Contains(err.Error(), "exited or changed identity before its fork could be reconciled") {
+		t.Fatalf("close provider tree = %v, want inconclusive tracked-child fork evidence", err)
 	}
 }
 
@@ -404,6 +487,43 @@ func TestDarwinProviderTreeFixture(t *testing.T) {
 			t.Fatal(err)
 		}
 		waitForFixtureFile(os.Getenv("AO_DARWIN_PROVIDER_ROOT_EXIT_FILE"))
+	case "root-with-tracked-child-fork":
+		tracked := exec.Command(os.Args[0], "-test.run=^TestDarwinProviderTreeFixture$")
+		tracked.Env = darwinFixtureEnv(
+			"AO_DARWIN_PROVIDER_FIXTURE=tracked-child",
+			"AO_DARWIN_PROVIDER_TRACKED_PID_FILE="+os.Getenv("AO_DARWIN_PROVIDER_TRACKED_PID_FILE"),
+			"AO_DARWIN_PROVIDER_ESCAPED_PID_FILE="+os.Getenv("AO_DARWIN_PROVIDER_ESCAPED_PID_FILE"),
+			"AO_DARWIN_PROVIDER_FORK_RELEASE_FILE="+os.Getenv("AO_DARWIN_PROVIDER_FORK_RELEASE_FILE"),
+			"AO_DARWIN_PROVIDER_CHILD_DONE_FILE="+os.Getenv("AO_DARWIN_PROVIDER_CHILD_DONE_FILE"),
+		)
+		if err := tracked.Start(); err != nil {
+			t.Fatal(err)
+		}
+		waitForFixtureFile(os.Getenv("AO_DARWIN_PROVIDER_TRACKED_PID_FILE"))
+		if err := os.WriteFile(os.Getenv("AO_DARWIN_PROVIDER_READY_FILE"), []byte("ready"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		waitForFixtureFile(os.Getenv("AO_DARWIN_PROVIDER_CHILD_DONE_FILE"))
+		if err := tracked.Wait(); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(os.Getenv("AO_DARWIN_PROVIDER_CHILD_EXIT_FILE"), []byte("exited"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		waitForFixtureFile(os.Getenv("AO_DARWIN_PROVIDER_ROOT_EXIT_FILE"))
+	case "tracked-child":
+		writeDarwinFixtureIdentity(os.Getenv("AO_DARWIN_PROVIDER_TRACKED_PID_FILE"))
+		waitForFixtureFile(os.Getenv("AO_DARWIN_PROVIDER_FORK_RELEASE_FILE"))
+		escaped := exec.Command(os.Args[0], "-test.run=^TestDarwinProviderTreeFixture$")
+		escaped.Env = darwinFixtureEnv("AO_DARWIN_PROVIDER_FIXTURE=child", "AO_DARWIN_PROVIDER_PID_FILE="+os.Getenv("AO_DARWIN_PROVIDER_ESCAPED_PID_FILE"))
+		escaped.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+		if err := escaped.Start(); err != nil {
+			t.Fatal(err)
+		}
+		waitForFixtureFile(os.Getenv("AO_DARWIN_PROVIDER_ESCAPED_PID_FILE"))
+		if err := os.WriteFile(os.Getenv("AO_DARWIN_PROVIDER_CHILD_DONE_FILE"), []byte("forked"), 0o600); err != nil {
+			t.Fatal(err)
+		}
 	case "short-lived":
 		escaped := exec.Command(os.Args[0], "-test.run=^TestDarwinProviderTreeFixture$")
 		escaped.Env = darwinFixtureEnv("AO_DARWIN_PROVIDER_FIXTURE=child", "AO_DARWIN_PROVIDER_PID_FILE="+os.Getenv("AO_DARWIN_PROVIDER_ESCAPED_PID_FILE"))
@@ -414,17 +534,21 @@ func TestDarwinProviderTreeFixture(t *testing.T) {
 		waitForFixtureFile(os.Getenv("AO_DARWIN_PROVIDER_ESCAPED_PID_FILE"))
 	case "child":
 		pidFile := os.Getenv("AO_DARWIN_PROVIDER_PID_FILE")
-		identity, err := processidentity.Capture(os.Getpid())
-		if err != nil {
-			t.Fatal(err)
-		}
-		record := fmt.Sprintf("%d\n%s\n%s\n", os.Getpid(), identity.BootID, identity.StartTime)
-		if err := os.WriteFile(pidFile, []byte(record), 0o600); err != nil {
-			t.Fatal(err)
-		}
+		writeDarwinFixtureIdentity(pidFile)
 		// Keep the fixture alive long enough to be observed after its parent
 		// exits, while still self-cleaning if the test fails before teardown.
 		time.Sleep(5 * time.Second)
+	}
+}
+
+func writeDarwinFixtureIdentity(pidFile string) {
+	identity, err := processidentity.Capture(os.Getpid())
+	if err != nil {
+		panic(err)
+	}
+	record := fmt.Sprintf("%d\n%s\n%s\n", os.Getpid(), identity.BootID, identity.StartTime)
+	if err := os.WriteFile(pidFile, []byte(record), 0o600); err != nil {
+		panic(err)
 	}
 }
 
