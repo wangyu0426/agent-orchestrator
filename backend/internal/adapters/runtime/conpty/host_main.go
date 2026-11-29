@@ -39,6 +39,10 @@ func RunHost(args []string, stdout io.Writer) int {
 	cwd := args[1]
 	shellCmd := args[2]
 	shellArgs := args[3:]
+	if err := preparePTYHostProcess(); err != nil {
+		fmt.Fprintf(os.Stderr, "pty-host [%s]: prepare process ownership tracking: %v\n", sessionID, err)
+		return 1
+	}
 	if err := os.Chdir(cwd); err != nil {
 		fmt.Fprintf(os.Stderr, "pty-host [%s]: chdir %s: %v\n", sessionID, cwd, err)
 		return 1

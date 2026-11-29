@@ -12,10 +12,12 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
 	"github.com/creack/pty"
+	"golang.org/x/sys/unix"
 )
 
 // linuxPTYConn is a native Linux pseudoterminal owned by the detached host.
@@ -37,6 +39,8 @@ type linuxPTYConn struct {
 }
 
 const linuxPTYCloseGrace = 250 * time.Millisecond
+
+var linuxPTYHostSubreaper atomic.Bool
 
 func newConPTY(cwd, shellCmd string, shellArgs []string, cols, rows uint16) (ptyConn, error) {
 	// shellCmd and shellArgs are the runtime launch argv assembled by AO's
@@ -72,6 +76,18 @@ func newConPTY(cwd, shellCmd string, shellArgs []string, cols, rows uint16) (pty
 	}
 	go c.wait()
 	return c, nil
+}
+
+// preparePTYHostProcess makes the dedicated pty-host a child subreaper. When
+// the shell's descendants call setsid and their immediate parents exit, Linux
+// reparents them here instead of PID 1, so teardown can still identify and
+// verify every live descendant for this single-session host.
+func preparePTYHostProcess() error {
+	if err := unix.Prctl(unix.PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0); err != nil {
+		return fmt.Errorf("enable child subreaper: %w", err)
+	}
+	linuxPTYHostSubreaper.Store(true)
+	return nil
 }
 
 func (c *linuxPTYConn) wait() {
@@ -210,6 +226,7 @@ func linuxFindSessionProcessesChecked(sid int, leaderStartTime uint64) ([]linuxP
 		return nil, err
 	}
 	selfPID := os.Getpid()
+	isSubreaper := linuxPTYHostSubreaper.Load()
 	procMap := make(map[int]linuxProcInfo)
 	var allProcs []linuxProcInfo
 	var scanErr error
@@ -248,6 +265,13 @@ func linuxFindSessionProcessesChecked(sid int, leaderStartTime uint64) ([]linuxP
 			if p.startTime >= leaderStartTime {
 				inSession[p.pid] = true
 			}
+		}
+		// The pty-host runs one PTY launch and is its child subreaper. Any
+		// descendant that escaped the original SID and was reparented after an
+		// ancestor exited is therefore a direct child of this host. The start
+		// time fence excludes processes that predate this PTY generation.
+		if isSubreaper && p.pid != sid && p.ppid == selfPID && p.startTime >= leaderStartTime {
+			inSession[p.pid] = true
 		}
 	}
 

@@ -9,6 +9,8 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -148,6 +150,106 @@ func TestLinuxDefaultSpawnHostEndToEnd(t *testing.T) {
 	}
 	if pidAlive(hostPID) {
 		t.Fatalf("detached pty-host pid %d survived kill", hostPID)
+	}
+}
+
+func TestLinuxPTYHostCloseReapsSetsidDescendantAfterLeaderExit(t *testing.T) {
+	workDir := t.TempDir()
+	leaderPIDPath := filepath.Join(workDir, "leader.pid")
+	escapedPIDPath := filepath.Join(workDir, "escaped.pid")
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	addr, hostPID, err := defaultSpawnHost(ctx, "setsid-descendant", workDir, []string{
+		"/bin/sh", "-c",
+		`echo $$ > "$AO_TEST_LEADER_PID"; (setsid /bin/sh -c 'echo $$ > "$AO_TEST_ESCAPED_PID"; exec sleep 30' </dev/null >/dev/null 2>&1) & echo escaped-ready; sleep 1; exit 0`,
+	}, map[string]string{
+		"AO_TEST_LEADER_PID":  leaderPIDPath,
+		"AO_TEST_ESCAPED_PID": escapedPIDPath,
+	}, HostOptions{})
+	if err != nil {
+		cancel()
+		t.Fatalf("start detached PTY host: %v", err)
+	}
+	cancel()
+	var hostIdentity linuxProcInfo
+	var escapedIdentity linuxProcInfo
+	t.Cleanup(func() {
+		_ = clientKill(addr)
+		if hostIdentity.startTime > 0 {
+			signalProcessIfIdentityMatches(hostPID, hostIdentity.startTime, syscall.SIGKILL)
+		}
+		if escapedIdentity.pid == 0 {
+			if data, readErr := os.ReadFile(escapedPIDPath); readErr == nil {
+				if pid, parseErr := strconv.Atoi(strings.TrimSpace(string(data))); parseErr == nil {
+					if info, infoErr := readLinuxProcInfo(pid); infoErr == nil && info.sid == pid {
+						escapedIdentity = info
+					}
+				}
+			}
+		}
+		if processAliveWithIdentity(escapedIdentity.pid, escapedIdentity.startTime) {
+			_ = syscall.Kill(escapedIdentity.pid, syscall.SIGKILL)
+		}
+	})
+	hostIdentity, err = readLinuxProcInfo(hostPID)
+	if err != nil {
+		t.Fatalf("capture PTY host identity: %v", err)
+	}
+
+	var escapedPID, leaderPID int
+	var leaderIdentity linuxProcInfo
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		leaderBytes, leaderErr := os.ReadFile(leaderPIDPath)
+		escapedBytes, escapedErr := os.ReadFile(escapedPIDPath)
+		if leaderErr == nil {
+			leaderPID, err = strconv.Atoi(strings.TrimSpace(string(leaderBytes)))
+			if err != nil {
+				t.Fatalf("parse leader PID: %v", err)
+			}
+			if leaderIdentity.pid == 0 {
+				if info, infoErr := readLinuxProcInfo(leaderPID); infoErr == nil {
+					leaderIdentity = info
+				}
+			}
+		}
+		if escapedErr == nil {
+			escapedPID, err = strconv.Atoi(strings.TrimSpace(string(escapedBytes)))
+			if err != nil {
+				t.Fatalf("parse escaped PID: %v", err)
+			}
+			if info, readErr := readLinuxProcInfo(escapedPID); readErr == nil && info.sid == escapedPID {
+				escapedIdentity = info
+				break
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if leaderIdentity.pid == 0 || escapedIdentity.pid == 0 {
+		t.Fatalf("escaped setsid process did not become ready (leader=%d escaped=%d)", leaderPID, escapedPID)
+	}
+
+	for processAliveWithIdentity(leaderPID, leaderIdentity.startTime) && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if processAliveWithIdentity(leaderPID, leaderIdentity.startTime) {
+		t.Fatal("PTY leader did not exit before teardown")
+	}
+	if !processAliveWithIdentity(escapedIdentity.pid, escapedIdentity.startTime) {
+		t.Fatal("escaped setsid descendant exited before PTY teardown")
+	}
+
+	if err := clientKill(addr); err != nil {
+		t.Fatalf("kill PTY host: %v", err)
+	}
+	if processAliveWithIdentity(escapedIdentity.pid, escapedIdentity.startTime) {
+		t.Fatalf("escaped setsid descendant %d survived PTY host teardown", escapedIdentity.pid)
+	}
+	hostExitDeadline := time.Now().Add(2 * time.Second)
+	for processAliveWithIdentity(hostPID, hostIdentity.startTime) && time.Now().Before(hostExitDeadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if processAliveWithIdentity(hostPID, hostIdentity.startTime) {
+		t.Fatalf("PTY host %d did not exit after acknowledged teardown", hostPID)
 	}
 }
 
