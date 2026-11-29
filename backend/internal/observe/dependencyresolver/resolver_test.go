@@ -117,6 +117,41 @@ func TestPollPersistsCompleteGraphFromResolverClassificationAndRetainsItOnFailur
 	}
 }
 
+func TestPollGraphMarksConfiguredRootPrerequisiteAsNonDispatchable(t *testing.T) {
+	tracker := newResolverFakeTracker()
+	tracker.children[100] = []ports.GitHubIssueReference{ref(101)}
+	tracker.observations[100] = openObservation(100)
+	tracker.observations[101] = openObservation(101, ref(100))
+	store := &resolverFakeStore{projects: []domain.ProjectRecord{dependencyProject()}}
+	o := New(resolverFake{tracker: tracker}, store, Config{
+		Logger:         slog.New(slog.NewTextHandler(io.Discard, nil)),
+		FailureBackoff: time.Second,
+	})
+
+	if err := o.Poll(context.Background()); err != nil {
+		t.Fatalf("Poll: %v", err)
+	}
+	if len(tracker.assignments) != 0 {
+		t.Fatalf("assigned issues = %v, want none while child is blocked by the configured root", tracker.assignments)
+	}
+	snapshot := store.observations["demo"].Snapshot
+	if snapshot == nil {
+		t.Fatal("complete graph snapshot was not persisted")
+	}
+	byNumber := make(map[int]domain.TrackerDependencyGraphIssue, len(snapshot.Issues))
+	for _, issue := range snapshot.Issues {
+		byNumber[issue.Number] = issue
+	}
+	root := byNumber[100]
+	if root.Scope != domain.TrackerDependencyGraphRootScope || root.ResolverState != domain.TrackerDependencyGraphError || root.Reason != configuredRootDiscoveryReason {
+		t.Fatalf("configured root prerequisite = %#v", root)
+	}
+	child := byNumber[101]
+	if child.ResolverState != domain.TrackerDependencyGraphError || !strings.Contains(child.Reason, "blocker #100 is ERROR") || strings.Contains(strings.Join(child.Blockers, " "), "#100:READY") {
+		t.Fatalf("child classification still exposes configured root as ready: %#v", child)
+	}
+}
+
 func TestSafeScanErrorRedactsCredentials(t *testing.T) {
 	got := safeScanError(errors.New(`authorization: Bearer abc.def token=ghp_abcdefghijklmnopqrstuvwxyz123456 response={"access_token":"secret-value","password": "private-value"}`))
 	for _, secret := range []string{"abc.def", "ghp_abcdefghijklmnopqrstuvwxyz123456", "secret-value", "private-value"} {

@@ -10,6 +10,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 )
 
 const (
@@ -26,7 +27,7 @@ var (
 	urlCredentialPattern    = regexp.MustCompile(`(?i)(https?://)[^/@\s]+@`)
 )
 
-func makeGraphSnapshot(projectID, snapshotID string, observedAt time.Time, configuredRoots []domain.TrackerDependencyRoot, snapshots []rootSnapshot, owners map[int][]rootSnapshot, rootIDs map[int]bool, classified map[int]Result, active map[string]bool, sessions []domain.SessionRecord, repository string, noPRPolicy domain.TrackerNoPRCompletionPolicy) domain.TrackerDependencyGraphSnapshot {
+func makeGraphSnapshot(projectID, snapshotID string, observedAt time.Time, configuredRoots []domain.TrackerDependencyRoot, snapshots []rootSnapshot, owners map[int][]rootSnapshot, rootIDs map[int]bool, active map[string]bool, sessions []domain.SessionRecord, repository string, noPRPolicy domain.TrackerNoPRCompletionPolicy) domain.TrackerDependencyGraphSnapshot {
 	roots := make([]domain.TrackerDependencyGraphRoot, 0, len(configuredRoots))
 	issues := make(map[int]domain.TrackerDependencyGraphIssue)
 	edges := make(map[string]domain.TrackerDependencyGraphEdge)
@@ -43,14 +44,12 @@ func makeGraphSnapshot(projectID, snapshotID string, observedAt time.Time, confi
 	}
 
 	for _, snapshot := range snapshots {
+		classified := classifyGraphSnapshot(snapshot.graph, rootIDs, active, repository, noPRPolicy)
 		for child, parent := range snapshot.parentByChild {
 			addGraphEdge(edges, parent, child, domain.TrackerDependencyGraphParentEdge)
 		}
 		for number, observation := range snapshot.graph {
-			result, ok := classified[number]
-			if !ok {
-				result = classify(number, repository, noPRPolicy, snapshot.graph, active, map[int]bool{}, map[int]Result{})
-			}
+			result := classified[number]
 			if len(owners[number]) > 1 {
 				result = Result{State: StateError, Reason: "issue belongs to more than one configured root"}
 			}
@@ -134,6 +133,36 @@ func makeGraphSnapshot(projectID, snapshotID string, observedAt time.Time, confi
 		Issues:     issueList,
 		Edges:      edgeList,
 	}
+}
+
+// classifyGraphSnapshot applies the discovery-root rule while keeping the
+// resolver's release classification pass unchanged. A configured root reached
+// through a blocker edge is not a releasable task, and its dependents must not
+// report that root as READY.
+func classifyGraphSnapshot(graph map[int]ports.GitHubDependencyObservation, rootIDs map[int]bool, active map[string]bool, repository string, noPRPolicy domain.TrackerNoPRCompletionPolicy) map[int]Result {
+	observed := make(map[int]ports.GitHubDependencyObservation, len(graph))
+	graphActive := make(map[string]bool, len(graph))
+	for number, issue := range graph {
+		if rootIDs[number] {
+			issue.Completion.Error = configuredRootDiscoveryReason
+			issue.Completion.Running = false
+		} else if active[repoIssueKey(repository, number)] {
+			graphActive[repoIssueKey(repository, number)] = true
+		}
+		observed[number] = issue
+	}
+
+	results := make(map[int]Result, len(observed))
+	memo := make(map[int]Result, len(observed))
+	for number := range observed {
+		result := classify(number, repository, noPRPolicy, observed, graphActive, map[int]bool{}, memo)
+		if rootIDs[number] {
+			result = Result{State: StateError, Reason: configuredRootDiscoveryReason}
+			memo[number] = result
+		}
+		results[number] = result
+	}
+	return results
 }
 
 func (o *Observer) recordScanFailure(ctx context.Context, projectID string, attemptedAt time.Time, err error) {

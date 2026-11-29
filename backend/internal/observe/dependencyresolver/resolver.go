@@ -25,12 +25,13 @@ const (
 	// DefaultScanTimeout bounds one project's complete graph observation.
 	DefaultScanTimeout = 4 * time.Minute
 	// DefaultFailureBackoff bounds retries after an incomplete scan or failed assignment.
-	DefaultFailureBackoff        = time.Minute
-	maxIssuesPerRoot             = 500
-	maxIssuesPerProject          = 1000
-	maxDependencyEdgesPerRoot    = 5000
-	maxDependencyEdgesPerProject = 10000
-	maxDepth                     = 8
+	DefaultFailureBackoff         = time.Minute
+	maxIssuesPerRoot              = 500
+	maxIssuesPerProject           = 1000
+	maxDependencyEdgesPerRoot     = 5000
+	maxDependencyEdgesPerProject  = 10000
+	maxDepth                      = 8
+	configuredRootDiscoveryReason = "configured root issues are discovery scopes and are not released"
 )
 
 // State is the dependency resolver's conservative outcome for an issue.
@@ -257,18 +258,16 @@ func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord
 	}
 
 	failedRoots := make(map[int]bool)
-	classified := make(map[int]Result, projectIssueCount)
 	for _, snapshot := range snapshots {
 		counts := map[State]int{}
 		for _, issue := range sortedIssueNumbers(snapshot.children) {
 			result := classify(issue, repo.Native, cfg.NoPRCompletionPolicy, snapshot.graph, active, map[int]bool{}, map[int]Result{})
 			if rootIDs[issue] {
-				result = Result{State: StateError, Reason: "configured root issues are discovery scopes and are not released"}
+				result = Result{State: StateError, Reason: configuredRootDiscoveryReason}
 			}
 			if len(owners[issue]) > 1 {
 				result = Result{State: StateError, Reason: "issue belongs to more than one configured root"}
 			}
-			classified[issue] = result
 			counts[result.State]++
 			o.logIssueResolution(project.ID, snapshotID, snapshot.root, issue, result)
 		}
@@ -280,7 +279,7 @@ func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord
 		)
 	}
 	if snapshotStore, ok := o.store.(SnapshotStore); ok {
-		stored := makeGraphSnapshot(project.ID, snapshotID, now, cfg.DependencyRoots, snapshots, owners, rootIDs, classified, active, sessions, repo.Native, cfg.NoPRCompletionPolicy)
+		stored := makeGraphSnapshot(project.ID, snapshotID, now, cfg.DependencyRoots, snapshots, owners, rootIDs, active, sessions, repo.Native, cfg.NoPRCompletionPolicy)
 		if err := snapshotStore.SaveTrackerDependencyGraphSnapshot(ctx, project.ID, stored); err != nil {
 			o.logger.Error("tracker dependency resolver: could not persist complete graph snapshot", "project", project.ID, "snapshot", snapshotID, "err", err)
 			o.recordScanFailure(ctx, project.ID, now, err)
