@@ -58,9 +58,11 @@ type darwinPTYProcessTree struct {
 	rootPID      int
 	rootIdentity processidentity.Identity
 
+	observeMu      sync.Mutex
 	mu             sync.Mutex
 	descendants    map[darwinPTYProcessKey]processidentity.Identity
 	observationErr error
+	stopping       bool
 	stopOnce       sync.Once
 	stop           chan struct{}
 	done           chan struct{}
@@ -151,9 +153,7 @@ func (c *darwinPTYConn) teardownDarwinPTYProcessTree() error {
 	if !group.valid() {
 		errs = append(errs, errors.Join(errors.New("darwin PTY process-group identity is unavailable"), c.processGroupErr))
 	}
-	if err := tree.observe(); err != nil {
-		tree.recordObservationError(err)
-	}
+	tree.beginTeardown()
 	if group.valid() {
 		if alive, err := tree.ownedProcessGroupAlive(group); err == nil && alive {
 			// The launch leader's boot/start identity or a tracked descendant
@@ -276,6 +276,12 @@ func (tree *darwinPTYProcessTree) monitor() {
 }
 
 func (tree *darwinPTYProcessTree) observe() error {
+	tree.observeMu.Lock()
+	defer tree.observeMu.Unlock()
+	return tree.observeLocked(false)
+}
+
+func (tree *darwinPTYProcessTree) observeLocked(requireRoot bool) error {
 	if tree.rootIdentity.Empty() {
 		return errors.New("PTY leader identity is unavailable")
 	}
@@ -283,6 +289,27 @@ func (tree *darwinPTYProcessTree) observe() error {
 	if err != nil {
 		return fmt.Errorf("enumerate Darwin process table: %w", err)
 	}
+	return tree.observeProcessSnapshot(processes, requireRoot)
+}
+
+// beginTeardown serializes the final preflight snapshot with the background
+// monitor. If the root has already disappeared, a detached child may have been
+// reparented between samples and the adapter cannot positively release this
+// generation. Mark teardown as started before scanning so subsequent root exit
+// is part of this controlled cleanup, while the preflight itself still requires
+// an exact root identity.
+func (tree *darwinPTYProcessTree) beginTeardown() {
+	tree.observeMu.Lock()
+	defer tree.observeMu.Unlock()
+	tree.mu.Lock()
+	tree.stopping = true
+	tree.mu.Unlock()
+	if err := tree.observeLocked(true); err != nil {
+		tree.recordObservationError(err)
+	}
+}
+
+func (tree *darwinPTYProcessTree) observeProcessSnapshot(processes []unix.KinfoProc, requireRoot bool) error {
 	children := make(map[int][]int, len(processes))
 	byPID := make(map[int]*unix.KinfoProc, len(processes))
 	for i := range processes {
@@ -298,8 +325,15 @@ func (tree *darwinPTYProcessTree) observe() error {
 	}
 	root, ok := byPID[tree.rootPID]
 	if !ok || darwinPTYProcessStartTime(root) != tree.rootIdentity.StartTime {
-		// Once the root exits, descendants observed earlier remain tracked by
-		// their own kernel start identities, including those that changed SID.
+		// Before teardown begins, a child may have forked and detached between
+		// process-table snapshots. Once reparented, it cannot be recovered from
+		// ancestry, regardless of whether another descendant was observed.
+		tree.mu.Lock()
+		stopping := tree.stopping
+		tree.mu.Unlock()
+		if requireRoot || !stopping {
+			return errors.New("PTY leader exited before teardown preflight; escaped descendants may still be running")
+		}
 		return nil
 	}
 

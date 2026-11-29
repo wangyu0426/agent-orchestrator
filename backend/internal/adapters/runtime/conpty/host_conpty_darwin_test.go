@@ -192,8 +192,8 @@ func TestDarwinPTYCloseReapsProcessGroupAfterLeaderExit(t *testing.T) {
 	if alive, err := darwinConn.processTree.ownedProcessGroupAlive(darwinConn.processGroup); err != nil || !alive {
 		t.Fatalf("owned process group before cleanup = (%v, %v), want live", alive, err)
 	}
-	if err := conn.Close(); err != nil {
-		t.Fatalf("Close after leader exit: %v", err)
+	if err := conn.Close(); err == nil || !strings.Contains(err.Error(), "PTY leader exited before teardown preflight") {
+		t.Fatalf("Close after leader exit = %v, want inconclusive ancestry evidence", err)
 	}
 	if alive, err := darwinConn.processTree.ownedProcessGroupAlive(darwinConn.processGroup); err != nil || alive {
 		t.Fatalf("owned process group after cleanup = (%v, %v), want absent", alive, err)
@@ -257,11 +257,28 @@ func TestDarwinPTYCloseReapsEscapedDescendantAfterLeaderExit(t *testing.T) {
 	if alive, err := darwinConn.processTree.ownedProcessGroupAlive(darwinConn.processGroup); err != nil || alive {
 		t.Fatalf("original PTY process group after leader exit = (%v, %v), want empty", alive, err)
 	}
-	if err := conn.Close(); err != nil {
-		t.Fatalf("Close with escaped descendant: %v", err)
+	if err := conn.Close(); err == nil || !strings.Contains(err.Error(), "PTY leader exited before teardown preflight") {
+		t.Fatalf("Close with escaped descendant = %v, want inconclusive ancestry evidence", err)
 	}
 	if evidence := processidentity.Inspect(childPID, childIdentity); evidence == processidentity.Exact {
 		t.Fatalf("escaped PTY descendant pid %d remains live after Close", childPID)
+	}
+}
+
+func TestDarwinPTYProcessTreeMissingRootBeforeTeardownIsInconclusive(t *testing.T) {
+	tree := &darwinPTYProcessTree{
+		rootPID:      4242,
+		rootIdentity: processidentity.Identity{BootID: "fixture-boot", StartTime: "1:2"},
+		descendants:  make(map[darwinPTYProcessKey]processidentity.Identity),
+	}
+
+	err := tree.observeProcessSnapshot(nil, true)
+	if err == nil || !strings.Contains(err.Error(), "PTY leader exited before teardown preflight") {
+		t.Fatalf("observe missing root before teardown = %v, want inconclusive ownership", err)
+	}
+	tree.recordObservationError(err)
+	if got := tree.observationError(); got == nil || !strings.Contains(got.Error(), "PTY leader exited before teardown preflight") {
+		t.Fatalf("recorded process-tree observation error = %v, want retained inconclusive ownership", got)
 	}
 }
 
