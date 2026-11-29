@@ -79,8 +79,11 @@ func newConPTY(cwd, shellCmd string, shellArgs []string, cols, rows uint16) (pty
 
 	c := &darwinPTYConn{pty: f, cmd: cmd, doneC: make(chan struct{})}
 	if cmd.Process != nil {
-		c.processTree = newDarwinPTYProcessTree(cmd.Process.Pid)
+		// Capture the group token before doing the process-tree snapshot. A
+		// short-lived command can exit or launch job-control children while that
+		// snapshot is being collected.
 		c.processGroupToken, c.processGroupErr = darwinProcessGroupToken(cmd.Process.Pid)
+		c.processTree = newDarwinPTYProcessTree(cmd.Process.Pid)
 	}
 	go c.wait()
 	return c, nil
@@ -354,10 +357,14 @@ func (tree *darwinPTYProcessTree) trackedDescendants() map[darwinPTYProcessKey]p
 
 func (tree *darwinPTYProcessTree) liveDescendants() ([]darwinPTYProcessKey, error) {
 	tracked := tree.trackedDescendants()
+	evidence, err := tree.descendantEvidence(tracked)
+	if err != nil {
+		return nil, err
+	}
 	var live []darwinPTYProcessKey
 	var errs []error
-	for key, identity := range tracked {
-		switch evidence := processidentity.Inspect(key.pid, identity); evidence {
+	for key := range tracked {
+		switch evidence := evidence[key]; evidence {
 		case processidentity.Missing, processidentity.PIDReused, processidentity.PreviousBoot:
 			// These identities are confirmed absent or belong to another generation.
 		case processidentity.Exact:
@@ -369,12 +376,65 @@ func (tree *darwinPTYProcessTree) liveDescendants() ([]darwinPTYProcessKey, erro
 	return live, errors.Join(errs...)
 }
 
+// descendantEvidence compares every saved identity against one successful
+// kern.proc.all snapshot. Darwin's per-PID sysctl can report errors other than
+// ESRCH for a process that exited between enumeration and inspection. A full
+// process-table snapshot gives us positive absence evidence without weakening
+// unknown/error handling when enumeration itself is unavailable.
+func (tree *darwinPTYProcessTree) descendantEvidence(tracked map[darwinPTYProcessKey]processidentity.Identity) (map[darwinPTYProcessKey]processidentity.Evidence, error) {
+	if len(tracked) == 0 {
+		return map[darwinPTYProcessKey]processidentity.Evidence{}, nil
+	}
+	hostIdentity, err := processidentity.Capture(os.Getpid())
+	if err != nil {
+		return nil, fmt.Errorf("capture current Darwin host identity: %w", err)
+	}
+	processes, err := unix.SysctlKinfoProcSlice("kern.proc.all")
+	if err != nil {
+		return nil, fmt.Errorf("enumerate Darwin process table for PTY descendants: %w", err)
+	}
+	currentByPID := make(map[int]string, len(processes))
+	for i := range processes {
+		process := &processes[i]
+		pid := int(process.Proc.P_pid)
+		if pid > 0 {
+			currentByPID[pid] = darwinPTYProcessStartTime(process)
+		}
+	}
+
+	evidenceByKey := make(map[darwinPTYProcessKey]processidentity.Evidence, len(tracked))
+	for key, identity := range tracked {
+		switch {
+		case identity.Empty():
+			evidenceByKey[key] = processidentity.Unknown
+		case identity.BootID != hostIdentity.BootID:
+			evidenceByKey[key] = processidentity.PreviousBoot
+		default:
+			startTime, found := currentByPID[key.pid]
+			switch {
+			case !found:
+				evidenceByKey[key] = processidentity.Missing
+			case startTime == "":
+				evidenceByKey[key] = processidentity.Unknown
+			case startTime != key.startTime:
+				evidenceByKey[key] = processidentity.PIDReused
+			default:
+				evidenceByKey[key] = processidentity.Exact
+			}
+		}
+	}
+	return evidenceByKey, nil
+}
+
 func (tree *darwinPTYProcessTree) signalProcesses(processes []darwinPTYProcessKey, signal syscall.Signal) error {
 	tracked := tree.trackedDescendants()
+	evidence, err := tree.descendantEvidence(tracked)
+	if err != nil {
+		return err
+	}
 	var errs []error
 	for _, process := range processes {
-		identity, ok := tracked[process]
-		if !ok || processidentity.Inspect(process.pid, identity) != processidentity.Exact {
+		if _, ok := tracked[process]; !ok || evidence[process] != processidentity.Exact {
 			continue
 		}
 		if err := syscall.Kill(process.pid, signal); err != nil && !errors.Is(err, syscall.ESRCH) {
@@ -394,11 +454,14 @@ func (tree *darwinPTYProcessTree) waitForDescendantsExit(processes []darwinPTYPr
 	ticker := time.NewTicker(darwinPTYTreePollInterval)
 	defer ticker.Stop()
 	for {
-		live := false
 		tracked := tree.trackedDescendants()
+		evidence, err := tree.descendantEvidence(tracked)
+		if err != nil {
+			return
+		}
+		live := false
 		for _, process := range processes {
-			identity, ok := tracked[process]
-			if ok && processidentity.Inspect(process.pid, identity) == processidentity.Exact {
+			if _, ok := tracked[process]; ok && evidence[process] == processidentity.Exact {
 				live = true
 				break
 			}
@@ -421,15 +484,19 @@ func (tree *darwinPTYProcessTree) stopAndVerify() error {
 		tree.recordObservationError(err)
 	}
 	tracked := tree.trackedDescendants()
+	evidence, evidenceErr := tree.descendantEvidence(tracked)
 	tree.mu.Lock()
 	observationErr := tree.observationErr
 	tree.mu.Unlock()
 	var errs []error
+	if evidenceErr != nil {
+		errs = append(errs, evidenceErr)
+	}
 	if observationErr != nil {
 		errs = append(errs, observationErr)
 	}
-	for key, identity := range tracked {
-		switch evidence := processidentity.Inspect(key.pid, identity); evidence {
+	for key := range tracked {
+		switch evidence := evidence[key]; evidence {
 		case processidentity.Missing, processidentity.PIDReused, processidentity.PreviousBoot:
 			// The recorded identity is positively absent.
 		case processidentity.Exact:
@@ -456,7 +523,7 @@ func darwinProcessGroupToken(pid int) (uintptr, error) {
 		return 0, err
 	}
 	if int(info.Proc.P_pid) != pid || int(info.Eproc.Pgid) != pid || info.Proc.P_pgrp == 0 {
-		return 0, fmt.Errorf("process %d is not the expected PTY session leader", pid)
+		return 0, fmt.Errorf("process %d is not the expected PTY session leader (reported pid=%d pgid=%d pgrp=%#x)", pid, info.Proc.P_pid, info.Eproc.Pgid, info.Proc.P_pgrp)
 	}
 	return info.Proc.P_pgrp, nil
 }
