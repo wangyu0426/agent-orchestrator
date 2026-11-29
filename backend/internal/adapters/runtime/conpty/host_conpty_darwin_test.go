@@ -145,7 +145,7 @@ func TestDarwinDefaultSpawnHostEndToEnd(t *testing.T) {
 
 func TestDarwinPTYCloseReapsTermIgnoringProcessGroup(t *testing.T) {
 	conn, err := newConPTY(t.TempDir(), "/bin/sh", []string{
-		"-c", `trap '' TERM; (trap '' TERM; printf 'child-ready\n'; sleep 30) & wait`,
+		"-c", `trap '' TERM; /bin/sh -c 'trap "" TERM; printf "child-ready\n"; exec sleep 30' & wait`,
 	}, initialConPTYColumns, initialConPTYRows)
 	if err != nil {
 		t.Fatal(err)
@@ -159,11 +159,34 @@ func TestDarwinPTYCloseReapsTermIgnoringProcessGroup(t *testing.T) {
 	if err != nil || !strings.Contains(string(ready[:n]), "child-ready") {
 		t.Fatalf("waiting for process-group fixture readiness: output=%q err=%v", ready[:n], err)
 	}
+	darwinConn := conn.(*darwinPTYConn)
+	deadline := time.Now().Add(time.Second)
+	for len(darwinConn.processTree.trackedDescendants()) == 0 && time.Now().Before(deadline) {
+		if err := darwinConn.processTree.observe(); err != nil {
+			darwinConn.processTree.recordObservationError(err)
+			t.Fatalf("observe ready PTY process tree: %v", err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if len(darwinConn.processTree.trackedDescendants()) == 0 {
+		t.Fatal("PTY process tree did not record the ready child")
+	}
+	// Let the child exec sleep and let the fork watcher reconcile the launch
+	// event while the leader is still alive. Teardown then exercises group
+	// signaling without introducing an unobserved fork after its preflight.
+	time.Sleep(2 * darwinPTYTreePollInterval)
+	if err := darwinConn.processTree.observe(); err != nil {
+		darwinConn.processTree.recordObservationError(err)
+		t.Fatalf("reconcile ready PTY process tree: %v", err)
+	}
+	if err := darwinConn.processTree.observationError(); err != nil {
+		t.Fatalf("PTY process tree has unresolved setup evidence: %v", err)
+	}
 
 	if err := conn.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
-	deadline := time.Now().Add(2 * time.Second)
+	deadline = time.Now().Add(2 * time.Second)
 	for darwinProcessGroupAlive(pgid) && time.Now().Before(deadline) {
 		time.Sleep(10 * time.Millisecond)
 	}
