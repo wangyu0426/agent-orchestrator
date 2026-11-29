@@ -167,9 +167,9 @@ func TestDarwinProviderTreeKeepsUnobservedDescendantInconclusiveAfterRootExit(t 
 	}
 }
 
-func TestDarwinProviderTreeKeepsUnmatchedForkInconclusiveWithTrackedDescendant(t *testing.T) {
+func TestDarwinProviderTreeKeepsCoalescedForkInconclusiveWithVisibleChild(t *testing.T) {
 	dir := t.TempDir()
-	unrelatedPIDFile := filepath.Join(dir, "unrelated-child.pid")
+	survivingPIDFile := filepath.Join(dir, "surviving-child.pid")
 	escapedPIDFile := filepath.Join(dir, "escaped-grandchild.pid")
 	rootReadyFile := filepath.Join(dir, "root-ready")
 	forkReleaseFile := filepath.Join(dir, "fork-release")
@@ -177,8 +177,8 @@ func TestDarwinProviderTreeKeepsUnmatchedForkInconclusiveWithTrackedDescendant(t
 	rootExitFile := filepath.Join(dir, "root-exit")
 	cmd := exec.Command(os.Args[0], "-test.run=^TestDarwinProviderTreeFixture$")
 	cmd.Env = darwinFixtureEnv(
-		"AO_DARWIN_PROVIDER_FIXTURE=root-with-tracked-child",
-		"AO_DARWIN_PROVIDER_UNRELATED_PID_FILE="+unrelatedPIDFile,
+		"AO_DARWIN_PROVIDER_FIXTURE=root-with-coalesced-forks",
+		"AO_DARWIN_PROVIDER_SURVIVING_PID_FILE="+survivingPIDFile,
 		"AO_DARWIN_PROVIDER_ESCAPED_PID_FILE="+escapedPIDFile,
 		"AO_DARWIN_PROVIDER_READY_FILE="+rootReadyFile,
 		"AO_DARWIN_PROVIDER_FORK_RELEASE_FILE="+forkReleaseFile,
@@ -198,45 +198,39 @@ func TestDarwinProviderTreeKeepsUnmatchedForkInconclusiveWithTrackedDescendant(t
 			_ = cmd.Process.Kill()
 			_ = cmd.Wait()
 		}
-		killDarwinFixtureIdentityFile(unrelatedPIDFile)
+		killDarwinFixtureIdentityFile(survivingPIDFile)
 		killDarwinFixtureIdentityFile(escapedPIDFile)
 	})
 	waitForFile(t, rootReadyFile)
-	unrelatedPID, unrelatedIdentity := readEscapedChildIdentity(t, unrelatedPIDFile)
-	t.Cleanup(func() {
-		if inspectProcessIdentity(unrelatedPID, unrelatedIdentity) == processidentity.Exact {
-			_ = syscall.Kill(unrelatedPID, syscall.SIGKILL)
-		}
-	})
-
-	if err := tree.observe(); err != nil {
-		t.Fatalf("observe unrelated descendant: %v", err)
-	}
-	tree.mu.Lock()
-	trackedBeforeFork := len(tree.descendants)
-	tree.mu.Unlock()
-	if trackedBeforeFork == 0 {
-		t.Fatal("provider had no tracked descendant before the unmatched fork")
-	}
 	if err := os.WriteFile(forkReleaseFile, []byte("fork"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	waitForFile(t, shortDoneFile)
 	escapedPID, escapedIdentity := readEscapedChildIdentity(t, escapedPIDFile)
+	survivingPID, survivingIdentity := readEscapedChildIdentity(t, survivingPIDFile)
 	t.Cleanup(func() {
 		if inspectProcessIdentity(escapedPID, escapedIdentity) == processidentity.Exact {
 			_ = syscall.Kill(escapedPID, syscall.SIGKILL)
 		}
+		if inspectProcessIdentity(survivingPID, survivingIdentity) == processidentity.Exact {
+			_ = syscall.Kill(survivingPID, syscall.SIGKILL)
+		}
 	})
 
 	if err := tree.observe(); err != nil {
-		t.Fatalf("observe after short-lived child exited: %v", err)
+		t.Fatalf("observe after coalesced forks: %v", err)
 	}
 	tree.mu.Lock()
-	rootExitErr := tree.forkEvidenceErr
+	_, survivingTracked := tree.descendants[darwinProcessKey{pid: survivingPID, startTime: survivingIdentity.StartTime}]
 	tree.mu.Unlock()
-	if rootExitErr == nil || !strings.Contains(rootExitErr.Error(), "without a newly observed direct-child identity") {
-		t.Fatalf("unmatched fork error = %v, want sticky inconclusive evidence despite tracked descendant", rootExitErr)
+	if !survivingTracked {
+		t.Fatalf("visible child pid %d was not tracked", survivingPID)
+	}
+	tree.mu.Lock()
+	forkEvidenceErr := tree.forkEvidenceErr
+	tree.mu.Unlock()
+	if forkEvidenceErr == nil || !strings.Contains(forkEvidenceErr.Error(), "kqueue coalesces fork notifications") {
+		t.Fatalf("coalesced fork error = %v, want sticky inconclusive evidence despite a visible child", forkEvidenceErr)
 	}
 
 	if err := os.WriteFile(rootExitFile, []byte("exit"), 0o600); err != nil {
@@ -245,8 +239,8 @@ func TestDarwinProviderTreeKeepsUnmatchedForkInconclusiveWithTrackedDescendant(t
 	if err := cmd.Wait(); err != nil {
 		t.Fatalf("wait for provider root: %v", err)
 	}
-	if err := closeTree(); !errors.Is(err, ErrOwnershipInconclusive) || !strings.Contains(err.Error(), "without a newly observed direct-child identity") {
-		t.Fatalf("close provider tree = %v, want inconclusive unmatched fork", err)
+	if err := closeTree(); !errors.Is(err, ErrOwnershipInconclusive) || !strings.Contains(err.Error(), "kqueue coalesces fork notifications") {
+		t.Fatalf("close provider tree = %v, want inconclusive coalesced fork evidence", err)
 	}
 }
 
@@ -521,17 +515,17 @@ func TestDarwinProviderTreeFixture(t *testing.T) {
 			t.Fatal(err)
 		}
 		waitForFixtureFile(pidFile)
-	case "root-with-tracked-child":
-		unrelated := exec.Command(os.Args[0], "-test.run=^TestDarwinProviderTreeFixture$")
-		unrelated.Env = darwinFixtureEnv("AO_DARWIN_PROVIDER_FIXTURE=child", "AO_DARWIN_PROVIDER_PID_FILE="+os.Getenv("AO_DARWIN_PROVIDER_UNRELATED_PID_FILE"))
-		if err := unrelated.Start(); err != nil {
-			t.Fatal(err)
-		}
-		waitForFixtureFile(os.Getenv("AO_DARWIN_PROVIDER_UNRELATED_PID_FILE"))
+	case "root-with-coalesced-forks":
 		if err := os.WriteFile(os.Getenv("AO_DARWIN_PROVIDER_READY_FILE"), []byte("ready"), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		waitForFixtureFile(os.Getenv("AO_DARWIN_PROVIDER_FORK_RELEASE_FILE"))
+		surviving := exec.Command(os.Args[0], "-test.run=^TestDarwinProviderTreeFixture$")
+		surviving.Env = darwinFixtureEnv("AO_DARWIN_PROVIDER_FIXTURE=child", "AO_DARWIN_PROVIDER_PID_FILE="+os.Getenv("AO_DARWIN_PROVIDER_SURVIVING_PID_FILE"))
+		if err := surviving.Start(); err != nil {
+			t.Fatal(err)
+		}
+		waitForFixtureFile(os.Getenv("AO_DARWIN_PROVIDER_SURVIVING_PID_FILE"))
 		shortChild := exec.Command(os.Args[0], "-test.run=^TestDarwinProviderTreeFixture$")
 		shortChild.Env = darwinFixtureEnv(
 			"AO_DARWIN_PROVIDER_FIXTURE=short-lived",

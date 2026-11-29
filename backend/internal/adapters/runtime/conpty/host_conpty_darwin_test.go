@@ -143,7 +143,7 @@ func TestDarwinDefaultSpawnHostEndToEnd(t *testing.T) {
 	}
 }
 
-func TestDarwinPTYCloseReapsTermIgnoringProcessGroup(t *testing.T) {
+func TestDarwinPTYCloseReportsInconclusiveForkAggregationAfterReapingProcessGroup(t *testing.T) {
 	conn, err := newConPTY(t.TempDir(), "/bin/sh", []string{
 		"-c", `trap '' TERM; /bin/sh -c 'trap "" TERM; printf "child-ready\n"; exec sleep 30' & wait`,
 	}, initialConPTYColumns, initialConPTYRows)
@@ -179,12 +179,12 @@ func TestDarwinPTYCloseReapsTermIgnoringProcessGroup(t *testing.T) {
 		darwinConn.processTree.recordObservationError(err)
 		t.Fatalf("reconcile ready PTY process tree: %v", err)
 	}
-	if err := darwinConn.processTree.observationError(); err != nil {
-		t.Fatalf("PTY process tree has unresolved setup evidence: %v", err)
+	if err := darwinConn.processTree.observationError(); err == nil || !strings.Contains(err.Error(), "kqueue coalesces fork notifications") {
+		t.Fatalf("PTY process tree fork evidence = %v, want sticky inconclusive coalescing evidence", err)
 	}
 
-	if err := conn.Close(); err != nil {
-		t.Fatalf("Close: %v", err)
+	if err := conn.Close(); err == nil || !strings.Contains(err.Error(), "kqueue coalesces fork notifications") {
+		t.Fatalf("Close = %v, want inconclusive ownership after reaping the process group", err)
 	}
 	deadline = time.Now().Add(2 * time.Second)
 	for darwinProcessGroupAlive(pgid) && time.Now().Before(deadline) {
@@ -192,6 +192,40 @@ func TestDarwinPTYCloseReapsTermIgnoringProcessGroup(t *testing.T) {
 	}
 	if darwinProcessGroupAlive(pgid) {
 		t.Fatalf("process group %d survived PTY close", pgid)
+	}
+}
+
+func TestDarwinPTYProcessTreeDoesNotAcceptAnyChildForCoalescedForkEvent(t *testing.T) {
+	root := unix.KinfoProc{}
+	root.Proc.P_pid = 4242
+	root.Proc.P_starttime.Sec = 1
+	root.Proc.P_starttime.Usec = 2
+	root.Proc.P_stat = 2
+	child := unix.KinfoProc{}
+	child.Proc.P_pid = 4243
+	child.Proc.P_starttime.Sec = 3
+	child.Proc.P_starttime.Usec = 4
+	child.Proc.P_stat = 2
+	child.Eproc.Ppid = 4242
+	identity := processidentity.Identity{BootID: "fixture-boot", StartTime: "1:2"}
+	tree := &darwinPTYProcessTree{
+		rootPID:             4242,
+		rootIdentity:        identity,
+		forkQueue:           -1,
+		forkWatchers:        map[int]processidentity.Identity{4242: identity},
+		pendingForkWatchers: make(map[int]processidentity.Identity),
+		descendants:         make(map[darwinPTYProcessKey]processidentity.Identity),
+	}
+	events := []darwinPTYForkEvent{{pid: 4242, identity: identity, watched: true, forked: true}}
+
+	if err := tree.observeProcessSnapshotWithForkEvents([]unix.KinfoProc{root, child}, true, events, false); err != nil {
+		t.Fatalf("observe snapshot with visible direct child: %v", err)
+	}
+	if _, tracked := tree.trackedDescendants()[darwinPTYProcessKey{pid: 4243, startTime: "3:4"}]; !tracked {
+		t.Fatal("visible direct child was not tracked")
+	}
+	if got := tree.observationError(); got == nil || !strings.Contains(got.Error(), "kqueue coalesces fork notifications") {
+		t.Fatalf("fork evidence = %v, want sticky inconclusive evidence despite a visible child", got)
 	}
 }
 

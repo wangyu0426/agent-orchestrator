@@ -259,6 +259,25 @@ func (tree *darwinProviderTree) observeOnce() error {
 	if err := tree.reconcilePendingForkWatchers(processSnapshots, forkEvents); err != nil {
 		return err
 	}
+	for _, event := range forkEvents {
+		if !event.forked {
+			continue
+		}
+		var evidenceErr error
+		if !event.watched || event.identity.Empty() {
+			evidenceErr = fmt.Errorf("Darwin process pid %d produced a fork event without a saved process identity; detached descendants may still be running", event.pid)
+		} else if source, sourcePresent := byPID[event.pid]; !sourcePresent || darwinProcessStartTime(source) != event.identity.StartTime || source.Proc.P_stat == darwinProcessZombieState {
+			evidenceErr = fmt.Errorf("Darwin process pid %d exited or changed identity before its fork could be reconciled; detached descendants may still be running", event.pid)
+		} else {
+			// EVFILT_PROC coalesces repeated NOTE_FORK triggers and does not
+			// report child PIDs or a fork count. A visible child cannot prove
+			// that every fork represented by this event is still inventoried.
+			evidenceErr = fmt.Errorf("Darwin process pid %d reported NOTE_FORK, but kqueue coalesces fork notifications without child identities or a count; detached descendants may still be running", event.pid)
+		}
+		tree.mu.Lock()
+		tree.recordForkEvidenceErrorLocked(evidenceErr)
+		tree.mu.Unlock()
+	}
 	root, ok := byPID[tree.rootPID]
 	if !ok || darwinProcessStartTime(root) != tree.rootIdentity.StartTime || root.Proc.P_stat == darwinProcessZombieState {
 		// The original root exited or its PID was reused. After that transition,
@@ -275,7 +294,6 @@ func (tree *darwinProviderTree) observeOnce() error {
 	queue := []int{tree.rootPID}
 	seen := map[int]struct{}{tree.rootPID: {}}
 	observed := make(map[darwinProcessKey]processidentity.Identity)
-	directChildren := make(map[int]map[darwinProcessKey]struct{})
 	for len(queue) > 0 {
 		parentPID := queue[0]
 		queue = queue[1:]
@@ -293,40 +311,10 @@ func (tree *darwinProviderTree) observeOnce() error {
 			}
 			key := darwinProcessKey{pid: pid, startTime: startTime}
 			observed[key] = processidentity.Identity{BootID: tree.rootIdentity.BootID, StartTime: startTime}
-			if directChildren[parentPID] == nil {
-				directChildren[parentPID] = make(map[darwinProcessKey]struct{})
-			}
-			directChildren[parentPID][key] = struct{}{}
 		}
 	}
 
 	tree.mu.Lock()
-	if tree.providerReleased {
-		for _, event := range forkEvents {
-			if !event.forked {
-				continue
-			}
-			if !event.watched || event.identity.Empty() {
-				tree.recordForkEvidenceErrorLocked(fmt.Errorf("Darwin process pid %d produced a fork event without a saved process identity; detached descendants may still be running", event.pid))
-				continue
-			}
-			source, sourcePresent := byPID[event.pid]
-			if !sourcePresent || darwinProcessStartTime(source) != event.identity.StartTime {
-				tree.recordForkEvidenceErrorLocked(fmt.Errorf("Darwin process pid %d exited or changed identity before its fork could be reconciled; detached descendants may still be running", event.pid))
-				continue
-			}
-			matchedNewChild := false
-			for key := range directChildren[event.pid] {
-				if _, previouslyObserved := tree.descendants[key]; !previouslyObserved {
-					matchedNewChild = true
-					break
-				}
-			}
-			if !matchedNewChild {
-				tree.recordForkEvidenceErrorLocked(fmt.Errorf("Darwin process pid %d forked without a newly observed direct-child identity; escaped descendants may still be running", event.pid))
-			}
-		}
-	}
 	for key, identity := range observed {
 		tree.descendants[key] = identity
 	}
