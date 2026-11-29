@@ -342,6 +342,12 @@ func (t *Tracker) completionEvidence(ctx context.Context, owner, repo string, is
 		if !validCommitSHA(pr.MergeCommitSHA) {
 			return ports.GitHubCompletionEvidence{Error: "merged linked pull request has no valid merge commit SHA", PRNumber: pr.Number}, nil
 		}
+		if !strings.EqualFold(raw.State, "closed") {
+			return ports.GitHubCompletionEvidence{Error: "issue is currently open after its linked pull request merged; completion was invalidated or the evidence is inconsistent", PRNumber: pr.Number}, nil
+		}
+		if raw.StateReason != "" && !strings.EqualFold(raw.StateReason, "completed") {
+			return ports.GitHubCompletionEvidence{Error: fmt.Sprintf("issue is closed with reason %q despite a merged linked pull request", raw.StateReason), PRNumber: pr.Number}, nil
+		}
 		return ports.GitHubCompletionEvidence{Completed: true, Reason: "linked pull request merged into expected base", PRNumber: pr.Number, MergeCommitSHA: strings.ToLower(pr.MergeCommitSHA)}, nil
 	}
 	if strings.EqualFold(pr.State, "open") {
@@ -407,12 +413,16 @@ func parseBodyDependencies(repository, body string) ([]ports.GitHubIssueReferenc
 		return nil, err
 	}
 	defaultRepo := repoOwner + "/" + repoName
-	lines := dependsOnLine.FindAllStringSubmatch(body, -1)
-	if len(lines) == 0 && dependsOnPrefix.MatchString(body) {
-		return nil, fmt.Errorf("github tracker: malformed Depends on relationship")
-	}
-	refs := make([]ports.GitHubIssueReference, 0, len(lines))
-	for _, match := range lines {
+	refs := make([]ports.GitHubIssueReference, 0)
+	for _, line := range strings.Split(body, "\n") {
+		line = strings.TrimSuffix(line, "\r")
+		if !dependsOnPrefix.MatchString(line) {
+			continue
+		}
+		match := dependsOnLine.FindStringSubmatch(line)
+		if len(match) != 2 {
+			return nil, fmt.Errorf("github tracker: malformed Depends on relationship %q", strings.TrimSpace(line))
+		}
 		repoPart, numberPart, _ := strings.Cut(match[1], "#")
 		if repoPart == "" {
 			repoPart = defaultRepo

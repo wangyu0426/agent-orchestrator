@@ -1,6 +1,7 @@
 package dependencyresolver
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -77,6 +78,61 @@ func TestPollDoesNotTreatRootMembershipAsDependencyAndFailsClosedOnCycle(t *test
 	}
 }
 
+func TestPollDoesNotReleaseSuccessorAfterMergedBlockerIsReopened(t *testing.T) {
+	tracker := newResolverFakeTracker()
+	tracker.children[100] = []ports.GitHubIssueReference{ref(101), ref(102)}
+	tracker.observations[101] = openObservation(101)
+	tracker.observations[102] = openObservation(102, ref(101))
+	o := newTestObserver(tracker, []domain.ProjectRecord{dependencyProject()})
+
+	if err := o.Poll(context.Background()); err != nil {
+		t.Fatalf("initial Poll: %v", err)
+	}
+	if got := tracker.assignedNumbers(); !equalInts(got, []int{101}) {
+		t.Fatalf("initial assignments = %v, want only prerequisite #101", got)
+	}
+
+	tracker.complete(101, strings.Repeat("a", 40))
+	if err := o.Poll(context.Background()); err != nil {
+		t.Fatalf("Poll after blocker completion: %v", err)
+	}
+	if got := tracker.assignedNumbers(); !equalInts(got, []int{101, 102}) {
+		t.Fatalf("assignments after completion = %v, want #102 released", got)
+	}
+
+	// A new successor appears after #101 was completed, then GitHub reports
+	// that #101 has been reopened while its historical merge evidence remains.
+	tracker.children[100] = append(tracker.children[100], ref(103))
+	blocker := tracker.observations[101]
+	blocker.Issue.State = "open"
+	blocker.Issue.StateReason = "reopened"
+	tracker.observations[101] = blocker
+	tracker.observations[103] = openObservation(103, ref(101))
+	if err := o.Poll(context.Background()); err != nil {
+		t.Fatalf("Poll after blocker reopened: %v", err)
+	}
+	if got := tracker.assignedNumbers(); !equalInts(got, []int{101, 102}) {
+		t.Fatalf("assignments after blocker reopened = %v, want no release for #103", got)
+	}
+}
+
+func TestCheckAdmissionKeepsRunningSuccessorAndReportsReopenedBlockerConflict(t *testing.T) {
+	tracker := newResolverFakeTracker()
+	blocker := openObservation(101)
+	blocker.Issue.StateReason = "reopened"
+	blocker.Completion = ports.GitHubCompletionEvidence{Completed: true, Reason: "linked PR merged", MergeCommitSHA: strings.Repeat("a", 40)}
+	tracker.observations[101] = blocker
+	tracker.observations[103] = openObservation(103, ref(101))
+
+	result, err := CheckAdmission(context.Background(), tracker, testRepo(), 103, "main", map[string]bool{"acme/demo#103": true})
+	if err != nil {
+		t.Fatalf("CheckAdmission: %v", err)
+	}
+	if result.State != StateRunning || !strings.Contains(result.Reason, "dependency conflict") || !strings.Contains(result.Reason, "reopened") {
+		t.Fatalf("admission = %+v, want running successor with reopened-blocker conflict", result)
+	}
+}
+
 func TestPollSingleFlightSkipsOverlappingScan(t *testing.T) {
 	tracker := newResolverFakeTracker()
 	tracker.children[100] = []ports.GitHubIssueReference{{Repository: "acme/demo", Number: 101}}
@@ -116,6 +172,44 @@ func TestPollStopsRootReleaseAttemptsAfterAssignmentFailure(t *testing.T) {
 	}
 	if got := tracker.addAttempts; len(got) != 1 {
 		t.Fatalf("assignment attempts = %v, want one attempt before root backoff", got)
+	}
+}
+
+func TestPollDefersReleaseWhenAnotherAssigneeOwnsIssue(t *testing.T) {
+	tracker := newResolverFakeTracker()
+	tracker.children[100] = []ports.GitHubIssueReference{ref(101)}
+	observation := openObservation(101)
+	observation.Issue.Assignees = []string{"bob"}
+	tracker.observations[101] = observation
+	var logs bytes.Buffer
+	o := New(resolverFake{tracker: tracker}, &resolverFakeStore{projects: []domain.ProjectRecord{dependencyProject()}}, Config{
+		Logger: slog.New(slog.NewTextHandler(&logs, nil)),
+	})
+
+	if err := o.Poll(context.Background()); err != nil {
+		t.Fatalf("Poll: %v", err)
+	}
+	if len(tracker.addAttempts) != 0 || len(tracker.assignments) != 0 {
+		t.Fatalf("assignment attempts=%v assignments=%v, want no release over existing ownership", tracker.addAttempts, tracker.assignments)
+	}
+	if !strings.Contains(logs.String(), "ownership conflict") || !strings.Contains(logs.String(), "bob") {
+		t.Fatalf("logs = %q, want ownership conflict diagnostic naming existing assignee", logs.String())
+	}
+}
+
+func TestPollLeavesAlreadyAssignedReleaseAssigneeUnchanged(t *testing.T) {
+	tracker := newResolverFakeTracker()
+	tracker.children[100] = []ports.GitHubIssueReference{ref(101)}
+	observation := openObservation(101)
+	observation.Issue.Assignees = []string{"alice", "bob"}
+	tracker.observations[101] = observation
+	o := newTestObserver(tracker, []domain.ProjectRecord{dependencyProject()})
+
+	if err := o.Poll(context.Background()); err != nil {
+		t.Fatalf("Poll: %v", err)
+	}
+	if len(tracker.addAttempts) != 0 || len(tracker.assignments) != 0 {
+		t.Fatalf("assignment attempts=%v assignments=%v, want already-assigned target to be idempotent", tracker.addAttempts, tracker.assignments)
 	}
 }
 

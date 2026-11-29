@@ -11,6 +11,7 @@ import (
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/apierr"
+	"github.com/aoagents/agent-orchestrator/backend/internal/observe/dependencyresolver"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 )
 
@@ -108,6 +109,49 @@ func TestPollDependencyGateRejectsManualAssignmentUntilBlockerCompletes(t *testi
 	call := spawner.calls[0]
 	if !call.RequireFreshDefaultBranch || call.RequiredBaseBranch != "main" || len(call.RequiredBaseCommits) != 1 || call.RequiredBaseCommits[0] != mergedSHA {
 		t.Fatalf("spawn base verification = fresh:%v branch:%q commits:%v, want expected branch and merged prerequisite pinned", call.RequireFreshDefaultBranch, call.RequiredBaseBranch, call.RequiredBaseCommits)
+	}
+}
+
+func TestPollDependencyGateRejectsReopenedPreviouslyCompletedBlocker(t *testing.T) {
+	const mergedSHA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	store := &fakeStore{projects: []domain.ProjectRecord{{
+		ID: "demo", RepoOriginURL: "https://github.com/acme/demo.git",
+		Config: domain.ProjectConfig{DefaultBranch: "main", TrackerIntake: domain.TrackerIntakeConfig{
+			Enabled: true, Assignee: "alice",
+			DependencyRoots: []domain.TrackerDependencyRoot{{Issue: 100, ReleaseAssignee: "alice"}},
+		}},
+	}}}
+	tracker := &dependencyAdmissionTracker{
+		fakeTracker: &fakeTracker{issues: []domain.Issue{
+			{ID: domain.TrackerID{Provider: domain.TrackerProviderGitHub, Native: "acme/demo#100"}, State: domain.IssueOpen, Assignees: []string{"alice"}},
+			{ID: domain.TrackerID{Provider: domain.TrackerProviderGitHub, Native: "acme/demo#101"}, State: domain.IssueOpen, Assignees: []string{"alice"}},
+		}},
+		observations: map[int]ports.GitHubDependencyObservation{
+			101: {Issue: ports.GitHubDependencyIssue{Number: 101, State: "open", Assignees: []string{"alice"}}, BlockedBy: []ports.GitHubIssueReference{{Repository: "acme/demo", Number: 99}}},
+			99: {
+				Issue:      ports.GitHubDependencyIssue{Number: 99, State: "closed", StateReason: "completed"},
+				Completion: ports.GitHubCompletionEvidence{Completed: true, Reason: "linked PR merged", MergeCommitSHA: mergedSHA},
+			},
+		},
+	}
+	initial, err := dependencyresolver.CheckAdmission(context.Background(), tracker, domain.TrackerRepo{Provider: domain.TrackerProviderGitHub, Native: "acme/demo"}, 101, "main", nil)
+	if err != nil || initial.State != dependencyresolver.StateReady {
+		t.Fatalf("admission before reopening = %+v, err=%v; want READY", initial, err)
+	}
+
+	// GitHub now reports the previously completed blocker as open while its
+	// historical merged-PR evidence remains present.
+	blocker := tracker.observations[99]
+	blocker.Issue.State = "open"
+	blocker.Issue.StateReason = "reopened"
+	tracker.observations[99] = blocker
+	spawner := &fakeSpawner{}
+	observer := New(singleResolver(tracker), store, spawner, Config{Logger: discardLogger()})
+	if err := observer.Poll(context.Background()); err != nil {
+		t.Fatalf("Poll after blocker reopened: %v", err)
+	}
+	if len(spawner.calls) != 0 {
+		t.Fatalf("spawn calls after blocker reopened = %d, want no admission", len(spawner.calls))
 	}
 }
 

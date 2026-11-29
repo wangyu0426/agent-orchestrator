@@ -405,14 +405,24 @@ func classify(issue int, repository string, noPRPolicy domain.TrackerNoPRComplet
 	if !ok {
 		return Result{State: StateError, Reason: fmt.Sprintf("issue #%d is missing from the complete dependency snapshot", issue)}
 	}
+	isRunning := observation.Completion.Running || active[repoIssueKey(repository, issue)]
 	if observation.Completion.Error != "" {
-		result := Result{State: StateError, Reason: observation.Completion.Error}
+		result := classifyEvidenceConflict(issue, isRunning, observation.Completion.Error)
 		memo[issue] = result
 		return result
 	}
-	isRunning := observation.Completion.Running || active[repoIssueKey(repository, issue)]
 	if !strings.EqualFold(observation.Issue.State, "open") && !strings.EqualFold(observation.Issue.State, "closed") {
-		result := Result{State: StateError, Reason: fmt.Sprintf("issue state %q is not eligible for dispatch or completion", observation.Issue.State)}
+		result := classifyEvidenceConflict(issue, isRunning, fmt.Sprintf("issue state %q is not eligible for dispatch or completion", observation.Issue.State))
+		memo[issue] = result
+		return result
+	}
+	if observation.Completion.Completed && !strings.EqualFold(observation.Issue.State, "closed") {
+		result := classifyEvidenceConflict(issue, isRunning, "completion evidence conflicts with the current open issue state; the issue may have been reopened")
+		memo[issue] = result
+		return result
+	}
+	if observation.Completion.Completed && observation.Issue.StateReason != "" && !strings.EqualFold(observation.Issue.StateReason, "completed") {
+		result := classifyEvidenceConflict(issue, isRunning, fmt.Sprintf("completion evidence conflicts with closed issue reason %q", observation.Issue.StateReason))
 		memo[issue] = result
 		return result
 	}
@@ -478,6 +488,13 @@ func classify(issue int, repository string, noPRPolicy domain.TrackerNoPRComplet
 	}
 	memo[issue] = result
 	return result
+}
+
+func classifyEvidenceConflict(issue int, isRunning bool, reason string) Result {
+	if isRunning {
+		return Result{State: StateRunning, Reason: fmt.Sprintf("active work remains running; dependency conflict at issue #%d: %s", issue, reason)}
+	}
+	return Result{State: StateError, Reason: reason}
 }
 
 func uniqueMergeCommits(values []string) []string {
@@ -550,6 +567,11 @@ func (o *Observer) release(ctx context.Context, project domain.ProjectRecord, re
 	}
 	if containsLogin(current.Assignees, login) {
 		o.logger.Info("tracker dependency resolver: release already assigned", "project", project.ID, "issue", issue, "assignee", login, "snapshot", snapshot)
+		return nil
+	}
+	if len(current.Assignees) > 0 {
+		reason := fmt.Sprintf("ownership conflict: issue is already assigned to %s; release assignee %s was not added", strings.Join(current.Assignees, ", "), login)
+		o.logIssueResolution(project.ID, snapshot, 0, issue, Result{State: StateError, Reason: reason})
 		return nil
 	}
 	updated, err := dependencies.AddAssignee(ctx, repo, issue, login)

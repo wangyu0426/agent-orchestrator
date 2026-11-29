@@ -105,6 +105,44 @@ func TestObserveDependencyIssueRequiresVerifiedMergedLinkedPR(t *testing.T) {
 	}
 }
 
+func TestObserveDependencyIssueRejectsMergedPRAfterIssueReopened(t *testing.T) {
+	f := newFakeGH(t)
+	f.on("GET", "/repos/acme/demo/issues/12", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(t, w, map[string]any{
+			"number": 12, "repository_url": "https://api.github.com/repos/acme/demo",
+			"state": "open", "state_reason": "reopened", "body": "implementation",
+		})
+	})
+	f.on("GET", "/repos/acme/demo/issues/12/dependencies/blocked_by", func(w http.ResponseWriter, _ *http.Request) { writeJSON(t, w, []any{}) })
+	f.on("GET", "/repos/acme/demo/issues/12/timeline", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(t, w, []map[string]any{{"event": "cross-referenced", "source": map[string]any{"issue": map[string]any{
+			"number": 99, "repository_url": "https://api.github.com/repos/acme/demo", "pull_request": map[string]any{},
+		}}}})
+	})
+	f.on("GET", "/repos/acme/demo/pulls/99", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(t, w, map[string]any{
+			"number": 99, "state": "closed", "body": "Fixes #12", "merged": true,
+			"merge_commit_sha": strings.Repeat("a", 40),
+			"base":             map[string]any{"ref": "main", "repo": map[string]any{"full_name": "acme/demo"}},
+		})
+	})
+
+	got, err := newTrackerForTest(t, f).ObserveDependencyIssue(ctx(), testGitHubRepo(), 12, "main")
+	if err != nil {
+		t.Fatalf("ObserveDependencyIssue: %v", err)
+	}
+	if got.Completion.Completed || !strings.Contains(got.Completion.Error, "currently open") {
+		t.Fatalf("completion = %+v, want reopened issue to invalidate merged-PR completion", got.Completion)
+	}
+}
+
+func TestParseBodyDependenciesRejectsMixedValidAndMalformedDeclarations(t *testing.T) {
+	_, err := parseBodyDependencies("acme/demo", "Depends on #10\r\nDepends on issue eleven\r\n")
+	if err == nil || !strings.Contains(err.Error(), "malformed Depends on") {
+		t.Fatalf("parseBodyDependencies error = %v, want malformed declaration failure", err)
+	}
+}
+
 func TestAddAssigneeIsAdditiveAndRequiresServerConfirmation(t *testing.T) {
 	f := newFakeGH(t)
 	f.on("POST", "/repos/acme/demo/issues/12/assignees", func(w http.ResponseWriter, r *http.Request) {
