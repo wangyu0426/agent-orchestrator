@@ -151,7 +151,6 @@ func (o *Observer) Poll(ctx context.Context) error {
 		return err
 	}
 	active := activeIssues(sessions)
-	now := o.clock().UTC()
 	for _, project := range projects {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -161,9 +160,10 @@ func (o *Observer) Poll(ctx context.Context) error {
 		if !cfg.Enabled || cfg.Disabled || len(cfg.DependencyRoots) == 0 {
 			continue
 		}
+		now := o.clock().UTC()
 		if err := o.pollProject(ctx, project, cfg, active, sessions, now); err != nil {
 			if ctx.Err() == nil {
-				o.recordScanFailure(ctx, project.ID, now, err)
+				o.recordScanFailure(ctx, project.ID, o.clock().UTC(), err)
 			}
 			o.logger.Error("tracker dependency resolver: project scan failed", "project", project.ID, "err", err)
 		}
@@ -282,7 +282,8 @@ func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord
 		if strings.EqualFold(defaultBranch, domain.DefaultBranchAuto) {
 			defaultBranch = domain.DefaultBranchAuto
 		}
-		stored := makeGraphSnapshot(project.ID, snapshotID, now, cfg.DependencyRoots, snapshots, owners, rootIDs, active, sessions, domain.TrackerDependencyGraphResolverInputs{
+		observedAt := o.clock().UTC()
+		stored := makeGraphSnapshot(project.ID, snapshotID, observedAt, cfg.DependencyRoots, snapshots, owners, rootIDs, active, sessions, domain.TrackerDependencyGraphResolverInputs{
 			Repository:           repo.Native,
 			DefaultBranch:        defaultBranch,
 			ExpectedBase:         expectedBase,
@@ -290,7 +291,7 @@ func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord
 		})
 		if err := snapshotStore.SaveTrackerDependencyGraphSnapshot(ctx, project.ID, stored); err != nil {
 			o.logger.Error("tracker dependency resolver: could not persist complete graph snapshot", "project", project.ID, "snapshot", snapshotID, "err", err)
-			o.recordScanFailure(ctx, project.ID, now, err)
+			o.recordScanFailure(ctx, project.ID, o.clock().UTC(), err)
 		}
 	}
 

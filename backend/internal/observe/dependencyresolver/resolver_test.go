@@ -124,6 +124,41 @@ func TestPollPersistsCompleteGraphFromResolverClassificationAndRetainsItOnFailur
 	}
 }
 
+func TestPollRecordsEachProjectGraphAtObservationCompletion(t *testing.T) {
+	base := time.Date(2026, 11, 29, 14, 0, 0, 0, time.UTC)
+	current := base
+	tracker := newResolverFakeTracker()
+	tracker.observations[100] = openObservation(100)
+	tracker.afterListSubIssues = func(int) {
+		current = current.Add(6 * time.Minute)
+	}
+	first := dependencyProject()
+	second := dependencyProject()
+	second.ID = "second"
+	store := &resolverFakeStore{projects: []domain.ProjectRecord{first, second}}
+	o := New(resolverFake{tracker: tracker}, store, Config{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	o.clock = func() time.Time { return current }
+
+	if err := o.Poll(context.Background()); err != nil {
+		t.Fatalf("Poll: %v", err)
+	}
+
+	for i, projectID := range []string{"demo", "second"} {
+		wantObservedAt := base.Add(time.Duration(i+1) * 6 * time.Minute)
+		observation := store.observations[projectID]
+		if observation.Snapshot == nil || !observation.Snapshot.ObservedAt.Equal(wantObservedAt) {
+			t.Fatalf("%s snapshot observed_at = %v, want %v", projectID, observation.Snapshot, wantObservedAt)
+		}
+		if !observation.LastAttemptAt.Equal(wantObservedAt) {
+			t.Fatalf("%s last_attempt_at = %s, want snapshot save time %s", projectID, observation.LastAttemptAt, wantObservedAt)
+		}
+	}
+	secondSnapshot := store.observations["second"].Snapshot
+	if age := current.Sub(secondSnapshot.ObservedAt); age < 0 || age > 10*time.Minute {
+		t.Fatalf("latest project snapshot age = %s at scan completion, want within freshness window", age)
+	}
+}
+
 func TestPollGraphMarksConfiguredRootPrerequisiteAsNonDispatchable(t *testing.T) {
 	tracker := newResolverFakeTracker()
 	tracker.children[100] = []ports.GitHubIssueReference{ref(101)}
@@ -480,16 +515,17 @@ func (r resolverFake) Resolve(domain.TrackerProvider) (ports.Tracker, error) { r
 
 type resolverFakeTracker struct {
 	ports.Tracker
-	children          map[int][]ports.GitHubIssueReference
-	issues            map[int]ports.GitHubDependencyIssue
-	observations      map[int]ports.GitHubDependencyObservation
-	assignments       []int
-	addAttempts       []int
-	observationErrors map[int]error
-	listCalls         int
-	entered           chan struct{}
-	unblock           chan struct{}
-	addErr            error
+	children           map[int][]ports.GitHubIssueReference
+	issues             map[int]ports.GitHubDependencyIssue
+	observations       map[int]ports.GitHubDependencyObservation
+	assignments        []int
+	addAttempts        []int
+	observationErrors  map[int]error
+	listCalls          int
+	afterListSubIssues func(int)
+	entered            chan struct{}
+	unblock            chan struct{}
+	addErr             error
 }
 
 func newResolverFakeTracker() *resolverFakeTracker {
@@ -508,6 +544,9 @@ func (f *resolverFakeTracker) ListSubIssues(_ context.Context, _ domain.TrackerR
 		default:
 		}
 		<-f.unblock
+	}
+	if f.afterListSubIssues != nil {
+		f.afterListSubIssues(parent)
 	}
 	return append([]ports.GitHubIssueReference(nil), f.children[parent]...), nil
 }
