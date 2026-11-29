@@ -19,7 +19,7 @@ import (
 
 func TestDarwinProviderTreeReleasesAfterProviderExit(t *testing.T) {
 	cmd := exec.Command(os.Args[0], "-test.run=^TestDarwinProviderTreeFixture$")
-	cmd.Env = append(os.Environ(), "AO_DARWIN_PROVIDER_FIXTURE=direct")
+	cmd.Env = darwinFixtureEnv("AO_DARWIN_PROVIDER_FIXTURE=direct")
 	configureProviderProcess(cmd)
 	closeTree, err := startProviderProcess(cmd)
 	if err != nil {
@@ -37,7 +37,7 @@ func TestDarwinProviderTreeReleasesAfterProviderExit(t *testing.T) {
 func TestDarwinProviderTreeKeepsEscapedDescendantInconclusiveAfterRootExit(t *testing.T) {
 	pidFile := filepath.Join(t.TempDir(), "escaped-child.pid")
 	cmd := exec.Command(os.Args[0], "-test.run=^TestDarwinProviderTreeFixture$")
-	cmd.Env = append(os.Environ(), "AO_DARWIN_PROVIDER_FIXTURE=root", "AO_DARWIN_PROVIDER_PID_FILE="+pidFile)
+	cmd.Env = darwinFixtureEnv("AO_DARWIN_PROVIDER_FIXTURE=root", "AO_DARWIN_PROVIDER_PID_FILE="+pidFile)
 	configureProviderProcess(cmd)
 	closeTree, err := startProviderProcess(cmd)
 	if err != nil {
@@ -91,7 +91,7 @@ func TestDarwinProviderTreeKeepsUnobservedDescendantInconclusiveAfterRootExit(t 
 	readyFile := filepath.Join(dir, "provider-ready")
 	releaseFile := filepath.Join(dir, "provider-release")
 	cmd := exec.Command(os.Args[0], "-test.run=^TestDarwinProviderTreeFixture$")
-	cmd.Env = append(os.Environ(),
+	cmd.Env = darwinFixtureEnv(
 		"AO_DARWIN_PROVIDER_FIXTURE=root-fast",
 		"AO_DARWIN_PROVIDER_PID_FILE="+pidFile,
 		"AO_DARWIN_PROVIDER_READY_FILE="+readyFile,
@@ -174,6 +174,24 @@ func readEscapedChildIdentity(t *testing.T, path string) (int, processidentity.I
 	return childPID, childIdentity
 }
 
+func darwinFixtureEnv(overrides ...string) []string {
+	overriddenKeys := make(map[string]struct{}, len(overrides))
+	for _, override := range overrides {
+		key, _, _ := strings.Cut(override, "=")
+		overriddenKeys[key] = struct{}{}
+	}
+
+	env := os.Environ()
+	result := make([]string, 0, len(env)+len(overrides))
+	for _, entry := range env {
+		key, _, _ := strings.Cut(entry, "=")
+		if _, overridden := overriddenKeys[key]; !overridden {
+			result = append(result, entry)
+		}
+	}
+	return append(result, overrides...)
+}
+
 func TestDarwinProviderTreeFixture(t *testing.T) {
 	switch os.Getenv("AO_DARWIN_PROVIDER_FIXTURE") {
 	case "direct":
@@ -181,7 +199,7 @@ func TestDarwinProviderTreeFixture(t *testing.T) {
 	case "root":
 		pidFile := os.Getenv("AO_DARWIN_PROVIDER_PID_FILE")
 		child := exec.Command(os.Args[0], "-test.run=^TestDarwinProviderTreeFixture$")
-		child.Env = append(os.Environ(), "AO_DARWIN_PROVIDER_FIXTURE=child", "AO_DARWIN_PROVIDER_PID_FILE="+pidFile)
+		child.Env = darwinFixtureEnv("AO_DARWIN_PROVIDER_FIXTURE=child", "AO_DARWIN_PROVIDER_PID_FILE="+pidFile)
 		child.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 		if err := child.Start(); err != nil {
 			t.Fatal(err)
@@ -200,7 +218,7 @@ func TestDarwinProviderTreeFixture(t *testing.T) {
 	case "root-fast":
 		pidFile := os.Getenv("AO_DARWIN_PROVIDER_PID_FILE")
 		child := exec.Command(os.Args[0], "-test.run=^TestDarwinProviderTreeFixture$")
-		child.Env = append(os.Environ(), "AO_DARWIN_PROVIDER_FIXTURE=child", "AO_DARWIN_PROVIDER_PID_FILE="+pidFile)
+		child.Env = darwinFixtureEnv("AO_DARWIN_PROVIDER_FIXTURE=child", "AO_DARWIN_PROVIDER_PID_FILE="+pidFile)
 		child.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 		if err := os.WriteFile(os.Getenv("AO_DARWIN_PROVIDER_READY_FILE"), []byte("ready"), 0o600); err != nil {
 			t.Fatal(err)
