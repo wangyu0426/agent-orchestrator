@@ -189,6 +189,22 @@ func TestDestroyFencedRuntimeLeavesReplacementGenerationUntouched(t *testing.T) 
 	}
 }
 
+func TestDestroyFencedRuntimeMissingRegistryIsInconclusive(t *testing.T) {
+	isolateRegistry(t)
+	rt := New(Options{})
+	rt.killHost = func(string) (bool, error) {
+		t.Fatal("fenced destroy signaled a host without generation evidence")
+		return false, nil
+	}
+
+	released, err := rt.DestroyFencedRuntime(context.Background(), ports.FencedRuntimeRef{
+		Handle: ports.RuntimeHandle{ID: "sess-missing"}, SessionID: "sess-missing", Generation: "launch-missing",
+	})
+	if released || !errors.Is(err, ports.ErrRuntimeProbeInconclusive) {
+		t.Fatalf("DestroyFencedRuntime missing registry = (%v, %v), want inconclusive", released, err)
+	}
+}
+
 func TestCreatePreservesOwnershipChangedDuringPriorBootReconciliation(t *testing.T) {
 	isolateRegistry(t)
 	oldIdentity := processidentity.Identity{BootID: "boot-previous", StartTime: "11"}

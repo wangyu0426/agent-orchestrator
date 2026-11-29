@@ -362,7 +362,11 @@ func (r *Runtime) DestroyFencedRuntime(ctx context.Context, ref ports.FencedRunt
 		return false, errors.Join(ports.ErrRuntimeProbeInconclusive, err)
 	}
 	if sess == nil {
-		return false, nil
+		// Without an entry there is no evidence tying the absent registry
+		// record to this generation. A host may still be running after its
+		// ownership record was lost, so callers must keep the session live and
+		// retry reconciliation instead of recording a successful stop.
+		return false, ports.ErrRuntimeProbeInconclusive
 	}
 	if sess.launchID != ref.Generation {
 		return false, fmt.Errorf("conpty: runtime %q generation changed: %w", ref.Handle.ID, ports.ErrRuntimeProbeInconclusive)
