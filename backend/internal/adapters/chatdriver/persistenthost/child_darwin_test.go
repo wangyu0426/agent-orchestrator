@@ -4,6 +4,7 @@ package persistenthost
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -46,24 +47,28 @@ func TestDarwinProviderTreeKeepsEscapedDescendantInconclusiveAfterRootExit(t *te
 		t.Fatalf("wait for provider root: %v", err)
 	}
 
-	var childPID int
+	var childRecord []string
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		data, readErr := os.ReadFile(pidFile)
 		if readErr == nil {
-			childPID, _ = strconv.Atoi(strings.TrimSpace(string(data)))
-			if childPID > 0 {
+			childRecord = strings.Fields(string(data))
+			if len(childRecord) == 3 {
 				break
 			}
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	if childPID <= 0 {
-		t.Fatal("provider fixture did not publish its escaped child PID")
+	if len(childRecord) != 3 {
+		t.Fatalf("provider fixture did not publish escaped child identity: %q", childRecord)
 	}
-	childIdentity, err := processidentity.Capture(childPID)
-	if err != nil {
-		t.Fatalf("capture escaped child identity: %v", err)
+	childPID, err := strconv.Atoi(childRecord[0])
+	if err != nil || childPID <= 0 {
+		t.Fatalf("provider fixture published invalid escaped child PID %q", childRecord[0])
+	}
+	childIdentity := processidentity.Identity{BootID: childRecord[1], StartTime: childRecord[2]}
+	if childIdentity.Empty() {
+		t.Fatalf("provider fixture published empty escaped child identity: %q", childRecord)
 	}
 	t.Cleanup(func() {
 		if inspectProcessIdentity(childPID, childIdentity) == processidentity.Exact {
@@ -71,8 +76,12 @@ func TestDarwinProviderTreeKeepsEscapedDescendantInconclusiveAfterRootExit(t *te
 		}
 	})
 
-	if err := closeTree(); !errors.Is(err, ErrOwnershipInconclusive) {
+	err = closeTree()
+	if !errors.Is(err, ErrOwnershipInconclusive) {
 		t.Fatalf("close provider tree = %v, want inconclusive while escaped child is live", err)
+	}
+	if !strings.Contains(err.Error(), fmt.Sprintf("pid %d", childPID)) {
+		t.Fatalf("close provider tree = %v, want unresolved evidence for escaped child pid %d", err, childPID)
 	}
 }
 
@@ -101,9 +110,16 @@ func TestDarwinProviderTreeFixture(t *testing.T) {
 		t.Fatal("escaped child did not publish its PID")
 	case "child":
 		pidFile := os.Getenv("AO_DARWIN_PROVIDER_PID_FILE")
-		if err := os.WriteFile(pidFile, []byte(strconv.Itoa(os.Getpid())), 0o600); err != nil {
+		identity, err := processidentity.Capture(os.Getpid())
+		if err != nil {
 			t.Fatal(err)
 		}
-		select {}
+		record := fmt.Sprintf("%d\n%s\n%s\n", os.Getpid(), identity.BootID, identity.StartTime)
+		if err := os.WriteFile(pidFile, []byte(record), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		// Keep the fixture alive long enough to be observed after its parent
+		// exits, while still self-cleaning if the test fails before teardown.
+		time.Sleep(5 * time.Second)
 	}
 }
