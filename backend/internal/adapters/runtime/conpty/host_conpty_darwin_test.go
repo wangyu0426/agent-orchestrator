@@ -474,7 +474,7 @@ func darwinPTYFixtureEnv(overrides ...string) []string {
 // An interactive shell ignores SIGTERM. Closing must not wait out the full
 // grace for it: AO closes a terminal the way a closing terminal window would.
 func TestDarwinPTYCloseDoesNotWaitOutAShellThatIgnoresSIGTERM(t *testing.T) {
-	conn, err := newConPTY(t.TempDir(), "/bin/sh", []string{"-c", `trap '' TERM; printf 'ready\n'; while :; do sleep 1; done`}, initialConPTYColumns, initialConPTYRows)
+	conn, err := newConPTY(t.TempDir(), "/bin/sh", []string{"-c", `trap '' TERM; printf 'ready\n'; exec sleep 30`}, initialConPTYColumns, initialConPTYRows)
 	if err != nil {
 		t.Fatal(err)
 	}
