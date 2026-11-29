@@ -3,11 +3,13 @@
 package persistenthost
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"syscall"
@@ -32,6 +34,37 @@ func TestDarwinProviderTreeReleasesAfterProviderExit(t *testing.T) {
 		t.Fatalf("close provider tree: %v", err)
 	}
 	<-waitDone // TerminateGroup is expected to end the fixture with a signal.
+}
+
+func TestDarwinProviderStartGatePreservesArgv(t *testing.T) {
+	argsFile := filepath.Join(t.TempDir(), "provider-argv.json")
+	cmd := exec.Command(os.Args[0])
+	cmd.Args = []string{"fixture-provider-argv0", "-test.run=^TestDarwinProviderTreeFixture$", "argument with spaces"}
+	cmd.Env = darwinFixtureEnv("AO_DARWIN_PROVIDER_FIXTURE=argv", "AO_DARWIN_PROVIDER_ARGS_FILE="+argsFile)
+	configureProviderProcess(cmd)
+	closeTree, err := startProviderProcess(cmd)
+	if err != nil {
+		t.Fatalf("start provider fixture: %v", err)
+	}
+	if err := cmd.Wait(); err != nil {
+		t.Fatalf("wait for provider fixture: %v", err)
+	}
+	if err := closeTree(); err != nil {
+		t.Fatalf("close provider fixture: %v", err)
+	}
+
+	data, err := os.ReadFile(argsFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	if err := json.Unmarshal(data, &got); err != nil {
+		t.Fatalf("decode provider argv %q: %v", data, err)
+	}
+	want := []string{"fixture-provider-argv0", "-test.run=^TestDarwinProviderTreeFixture$", "argument with spaces"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("provider argv = %#v, want %#v", got, want)
+	}
 }
 
 func TestDarwinProviderTreeKeepsEscapedDescendantInconclusiveAfterRootExit(t *testing.T) {
@@ -194,6 +227,14 @@ func darwinFixtureEnv(overrides ...string) []string {
 
 func TestDarwinProviderTreeFixture(t *testing.T) {
 	switch os.Getenv("AO_DARWIN_PROVIDER_FIXTURE") {
+	case "argv":
+		data, err := json.Marshal(os.Args)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(os.Getenv("AO_DARWIN_PROVIDER_ARGS_FILE"), data, 0o600); err != nil {
+			t.Fatal(err)
+		}
 	case "direct":
 		select {}
 	case "root":

@@ -132,8 +132,9 @@ func startProviderProcessWithPollInterval(cmd *exec.Cmd, pollInterval time.Durat
 
 func startDarwinProviderBehindGate(cmd *exec.Cmd) (*os.File, error) {
 	// Keep provider code from running until its root has a NOTE_FORK watcher.
-	// The temporary shell execs the original command in-place after the host
-	// captures the root identity and registers the watcher.
+	// The temporary Bash process execs the original command in-place after the
+	// host captures the root identity and registers the watcher. exec -a keeps
+	// the provider's configured argv[0] intact.
 	if cmd.Path == "" || len(cmd.Args) == 0 {
 		return nil, errors.New("Darwin provider command requires a path and argv")
 	}
@@ -143,9 +144,9 @@ func startDarwinProviderBehindGate(cmd *exec.Cmd) (*os.File, error) {
 	}
 	originalPath, originalArgs, originalExtraFiles := cmd.Path, cmd.Args, cmd.ExtraFiles
 	gateFD := 3 + len(originalExtraFiles)
-	script := fmt.Sprintf("if ! IFS= read -r _ <&%d; then exit 127; fi; exec %d<&-; provider_path=$1; shift; exec \"$provider_path\" \"$@\"", gateFD, gateFD)
-	cmd.Path = "/bin/sh"
-	cmd.Args = []string{"/bin/sh", "-c", script, "ao-provider", originalPath}
+	script := fmt.Sprintf("if ! IFS= read -r _ <&%d; then exit 127; fi; exec %d<&-; provider_path=$1; provider_argv0=$2; shift 2; exec -a \"$provider_argv0\" \"$provider_path\" \"$@\"", gateFD, gateFD)
+	cmd.Path = "/bin/bash"
+	cmd.Args = []string{"/bin/bash", "-c", script, "ao-provider", originalPath}
 	cmd.Args = append(cmd.Args, originalArgs...)
 	cmd.ExtraFiles = append(append([]*os.File(nil), originalExtraFiles...), gateReader)
 	startErr := cmd.Start()
