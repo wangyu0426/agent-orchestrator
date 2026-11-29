@@ -292,6 +292,47 @@ func TestBroker_CreatePullRequestRejectsWrongProviderRepositoryHeadOrBase(t *tes
 	}
 }
 
+func TestBroker_FindMatchingPullRequestsRequiresExactCaseSensitiveRefs(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		actualHead string
+		actualBase string
+	}{
+		{name: "head case differs", actualHead: "ao/Session-1", actualBase: "main"},
+		{name: "base case differs", actualHead: "ao/session-1", actualBase: "Main"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			state := &prTestState{prs: []githubPullRequest{makeTestPR(4, "yu-ao-worker[bot]", "open", tc.actualHead, tc.actualBase)}}
+			broker, _, _ := newPRTestBroker(t, state, nil)
+			prs, err := broker.findMatchingPullRequests(context.Background(), "test-token", "org/repo", "ao/session-1", "main")
+			if err != nil {
+				t.Fatalf("findMatchingPullRequests: %v", err)
+			}
+			if len(prs) != 0 {
+				t.Fatalf("case-only ref mismatch matched existing PR: %+v", prs)
+			}
+		})
+	}
+}
+
+func TestBroker_VerifyPullRequestRejectsCaseOnlyRefMismatch(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		head string
+		base string
+	}{
+		{name: "head case differs", head: "ao/Session-1", base: "main"},
+		{name: "base case differs", head: "ao/session-1", base: "Main"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pr := makeTestPR(4, "yu-ao-worker[bot]", "open", tc.head, tc.base)
+			if _, err := (&Broker{}).verifyPR([]githubPullRequest{pr}, "org/repo", "ao/session-1", "main", "yu-ao-worker[bot]", false); !errors.Is(err, ErrPullRequestMismatch) {
+				t.Fatalf("verifyPR error = %v, want ErrPullRequestMismatch", err)
+			}
+		})
+	}
+}
+
 func TestBroker_CreatePullRequestLogsSafeIdentityDiagnostics(t *testing.T) {
 	var logs strings.Builder
 	logger := slog.New(slog.NewTextHandler(&logs, nil))

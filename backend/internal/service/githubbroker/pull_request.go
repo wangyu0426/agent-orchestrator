@@ -298,7 +298,7 @@ func (b *Broker) findMatchingPullRequests(ctx context.Context, token, fullRepo, 
 	}
 	matching := make([]githubPullRequest, 0, len(prs))
 	for _, pr := range prs {
-		if strings.EqualFold(pr.Head.Ref, head) && strings.EqualFold(pr.Base.Ref, base) {
+		if pr.Head.Ref == head && pr.Base.Ref == base {
 			matching = append(matching, pr)
 		}
 	}
@@ -325,7 +325,7 @@ func (b *Broker) verifyPR(prs []githubPullRequest, fullRepo, head, base, expecte
 		headRepo = pr.Head.Repo.FullName
 	}
 	if !strings.EqualFold(baseRepo, fullRepo) || !strings.EqualFold(headRepo, fullRepo) ||
-		!strings.EqualFold(pr.Head.Ref, head) || !strings.EqualFold(pr.Base.Ref, base) || pr.Number <= 0 || strings.TrimSpace(pr.HTMLURL) == "" {
+		pr.Head.Ref != head || pr.Base.Ref != base || pr.Number <= 0 || strings.TrimSpace(pr.HTMLURL) == "" {
 		return PullRequestCreateResponse{}, fmt.Errorf("%w: expected %s %s -> %s", ErrPullRequestMismatch, fullRepo, head, base)
 	}
 	return PullRequestCreateResponse{
