@@ -27,7 +27,7 @@ var (
 	urlCredentialPattern    = regexp.MustCompile(`(?i)(https?://)[^/@\s]+@`)
 )
 
-func makeGraphSnapshot(projectID, snapshotID string, observedAt time.Time, configuredRoots []domain.TrackerDependencyRoot, snapshots []rootSnapshot, owners map[int][]rootSnapshot, rootIDs map[int]bool, active map[string]bool, sessions []domain.SessionRecord, repository string, noPRPolicy domain.TrackerNoPRCompletionPolicy) domain.TrackerDependencyGraphSnapshot {
+func makeGraphSnapshot(projectID, snapshotID string, observedAt time.Time, configuredRoots []domain.TrackerDependencyRoot, snapshots []rootSnapshot, owners map[int][]rootSnapshot, rootIDs map[int]bool, active map[string]bool, sessions []domain.SessionRecord, resolverInputs domain.TrackerDependencyGraphResolverInputs) domain.TrackerDependencyGraphSnapshot {
 	roots := make([]domain.TrackerDependencyGraphRoot, 0, len(configuredRoots))
 	issues := make(map[int]domain.TrackerDependencyGraphIssue)
 	edges := make(map[string]domain.TrackerDependencyGraphEdge)
@@ -44,7 +44,7 @@ func makeGraphSnapshot(projectID, snapshotID string, observedAt time.Time, confi
 	}
 
 	for _, snapshot := range snapshots {
-		classified := classifyGraphSnapshot(snapshot.graph, rootIDs, active, repository, noPRPolicy)
+		classified := classifyGraphSnapshot(snapshot.graph, rootIDs, active, resolverInputs.Repository, resolverInputs.NoPRCompletionPolicy)
 		for child, parent := range snapshot.parentByChild {
 			addGraphEdge(edges, parent, child, domain.TrackerDependencyGraphParentEdge)
 		}
@@ -85,7 +85,7 @@ func makeGraphSnapshot(projectID, snapshotID string, observedAt time.Time, confi
 			}
 			sort.Ints(issue.BlockedBy)
 			issue.BlockedBy = compactInts(issue.BlockedBy)
-			issue.SessionIDs, issue.SessionIDsTruncated = linkedSessionIDs(projectID, repository, number, sessions)
+			issue.SessionIDs, issue.SessionIDsTruncated = linkedSessionIDs(projectID, resolverInputs.Repository, number, sessions)
 			if existing, exists := issues[number]; exists {
 				if existing.Scope == domain.TrackerDependencyGraphChild || scope != domain.TrackerDependencyGraphChild {
 					continue
@@ -127,11 +127,12 @@ func makeGraphSnapshot(projectID, snapshotID string, observedAt time.Time, confi
 	})
 	sort.Slice(roots, func(i, j int) bool { return roots[i].Issue < roots[j].Issue })
 	return domain.TrackerDependencyGraphSnapshot{
-		SnapshotID: snapshotID,
-		ObservedAt: observedAt,
-		Roots:      roots,
-		Issues:     issueList,
-		Edges:      edgeList,
+		SnapshotID:     snapshotID,
+		ObservedAt:     observedAt,
+		ResolverInputs: resolverInputs,
+		Roots:          roots,
+		Issues:         issueList,
+		Edges:          edgeList,
 	}
 }
 

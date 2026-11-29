@@ -24,14 +24,22 @@ specifies a next issue or release order.
 - `configuredRoots` comes from current project configuration. `snapshotRoots`
   identifies the roots observed for the returned graph. A root change marks an
   older graph stale.
-- `freshness` is `fresh` while the latest attempt succeeded, roots match, and
-  the observation is within two configured resolver intervals. It is `stale`
-  when the latest scan failed, roots changed, or the snapshot aged past that
-  window. It is `unavailable` until a complete snapshot exists. The default
-  interval is five minutes, so the default freshness window is ten minutes.
-- `staleReason` gives a stable reason code. When no complete snapshot exists,
-  `issues` and `edges` are empty and `complete` is false. `lastScanError` may
-  explain why no snapshot is available.
+- `freshness` is `fresh` while the latest attempt succeeded, roots and resolver
+  inputs match, and the observation is within two configured resolver
+  intervals. Resolver inputs include the effective GitHub repository, project
+  default-branch setting, resolved scan base branch, and no-PR completion
+  policy. A change in repository, branch setting, or policy makes the snapshot
+  stale until the resolver records a new one. With `defaultBranch: "auto"`,
+  the remote default branch is resolved during scans; GET does not query GitHub
+  and uses the normal freshness window. It is also `stale` when the latest scan
+  failed, roots changed, or the snapshot aged past that window. It is
+  `unavailable` until a complete snapshot exists. The default interval is five
+  minutes, so the default freshness window is ten minutes.
+- `staleReason` gives a stable reason code: `latest_scan_failed`,
+  `configured_roots_changed`, `resolver_inputs_changed`, or `snapshot_expired`.
+  When no complete snapshot exists, `issues` and `edges` are empty and
+  `complete` is false; `scan_failed_without_a_complete_snapshot` may explain
+  the unavailable response. `lastScanError` may carry the safe scan error.
 
 The API preserves the resolver's fail-closed bounds: at most 1,000 observed
 issues, 10,000 issue edges, and 20 configured roots are stored for a project;

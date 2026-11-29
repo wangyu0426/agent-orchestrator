@@ -91,6 +91,13 @@ func TestPollPersistsCompleteGraphFromResolverClassificationAndRetainsItOnFailur
 	if snapshot.SnapshotID != now.Format(time.RFC3339Nano) || len(snapshot.Issues) != 3 || len(snapshot.Edges) != 3 {
 		t.Fatalf("snapshot shape = id:%q issues:%d edges:%d", snapshot.SnapshotID, len(snapshot.Issues), len(snapshot.Edges))
 	}
+	wantInputs := domain.TrackerDependencyGraphResolverInputs{
+		Repository: "acme/demo", DefaultBranch: "main", ExpectedBase: "main",
+		NoPRCompletionPolicy: domain.TrackerNoPRCompletionClosedCompleted,
+	}
+	if snapshot.ResolverInputs != wantInputs {
+		t.Fatalf("resolver inputs = %#v, want %#v", snapshot.ResolverInputs, wantInputs)
+	}
 	byNumber := make(map[int]domain.TrackerDependencyGraphIssue, len(snapshot.Issues))
 	for _, issue := range snapshot.Issues {
 		byNumber[issue.Number] = issue

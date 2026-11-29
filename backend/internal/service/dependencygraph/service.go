@@ -4,6 +4,7 @@ package dependencygraph
 
 import (
 	"context"
+	"strings"
 	"time"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
@@ -50,6 +51,7 @@ func (s *Service) Get(ctx context.Context, projectID domain.ProjectID) (domain.T
 	}
 	intake, _ := project.Config.EffectiveTrackerIntake(s.projectDefaults)
 	intake = intake.WithDefaults()
+	resolverInputs, resolverInputsValid := currentResolverInputs(project, intake)
 	configuredRoots := append([]domain.TrackerDependencyRoot{}, intake.DependencyRoots...)
 	view := domain.TrackerDependencyGraphView{
 		ProjectID:       projectID,
@@ -101,11 +103,43 @@ func (s *Service) Get(ctx context.Context, projectID domain.ProjectID) (domain.T
 	case !sameRoots(configuredRoots, snapshot.Roots):
 		view.Freshness = domain.TrackerDependencyGraphStale
 		view.StaleReason = "configured_roots_changed"
+	case !resolverInputsValid || !sameResolverInputs(resolverInputs, snapshot.ResolverInputs):
+		view.Freshness = domain.TrackerDependencyGraphStale
+		view.StaleReason = "resolver_inputs_changed"
 	case s.clock().UTC().Sub(observedAt) > s.staleAfter:
 		view.Freshness = domain.TrackerDependencyGraphStale
 		view.StaleReason = "snapshot_expired"
 	}
 	return view, nil
+}
+
+func currentResolverInputs(project domain.ProjectRecord, intake domain.TrackerIntakeConfig) (domain.TrackerDependencyGraphResolverInputs, bool) {
+	repository, err := domain.ResolveGitHubDependencyRepository(project.RepoOriginURL, intake)
+	if err != nil {
+		return domain.TrackerDependencyGraphResolverInputs{}, false
+	}
+	defaultBranch := strings.TrimSpace(project.Config.WithDefaults().DefaultBranch)
+	if strings.EqualFold(defaultBranch, domain.DefaultBranchAuto) {
+		defaultBranch = domain.DefaultBranchAuto
+	}
+	return domain.TrackerDependencyGraphResolverInputs{
+		Repository:           repository,
+		DefaultBranch:        defaultBranch,
+		NoPRCompletionPolicy: intake.NoPRCompletionPolicy,
+	}, true
+}
+
+func sameResolverInputs(current, observed domain.TrackerDependencyGraphResolverInputs) bool {
+	if observed.Repository == "" || !strings.EqualFold(strings.TrimSpace(current.Repository), strings.TrimSpace(observed.Repository)) {
+		return false
+	}
+	if observed.ExpectedBase == "" || current.DefaultBranch != observed.DefaultBranch || current.NoPRCompletionPolicy != observed.NoPRCompletionPolicy {
+		return false
+	}
+	if current.DefaultBranch != domain.DefaultBranchAuto && current.DefaultBranch != observed.ExpectedBase {
+		return false
+	}
+	return true
 }
 
 func sameRoots(configured []domain.TrackerDependencyRoot, observed []domain.TrackerDependencyGraphRoot) bool {

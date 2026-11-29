@@ -17,9 +17,13 @@ func TestTrackerDependencyGraphFailureRetainsLastGoodSnapshot(t *testing.T) {
 	snapshot := domain.TrackerDependencyGraphSnapshot{
 		SnapshotID: "snapshot-1",
 		ObservedAt: observedAt,
-		Roots:      []domain.TrackerDependencyGraphRoot{{Issue: 100, ReleaseAssignee: "alice"}},
-		Issues:     []domain.TrackerDependencyGraphIssue{{Number: 101, ResolverState: domain.TrackerDependencyGraphReady}},
-		Edges:      []domain.TrackerDependencyGraphEdge{{FromIssue: 100, ToIssue: 101, Kind: domain.TrackerDependencyGraphParentEdge}},
+		ResolverInputs: domain.TrackerDependencyGraphResolverInputs{
+			Repository: "acme/demo", DefaultBranch: "main", ExpectedBase: "main",
+			NoPRCompletionPolicy: domain.TrackerNoPRCompletionClosedCompleted,
+		},
+		Roots:  []domain.TrackerDependencyGraphRoot{{Issue: 100, ReleaseAssignee: "alice"}},
+		Issues: []domain.TrackerDependencyGraphIssue{{Number: 101, ResolverState: domain.TrackerDependencyGraphReady}},
+		Edges:  []domain.TrackerDependencyGraphEdge{{FromIssue: 100, ToIssue: 101, Kind: domain.TrackerDependencyGraphParentEdge}},
 	}
 	if err := store.SaveTrackerDependencyGraphSnapshot(ctx, "demo", snapshot); err != nil {
 		t.Fatalf("save snapshot: %v", err)
@@ -35,6 +39,9 @@ func TestTrackerDependencyGraphFailureRetainsLastGoodSnapshot(t *testing.T) {
 	}
 	if got.Snapshot == nil || got.Snapshot.SnapshotID != snapshot.SnapshotID || len(got.Snapshot.Issues) != 1 {
 		t.Fatalf("last-good snapshot = %#v, want snapshot %q intact", got.Snapshot, snapshot.SnapshotID)
+	}
+	if got.Snapshot.ResolverInputs != snapshot.ResolverInputs {
+		t.Fatalf("last-good resolver inputs = %#v, want %#v", got.Snapshot.ResolverInputs, snapshot.ResolverInputs)
 	}
 	if !got.LastAttemptAt.Equal(attemptedAt) || got.LastScanError != "temporary provider failure" {
 		t.Fatalf("latest attempt = %s / %q, want %s and failure", got.LastAttemptAt, got.LastScanError, attemptedAt)

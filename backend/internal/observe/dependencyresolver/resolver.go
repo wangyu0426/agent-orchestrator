@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"net/url"
 	"sort"
 	"strconv"
 	"strings"
@@ -279,7 +278,16 @@ func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord
 		)
 	}
 	if snapshotStore, ok := o.store.(SnapshotStore); ok {
-		stored := makeGraphSnapshot(project.ID, snapshotID, now, cfg.DependencyRoots, snapshots, owners, rootIDs, active, sessions, repo.Native, cfg.NoPRCompletionPolicy)
+		defaultBranch := strings.TrimSpace(project.Config.WithDefaults().DefaultBranch)
+		if strings.EqualFold(defaultBranch, domain.DefaultBranchAuto) {
+			defaultBranch = domain.DefaultBranchAuto
+		}
+		stored := makeGraphSnapshot(project.ID, snapshotID, now, cfg.DependencyRoots, snapshots, owners, rootIDs, active, sessions, domain.TrackerDependencyGraphResolverInputs{
+			Repository:           repo.Native,
+			DefaultBranch:        defaultBranch,
+			ExpectedBase:         expectedBase,
+			NoPRCompletionPolicy: cfg.NoPRCompletionPolicy,
+		})
 		if err := snapshotStore.SaveTrackerDependencyGraphSnapshot(ctx, project.ID, stored); err != nil {
 			o.logger.Error("tracker dependency resolver: could not persist complete graph snapshot", "project", project.ID, "snapshot", snapshotID, "err", err)
 			o.recordScanFailure(ctx, project.ID, now, err)
@@ -637,32 +645,11 @@ func (o *Observer) logIssueResolution(project, snapshot string, root, issue int,
 }
 
 func trackerRepo(project domain.ProjectRecord, cfg domain.TrackerIntakeConfig) (domain.TrackerRepo, error) {
-	provider := cfg.Provider
-	if provider == "" {
-		provider = domain.InferTrackerProvider(project.RepoOriginURL)
+	native, err := domain.ResolveGitHubDependencyRepository(project.RepoOriginURL, cfg)
+	if err != nil {
+		return domain.TrackerRepo{}, err
 	}
-	if provider != domain.TrackerProviderGitHub {
-		return domain.TrackerRepo{}, fmt.Errorf("dependency roots require GitHub, project resolves to %q", provider)
-	}
-	native := strings.TrimSpace(cfg.Repo)
-	if native == "" {
-		raw := strings.TrimSpace(project.RepoOriginURL)
-		if strings.HasPrefix(raw, "git@") {
-			if _, rest, ok := strings.Cut(raw, "@"); ok {
-				if _, path, ok := strings.Cut(rest, ":"); ok {
-					native = path
-				}
-			}
-		} else if parsed, err := url.Parse(raw); err == nil {
-			native = strings.TrimPrefix(parsed.Path, "/")
-		}
-		native = strings.TrimSuffix(native, ".git")
-	}
-	owner, repo, ok := strings.Cut(native, "/")
-	if !ok || owner == "" || repo == "" || strings.Contains(repo, "/") || strings.ContainsAny(native, "# \t\n\r") {
-		return domain.TrackerRepo{}, fmt.Errorf("project has no valid GitHub repository scope")
-	}
-	return domain.TrackerRepo{Provider: domain.TrackerProviderGitHub, Native: owner + "/" + repo}, nil
+	return domain.TrackerRepo{Provider: domain.TrackerProviderGitHub, Native: native}, nil
 }
 
 func sameRepo(a, b string) bool {

@@ -152,8 +152,76 @@ func TestGetMarksExpiredAndReconfiguredSnapshotsStale(t *testing.T) {
 	}
 }
 
+func TestGetMarksChangedResolverInputsStale(t *testing.T) {
+	now := time.Date(2026, 11, 29, 15, 0, 0, 0, time.UTC)
+	cases := []struct {
+		name   string
+		change func(*domain.ProjectRecord)
+	}{
+		{
+			name: "effective repository",
+			change: func(project *domain.ProjectRecord) {
+				project.Config.TrackerIntake.Repo = "acme/other"
+			},
+		},
+		{
+			name: "default branch",
+			change: func(project *domain.ProjectRecord) {
+				project.Config.DefaultBranch = "release"
+			},
+		},
+		{
+			name: "completion policy",
+			change: func(project *domain.ProjectRecord) {
+				project.Config.TrackerIntake.NoPRCompletionPolicy = domain.TrackerNoPRCompletionNever
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			project := graphProject()
+			tc.change(&project)
+			snapshot := graphSnapshot(now.Add(-time.Minute))
+			service := New(graphStoreFake{
+				project: project, projectFound: true,
+				observation: domain.TrackerDependencyGraphObservation{Snapshot: &snapshot, LastAttemptAt: snapshot.ObservedAt},
+				graphFound:  true,
+			}, 10*time.Minute, domain.ProjectDefaults{})
+			service.clock = func() time.Time { return now }
+
+			got, err := service.Get(context.Background(), "demo")
+			if err != nil {
+				t.Fatalf("Get: %v", err)
+			}
+			if got.Freshness != domain.TrackerDependencyGraphStale || got.StaleReason != "resolver_inputs_changed" {
+				t.Fatalf("changed resolver inputs = %s / %s", got.Freshness, got.StaleReason)
+			}
+		})
+	}
+}
+
+func TestGetMarksSnapshotWithoutResolverInputsStale(t *testing.T) {
+	now := time.Date(2026, 11, 29, 15, 0, 0, 0, time.UTC)
+	snapshot := graphSnapshot(now.Add(-time.Minute))
+	snapshot.ResolverInputs = domain.TrackerDependencyGraphResolverInputs{}
+	service := New(graphStoreFake{
+		project: graphProject(), projectFound: true,
+		observation: domain.TrackerDependencyGraphObservation{Snapshot: &snapshot, LastAttemptAt: snapshot.ObservedAt},
+		graphFound:  true,
+	}, 10*time.Minute, domain.ProjectDefaults{})
+	service.clock = func() time.Time { return now }
+
+	got, err := service.Get(context.Background(), "demo")
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if got.Freshness != domain.TrackerDependencyGraphStale || got.StaleReason != "resolver_inputs_changed" {
+		t.Fatalf("legacy snapshot = %s / %s", got.Freshness, got.StaleReason)
+	}
+}
+
 func graphProject() domain.ProjectRecord {
-	return domain.ProjectRecord{ID: "demo", Config: domain.ProjectConfig{TrackerIntake: domain.TrackerIntakeConfig{
+	return domain.ProjectRecord{ID: "demo", RepoOriginURL: "https://github.com/acme/demo.git", Config: domain.ProjectConfig{TrackerIntake: domain.TrackerIntakeConfig{
 		Enabled: true, Assignee: "alice", DependencyRoots: []domain.TrackerDependencyRoot{{Issue: 100, ReleaseAssignee: "alice"}},
 	}}}
 }
@@ -161,6 +229,10 @@ func graphProject() domain.ProjectRecord {
 func graphSnapshot(observedAt time.Time) domain.TrackerDependencyGraphSnapshot {
 	return domain.TrackerDependencyGraphSnapshot{
 		SnapshotID: "snapshot-1", ObservedAt: observedAt,
+		ResolverInputs: domain.TrackerDependencyGraphResolverInputs{
+			Repository: "acme/demo", DefaultBranch: domain.DefaultBranchAuto, ExpectedBase: "main",
+			NoPRCompletionPolicy: domain.TrackerNoPRCompletionClosedCompleted,
+		},
 		Roots: []domain.TrackerDependencyGraphRoot{{Issue: 100, ReleaseAssignee: "alice"}},
 		Issues: []domain.TrackerDependencyGraphIssue{
 			{Number: 101, Scope: domain.TrackerDependencyGraphChild, ResolverState: domain.TrackerDependencyGraphDone,

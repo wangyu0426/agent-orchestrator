@@ -106,11 +106,22 @@ type TrackerDependencyGraphEdge struct {
 // TrackerDependencyGraphSnapshot is a complete, bounded resolver observation
 // suitable for retaining as the last-good view.
 type TrackerDependencyGraphSnapshot struct {
-	SnapshotID string                        `json:"snapshotId"`
-	ObservedAt time.Time                     `json:"observedAt"`
-	Roots      []TrackerDependencyGraphRoot  `json:"roots"`
-	Issues     []TrackerDependencyGraphIssue `json:"issues"`
-	Edges      []TrackerDependencyGraphEdge  `json:"edges"`
+	SnapshotID     string                               `json:"snapshotId"`
+	ObservedAt     time.Time                            `json:"observedAt"`
+	ResolverInputs TrackerDependencyGraphResolverInputs `json:"resolverInputs"`
+	Roots          []TrackerDependencyGraphRoot         `json:"roots"`
+	Issues         []TrackerDependencyGraphIssue        `json:"issues"`
+	Edges          []TrackerDependencyGraphEdge         `json:"edges"`
+}
+
+// TrackerDependencyGraphResolverInputs records the configuration that scoped
+// and classified a snapshot. ExpectedBase is the branch resolved by the scan;
+// DefaultBranch is the project setting that selected it (including "auto").
+type TrackerDependencyGraphResolverInputs struct {
+	Repository           string                      `json:"repository"`
+	DefaultBranch        string                      `json:"defaultBranch"`
+	ExpectedBase         string                      `json:"expectedBase"`
+	NoPRCompletionPolicy TrackerNoPRCompletionPolicy `json:"noPRCompletionPolicy"`
 }
 
 // TrackerDependencyGraphObservation retains the latest complete snapshot and
