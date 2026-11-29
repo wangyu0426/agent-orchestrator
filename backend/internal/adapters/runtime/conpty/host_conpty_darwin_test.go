@@ -17,6 +17,7 @@ import (
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/processidentity"
 	"github.com/creack/pty"
+	"golang.org/x/sys/unix"
 )
 
 // TestMain lets the detached-spawn integration test re-exec this test binary
@@ -282,8 +283,94 @@ func TestDarwinPTYProcessTreeMissingRootBeforeTeardownIsInconclusive(t *testing.
 	}
 }
 
+func TestDarwinPTYProcessTreeKeepsForkEvidenceWhenRootExitsAfterTeardownPreflight(t *testing.T) {
+	dir := t.TempDir()
+	readyFile := dir + "/root-ready"
+	releaseFile := dir + "/root-release"
+	pidFile := dir + "/escaped-child.pid"
+	t.Setenv("AO_DARWIN_PTY_FIXTURE_READY_FILE", readyFile)
+	t.Setenv("AO_DARWIN_PTY_FIXTURE_RELEASE_FILE", releaseFile)
+	t.Setenv("AO_DARWIN_PTY_PID_FILE", pidFile)
+
+	cmd := exec.Command(os.Args[0], "-test.run=^TestDarwinPTYEscapedDescendantFixture$")
+	cmd.Env = darwinPTYFixtureEnv("AO_DARWIN_PTY_FIXTURE=root-after-preflight")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = os.WriteFile(releaseFile, []byte("cleanup"), 0o600)
+		if cmd.ProcessState == nil {
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+		}
+		if pid, identity := readPTYFixtureIdentityFile(pidFile); pid > 0 && processidentity.Inspect(pid, identity) == processidentity.Exact {
+			_ = syscall.Kill(pid, syscall.SIGKILL)
+		}
+	})
+	waitForDarwinPTYFixtureFile(readyFile)
+
+	rootIdentity, err := processidentity.Capture(cmd.Process.Pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	forkQueue, err := watchDarwinPTYProcessForks(cmd.Process.Pid)
+	if err != nil {
+		t.Fatalf("watch PTY root forks: %v", err)
+	}
+	tree := &darwinPTYProcessTree{
+		rootPID:      cmd.Process.Pid,
+		rootIdentity: rootIdentity,
+		forkQueue:    forkQueue,
+		forkWatchers: map[int]processidentity.Identity{cmd.Process.Pid: rootIdentity},
+		descendants:  make(map[darwinPTYProcessKey]processidentity.Identity),
+	}
+	t.Cleanup(func() { _ = unix.Close(forkQueue) })
+
+	tree.beginTeardown()
+	// Hold out the sampler after the preflight until the root has forked and
+	// exited. The queued NOTE_FORK event is the only evidence left for the
+	// detached child after reparenting.
+	tree.observeMu.Lock()
+	func() {
+		defer tree.observeMu.Unlock()
+		if err := os.WriteFile(releaseFile, []byte("fork"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		waitForDarwinPTYFixtureFile(pidFile)
+		if err := cmd.Wait(); err != nil {
+			t.Fatalf("wait for PTY root fixture: %v", err)
+		}
+	}()
+
+	childPID, childIdentity := readPTYFixtureIdentityFile(pidFile)
+	if childPID <= 0 || childIdentity.Empty() {
+		t.Fatalf("fixture published invalid escaped child identity: pid=%d identity=%+v", childPID, childIdentity)
+	}
+	if err := tree.observe(); err != nil {
+		t.Fatalf("observe after PTY root exit: %v", err)
+	}
+	if got := tree.observationError(); got == nil || !strings.Contains(got.Error(), "exited with unreconciled fork events") {
+		t.Fatalf("PTY tree observation error = %v, want retained fork evidence after root exit", got)
+	}
+	if evidence := processidentity.Inspect(childPID, childIdentity); evidence != processidentity.Exact {
+		t.Fatalf("escaped child evidence = %s, want exact live child while teardown is unresolved", evidence)
+	}
+}
+
 func TestDarwinPTYEscapedDescendantFixture(t *testing.T) {
 	switch os.Getenv("AO_DARWIN_PTY_FIXTURE") {
+	case "root-after-preflight":
+		if err := os.WriteFile(os.Getenv("AO_DARWIN_PTY_FIXTURE_READY_FILE"), []byte("ready"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		waitForDarwinPTYFixtureFile(os.Getenv("AO_DARWIN_PTY_FIXTURE_RELEASE_FILE"))
+		child := exec.Command(os.Args[0], "-test.run=^TestDarwinPTYEscapedDescendantFixture$")
+		child.Env = darwinPTYFixtureEnv("AO_DARWIN_PTY_FIXTURE=child", "AO_DARWIN_PTY_PID_FILE="+os.Getenv("AO_DARWIN_PTY_PID_FILE"))
+		child.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+		if err := child.Start(); err != nil {
+			t.Fatal(err)
+		}
+		waitForDarwinPTYFixtureFile(os.Getenv("AO_DARWIN_PTY_PID_FILE"))
 	case "root":
 		pidFile := os.Getenv("AO_DARWIN_PTY_PID_FILE")
 		child := exec.Command(os.Args[0], "-test.run=^TestDarwinPTYEscapedDescendantFixture$")
@@ -315,6 +402,50 @@ func TestDarwinPTYEscapedDescendantFixture(t *testing.T) {
 		}
 		time.Sleep(5 * time.Second)
 	}
+}
+
+func readPTYFixtureIdentityFile(path string) (int, processidentity.Identity) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return 0, processidentity.Identity{}
+	}
+	fields := strings.Fields(string(data))
+	if len(fields) != 3 {
+		return 0, processidentity.Identity{}
+	}
+	pid, err := strconv.Atoi(fields[0])
+	if err != nil || pid <= 0 {
+		return 0, processidentity.Identity{}
+	}
+	return pid, processidentity.Identity{BootID: fields[1], StartTime: fields[2]}
+}
+
+func waitForDarwinPTYFixtureFile(path string) {
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(path); err == nil {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	panic("timed out waiting for PTY fixture file " + path)
+}
+
+func darwinPTYFixtureEnv(overrides ...string) []string {
+	overridden := make(map[string]struct{}, len(overrides))
+	for _, override := range overrides {
+		key, _, _ := strings.Cut(override, "=")
+		overridden[key] = struct{}{}
+	}
+	env := os.Environ()
+	result := make([]string, 0, len(env)+len(overrides))
+	for _, entry := range env {
+		key, _, _ := strings.Cut(entry, "=")
+		if _, ok := overridden[key]; !ok {
+			result = append(result, entry)
+		}
+	}
+	return append(result, overrides...)
 }
 
 // An interactive shell ignores SIGTERM. Closing must not wait out the full
