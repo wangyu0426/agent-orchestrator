@@ -28,10 +28,13 @@ type darwinProcessKey struct {
 type darwinProviderTree struct {
 	rootPID      int
 	rootIdentity processidentity.Identity
+	pollInterval time.Duration
 
 	mu             sync.Mutex
 	descendants    map[darwinProcessKey]processidentity.Identity
 	observationErr error
+	rootExitErr    error
+	stopping       bool
 	stop           chan struct{}
 	done           chan struct{}
 }
@@ -41,15 +44,21 @@ func configureProviderProcess(cmd *exec.Cmd) {
 }
 
 func startProviderProcess(cmd *exec.Cmd) (func() error, error) {
+	closeTree, _, err := startProviderProcessWithPollInterval(cmd, darwinProviderTreePollInterval)
+	return closeTree, err
+}
+
+func startProviderProcessWithPollInterval(cmd *exec.Cmd, pollInterval time.Duration) (func() error, *darwinProviderTree, error) {
 	if err := cmd.Start(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	tree := &darwinProviderTree{
-		rootPID:     cmd.Process.Pid,
-		descendants: make(map[darwinProcessKey]processidentity.Identity),
-		stop:        make(chan struct{}),
-		done:        make(chan struct{}),
+		rootPID:      cmd.Process.Pid,
+		pollInterval: pollInterval,
+		descendants:  make(map[darwinProcessKey]processidentity.Identity),
+		stop:         make(chan struct{}),
+		done:         make(chan struct{}),
 	}
 	identity, err := processidentity.Capture(cmd.Process.Pid)
 	if err != nil {
@@ -66,7 +75,20 @@ func startProviderProcess(cmd *exec.Cmd) (func() error, error) {
 	var closeErr error
 	closeTree := func() error {
 		closeOnce.Do(func() {
-			groupErr := aoprocess.TerminateGroup(cmd.Process.Pid, 2*time.Second)
+			// Take a final ancestry snapshot before teardown. If the provider
+			// root already exited, detached children may have been reparented
+			// between monitor samples and can no longer be discovered safely.
+			if err := tree.observe(); err != nil {
+				tree.recordObservationError(err)
+			}
+			tree.mu.Lock()
+			tree.stopping = true
+			tree.mu.Unlock()
+
+			var groupErr error
+			if processidentity.Inspect(tree.rootPID, tree.rootIdentity) == processidentity.Exact || tree.rootIdentity.Empty() {
+				groupErr = aoprocess.TerminateGroup(cmd.Process.Pid, 2*time.Second)
+			}
 			treeErr := tree.stopAndVerify()
 			closeErr = errors.Join(groupErr, treeErr)
 			if closeErr != nil {
@@ -76,9 +98,9 @@ func startProviderProcess(cmd *exec.Cmd) (func() error, error) {
 		return closeErr
 	}
 	if err != nil {
-		return closeTree, fmt.Errorf("capture Darwin provider process identity: %w", err)
+		return closeTree, tree, fmt.Errorf("capture Darwin provider process identity: %w", err)
 	}
-	return closeTree, nil
+	return closeTree, tree, nil
 }
 
 // monitor records descendants while their ancestry still connects them to the
@@ -87,7 +109,11 @@ func startProviderProcess(cmd *exec.Cmd) (func() error, error) {
 // PID cannot be mistaken for the original child.
 func (tree *darwinProviderTree) monitor() {
 	defer close(tree.done)
-	ticker := time.NewTicker(darwinProviderTreePollInterval)
+	interval := tree.pollInterval
+	if interval <= 0 {
+		interval = darwinProviderTreePollInterval
+	}
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
 		select {
@@ -125,8 +151,17 @@ func (tree *darwinProviderTree) observe() error {
 	}
 	root, ok := byPID[tree.rootPID]
 	if !ok || darwinProcessStartTime(root) != tree.rootIdentity.StartTime {
-		// The original root exited or its PID was reused. Previously recorded
-		// descendants remain subject to identity checks below.
+		// The original root exited or its PID was reused. After that transition,
+		// a detached child can be reparented before the next process-table sample,
+		// so the recorded descendants are no longer a complete inventory.
+		tree.mu.Lock()
+		defer tree.mu.Unlock()
+		if !tree.stopping {
+			if tree.rootExitErr == nil {
+				tree.rootExitErr = fmt.Errorf("Darwin provider root pid %d exited before a complete descendant inventory was captured", tree.rootPID)
+			}
+			return nil
+		}
 		return nil
 	}
 
@@ -189,6 +224,9 @@ func (tree *darwinProviderTree) stopAndVerify() error {
 	var errs []error
 	if tree.observationErr != nil {
 		errs = append(errs, tree.observationErr)
+	}
+	if tree.rootExitErr != nil {
+		errs = append(errs, tree.rootExitErr)
 	}
 	for key, identity := range tree.descendants {
 		switch evidence := inspectProcessIdentity(key.pid, identity); evidence {

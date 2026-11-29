@@ -85,6 +85,95 @@ func TestDarwinProviderTreeKeepsEscapedDescendantInconclusiveAfterRootExit(t *te
 	}
 }
 
+func TestDarwinProviderTreeKeepsUnobservedDescendantInconclusiveAfterRootExit(t *testing.T) {
+	dir := t.TempDir()
+	pidFile := filepath.Join(dir, "escaped-child.pid")
+	readyFile := filepath.Join(dir, "provider-ready")
+	releaseFile := filepath.Join(dir, "provider-release")
+	cmd := exec.Command(os.Args[0], "-test.run=^TestDarwinProviderTreeFixture$")
+	cmd.Env = append(os.Environ(),
+		"AO_DARWIN_PROVIDER_FIXTURE=root-fast",
+		"AO_DARWIN_PROVIDER_PID_FILE="+pidFile,
+		"AO_DARWIN_PROVIDER_READY_FILE="+readyFile,
+		"AO_DARWIN_PROVIDER_RELEASE_FILE="+releaseFile,
+	)
+	configureProviderProcess(cmd)
+	closeTree, tree, err := startProviderProcessWithPollInterval(cmd, time.Hour)
+	if err != nil {
+		t.Fatalf("start provider fixture: %v", err)
+	}
+
+	waitForFile(t, readyFile)
+	if err := os.WriteFile(releaseFile, []byte("go"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Wait(); err != nil {
+		t.Fatalf("wait for provider root: %v", err)
+	}
+
+	childPID, childIdentity := readEscapedChildIdentity(t, pidFile)
+	t.Cleanup(func() {
+		if inspectProcessIdentity(childPID, childIdentity) == processidentity.Exact {
+			_ = syscall.Kill(childPID, syscall.SIGKILL)
+		}
+	})
+
+	tree.mu.Lock()
+	trackedDescendants := len(tree.descendants)
+	tree.mu.Unlock()
+	if trackedDescendants != 0 {
+		t.Fatalf("tracked descendants = %d, want zero to model a transition between samples", trackedDescendants)
+	}
+
+	err = closeTree()
+	if !errors.Is(err, ErrOwnershipInconclusive) {
+		t.Fatalf("close provider tree = %v, want inconclusive while the unobserved child is live", err)
+	}
+	if !strings.Contains(err.Error(), "exited before a complete descendant inventory") {
+		t.Fatalf("close provider tree = %v, want the root-exit inventory reason", err)
+	}
+}
+
+func waitForFile(t *testing.T, path string) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(path); err == nil {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for fixture file %s", path)
+}
+
+func readEscapedChildIdentity(t *testing.T, path string) (int, processidentity.Identity) {
+	t.Helper()
+	var childRecord []string
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		data, err := os.ReadFile(path)
+		if err == nil {
+			childRecord = strings.Fields(string(data))
+			if len(childRecord) == 3 {
+				break
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if len(childRecord) != 3 {
+		t.Fatalf("provider fixture did not publish escaped child identity: %q", childRecord)
+	}
+	childPID, err := strconv.Atoi(childRecord[0])
+	if err != nil || childPID <= 0 {
+		t.Fatalf("provider fixture published invalid escaped child PID %q", childRecord[0])
+	}
+	childIdentity := processidentity.Identity{BootID: childRecord[1], StartTime: childRecord[2]}
+	if childIdentity.Empty() {
+		t.Fatalf("provider fixture published empty escaped child identity: %q", childRecord)
+	}
+	return childPID, childIdentity
+}
+
 func TestDarwinProviderTreeFixture(t *testing.T) {
 	switch os.Getenv("AO_DARWIN_PROVIDER_FIXTURE") {
 	case "direct":
@@ -108,6 +197,29 @@ func TestDarwinProviderTreeFixture(t *testing.T) {
 			time.Sleep(10 * time.Millisecond)
 		}
 		t.Fatal("escaped child did not publish its PID")
+	case "root-fast":
+		pidFile := os.Getenv("AO_DARWIN_PROVIDER_PID_FILE")
+		child := exec.Command(os.Args[0], "-test.run=^TestDarwinProviderTreeFixture$")
+		child.Env = append(os.Environ(), "AO_DARWIN_PROVIDER_FIXTURE=child", "AO_DARWIN_PROVIDER_PID_FILE="+pidFile)
+		child.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		if err := os.WriteFile(os.Getenv("AO_DARWIN_PROVIDER_READY_FILE"), []byte("ready"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		releaseFile := os.Getenv("AO_DARWIN_PROVIDER_RELEASE_FILE")
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if _, err := os.Stat(releaseFile); err == nil {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		if _, err := os.Stat(releaseFile); err != nil {
+			t.Fatal("provider fixture was not released")
+		}
+		if err := child.Start(); err != nil {
+			t.Fatal(err)
+		}
+		waitForFixtureFile(pidFile)
 	case "child":
 		pidFile := os.Getenv("AO_DARWIN_PROVIDER_PID_FILE")
 		identity, err := processidentity.Capture(os.Getpid())
@@ -122,4 +234,15 @@ func TestDarwinProviderTreeFixture(t *testing.T) {
 		// exits, while still self-cleaning if the test fails before teardown.
 		time.Sleep(5 * time.Second)
 	}
+}
+
+func waitForFixtureFile(path string) {
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(path); err == nil {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	panic("provider fixture timed out waiting for child identity")
 }
