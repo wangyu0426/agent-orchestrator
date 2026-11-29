@@ -887,18 +887,23 @@ func Run(ctx context.Context, cfg Config) (runErr error) {
 		defer func() { _ = adapterLog.Close() }()
 		child.Stderr = adapterLog
 	}
+	wait := sync.OnceValue(child.Wait)
 	closeProviderTree, err := startProviderProcess(child)
+	if closeProviderTree != nil {
+		closeProviderTreeOnce = sync.OnceValue(func() error {
+			go func() { _ = wait() }()
+			return closeProviderTree()
+		})
+	}
 	if err != nil {
+		if closeProviderTree != nil {
+			return errors.Join(err, closeProviderTreeVerified())
+		}
 		return err
 	}
-	wait := sync.OnceValue(child.Wait)
 	// Reap the direct child before tree verification even when startup fails.
 	// Its descendants can hold the stdout-copy goroutine open, but Wait reaps
 	// the process before waiting for that copy to finish.
-	closeProviderTreeOnce = sync.OnceValue(func() error {
-		go func() { _ = wait() }()
-		return closeProviderTree()
-	})
 
 	d := Descriptor{
 		Version: ProtocolVersion, SessionID: cfg.SessionID, Protocol: cfg.Protocol,
