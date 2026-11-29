@@ -1070,6 +1070,12 @@ func (d *Driver) connectProcess(
 		Protocol: persistenthost.ProtocolACP, OwnershipFingerprint: identity,
 		ReconnectOnly: cfg.ReconnectOnly,
 		Prepare: func(prepareCtx context.Context) (persistenthost.PreparedProvider, error) {
+			stallTimeout, timeoutErr := persistenthost.ACPPromptStallTimeoutFromEnv()
+			if timeoutErr != nil {
+				d.log.WarnContext(prepareCtx, "invalid ACP prompt stall timeout; using the default for new persistent hosts",
+					"environment_variable", persistenthost.ACPPromptStallTimeoutEnv,
+					"effective_timeout", stallTimeout.String(), "error", timeoutErr)
+			}
 			if prepareEnv != nil {
 				env, err := prepareEnv(prepareCtx)
 				if err != nil {
@@ -1086,8 +1092,13 @@ func (d *Driver) connectProcess(
 			if launch.Command == "" {
 				return persistenthost.PreparedProvider{}, fmt.Errorf("%w: ACP launch command is empty", ports.ErrChatDriverUnavailable)
 			}
+			launchEnv := make(map[string]string, len(launch.Env)+1)
+			for key, value := range launch.Env {
+				launchEnv[key] = value
+			}
+			launchEnv[persistenthost.ACPPromptStallTimeoutEnv] = stallTimeout.String()
 			return persistenthost.PreparedProvider{
-				Env:  processenv.Merge(launch.Env),
+				Env:  processenv.Merge(launchEnv),
 				Argv: append([]string{launch.Command}, launch.Args...),
 			}, nil
 		},

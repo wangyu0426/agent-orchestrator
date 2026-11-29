@@ -23,13 +23,13 @@ const (
 	// provider that answered with an error.
 	ACPPromptStalledDataKey = "ao.promptStalled"
 
-	// promptStallTimeout is how long an in-flight session/prompt may hear
+	// promptStallTimeout is the default time an in-flight session/prompt may hear
 	// nothing from the adapter, while the adapter is not waiting on the client,
 	// before the relay settles it synthetically. A live turn streams tool
 	// calls, message chunks, or state changes continuously, so a silent gap
 	// this long means the adapter's turn state machine lost the completion
 	// (upstream claude-agent-acp#1145 class) and no response will ever arrive.
-	promptStallTimeout = 15 * time.Minute
+	promptStallTimeout = DefaultACPPromptStallTimeout
 
 	// promptStallCheckInterval is how often the host re-checks for a stalled
 	// prompt.
@@ -111,6 +111,7 @@ type acpRelay struct {
 	// silence. The prompt stays active until the adapter answers it, so output
 	// the cancelled turn still emits is not attributed to the next prompt.
 	stallCancelledAt time.Time
+	stallTimeout     time.Duration
 	// abandonedPrompts holds provider ids of prompts the watchdog failed. The
 	// adapter's own late answer to one is dropped, not forwarded.
 	abandonedPrompts map[string]struct{}
@@ -127,7 +128,7 @@ type acpHeldResult struct {
 	frame    []byte
 }
 
-func newACPRelay(ctx context.Context, journalPath string) (*acpRelay, error) {
+func newACPRelay(ctx context.Context, journalPath string, stallTimeout time.Duration) (*acpRelay, error) {
 	identity, err := randomToken()
 	if err != nil {
 		return nil, err
@@ -136,11 +137,15 @@ func newACPRelay(ctx context.Context, journalPath string) (*acpRelay, error) {
 	if err != nil {
 		return nil, err
 	}
+	if stallTimeout <= 0 {
+		stallTimeout = DefaultACPPromptStallTimeout
+	}
 	return &acpRelay{
 		identity: identity,
 		pending:  make(map[string]acpClientRequest), serverRequests: make(map[string]acpServerRequest),
 		commands:         make(map[string]acpInteractionCommand),
 		abandonedPrompts: make(map[string]struct{}),
+		stallTimeout:     stallTimeout,
 		promptJournal:    journal,
 	}, nil
 }
@@ -528,7 +533,7 @@ func (r *acpRelay) settleTurn(
 		// unchanged: the marker says the adapter is quiet, which holds only now.
 		r.stallCancelledAt = time.Time{}
 		failure := map[string]json.RawMessage{}
-		_ = json.Unmarshal(stalledPromptFailure(id), &failure)
+		_ = json.Unmarshal(r.stalledPromptFailure(id), &failure)
 		envelope = failure
 	}
 	r.state.ActivePrompt = false
@@ -560,7 +565,7 @@ func (r *acpRelay) pendingSteerCommand() bool {
 }
 
 // failStalledPrompt fails an in-flight session/prompt that has heard nothing
-// from the adapter for promptStallTimeout. It gives the turn a terminal state
+// from the adapter for r.stallTimeout. It gives the turn a terminal state
 // instead of leaving the session's Working indicator hanging until the next
 // controller restart. A turn waiting on the client (a permission prompt or an
 // elicitation) is not silent; the daemon owns that wait.
@@ -590,7 +595,7 @@ func (r *acpRelay) failStalledPrompt(
 		return acpClientFrames{}, nil
 	}
 	cancelling := !r.stallCancelledAt.IsZero()
-	if !cancelling && (len(r.serverRequests) > 0 || now.Sub(r.lastActivityAt) < promptStallTimeout) {
+	if !cancelling && (len(r.serverRequests) > 0 || now.Sub(r.lastActivityAt) < r.stallTimeout) {
 		return acpClientFrames{}, nil
 	}
 	if cancelling && now.Sub(r.stallCancelledAt) < promptStallCancelGrace {
@@ -621,14 +626,14 @@ func (r *acpRelay) failStalledPrompt(
 		failure := map[string]json.RawMessage{}
 		_ = json.Unmarshal(rpcErrorFrame(held.id, -32603, fmt.Sprintf(
 			"provider stopped responding: no ACP output for %s and no answer to the cancel; failing the stalled prompt",
-			promptStallTimeout), nil), &failure)
+			r.stallTimeout), nil), &failure)
 		held.envelope = failure
 	}
 	var client []byte
 	for _, providerID := range stalled {
 		failure := rpcErrorFrame(json.RawMessage(providerID), -32603, fmt.Sprintf(
 			"provider stopped responding: no ACP output for %s and no answer to the cancel; failing the stalled prompt",
-			promptStallTimeout), nil)
+			r.stallTimeout), nil)
 		completion, _, err := r.providerFrame(ctx, failure, generation, attached)
 		if err != nil {
 			return acpClientFrames{}, err
@@ -671,9 +676,9 @@ func (r *acpRelay) pendingPrompts() ([]string, json.RawMessage) {
 // stalledPromptFailure is the error a prompt ends with when the watchdog
 // cancelled it for silence. The data marker lets the daemon tell it from a
 // provider that answered with an error.
-func stalledPromptFailure(id json.RawMessage) []byte {
+func (r *acpRelay) stalledPromptFailure(id json.RawMessage) []byte {
 	return rpcErrorFrame(id, -32603, fmt.Sprintf(
-		"provider stopped responding: no ACP output for %s; failing the stalled prompt", promptStallTimeout),
+		"provider stopped responding: no ACP output for %s; failing the stalled prompt", r.stallTimeout),
 		map[string]any{ACPPromptStalledDataKey: true})
 }
 

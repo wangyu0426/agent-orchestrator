@@ -55,6 +55,7 @@ The primary daemon listener is always loopback-only and unauthenticated. Its bin
 | `AO_RUN_FILE` | `~/.ao/running.json` | Daemon discovery file |
 | `AO_REQUEST_TIMEOUT` | `60s` | REST request timeout |
 | `AO_SHUTDOWN_TIMEOUT` | `10s` | Graceful shutdown deadline. It also scales how long a starting daemon waits for a previous daemon to release the data directory (9 × this + 18 s) |
+| `AO_ACP_PROMPT_STALL_TIMEOUT` | `30m` | Quiet period before a persistent ACP host cancels and fails a prompt; accepts a positive Go duration such as `60m` |
 | `AO_TEMP_ROOT` | `~/.ao/tmp` | AO-owned per-session temporary storage; with a custom `AO_DATA_DIR`, defaults to `<AO_DATA_DIR>/tmp` |
 | `AO_TEMP_RETENTION` | `168h` (7d) | Minimum time AO keeps a session's temporary files after it confirms the worker has exited; accepts Go duration syntax |
 | `AO_ALLOWED_ORIGINS` | packaged desktop origin | Additional trusted browser origins |
@@ -65,6 +66,15 @@ Session workers receive private `TMPDIR`, `TMP`, and `TEMP` paths under this roo
 AO collects only directories it created and can match to a session whose terminal state and process exit are confirmed. Active, parked/resumable, switching, or uncertain sessions are kept. Cleanup runs in bounded passes after startup and periodically; inspect or run it manually with `ao session temp-gc --dry-run`, then `ao session temp-gc --yes`. A dry run reports candidate directories and estimated bytes. The command's `--limit` flag bounds a pass (1–256).
 
 There is no migration or sweeping of existing `/tmp` contents or legacy directories. New session launches use the configured root; commands that hardcode `/tmp` can still write there and must be managed by their own tooling.
+
+Set `AO_ACP_PROMPT_STALL_TIMEOUT` before starting the daemon. Invalid or
+nonpositive values produce a warning and use the `30m` default. The timeout is
+read by the persistent ACP host, which runs separately from the daemon and can
+outlive it. Existing hosts keep the binary and timeout they started with, so a
+daemon or desktop restart alone does not apply a new value to those hosts. Let
+active prompts finish and allow their hosts to be replaced through normal
+session lifecycle before expecting the new binary or timeout to take effect;
+do not interrupt active workers just to roll out this setting.
 
 Do not set `HOST=0.0.0.0` or proxy the primary daemon to a network. For phone access, use the separate authenticated listener created by **Connect Mobile**. See [Remote access](/configuration/remote-access).
 
