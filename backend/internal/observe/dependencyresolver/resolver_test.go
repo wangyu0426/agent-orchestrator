@@ -150,12 +150,52 @@ func TestPollGraphMarksConfiguredRootPrerequisiteAsNonDispatchable(t *testing.T)
 		byNumber[issue.Number] = issue
 	}
 	root := byNumber[100]
-	if root.Scope != domain.TrackerDependencyGraphRootScope || root.ResolverState != domain.TrackerDependencyGraphError || root.Reason != configuredRootDiscoveryReason {
+	if root.Scope != domain.TrackerDependencyGraphRootScope || root.ResolverState != domain.TrackerDependencyGraphReady || root.ReleaseEligible {
 		t.Fatalf("configured root prerequisite = %#v", root)
 	}
 	child := byNumber[101]
-	if child.ResolverState != domain.TrackerDependencyGraphError || !strings.Contains(child.Reason, "blocker #100 is ERROR") || strings.Contains(strings.Join(child.Blockers, " "), "#100:READY") {
-		t.Fatalf("child classification still exposes configured root as ready: %#v", child)
+	if child.ResolverState != domain.TrackerDependencyGraphBlocked || child.ReleaseEligible || child.Reason != "explicit prerequisites are not complete" || !containsString(child.Blockers, "#100:READY") {
+		t.Fatalf("child classification differs from resolver result: %#v", child)
+	}
+}
+
+func TestPollGraphUsesCompletedConfiguredRootAsPrerequisiteAndReleasesChild(t *testing.T) {
+	const mergeSHA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	tracker := newResolverFakeTracker()
+	tracker.children[100] = []ports.GitHubIssueReference{ref(101)}
+	tracker.issues[100] = ports.GitHubDependencyIssue{Number: 100, Title: "Completed root", State: "closed", StateReason: "completed"}
+	tracker.observations[100] = ports.GitHubDependencyObservation{
+		Issue:      ports.GitHubDependencyIssue{Number: 100, Title: "Completed root", State: "closed", StateReason: "completed"},
+		Completion: ports.GitHubCompletionEvidence{Completed: true, Reason: "linked pull request merged", PRNumber: 17, MergeCommitSHA: mergeSHA},
+	}
+	tracker.observations[101] = openObservation(101, ref(100))
+	store := &resolverFakeStore{projects: []domain.ProjectRecord{dependencyProject()}}
+	o := New(resolverFake{tracker: tracker}, store, Config{
+		Logger:         slog.New(slog.NewTextHandler(io.Discard, nil)),
+		FailureBackoff: time.Second,
+	})
+
+	if err := o.Poll(context.Background()); err != nil {
+		t.Fatalf("Poll: %v", err)
+	}
+	if got := tracker.assignedNumbers(); !equalInts(got, []int{101}) {
+		t.Fatalf("assigned issues = %v, want completed root to unblock and release #101", got)
+	}
+	snapshot := store.observations["demo"].Snapshot
+	if snapshot == nil {
+		t.Fatal("complete graph snapshot was not persisted")
+	}
+	byNumber := make(map[int]domain.TrackerDependencyGraphIssue, len(snapshot.Issues))
+	for _, issue := range snapshot.Issues {
+		byNumber[issue.Number] = issue
+	}
+	root := byNumber[100]
+	if root.Scope != domain.TrackerDependencyGraphRootScope || root.ResolverState != domain.TrackerDependencyGraphDone || root.ReleaseEligible || !root.Completion.Completed || root.Completion.PRNumber != 17 || root.Completion.MergeCommitSHA != mergeSHA {
+		t.Fatalf("completed configured root prerequisite = %#v", root)
+	}
+	child := byNumber[101]
+	if child.ResolverState != domain.TrackerDependencyGraphReady || !child.ReleaseEligible || child.Reason != "all explicit prerequisites are complete" {
+		t.Fatalf("released child classification = %#v", child)
 	}
 }
 

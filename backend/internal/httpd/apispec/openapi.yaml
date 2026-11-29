@@ -26563,6 +26563,8 @@ components:
           type: integer
         reason:
           type: string
+        releaseEligible:
+          type: boolean
         requiredMergeCommits:
           items:
             type: string
@@ -26596,6 +26598,7 @@ components:
       - issueState
       - scope
       - resolverState
+      - releaseEligible
       - reason
       - blockers
       - requiredMergeCommits

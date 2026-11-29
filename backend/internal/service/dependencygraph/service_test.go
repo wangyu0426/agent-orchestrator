@@ -239,7 +239,7 @@ func graphSnapshot(observedAt time.Time) domain.TrackerDependencyGraphSnapshot {
 				Completion: domain.TrackerDependencyGraphCompletion{Completed: true, PRNumber: 17, MergeCommitSHA: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}},
 			{Number: 102, Scope: domain.TrackerDependencyGraphChild, ResolverState: domain.TrackerDependencyGraphBlocked,
 				Reason: "explicit prerequisites are not complete", Blockers: []string{"#101:DONE"}, BlockedBy: []int{101}},
-			{Number: 103, Scope: domain.TrackerDependencyGraphChild, ResolverState: domain.TrackerDependencyGraphReady,
+			{Number: 103, Scope: domain.TrackerDependencyGraphChild, ResolverState: domain.TrackerDependencyGraphReady, ReleaseEligible: true,
 				Reason: "all explicit prerequisites are complete"},
 		},
 		Edges: []domain.TrackerDependencyGraphEdge{

@@ -7,7 +7,9 @@ import "time"
 type TrackerDependencyGraphState string
 
 const (
-	// TrackerDependencyGraphReady means the issue is eligible for release.
+	// TrackerDependencyGraphReady means the issue classifier found no incomplete
+	// prerequisites. ReleaseEligible separately reflects the resolver's release
+	// scope and ownership gates.
 	TrackerDependencyGraphReady TrackerDependencyGraphState = "READY"
 	// TrackerDependencyGraphBlocked means at least one prerequisite is incomplete.
 	TrackerDependencyGraphBlocked TrackerDependencyGraphState = "BLOCKED"
@@ -86,6 +88,7 @@ type TrackerDependencyGraphIssue struct {
 	Scope                TrackerDependencyGraphScope      `json:"scope" enum:"child,prerequisite,root"`
 	ParentIssue          int                              `json:"parentIssue,omitempty" minimum:"1"`
 	ResolverState        TrackerDependencyGraphState      `json:"resolverState" enum:"READY,BLOCKED,RUNNING,DONE,ERROR"`
+	ReleaseEligible      bool                             `json:"releaseEligible"`
 	Reason               string                           `json:"reason"`
 	Blockers             []string                         `json:"blockers"`
 	RequiredMergeCommits []string                         `json:"requiredMergeCommits"`

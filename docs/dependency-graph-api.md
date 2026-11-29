@@ -57,9 +57,14 @@ scope identifies a configured discovery root when it also appears in the
 observed dependency graph.
 
 `resolverState` is one of `READY`, `BLOCKED`, `RUNNING`, `DONE`, or `ERROR`,
-using the same classifier as #77. `blockers` contains the resolver's
-classification of prerequisites that are not `DONE`. `requiredMergeCommits`
-contains verified prerequisite commits the resolver carried forward.
+using the same classifier as #77. `releaseEligible` is true only when a `READY`
+issue is a child of exactly one configured root and is not itself a configured
+root. A discovery root or prerequisite-only issue can therefore have
+`resolverState: "READY"` while `releaseEligible` is false; clients must use
+`releaseEligible` to determine whether the resolver can attempt assignment.
+`blockers` contains the resolver's classification of prerequisites that are
+not `DONE`. `requiredMergeCommits` contains verified prerequisite commits the
+resolver carried forward.
 `sessionIds` lists sessions linked to the exact GitHub issue; it does not
 derive issue completion from session exit or expose a session lifecycle state.
 

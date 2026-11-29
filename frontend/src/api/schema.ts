@@ -9432,6 +9432,7 @@ export interface components {
             number: number;
             parentIssue?: number;
             reason: string;
+            releaseEligible: boolean;
             requiredMergeCommits: string[];
             /** @enum {string} */
             resolverState: "READY" | "BLOCKED" | "RUNNING" | "DONE" | "ERROR";

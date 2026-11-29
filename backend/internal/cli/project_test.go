@@ -551,7 +551,7 @@ func TestProjectGet_NotFound(t *testing.T) {
 }
 
 func TestProjectDependencyGraph_JSONAndText(t *testing.T) {
-	response := `{"projectId":"demo","freshness":"fresh","complete":true,"configuredRoots":[{"issue":100,"releaseAssignee":"alice"}],"snapshotRoots":[{"issue":100,"releaseAssignee":"alice","title":"Root","issueState":"open"}],"snapshotId":"snapshot-1","observedAt":"2026-11-29T14:00:00Z","lastAttemptAt":"2026-11-29T14:00:00Z","issues":[{"number":101,"title":"Ready child","issueState":"open","scope":"child","resolverState":"READY","reason":"all explicit prerequisites are complete","blockers":[],"requiredMergeCommits":[],"blockedBy":[],"completion":{"completed":false,"running":false},"sessionIds":[],"sessionIdsTruncated":false}],"edges":[{"fromIssue":100,"toIssue":101,"kind":"parent"}]}`
+	response := `{"projectId":"demo","freshness":"fresh","complete":true,"configuredRoots":[{"issue":100,"releaseAssignee":"alice"}],"snapshotRoots":[{"issue":100,"releaseAssignee":"alice","title":"Root","issueState":"open"}],"snapshotId":"snapshot-1","observedAt":"2026-11-29T14:00:00Z","lastAttemptAt":"2026-11-29T14:00:00Z","issues":[{"number":100,"title":"Root","issueState":"open","scope":"root","resolverState":"READY","releaseEligible":false,"reason":"no explicit prerequisites","blockers":[],"requiredMergeCommits":[],"blockedBy":[],"completion":{"completed":false,"running":false},"sessionIds":[],"sessionIdsTruncated":false},{"number":101,"title":"Ready child","issueState":"open","scope":"child","resolverState":"READY","releaseEligible":true,"reason":"all explicit prerequisites are complete","blockers":[],"requiredMergeCommits":[],"blockedBy":[],"completion":{"completed":false,"running":false},"sessionIds":[],"sessionIdsTruncated":false}],"edges":[{"fromIssue":100,"toIssue":101,"kind":"parent"}]}`
 	for _, tc := range []struct {
 		name string
 		args []string
@@ -576,11 +576,11 @@ func TestProjectDependencyGraph_JSONAndText(t *testing.T) {
 				if err := json.Unmarshal([]byte(out), &got); err != nil {
 					t.Fatalf("decode output: %v\n%s", err, out)
 				}
-				if got.ProjectID != "demo" || got.Freshness != "fresh" || len(got.Issues) != 1 || got.Issues[0].ResolverState != "READY" {
+				if got.ProjectID != "demo" || got.Freshness != "fresh" || len(got.Issues) != 2 || got.Issues[0].ResolverState != "READY" || got.Issues[0].ReleaseEligible || !got.Issues[1].ReleaseEligible {
 					t.Fatalf("graph output = %#v", got)
 				}
 			} else {
-				for _, want := range []string{"Freshness: fresh", "#100  alice", "#101  READY  Ready child", "not a release order"} {
+				for _, want := range []string{"Freshness: fresh", "#100  alice", "#100  READY  false  Root", "#101  READY  true", "Ready child", "not a release order"} {
 					if !strings.Contains(out, want) {
 						t.Fatalf("output missing %q:\n%s", want, out)
 					}

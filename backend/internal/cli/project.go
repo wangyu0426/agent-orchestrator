@@ -75,6 +75,7 @@ type dependencyGraphIssue struct {
 	Scope                string                    `json:"scope"`
 	ParentIssue          int                       `json:"parentIssue,omitempty"`
 	ResolverState        string                    `json:"resolverState"`
+	ReleaseEligible      bool                      `json:"releaseEligible"`
 	Reason               string                    `json:"reason"`
 	Blockers             []string                  `json:"blockers"`
 	RequiredMergeCommits []string                  `json:"requiredMergeCommits"`
@@ -460,7 +461,7 @@ func writeDependencyGraph(cmd *cobra.Command, response dependencyGraphResponse) 
 		return err
 	}
 	for _, issue := range response.Issues {
-		if _, err := fmt.Fprintf(w, "  #%d\t%s\t%s\n", issue.Number, issue.ResolverState, issue.Title); err != nil {
+		if _, err := fmt.Fprintf(w, "  #%d\t%s\t%t\t%s\n", issue.Number, issue.ResolverState, issue.ReleaseEligible, issue.Title); err != nil {
 			return err
 		}
 		if len(issue.Blockers) > 0 {
