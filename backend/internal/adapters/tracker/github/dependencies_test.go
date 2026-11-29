@@ -105,6 +105,194 @@ func TestObserveDependencyIssueRequiresVerifiedMergedLinkedPR(t *testing.T) {
 	}
 }
 
+func TestObserveDependencyIssueIgnoresInformationalPullRequestReferences(t *testing.T) {
+	tests := []struct {
+		name        string
+		issueState  string
+		stateReason string
+		prState     string
+		merged      bool
+		body        string
+		repository  string
+	}{
+		{name: "open PR mention", issueState: "open", prState: "open", body: "Handoff: #12"},
+		{name: "merged PR mention", issueState: "open", prState: "closed", merged: true, body: "Implemented the prerequisite; handoff to #12"},
+		{name: "closed unmerged PR mention", issueState: "open", prState: "closed", body: "This PR is related to #12"},
+		{name: "closed issue with merged informational PR", issueState: "closed", stateReason: "completed", prState: "closed", merged: true, body: "Handoff: acme/demo#12"},
+		{name: "cross-repository PR mention", issueState: "open", prState: "open", body: "See acme/demo#12 for the next step", repository: "acme/other"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			f := newFakeGH(t)
+			f.on("GET", "/repos/acme/demo/issues/12", func(w http.ResponseWriter, _ *http.Request) {
+				writeJSON(t, w, map[string]any{
+					"number": 12, "repository_url": "https://api.github.com/repos/acme/demo",
+					"state": test.issueState, "state_reason": test.stateReason,
+				})
+			})
+			f.on("GET", "/repos/acme/demo/issues/12/dependencies/blocked_by", func(w http.ResponseWriter, _ *http.Request) { writeJSON(t, w, []any{}) })
+			refRepo := test.repository
+			if refRepo == "" {
+				refRepo = "acme/demo"
+			}
+			f.on("GET", "/repos/acme/demo/issues/12/timeline", func(w http.ResponseWriter, _ *http.Request) {
+				writeJSON(t, w, []map[string]any{{"event": "cross-referenced", "source": map[string]any{"issue": map[string]any{
+					"number": 99, "repository_url": "https://api.github.com/repos/" + refRepo, "pull_request": map[string]any{},
+				}}}})
+			})
+			f.on("GET", "/repos/"+refRepo+"/pulls/99", func(w http.ResponseWriter, _ *http.Request) {
+				writeJSON(t, w, map[string]any{
+					"number": 99, "state": test.prState, "body": test.body, "merged": test.merged,
+					"merge_commit_sha": strings.Repeat("a", 40),
+					"base":             map[string]any{"ref": "main", "repo": map[string]any{"full_name": refRepo}},
+				})
+			})
+
+			got, err := newTrackerForTest(t, f).ObserveDependencyIssue(ctx(), testGitHubRepo(), 12, "main")
+			if err != nil {
+				t.Fatalf("ObserveDependencyIssue: %v", err)
+			}
+			if got.Completion.Running || got.Completion.Error != "" {
+				t.Fatalf("completion = %+v, want informational PR to contribute no active or invalid evidence", got.Completion)
+			}
+			if test.issueState == "open" {
+				if got.Completion.Completed {
+					t.Fatalf("completion = %+v, open issue must not be completed", got.Completion)
+				}
+			} else if !got.Completion.Completed || got.Completion.PRNumber != 0 {
+				t.Fatalf("completion = %+v, want normal no-PR completion evidence", got.Completion)
+			}
+		})
+	}
+}
+
+func TestObserveDependencyIssueUsesClosingPRAlongsideInformationalPR(t *testing.T) {
+	f := newFakeGH(t)
+	f.on("GET", "/repos/acme/demo/issues/12", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(t, w, map[string]any{
+			"number": 12, "repository_url": "https://api.github.com/repos/acme/demo",
+			"state": "closed", "state_reason": "completed",
+		})
+	})
+	f.on("GET", "/repos/acme/demo/issues/12/dependencies/blocked_by", func(w http.ResponseWriter, _ *http.Request) { writeJSON(t, w, []any{}) })
+	f.on("GET", "/repos/acme/demo/issues/12/timeline", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(t, w, []map[string]any{
+			{"event": "cross-referenced", "source": map[string]any{"issue": map[string]any{"number": 99, "repository_url": "https://api.github.com/repos/acme/demo", "pull_request": map[string]any{}}}},
+			{"event": "cross-referenced", "source": map[string]any{"issue": map[string]any{"number": 100, "repository_url": "https://api.github.com/repos/acme/demo", "pull_request": map[string]any{}}}},
+		})
+	})
+	f.on("GET", "/repos/acme/demo/pulls/99", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(t, w, map[string]any{"number": 99, "state": "closed", "body": "Handoff: #12", "merged": true, "merge_commit_sha": strings.Repeat("b", 40), "base": map[string]any{"ref": "main", "repo": map[string]any{"full_name": "acme/demo"}}})
+	})
+	f.on("GET", "/repos/acme/demo/pulls/100", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(t, w, map[string]any{"number": 100, "state": "closed", "body": "Closes #12", "merged": true, "merge_commit_sha": strings.Repeat("a", 40), "base": map[string]any{"ref": "main", "repo": map[string]any{"full_name": "acme/demo"}}})
+	})
+
+	got, err := newTrackerForTest(t, f).ObserveDependencyIssue(ctx(), testGitHubRepo(), 12, "main")
+	if err != nil {
+		t.Fatalf("ObserveDependencyIssue: %v", err)
+	}
+	if !got.Completion.Completed || got.Completion.PRNumber != 100 || got.Completion.MergeCommitSHA != strings.Repeat("a", 40) {
+		t.Fatalf("completion = %+v, want verified closing PR #100 despite informational PR #99", got.Completion)
+	}
+}
+
+func TestObserveDependencyIssueKeepsDisconnectedClosingPRHistoryFailClosed(t *testing.T) {
+	f := newFakeGH(t)
+	f.on("GET", "/repos/acme/demo/issues/12", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(t, w, map[string]any{"number": 12, "repository_url": "https://api.github.com/repos/acme/demo", "state": "open"})
+	})
+	f.on("GET", "/repos/acme/demo/issues/12/dependencies/blocked_by", func(w http.ResponseWriter, _ *http.Request) { writeJSON(t, w, []any{}) })
+	f.on("GET", "/repos/acme/demo/issues/12/timeline", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(t, w, []map[string]any{{"event": "disconnected", "source": map[string]any{"issue": map[string]any{"number": 99, "repository_url": "https://api.github.com/repos/acme/demo", "pull_request": map[string]any{}}}}})
+	})
+	f.on("GET", "/repos/acme/demo/pulls/99", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(t, w, map[string]any{"number": 99, "state": "closed", "body": "Closes #12", "merged": true, "merge_commit_sha": strings.Repeat("a", 40), "base": map[string]any{"ref": "main", "repo": map[string]any{"full_name": "acme/demo"}}})
+	})
+
+	got, err := newTrackerForTest(t, f).ObserveDependencyIssue(ctx(), testGitHubRepo(), 12, "main")
+	if err != nil {
+		t.Fatalf("ObserveDependencyIssue: %v", err)
+	}
+	if got.Completion.Error == "" || !strings.Contains(got.Completion.Error, "reference history") {
+		t.Fatalf("completion = %+v, want disconnected genuine closer history to remain an error", got.Completion)
+	}
+}
+
+func TestObserveDependencyIssueRejectsClosingPRForWrongRepository(t *testing.T) {
+	f := newFakeGH(t)
+	f.on("GET", "/repos/acme/demo/issues/12", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(t, w, map[string]any{"number": 12, "repository_url": "https://api.github.com/repos/acme/demo", "state": "open"})
+	})
+	f.on("GET", "/repos/acme/demo/issues/12/dependencies/blocked_by", func(w http.ResponseWriter, _ *http.Request) { writeJSON(t, w, []any{}) })
+	f.on("GET", "/repos/acme/demo/issues/12/timeline", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(t, w, []map[string]any{{"event": "cross-referenced", "source": map[string]any{"issue": map[string]any{"number": 99, "repository_url": "https://api.github.com/repos/acme/other", "pull_request": map[string]any{}}}}})
+	})
+	f.on("GET", "/repos/acme/other/pulls/99", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(t, w, map[string]any{"number": 99, "state": "open", "body": "Closes acme/demo#12", "merged": false, "base": map[string]any{"ref": "main", "repo": map[string]any{"full_name": "acme/other"}}})
+	})
+
+	got, err := newTrackerForTest(t, f).ObserveDependencyIssue(ctx(), testGitHubRepo(), 12, "main")
+	if err != nil {
+		t.Fatalf("ObserveDependencyIssue: %v", err)
+	}
+	if got.Completion.Error == "" || !strings.Contains(got.Completion.Error, "different repository") {
+		t.Fatalf("completion = %+v, want genuine closing reference with wrong base repository rejected", got.Completion)
+	}
+}
+
+func TestObserveDependencyIssueFailsClosedForInvalidClosingPRs(t *testing.T) {
+	tests := []struct {
+		name      string
+		status    int
+		prState   string
+		merged    bool
+		mergeSHA  string
+		baseRepo  string
+		baseRef   string
+		wantError string
+	}{
+		{name: "closed without merging", status: http.StatusOK, prState: "closed", baseRepo: "acme/demo", baseRef: "main", wantError: "closed without merging"},
+		{name: "wrong target branch", status: http.StatusOK, prState: "open", baseRepo: "acme/demo", baseRef: "release", wantError: `targets "release", expected "main"`},
+		{name: "merged without commit", status: http.StatusOK, prState: "closed", merged: true, baseRepo: "acme/demo", baseRef: "main", wantError: "no valid merge commit SHA"},
+		{name: "inaccessible referenced PR", status: http.StatusNotFound, wantError: "read referenced pull request"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			f := newFakeGH(t)
+			f.on("GET", "/repos/acme/demo/issues/12", func(w http.ResponseWriter, _ *http.Request) {
+				writeJSON(t, w, map[string]any{"number": 12, "repository_url": "https://api.github.com/repos/acme/demo", "state": "open"})
+			})
+			f.on("GET", "/repos/acme/demo/issues/12/dependencies/blocked_by", func(w http.ResponseWriter, _ *http.Request) { writeJSON(t, w, []any{}) })
+			f.on("GET", "/repos/acme/demo/issues/12/timeline", func(w http.ResponseWriter, _ *http.Request) {
+				writeJSON(t, w, []map[string]any{{"event": "cross-referenced", "source": map[string]any{"issue": map[string]any{"number": 99, "repository_url": "https://api.github.com/repos/acme/demo", "pull_request": map[string]any{}}}}})
+			})
+			f.on("GET", "/repos/acme/demo/pulls/99", func(w http.ResponseWriter, _ *http.Request) {
+				if test.status != http.StatusOK {
+					http.Error(w, "pull request unavailable", test.status)
+					return
+				}
+				writeJSON(t, w, map[string]any{
+					"number": 99, "state": test.prState, "body": "Fixes #12", "merged": test.merged,
+					"merge_commit_sha": test.mergeSHA,
+					"base":             map[string]any{"ref": test.baseRef, "repo": map[string]any{"full_name": test.baseRepo}},
+				})
+			})
+
+			got, err := newTrackerForTest(t, f).ObserveDependencyIssue(ctx(), testGitHubRepo(), 12, "main")
+			if err != nil {
+				if !strings.Contains(err.Error(), test.wantError) {
+					t.Fatalf("ObserveDependencyIssue error = %v, want %q", err, test.wantError)
+				}
+				return
+			}
+			if !strings.Contains(got.Completion.Error, test.wantError) {
+				t.Fatalf("completion = %+v, want error containing %q", got.Completion, test.wantError)
+			}
+		})
+	}
+}
+
 func TestObserveDependencyIssueRejectsMergedPRAfterIssueReopened(t *testing.T) {
 	f := newFakeGH(t)
 	f.on("GET", "/repos/acme/demo/issues/12", func(w http.ResponseWriter, _ *http.Request) {
