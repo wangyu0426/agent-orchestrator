@@ -45,6 +45,16 @@ const (
 	darwinPTYForkWatcherReconciliationPasses = 16
 )
 
+// Darwin's kern.proc.all reports exited processes that have not yet been
+// reaped as SZOMB (5). Such a process cannot be watched retroactively for
+// forks that happened before watcher registration.
+const darwinPTYProcessZombieState int8 = 5
+
+type darwinPTYProcessSnapshot struct {
+	startTime string
+	zombie    bool
+}
+
 type darwinPTYProcessKey struct {
 	pid       int
 	startTime string
@@ -54,6 +64,8 @@ type darwinPTYForkEvent struct {
 	pid      int
 	identity processidentity.Identity
 	watched  bool
+	forked   bool
+	exited   bool
 }
 
 type darwinPTYGroupIdentity struct {
@@ -368,15 +380,18 @@ func (tree *darwinPTYProcessTree) observeProcessSnapshotWithForkEvents(processes
 			children[parentPID] = append(children[parentPID], pid)
 		}
 	}
-	processStartTimes := make(map[int]string, len(byPID))
+	processSnapshots := make(map[int]darwinPTYProcessSnapshot, len(byPID))
 	for pid, process := range byPID {
-		processStartTimes[pid] = darwinPTYProcessStartTime(process)
+		processSnapshots[pid] = darwinPTYProcessSnapshot{
+			startTime: darwinPTYProcessStartTime(process),
+			zombie:    process.Proc.P_stat == darwinPTYProcessZombieState,
+		}
 	}
-	if err := tree.reconcilePendingForkWatchers(processStartTimes); err != nil {
+	if err := tree.reconcilePendingForkWatchers(processSnapshots, forkEvents); err != nil {
 		return err
 	}
 	root, ok := byPID[tree.rootPID]
-	if !ok || darwinPTYProcessStartTime(root) != tree.rootIdentity.StartTime {
+	if !ok || darwinPTYProcessStartTime(root) != tree.rootIdentity.StartTime || root.Proc.P_stat == darwinPTYProcessZombieState {
 		// Before teardown begins, a child may have forked and detached between
 		// process-table snapshots. Once reparented, it cannot be recovered from
 		// ancestry. A queued fork event makes this transition unresolved even
@@ -384,7 +399,7 @@ func (tree *darwinPTYProcessTree) observeProcessSnapshotWithForkEvents(processes
 		tree.mu.Lock()
 		stopping := tree.stopping
 		tree.mu.Unlock()
-		if len(forkEvents) > 0 || tree.forkWatchErr != nil {
+		if hasDarwinPTYForkEvent(forkEvents) || tree.forkWatchErr != nil {
 			tree.recordForkEvidenceError(fmt.Errorf("PTY leader pid %d exited with unreconciled fork events; escaped descendants may still be running", tree.rootPID))
 		}
 		if requireRoot || !stopping {
@@ -427,6 +442,9 @@ func (tree *darwinPTYProcessTree) observeProcessSnapshotWithForkEvents(processes
 	}
 	tree.mu.Unlock()
 	for _, event := range forkEvents {
+		if !event.forked {
+			continue
+		}
 		if !event.watched || event.identity.Empty() {
 			tree.recordForkEvidenceError(fmt.Errorf("Darwin PTY process pid %d produced a fork event without a saved process identity; escaped descendants may still be running", event.pid))
 			continue
@@ -524,11 +542,12 @@ func (tree *darwinPTYProcessTree) hasPendingForkWatcherReconciliation() bool {
 	return len(tree.pendingForkWatchers) > 0
 }
 
-func (tree *darwinPTYProcessTree) reconcilePendingForkWatchers(processStartTimes map[int]string) error {
+func (tree *darwinPTYProcessTree) reconcilePendingForkWatchers(processSnapshots map[int]darwinPTYProcessSnapshot, forkEvents []darwinPTYForkEvent) error {
 	tree.forkMu.Lock()
 	var missing []int
 	for pid, identity := range tree.pendingForkWatchers {
-		if processStartTimes[pid] != identity.StartTime {
+		snapshot := processSnapshots[pid]
+		if snapshot.startTime != identity.StartTime || snapshot.zombie || darwinPTYProcessExitedDuringWatcherGap(pid, identity, forkEvents) {
 			missing = append(missing, pid)
 		}
 		delete(tree.pendingForkWatchers, pid)
@@ -540,6 +559,24 @@ func (tree *darwinPTYProcessTree) reconcilePendingForkWatchers(processStartTimes
 	err := fmt.Errorf("Darwin PTY descendant pid %d exited or changed identity before its new fork watcher could be reconciled; escaped descendants may still be running", missing[0])
 	tree.recordForkEvidenceError(err)
 	return err
+}
+
+func darwinPTYProcessExitedDuringWatcherGap(pid int, identity processidentity.Identity, events []darwinPTYForkEvent) bool {
+	for _, event := range events {
+		if event.pid == pid && event.watched && event.exited && event.identity == identity {
+			return true
+		}
+	}
+	return false
+}
+
+func hasDarwinPTYForkEvent(events []darwinPTYForkEvent) bool {
+	for _, event := range events {
+		if event.forked {
+			return true
+		}
+	}
+	return false
 }
 
 func (tree *darwinPTYProcessTree) drainForkEvents() ([]darwinPTYForkEvent, error) {
@@ -563,10 +600,13 @@ func (tree *darwinPTYProcessTree) drainForkEvents() ([]darwinPTYForkEvent, error
 			if event.Flags&unix.EV_ERROR != 0 {
 				return forkEvents, fmt.Errorf("read Darwin PTY fork notification: %w", syscall.Errno(event.Data))
 			}
-			if event.Filter == unix.EVFILT_PROC && event.Fflags&unix.NOTE_FORK != 0 {
+			if event.Filter == unix.EVFILT_PROC && event.Fflags&(unix.NOTE_FORK|unix.NOTE_EXIT) != 0 {
 				pid := int(event.Ident)
 				identity, watched := tree.forkWatchers[pid]
-				forkEvents = append(forkEvents, darwinPTYForkEvent{pid: pid, identity: identity, watched: watched})
+				forkEvents = append(forkEvents, darwinPTYForkEvent{
+					pid: pid, identity: identity, watched: watched,
+					forked: event.Fflags&unix.NOTE_FORK != 0, exited: event.Fflags&unix.NOTE_EXIT != 0,
+				})
 			}
 		}
 	}

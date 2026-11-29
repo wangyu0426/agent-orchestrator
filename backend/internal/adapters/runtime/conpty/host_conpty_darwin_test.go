@@ -312,7 +312,7 @@ func TestDarwinPTYProcessTreeKeepsWatcherInstallGapInconclusiveWhenSourceExits(t
 		pendingForkWatchers: map[int]processidentity.Identity{4242: identity},
 	}
 
-	err := tree.reconcilePendingForkWatchers(map[int]string{})
+	err := tree.reconcilePendingForkWatchers(map[int]darwinPTYProcessSnapshot{}, nil)
 	if err == nil || !strings.Contains(err.Error(), "before its new fork watcher could be reconciled") {
 		t.Fatalf("reconcile exited watcher source = %v, want inconclusive fork coverage", err)
 	}
@@ -327,11 +327,39 @@ func TestDarwinPTYProcessTreeClearsWatcherInstallGapAfterExactSnapshot(t *testin
 		pendingForkWatchers: map[int]processidentity.Identity{4242: identity},
 	}
 
-	if err := tree.reconcilePendingForkWatchers(map[int]string{4242: identity.StartTime}); err != nil {
+	if err := tree.reconcilePendingForkWatchers(map[int]darwinPTYProcessSnapshot{4242: {startTime: identity.StartTime}}, nil); err != nil {
 		t.Fatalf("reconcile live watcher source: %v", err)
 	}
 	if tree.hasPendingForkWatcherReconciliation() {
 		t.Fatal("exact post-watch snapshot left fork coverage pending")
+	}
+}
+
+func TestDarwinPTYProcessTreeKeepsWatcherInstallGapInconclusiveWhenSourceWasZombieBeforeWatcherRegistration(t *testing.T) {
+	identity := processidentity.Identity{BootID: "fixture-boot", StartTime: "1:2"}
+	tree := &darwinPTYProcessTree{
+		pendingForkWatchers: map[int]processidentity.Identity{4242: identity},
+	}
+
+	// A zombie may remain in kern.proc.all with the same PID and start time.
+	// The watcher was installed too late to receive NOTE_EXIT, so the process
+	// state in the post-registration snapshot must keep the gap inconclusive.
+	snapshots := map[int]darwinPTYProcessSnapshot{4242: {startTime: identity.StartTime, zombie: true}}
+	err := tree.reconcilePendingForkWatchers(snapshots, nil)
+	if err == nil || tree.observationError() == nil {
+		t.Fatalf("reconcile exited zombie watcher source = %v, observation error = %v; want sticky inconclusive evidence", err, tree.observationError())
+	}
+}
+
+func TestDarwinPTYProcessTreeKeepsWatcherInstallGapInconclusiveWhenWatchedSourceExits(t *testing.T) {
+	identity := processidentity.Identity{BootID: "fixture-boot", StartTime: "1:2"}
+	tree := &darwinPTYProcessTree{
+		pendingForkWatchers: map[int]processidentity.Identity{4242: identity},
+	}
+	events := []darwinPTYForkEvent{{pid: 4242, identity: identity, watched: true, exited: true}}
+	err := tree.reconcilePendingForkWatchers(map[int]darwinPTYProcessSnapshot{4242: {startTime: identity.StartTime}}, events)
+	if err == nil || tree.observationError() == nil {
+		t.Fatalf("reconcile exited watched source = %v, observation error = %v; want sticky inconclusive evidence", err, tree.observationError())
 	}
 }
 
