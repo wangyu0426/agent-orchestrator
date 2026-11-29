@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"os"
 	"os/exec"
@@ -823,6 +824,16 @@ func Run(ctx context.Context, cfg Config) (runErr error) {
 	if len(cfg.Argv) == 0 || !filepath.IsAbs(cfg.Workdir) {
 		return errors.New("chat host requires provider argv and absolute workdir")
 	}
+	stallTimeout := DefaultACPPromptStallTimeout
+	if cfg.Protocol == ProtocolACP {
+		var timeoutErr error
+		stallTimeout, timeoutErr = ACPPromptStallTimeoutFromEnv()
+		if timeoutErr != nil {
+			slog.Warn("invalid ACP prompt stall timeout; using the default",
+				"environment_variable", ACPPromptStallTimeoutEnv,
+				"effective_timeout", stallTimeout.String(), "error", timeoutErr)
+		}
+	}
 	releaseLock, err := acquireHostLock(cfg.DataDir, cfg.SessionID)
 	if err != nil {
 		return err
@@ -925,7 +936,7 @@ func Run(ctx context.Context, cfg Config) (runErr error) {
 		shutdown: make(chan struct{}),
 	}
 	if cfg.Protocol == ProtocolACP {
-		h.acp, err = newACPRelay(ctx, filepath.Join(filepath.Dir(path), "acp-prompt.journal"))
+		h.acp, err = newACPRelay(ctx, filepath.Join(filepath.Dir(path), "acp-prompt.journal"), stallTimeout)
 		if err != nil {
 			_ = killProviderProcess(context.WithoutCancel(ctx), child)
 			return err

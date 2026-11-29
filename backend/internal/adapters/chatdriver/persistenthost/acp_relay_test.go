@@ -306,8 +306,12 @@ func TestACPRelayDeduplicatesSessionCancelAcrossAttachments(t *testing.T) {
 }
 
 func newTestACPRelay(t *testing.T) *acpRelay {
+	return newTestACPRelayWithTimeout(t, promptStallTimeout)
+}
+
+func newTestACPRelayWithTimeout(t *testing.T, timeout time.Duration) *acpRelay {
 	t.Helper()
-	relay, err := newACPRelay(context.Background(), filepath.Join(t.TempDir(), "prompt.journal"))
+	relay, err := newACPRelay(context.Background(), filepath.Join(t.TempDir(), "prompt.journal"), timeout)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -392,18 +396,20 @@ func frameResultString(t *testing.T, frame []byte, key string) string {
 }
 
 func TestACPRelaySettlesStalledPrompt(t *testing.T) {
-	relay, promptID := startStallTestPrompt(t)
+	stallTimeout := 5 * time.Second
+	relay, promptID := startStallTestPromptWithTimeout(t, stallTimeout)
 
 	// A prompt whose adapter is still producing output never trips the watchdog.
 	update, _ := relayProviderFrame(t, relay, []byte(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session-live","update":{"agent_message_chunk":{"content":{"type":"text","text":"working"}}}}}`+"\n"), 1, true)
 	if !strings.Contains(string(update), ACPEventIDMetaKey) {
 		t.Fatalf("prompt update not journaled: %s", update)
 	}
-	if frame := failStalled(t, relay, 1, time.Now()).client; frame != nil {
-		t.Fatalf("fresh prompt tripped the stall watchdog: %s", frame)
+	quietSince := relay.lastActivityAt
+	if frames := failStalled(t, relay, 1, quietSince.Add(stallTimeout-time.Nanosecond)); len(frames.provider) != 0 || len(frames.client) != 0 {
+		t.Fatalf("prompt tripped the watchdog before its configured timeout: %+v", frames)
 	}
 
-	stalledAt := time.Now().Add(2 * promptStallTimeout)
+	stalledAt := quietSince.Add(stallTimeout)
 	first := failStalled(t, relay, 1, stalledAt)
 	// The adapter still owns the turn; the watchdog cancels it and keeps the
 	// prompt active until the adapter answers or the grace runs out.
@@ -431,7 +437,8 @@ func TestACPRelaySettlesStalledPrompt(t *testing.T) {
 	if err := json.Unmarshal(response, &failure); err != nil {
 		t.Fatalf("decode stalled response %q: %v", response, err)
 	}
-	if failure.Error.Code != -32603 || !strings.Contains(failure.Error.Message, "provider stopped responding") {
+	if failure.Error.Code != -32603 || !strings.Contains(failure.Error.Message, "provider stopped responding") ||
+		!strings.Contains(failure.Error.Message, "no ACP output for 5s") {
 		t.Fatalf("stalled response error = %+v", failure.Error)
 	}
 	// An adapter that ignored the cancel may still emit, so the failure must not
@@ -540,8 +547,12 @@ func TestACPRelayStalledPromptEndsWhenTheAdapterAnswersTheCancel(t *testing.T) {
 }
 
 func startStallTestPrompt(t *testing.T) (*acpRelay, string) {
+	return startStallTestPromptWithTimeout(t, promptStallTimeout)
+}
+
+func startStallTestPromptWithTimeout(t *testing.T, timeout time.Duration) (*acpRelay, string) {
 	t.Helper()
-	relay := newTestACPRelay(t)
+	relay := newTestACPRelayWithTimeout(t, timeout)
 	providerInit := relayClientFrame(t, relay, []byte(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`+"\n"), 1)
 	relayProviderFrame(t, relay, []byte(`{"jsonrpc":"2.0","id":`+frameID(t, providerInit)+`,"result":{"protocolVersion":1}}`+"\n"), 1, true)
 	providerSession := relayClientFrame(t, relay, []byte(`{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/tmp","mcpServers":[]}}`+"\n"), 1)

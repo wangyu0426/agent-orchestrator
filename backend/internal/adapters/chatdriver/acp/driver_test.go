@@ -55,6 +55,67 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
+func TestConnectProcessForwardsResolvedPromptStallTimeoutToHost(t *testing.T) {
+	tests := []struct {
+		name        string
+		configured  string
+		want        string
+		wantWarning bool
+	}{
+		{name: "valid override", configured: "60m", want: "1h0m0s"},
+		{name: "invalid falls back", configured: "0s", want: "30m0s", wantWarning: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv(persistenthost.ACPPromptStallTimeoutEnv, tt.configured)
+			var logOutput bytes.Buffer
+			driver := New(Config{
+				Harness: domain.HarnessClaudeCode,
+				Launch: func(context.Context, LaunchConfig) (Launch, error) {
+					return Launch{
+						Command: "fake-provider",
+						Env:     map[string]string{persistenthost.ACPPromptStallTimeoutEnv: "5m"},
+					}, nil
+				},
+			}, slog.New(slog.NewTextHandler(&logOutput, nil)))
+			var hostEnv []string
+			driver.connectHost = func(ctx context.Context, cfg persistenthost.Config) (*persistenthost.Transport, error) {
+				if cfg.Prepare == nil {
+					t.Fatal("persistent host config has no launch preparation")
+				}
+				prepared, err := cfg.Prepare(ctx)
+				if err != nil {
+					return nil, err
+				}
+				hostEnv = prepared.Env
+				return nil, errors.New("captured host environment")
+			}
+
+			_, err := driver.connectProcess(context.Background(), LaunchConfig{
+				SessionID: "ao-session", DataDir: t.TempDir(), WorkspacePath: t.TempDir(),
+			}, nil)
+			if err == nil {
+				t.Fatal("connectProcess error = nil, want capture error")
+			}
+			value := ""
+			for _, entry := range hostEnv {
+				key, entryValue, ok := strings.Cut(entry, "=")
+				if ok && key == persistenthost.ACPPromptStallTimeoutEnv {
+					value = entryValue
+					break
+				}
+			}
+			if value != tt.want {
+				t.Fatalf("host %s = %q, want %q", persistenthost.ACPPromptStallTimeoutEnv, value, tt.want)
+			}
+			if tt.wantWarning && (!strings.Contains(logOutput.String(), persistenthost.ACPPromptStallTimeoutEnv) ||
+				!strings.Contains(logOutput.String(), "30m")) {
+				t.Fatalf("invalid setting warning = %q", logOutput.String())
+			}
+		})
+	}
+}
+
 func TestPersistentACPProviderHelper(t *testing.T) {
 	if os.Getenv("AO_TEST_PERSISTENT_ACP_PROVIDER") != "1" {
 		return

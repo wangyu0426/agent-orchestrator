@@ -285,12 +285,21 @@ The CLI and daemon share the same environment-driven config:
 | `AO_TEMP_RETENTION`   | `168h` (7d)          | Minimum post-exit retention before session temp collection; accepts Go duration syntax.        |
 | `AO_REQUEST_TIMEOUT`  | `60s`                | REST request timeout.                                                                          |
 | `AO_SHUTDOWN_TIMEOUT` | `10s`                | Graceful shutdown cap. Also scales how long a new daemon waits for the data dir (8x + 18s, plus the installer wait). |
+| `AO_ACP_PROMPT_STALL_TIMEOUT` | `30m` | Quiet period before a persistent ACP host cancels and fails a prompt; accepts positive Go durations such as `60m`. |
 | `AO_INSTALLER_SHUTDOWN_TIMEOUT` | about `285s` | How long the daemon waits at shutdown for an agent CLI install or update it started to stop and clean up. Never less than `AO_SHUTDOWN_TIMEOUT`. A new daemon on the same data directory waits for this too. Tests set it low. |
 | `AO_KEEP_DAEMON`      | unset (off)          | Keep the desktop app's daemon running after the window closes; stop only via `ao stop`. (fork) |
 | `AO_DISABLE_GPU`      | unset (off)          | Skip Chromium hardware acceleration; escape hatch for broken Linux GPU drivers.                |
 
 The primary daemon always binds `127.0.0.1`. Connect Mobile is a separate,
 opt-in authenticated listener; see [network boundaries](../architecture.md#multi-listener-architecture-loopback--lan).
+
+Set `AO_ACP_PROMPT_STALL_TIMEOUT` before starting the daemon. Invalid or
+nonpositive values warn and fall back to `30m`. Persistent ACP hosts outlive the
+daemon and retain the binary and timeout from their own start; restarting the
+daemon alone does not update an existing host. Let active prompts finish and
+allow their hosts to be replaced through normal session lifecycle before
+expecting a new value. Do not interrupt active workers just to apply this
+setting.
 
 Session workers receive private `TMPDIR`, `TMP`, and `TEMP` paths under
 `AO_TEMP_ROOT`. Point it at a local persistent filesystem with enough space
