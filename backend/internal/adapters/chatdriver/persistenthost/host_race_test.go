@@ -83,9 +83,21 @@ func TestConcurrentPriorBootRecoveryStartsOneHost(t *testing.T) {
 		t.Fatalf("replacement host changed during recovery: first=%d second=%d", d.PID, current.PID)
 	}
 
-	b, readErr := os.ReadFile(startLog)
-	if readErr != nil && !errors.Is(readErr, os.ErrNotExist) {
-		t.Fatal(readErr)
+	var b []byte
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		var readErr error
+		b, readErr = os.ReadFile(startLog)
+		if readErr == nil && len(strings.Fields(string(b))) > 0 {
+			break
+		}
+		if readErr != nil && !errors.Is(readErr, os.ErrNotExist) {
+			t.Fatal(readErr)
+		}
+		if time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 	starts := strings.Fields(string(b))
 	if len(starts) != 1 {
