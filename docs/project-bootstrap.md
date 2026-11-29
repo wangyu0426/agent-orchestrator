@@ -46,8 +46,41 @@ Configure daemon-wide defaults via environment variables on the daemon process. 
 | `AO_DEFAULT_TRACKER_INTAKE_ENABLED` | `on` / `off` — daemon-wide default for per-project tracker intake (still gated by `AO_TRACKER_INTAKE=on`). |
 | `AO_DEFAULT_TRACKER_INTAKE_PROVIDER` | Default tracker provider (`github` or `gitlab`) when unset on a project. |
 | `AO_DEFAULT_TRACKER_INTAKE_ASSIGNEE` | Default tracker intake assignee rule (e.g. `wangyu0426` or `*`). |
+| `AO_TRACKER_DEPENDENCY_RESOLVER_INTERVAL` | Dependency-root scan interval (default `5m`; accepted range `1m`–`24h`). |
 
 Existing daemon-wide quota routing (`AO_WORKER_QUOTA_*`, `AO_REVIEWER_QUOTA_*`, `AO_ORCHESTRATOR_QUOTA_*`, `AO_QUOTUM_*`) and the tracker intake kill switch (`AO_TRACKER_INTAKE`) continue to apply automatically to every project.
+
+## GitHub Dependency Release
+
+Dependency resolution is an explicit per-project opt-in. Keep `AO_TRACKER_INTAKE=on`, enable intake for the project, and configure at least one GitHub root and a release assignee. The resolver scans immediately at daemon startup and then on the configured interval. Each project supports up to 20 roots and 1,000 observed issues total; each tree is limited to 500 issues and depth 8. A scan has a four-minute timeout. Failed or incomplete observations stop assignment for that project and are retried on a later scan.
+
+Example project config (set with `ao project set-config <id> --config-json`; this replaces the full config, so preserve any existing fields):
+
+```json
+{
+  "defaultBranch": "main",
+  "trackerIntake": {
+    "enabled": true,
+    "provider": "github",
+    "repo": "acme/demo",
+    "assignee": "alice",
+    "dependencyRoots": [
+      { "issue": 100, "releaseAssignee": "alice" }
+    ],
+    "noPRCompletionPolicy": "closed_completed"
+  }
+}
+```
+
+`releaseAssignee` must be assignable on the repository and match the intake `assignee` rule (or use `"*"` for that rule). The daemon GitHub App performs the additive assignment; the configured human remains the assignee. If that account is already assigned, no write is made. If another assignee is present and the release account is absent, the resolver leaves ownership unchanged and logs a conflict for owner intervention. Do not configure the App bot as the release assignee. A root selects the discovery tree and never creates an implicit blocker between its children.
+
+GitHub native `blocked_by` links are authoritative, including an empty list. If GitHub returns `410 Gone` for that endpoint, AO accepts only explicit body lines such as `Depends on #101`; every `Depends on` declaration must be valid, and malformed lines, missing pages, inaccessible issues, cycles, and cross-repository references fail closed. `noPRCompletionPolicy` accepts `closed_completed` (the default) or `never`. A linked implementation PR completes a dependency only when one unambiguous issue-closing PR is merged into the expected repository and target branch and the issue is still closed. Reopened issues invalidate historical merge completion and keep successors blocked; already-running work remains running with the conflict logged. Closed-unmerged, wrong-base, or unrelated PRs do not complete it. Under `never`, a closed issue without an implementation PR does not release its dependents.
+
+In GitHub App mode, install the daemon App on each configured repository with **Issues: read and write** and **Pull requests: read** permissions. Issues read supports roots, dependencies, and issue state; issue write is limited to adding the configured release assignee; pull request read supports verified merge evidence. The App token is repository-scoped and App mode does not fall back to personal credentials. Legacy token mode continues to use its existing credential chain.
+
+Before dispatch, intake rechecks dependencies even when an issue was already assigned. The session manager fetches and pins the target branch commit, then verifies all prerequisite merge commits are reachable from that exact commit. A stale or unavailable base prevents workspace creation and retries on a later intake pass. Existing quotas, durable issue claims, and owner review/merge remain in control; AO never merges PRs or edits dependency links.
+
+To roll back resolver assignment, remove `dependencyRoots` from the project config or turn `AO_TRACKER_INTAKE=off` off at the daemon. Removing roots stops resolver writes but does not remove assignees already added; manually unassign them if needed. The daemon kill switch also stops intake, so existing assignments cannot dispatch until intake is re-enabled.
 
 ## Configuration Precedence
 

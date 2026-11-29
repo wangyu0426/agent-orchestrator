@@ -61,7 +61,7 @@ func (c ProjectConfig) EffectiveTrackerIntake(defaults ProjectDefaults) (Tracker
 		return TrackerIntakeConfig{Disabled: true}, "project"
 	}
 	if c.TrackerIntake.Enabled {
-		out := c.TrackerIntake
+		out := c.TrackerIntake.WithDefaults()
 		if out.Provider == "" {
 			out.Provider = defaults.TrackerIntakeProvider
 		}

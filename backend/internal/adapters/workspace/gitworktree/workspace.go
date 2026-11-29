@@ -130,6 +130,7 @@ type commandRunner func(ctx context.Context, binary string, args ...string) ([]b
 
 var _ ports.Workspace = (*Workspace)(nil)
 var _ ports.WorkspaceDefaultBranchRefresher = (*Workspace)(nil)
+var _ ports.WorkspaceDefaultBranchCommitResolver = (*Workspace)(nil)
 var _ ports.WorkspaceProject = (*Workspace)(nil)
 var _ ports.WorkspaceObserver = (*Workspace)(nil)
 var _ ports.WorkspaceReclaimer = (*Workspace)(nil)
@@ -261,6 +262,52 @@ func (w *Workspace) FetchDefaultBranch(ctx context.Context, repoPath string, tar
 		return fmt.Errorf("gitworktree: fetch %s %s: %w", target.Remote, target.Branch, err)
 	}
 	return nil
+}
+
+// ResolveDefaultBranchCommit resolves baseRef to an immutable commit after the
+// caller has fetched it, then verifies every required prerequisite is an
+// ancestor. Callers can pass the returned SHA to workspace creation so a
+// concurrent branch update cannot move the worker's start point.
+func (w *Workspace) ResolveDefaultBranchCommit(ctx context.Context, repoPath, baseRef string, requiredCommits []string) (string, error) {
+	repo, err := physicalAbs(repoPath)
+	if err != nil {
+		return "", fmt.Errorf("gitworktree: repo path: %w", err)
+	}
+	baseRef = strings.TrimSpace(baseRef)
+	if baseRef == "" {
+		return "", errors.New("gitworktree: default branch ref is required")
+	}
+	baseOut, err := w.run(ctx, w.binary, "-C", repo, "rev-parse", "--verify", "--end-of-options", baseRef+"^{commit}")
+	if err != nil {
+		return "", fmt.Errorf("gitworktree: resolve fetched default branch %q: %w", baseRef, err)
+	}
+	baseSHA := strings.TrimSpace(string(baseOut))
+	if !validCommitSHA(baseSHA) {
+		return "", fmt.Errorf("gitworktree: default branch %q resolved to invalid commit %q", baseRef, baseSHA)
+	}
+	for _, required := range requiredCommits {
+		required = strings.TrimSpace(required)
+		if !validCommitSHA(required) {
+			return "", fmt.Errorf("gitworktree: required prerequisite commit %q is invalid", required)
+		}
+		if _, err := w.run(ctx, w.binary, "-C", repo, "merge-base", "--is-ancestor", required, baseSHA); err != nil {
+			return "", fmt.Errorf("gitworktree: prerequisite commit %s is not reachable from freshly fetched base %s", required, baseSHA)
+		}
+	}
+	return baseSHA, nil
+}
+
+func validCommitSHA(value string) bool {
+	if len(value) != 40 && len(value) != 64 {
+		return false
+	}
+	for _, r := range value {
+		isHex := r >= '0' && r <= '9' || r >= 'a' && r <= 'f' || r >= 'A' && r <= 'F'
+		if !isHex {
+			return false
+		}
+	}
+	return true
 }
 
 func (w *Workspace) remoteExists(ctx context.Context, repo, remote string) (bool, error) {

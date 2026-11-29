@@ -1,0 +1,706 @@
+// Package dependencyresolver reconciles explicitly configured GitHub issue
+// roots and releases ready descendants through additive issue assignment.
+package dependencyresolver
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/url"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+	"github.com/aoagents/agent-orchestrator/backend/internal/observe"
+	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
+)
+
+const (
+	// DefaultTickInterval is the default cadence for periodic dependency scans.
+	DefaultTickInterval = 5 * time.Minute
+	// DefaultScanTimeout bounds one project's complete graph observation.
+	DefaultScanTimeout = 4 * time.Minute
+	// DefaultFailureBackoff bounds retries after an incomplete scan or failed assignment.
+	DefaultFailureBackoff = time.Minute
+	maxIssuesPerRoot      = 500
+	maxIssuesPerProject   = 1000
+	maxDepth              = 8
+)
+
+// State is the dependency resolver's conservative outcome for an issue.
+type State string
+
+const (
+	// StateReady means all prerequisites are complete and existing intake gates pass.
+	StateReady State = "READY"
+	// StateBlocked means at least one known prerequisite remains incomplete.
+	StateBlocked State = "BLOCKED"
+	// StateRunning means AO has already claimed the issue or a linked PR is active.
+	StateRunning State = "RUNNING"
+	// StateDone means the configured completion policy is satisfied.
+	StateDone State = "DONE"
+	// StateError means the dependency evidence is incomplete or inconsistent.
+	StateError State = "ERROR"
+)
+
+// Result records an issue's resolver state, blockers, reason, and verified prerequisite commits.
+type Result struct {
+	State                State
+	Blockers             []string
+	Reason               string
+	RequiredMergeCommits []string
+}
+
+// Store provides the durable project and session observations used by the resolver.
+type Store interface {
+	ListProjects(ctx context.Context) ([]domain.ProjectRecord, error)
+	ListAllSessions(ctx context.Context) ([]domain.SessionRecord, error)
+}
+
+// TrackerResolver selects a configured provider adapter for each project.
+type TrackerResolver interface {
+	Resolve(provider domain.TrackerProvider) (ports.Tracker, error)
+}
+
+// Config controls the resolver's cadence, bounds, logging, and project defaults.
+type Config struct {
+	Tick            time.Duration
+	ScanTimeout     time.Duration
+	FailureBackoff  time.Duration
+	Clock           func() time.Time
+	Logger          *slog.Logger
+	ProjectDefaults domain.ProjectDefaults
+}
+
+// Observer periodically reconciles configured GitHub dependency roots.
+type Observer struct {
+	pollMu          sync.Mutex
+	resolver        TrackerResolver
+	store           Store
+	tick            time.Duration
+	scanTimeout     time.Duration
+	failureBackoff  time.Duration
+	clock           func() time.Time
+	logger          *slog.Logger
+	projectDefaults domain.ProjectDefaults
+	backoffUntil    map[string]time.Time
+}
+
+// New creates a dependency observer with safe default scan bounds.
+func New(resolver TrackerResolver, store Store, cfg Config) *Observer {
+	o := &Observer{
+		resolver: resolver, store: store, tick: cfg.Tick, scanTimeout: cfg.ScanTimeout,
+		failureBackoff: cfg.FailureBackoff, clock: cfg.Clock, logger: cfg.Logger,
+		projectDefaults: cfg.ProjectDefaults, backoffUntil: make(map[string]time.Time),
+	}
+	if o.tick <= 0 {
+		o.tick = DefaultTickInterval
+	}
+	if o.scanTimeout <= 0 {
+		o.scanTimeout = DefaultScanTimeout
+	}
+	if o.failureBackoff <= 0 {
+		o.failureBackoff = DefaultFailureBackoff
+	}
+	if o.clock == nil {
+		o.clock = time.Now
+	}
+	if o.logger == nil {
+		o.logger = slog.Default()
+	}
+	return o
+}
+
+// Start begins the immediate scan and periodic resolver loop.
+func (o *Observer) Start(ctx context.Context) <-chan struct{} {
+	return observe.StartPollLoop(ctx, o.tick, o.Poll, o.logger, "tracker dependency resolver")
+}
+
+// Poll performs one project-wide observation and only then assigns any ready
+// issue. A failed root observation prevents writes for that project's scan.
+func (o *Observer) Poll(ctx context.Context) error {
+	if !o.pollMu.TryLock() {
+		return nil
+	}
+	defer o.pollMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if o.resolver == nil || o.store == nil {
+		return nil
+	}
+	projects, err := o.store.ListProjects(ctx)
+	if err != nil {
+		return err
+	}
+	sessions, err := o.store.ListAllSessions(ctx)
+	if err != nil {
+		return err
+	}
+	active := activeIssues(sessions)
+	now := o.clock().UTC()
+	for _, project := range projects {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		cfg, _ := project.Config.EffectiveTrackerIntake(o.projectDefaults)
+		cfg = cfg.WithDefaults()
+		if !cfg.Enabled || cfg.Disabled || len(cfg.DependencyRoots) == 0 {
+			continue
+		}
+		if err := o.pollProject(ctx, project, cfg, active, now); err != nil {
+			o.logger.Error("tracker dependency resolver: project scan failed", "project", project.ID, "err", err)
+		}
+	}
+	return nil
+}
+
+func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord, cfg domain.TrackerIntakeConfig, active map[string]bool, now time.Time) error {
+	if err := cfg.Validate(); err != nil {
+		return err
+	}
+	repo, err := trackerRepo(project, cfg)
+	if err != nil {
+		return err
+	}
+	tracker, err := o.resolver.Resolve(domain.TrackerProviderGitHub)
+	if err != nil {
+		return err
+	}
+	dependencyTracker, ok := tracker.(ports.GitHubDependencyTracker)
+	if !ok {
+		return errors.New("GitHub tracker does not support dependency resolution")
+	}
+	scanCtx, cancel := context.WithTimeout(ctx, o.scanTimeout)
+	defer cancel()
+
+	expectedBase := strings.TrimSpace(project.Config.DefaultBranch)
+	if expectedBase == "" || strings.EqualFold(expectedBase, domain.DefaultBranchAuto) {
+		expectedBase, err = dependencyTracker.DefaultBranch(scanCtx, repo)
+		if err != nil {
+			return err
+		}
+	}
+	if expectedBase == "" || strings.ContainsAny(expectedBase, " \t\n\r") {
+		return fmt.Errorf("project %s has no valid expected target branch", project.ID)
+	}
+
+	for _, root := range cfg.DependencyRoots {
+		if until, ok := o.backoffUntil[rootKey(project.ID, root.Issue)]; ok && now.Before(until) {
+			o.logger.Debug("tracker dependency resolver: project root is in failure backoff", "project", project.ID, "root", root.Issue, "until", until)
+			return nil
+		}
+	}
+	for _, root := range cfg.DependencyRoots {
+		key := rootKey(project.ID, root.Issue)
+		if err := dependencyTracker.ValidateAssignee(scanCtx, repo, root.ReleaseAssignee); err != nil {
+			o.backoffUntil[key] = now.Add(o.failureBackoff)
+			return fmt.Errorf("root #%d release assignee validation failed: %w", root.Issue, err)
+		}
+	}
+
+	snapshotID := now.Format(time.RFC3339Nano)
+	snapshots := make([]rootSnapshot, 0, len(cfg.DependencyRoots))
+	projectIssueCount := 0
+	for _, root := range cfg.DependencyRoots {
+		key := rootKey(project.ID, root.Issue)
+		if until, ok := o.backoffUntil[key]; ok && now.Before(until) {
+			return fmt.Errorf("root #%d is in failure backoff until %s", root.Issue, until)
+		}
+		snapshot, err := buildRootSnapshot(scanCtx, dependencyTracker, repo, root.Issue, expectedBase, snapshotID)
+		if err != nil {
+			o.backoffUntil[key] = now.Add(o.failureBackoff)
+			return fmt.Errorf("root #%d observation failed: %w", root.Issue, err)
+		}
+		projectIssueCount += len(snapshot.children) + 1
+		if projectIssueCount > maxIssuesPerProject {
+			o.backoffUntil[key] = now.Add(o.failureBackoff)
+			return fmt.Errorf("configured roots exceed maximum of %d observed issues per project", maxIssuesPerProject)
+		}
+		snapshots = append(snapshots, snapshot)
+	}
+
+	rootIDs := make(map[int]bool, len(cfg.DependencyRoots))
+	for _, root := range cfg.DependencyRoots {
+		rootIDs[root.Issue] = true
+	}
+	owners := make(map[int][]rootSnapshot, maxIssuesPerRoot)
+	for _, snapshot := range snapshots {
+		for issue := range snapshot.children {
+			owners[issue] = append(owners[issue], snapshot)
+		}
+	}
+
+	failedRoots := make(map[int]bool)
+	for _, snapshot := range snapshots {
+		counts := map[State]int{}
+		for _, issue := range sortedIssueNumbers(snapshot.children) {
+			result := classify(issue, repo.Native, cfg.NoPRCompletionPolicy, snapshot.graph, active, map[int]bool{}, map[int]Result{})
+			if rootIDs[issue] {
+				result = Result{State: StateError, Reason: "configured root issues are discovery scopes and are not released"}
+			}
+			if len(owners[issue]) > 1 {
+				result = Result{State: StateError, Reason: "issue belongs to more than one configured root"}
+			}
+			counts[result.State]++
+			o.logIssueResolution(project.ID, snapshotID, snapshot.root, issue, result)
+		}
+		o.logger.Info("tracker dependency resolver: root snapshot",
+			"project", project.ID, "root", snapshot.root, "snapshot", snapshotID,
+			"children", len(snapshot.children), "ready", counts[StateReady], "blocked", counts[StateBlocked],
+			"running", counts[StateRunning], "done", counts[StateDone], "error", counts[StateError],
+			"observedAt", now,
+		)
+	}
+
+	for _, snapshot := range snapshots {
+		for _, issue := range sortedIssueNumbers(snapshot.children) {
+			if failedRoots[snapshot.root] || rootIDs[issue] || len(owners[issue]) != 1 {
+				continue
+			}
+			result := classify(issue, repo.Native, cfg.NoPRCompletionPolicy, snapshot.graph, active, map[int]bool{}, map[int]Result{})
+			if result.State != StateReady {
+				continue
+			}
+			rootCfg := rootConfig(cfg.DependencyRoots, snapshot.root)
+			if err := o.release(scanCtx, project, repo, dependencyTracker, expectedBase, issue, rootCfg.ReleaseAssignee, cfg.NoPRCompletionPolicy, active, snapshotID); err != nil {
+				o.backoffUntil[rootKey(project.ID, snapshot.root)] = now.Add(o.failureBackoff)
+				failedRoots[snapshot.root] = true
+				o.logger.Error("tracker dependency resolver: release assignment failed", "project", project.ID, "root", snapshot.root, "issue", issue, "assignee", rootCfg.ReleaseAssignee, "err", err)
+			}
+		}
+	}
+	for _, root := range cfg.DependencyRoots {
+		if !failedRoots[root.Issue] {
+			delete(o.backoffUntil, rootKey(project.ID, root.Issue))
+		}
+	}
+	return nil
+}
+
+type rootSnapshot struct {
+	root     int
+	snapshot string
+	children map[int]bool
+	graph    map[int]ports.GitHubDependencyObservation
+}
+
+type treeParent struct {
+	issue int
+	depth int
+}
+
+func buildRootSnapshot(ctx context.Context, dependencies ports.GitHubDependencyTracker, repo domain.TrackerRepo, root int, expectedBase, snapshot string) (rootSnapshot, error) {
+	rootIssue, err := dependencies.GetDependencyIssue(ctx, repo, root)
+	if err != nil {
+		return rootSnapshot{}, fmt.Errorf("read root issue: %w", err)
+	}
+	if rootIssue.IsPullRequest {
+		return rootSnapshot{}, fmt.Errorf("configured root #%d is a pull request", root)
+	}
+	children := map[int]bool{}
+	parentByChild := map[int]int{}
+	queue := []treeParent{{issue: root, depth: 0}}
+	for len(queue) > 0 {
+		parent := queue[0]
+		queue = queue[1:]
+		refs, err := dependencies.ListSubIssues(ctx, repo, parent.issue)
+		if err != nil {
+			return rootSnapshot{}, fmt.Errorf("list sub-issues under #%d: %w", parent.issue, err)
+		}
+		for _, ref := range refs {
+			if !sameRepo(ref.Repository, repo.Native) || ref.Number <= 0 {
+				return rootSnapshot{}, fmt.Errorf("unsupported or malformed child reference %s#%d", ref.Repository, ref.Number)
+			}
+			if ref.Number == root {
+				return rootSnapshot{}, fmt.Errorf("sub-issue tree contains its own root #%d", root)
+			}
+			depth := parent.depth + 1
+			if depth > maxDepth {
+				return rootSnapshot{}, fmt.Errorf("sub-issue tree exceeds maximum depth %d", maxDepth)
+			}
+			if priorParent, exists := parentByChild[ref.Number]; exists && priorParent != parent.issue {
+				return rootSnapshot{}, fmt.Errorf("issue #%d appears under multiple parents #%d and #%d", ref.Number, priorParent, parent.issue)
+			}
+			if children[ref.Number] {
+				continue
+			}
+			children[ref.Number] = true
+			parentByChild[ref.Number] = parent.issue
+			if len(children)+1 > maxIssuesPerRoot {
+				return rootSnapshot{}, fmt.Errorf("sub-issue tree exceeds maximum of %d issues", maxIssuesPerRoot)
+			}
+			queue = append(queue, treeParent{issue: ref.Number, depth: depth})
+		}
+	}
+	starts := sortedIssueNumbers(children)
+	graph, err := loadGraph(ctx, dependencies, repo, starts, expectedBase)
+	if err != nil {
+		return rootSnapshot{}, err
+	}
+	return rootSnapshot{root: root, snapshot: snapshot, children: children, graph: graph}, nil
+}
+
+func sortedIssueNumbers(issues map[int]bool) []int {
+	numbers := make([]int, 0, len(issues))
+	for issue := range issues {
+		numbers = append(numbers, issue)
+	}
+	sort.Ints(numbers)
+	return numbers
+}
+
+func loadGraph(ctx context.Context, dependencies ports.GitHubDependencyTracker, repo domain.TrackerRepo, starts []int, expectedBase string) (map[int]ports.GitHubDependencyObservation, error) {
+	graph := make(map[int]ports.GitHubDependencyObservation)
+	queued := make(map[int]bool)
+	queue := append([]int(nil), starts...)
+	for _, issue := range starts {
+		queued[issue] = true
+	}
+	for len(queue) > 0 {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		issue := queue[0]
+		queue = queue[1:]
+		if _, exists := graph[issue]; exists {
+			continue
+		}
+		if len(graph) >= maxIssuesPerRoot {
+			return nil, fmt.Errorf("dependency graph exceeds maximum of %d issues", maxIssuesPerRoot)
+		}
+		observation, err := dependencies.ObserveDependencyIssue(ctx, repo, issue, expectedBase)
+		if err != nil {
+			return nil, fmt.Errorf("observe issue #%d: %w", issue, err)
+		}
+		if observation.Issue.Number != issue || observation.Issue.IsPullRequest {
+			return nil, fmt.Errorf("issue #%d returned incomplete identity or is a pull request", issue)
+		}
+		graph[issue] = observation
+		for _, blocker := range observation.BlockedBy {
+			if blocker.Number <= 0 || !sameRepo(blocker.Repository, repo.Native) {
+				return nil, fmt.Errorf("issue #%d has unsupported or malformed blocker %s#%d", issue, blocker.Repository, blocker.Number)
+			}
+			if !queued[blocker.Number] {
+				queued[blocker.Number] = true
+				queue = append(queue, blocker.Number)
+			}
+		}
+	}
+	return graph, nil
+}
+
+func classify(issue int, repository string, noPRPolicy domain.TrackerNoPRCompletionPolicy, graph map[int]ports.GitHubDependencyObservation, active map[string]bool, visiting map[int]bool, memo map[int]Result) Result {
+	if result, ok := memo[issue]; ok {
+		return result
+	}
+	if visiting[issue] {
+		return Result{State: StateError, Reason: fmt.Sprintf("dependency cycle includes #%d", issue)}
+	}
+	observation, ok := graph[issue]
+	if !ok {
+		return Result{State: StateError, Reason: fmt.Sprintf("issue #%d is missing from the complete dependency snapshot", issue)}
+	}
+	isRunning := observation.Completion.Running || active[repoIssueKey(repository, issue)]
+	if observation.Completion.Error != "" {
+		result := classifyEvidenceConflict(issue, isRunning, observation.Completion.Error)
+		memo[issue] = result
+		return result
+	}
+	if !strings.EqualFold(observation.Issue.State, "open") && !strings.EqualFold(observation.Issue.State, "closed") {
+		result := classifyEvidenceConflict(issue, isRunning, fmt.Sprintf("issue state %q is not eligible for dispatch or completion", observation.Issue.State))
+		memo[issue] = result
+		return result
+	}
+	if observation.Completion.Completed && !strings.EqualFold(observation.Issue.State, "closed") {
+		result := classifyEvidenceConflict(issue, isRunning, "completion evidence conflicts with the current open issue state; the issue may have been reopened")
+		memo[issue] = result
+		return result
+	}
+	if observation.Completion.Completed && observation.Issue.StateReason != "" && !strings.EqualFold(observation.Issue.StateReason, "completed") {
+		result := classifyEvidenceConflict(issue, isRunning, fmt.Sprintf("completion evidence conflicts with closed issue reason %q", observation.Issue.StateReason))
+		memo[issue] = result
+		return result
+	}
+	visiting[issue] = true
+	defer delete(visiting, issue)
+	blockers := make([]string, 0, len(observation.BlockedBy))
+	mergeCommits := make([]string, 0, len(observation.BlockedBy)+1)
+	for _, ref := range observation.BlockedBy {
+		result := classify(ref.Number, repository, noPRPolicy, graph, active, visiting, memo)
+		if result.State == StateError {
+			if isRunning {
+				running := Result{State: StateRunning, Reason: fmt.Sprintf("active work remains running; dependency conflict at blocker #%d: %s", ref.Number, result.Reason)}
+				memo[issue] = running
+				return running
+			}
+			failure := Result{State: StateError, Reason: fmt.Sprintf("blocker #%d is ERROR: %s", ref.Number, result.Reason)}
+			memo[issue] = failure
+			return failure
+		}
+		if result.State != StateDone {
+			blockers = append(blockers, fmt.Sprintf("#%d:%s", ref.Number, result.State))
+		} else {
+			mergeCommits = append(mergeCommits, result.RequiredMergeCommits...)
+		}
+	}
+	if len(blockers) > 0 {
+		state := StateBlocked
+		reason := "explicit prerequisites are not complete"
+		if isRunning {
+			state = StateRunning
+			reason = "active work remains running despite changed or incomplete prerequisites"
+		}
+		result := Result{State: state, Blockers: blockers, Reason: reason, RequiredMergeCommits: uniqueMergeCommits(mergeCommits)}
+		memo[issue] = result
+		return result
+	}
+	if observation.Completion.Completed {
+		if observation.Completion.PRNumber == 0 && noPRPolicy == domain.TrackerNoPRCompletionNever {
+			result := Result{State: StateError, Reason: "no-PR completion is disabled by project policy"}
+			memo[issue] = result
+			return result
+		}
+		if validCommitSHA(observation.Completion.MergeCommitSHA) {
+			mergeCommits = append(mergeCommits, strings.ToLower(observation.Completion.MergeCommitSHA))
+		}
+		result := Result{State: StateDone, Reason: observation.Completion.Reason, RequiredMergeCommits: uniqueMergeCommits(mergeCommits)}
+		memo[issue] = result
+		return result
+	}
+	if isRunning {
+		result := Result{State: StateRunning, Reason: firstNonEmpty(observation.Completion.Reason, "an active AO session or linked pull request exists"), RequiredMergeCommits: uniqueMergeCommits(mergeCommits)}
+		memo[issue] = result
+		return result
+	}
+	if !strings.EqualFold(observation.Issue.State, "open") {
+		result := Result{State: StateError, Reason: fmt.Sprintf("closed issue did not meet the completion policy: %s", observation.Issue.StateReason)}
+		memo[issue] = result
+		return result
+	}
+	result := Result{State: StateReady, Reason: "all explicit prerequisites are complete", RequiredMergeCommits: uniqueMergeCommits(mergeCommits)}
+	if len(observation.BlockedBy) == 0 {
+		result.Reason = "no explicit prerequisites"
+	}
+	memo[issue] = result
+	return result
+}
+
+func classifyEvidenceConflict(issue int, isRunning bool, reason string) Result {
+	if isRunning {
+		return Result{State: StateRunning, Reason: fmt.Sprintf("active work remains running; dependency conflict at issue #%d: %s", issue, reason)}
+	}
+	return Result{State: StateError, Reason: reason}
+}
+
+func uniqueMergeCommits(values []string) []string {
+	seen := make(map[string]bool, len(values))
+	out := make([]string, 0, len(values))
+	for _, value := range values {
+		value = strings.ToLower(strings.TrimSpace(value))
+		if validCommitSHA(value) && !seen[value] {
+			seen[value] = true
+			out = append(out, value)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func validCommitSHA(value string) bool {
+	if len(value) != 40 && len(value) != 64 {
+		return false
+	}
+	for _, r := range value {
+		isHex := r >= '0' && r <= '9' || r >= 'a' && r <= 'f' || r >= 'A' && r <= 'F'
+		if !isHex {
+			return false
+		}
+	}
+	return true
+}
+
+// CheckAdmission applies the same complete dependency graph to already
+// assigned issues. It is used by tracker intake so manual or App-created
+// assignment cannot bypass a newly added blocker.
+func CheckAdmission(ctx context.Context, dependencies ports.GitHubDependencyTracker, repo domain.TrackerRepo, issue int, expectedBase string, active map[string]bool) (Result, error) {
+	return CheckAdmissionWithPolicy(ctx, dependencies, repo, issue, expectedBase, active, domain.TrackerNoPRCompletionClosedCompleted)
+}
+
+// CheckAdmissionWithPolicy applies dependency admission using the project's
+// explicit no-PR completion policy.
+func CheckAdmissionWithPolicy(ctx context.Context, dependencies ports.GitHubDependencyTracker, repo domain.TrackerRepo, issue int, expectedBase string, active map[string]bool, noPRPolicy domain.TrackerNoPRCompletionPolicy) (Result, error) {
+	if issue <= 0 {
+		return Result{State: StateError, Reason: "issue number must be positive"}, nil
+	}
+	if expectedBase == "" {
+		var err error
+		expectedBase, err = dependencies.DefaultBranch(ctx, repo)
+		if err != nil {
+			return Result{}, err
+		}
+	}
+	graph, err := loadGraph(ctx, dependencies, repo, []int{issue}, expectedBase)
+	if err != nil {
+		return Result{}, err
+	}
+	return classify(issue, repo.Native, noPRPolicy, graph, active, map[int]bool{}, map[int]Result{}), nil
+}
+
+func (o *Observer) release(ctx context.Context, project domain.ProjectRecord, repo domain.TrackerRepo, dependencies ports.GitHubDependencyTracker, expectedBase string, issue int, login string, noPRPolicy domain.TrackerNoPRCompletionPolicy, active map[string]bool, snapshot string) error {
+	graph, err := loadGraph(ctx, dependencies, repo, []int{issue}, expectedBase)
+	if err != nil {
+		return fmt.Errorf("recheck current dependency graph: %w", err)
+	}
+	result := classify(issue, repo.Native, noPRPolicy, graph, active, map[int]bool{}, map[int]Result{})
+	if result.State != StateReady {
+		o.logIssueResolution(project.ID, snapshot, 0, issue, result)
+		return nil
+	}
+	current := graph[issue].Issue
+	if !strings.EqualFold(current.State, "open") {
+		return fmt.Errorf("issue state changed to %q before assignment", current.State)
+	}
+	if containsLogin(current.Assignees, login) {
+		o.logger.Info("tracker dependency resolver: release already assigned", "project", project.ID, "issue", issue, "assignee", login, "snapshot", snapshot)
+		return nil
+	}
+	if len(current.Assignees) > 0 {
+		reason := fmt.Sprintf("ownership conflict: issue is already assigned to %s; release assignee %s was not added", strings.Join(current.Assignees, ", "), login)
+		o.logIssueResolution(project.ID, snapshot, 0, issue, Result{State: StateError, Reason: reason})
+		return nil
+	}
+	updated, err := dependencies.AddAssignee(ctx, repo, issue, login)
+	if err != nil {
+		return err
+	}
+	if !containsStringFold(updated.Assignees, login) {
+		return errors.New("GitHub did not confirm the configured release assignee")
+	}
+	o.logger.Info("tracker dependency resolver: released ready issue", "project", project.ID, "issue", issue, "assignee", login, "snapshot", snapshot)
+	return nil
+}
+
+func (o *Observer) logIssueResolution(project, snapshot string, root, issue int, result Result) {
+	attrs := []any{"project", project, "issue", issue, "state", result.State, "reason", result.Reason, "snapshot", snapshot}
+	if root > 0 {
+		attrs = append(attrs, "root", root)
+	}
+	if len(result.Blockers) > 0 {
+		attrs = append(attrs, "blockers", result.Blockers)
+	}
+	if result.State == StateError {
+		o.logger.Warn("tracker dependency resolver: issue resolution", attrs...)
+		return
+	}
+	o.logger.Info("tracker dependency resolver: issue resolution", attrs...)
+}
+
+func trackerRepo(project domain.ProjectRecord, cfg domain.TrackerIntakeConfig) (domain.TrackerRepo, error) {
+	provider := cfg.Provider
+	if provider == "" {
+		provider = domain.InferTrackerProvider(project.RepoOriginURL)
+	}
+	if provider != domain.TrackerProviderGitHub {
+		return domain.TrackerRepo{}, fmt.Errorf("dependency roots require GitHub, project resolves to %q", provider)
+	}
+	native := strings.TrimSpace(cfg.Repo)
+	if native == "" {
+		raw := strings.TrimSpace(project.RepoOriginURL)
+		if strings.HasPrefix(raw, "git@") {
+			if _, rest, ok := strings.Cut(raw, "@"); ok {
+				if _, path, ok := strings.Cut(rest, ":"); ok {
+					native = path
+				}
+			}
+		} else if parsed, err := url.Parse(raw); err == nil {
+			native = strings.TrimPrefix(parsed.Path, "/")
+		}
+		native = strings.TrimSuffix(native, ".git")
+	}
+	owner, repo, ok := strings.Cut(native, "/")
+	if !ok || owner == "" || repo == "" || strings.Contains(repo, "/") || strings.ContainsAny(native, "# \t\n\r") {
+		return domain.TrackerRepo{}, fmt.Errorf("project has no valid GitHub repository scope")
+	}
+	return domain.TrackerRepo{Provider: domain.TrackerProviderGitHub, Native: owner + "/" + repo}, nil
+}
+
+func sameRepo(a, b string) bool {
+	return strings.EqualFold(strings.Trim(strings.TrimSpace(a), "/"), strings.Trim(strings.TrimSpace(b), "/"))
+}
+
+func activeIssues(sessions []domain.SessionRecord) map[string]bool {
+	active := make(map[string]bool, len(sessions))
+	for _, session := range sessions {
+		if session.IsTerminated || session.IssueID == "" {
+			continue
+		}
+		if repo, issue, ok := parseGitHubIssueID(string(session.IssueID)); ok {
+			active[repoIssueKey(repo, issue)] = true
+		}
+	}
+	return active
+}
+
+// ActiveIssueKeys returns current AO session claims in the same canonical
+// repository/issue form used by dependency admission.
+func ActiveIssueKeys(sessions []domain.SessionRecord) map[string]bool {
+	return activeIssues(sessions)
+}
+
+func parseGitHubIssueID(id string) (string, int, bool) {
+	native, ok := strings.CutPrefix(strings.TrimSpace(id), "github:")
+	if !ok {
+		return "", 0, false
+	}
+	repo, numberText, ok := strings.Cut(native, "#")
+	if !ok {
+		return "", 0, false
+	}
+	issue, err := strconv.Atoi(numberText)
+	if err != nil || issue <= 0 || !strings.Contains(repo, "/") {
+		return "", 0, false
+	}
+	return strings.ToLower(repo), issue, true
+}
+
+func repoIssueKey(repo string, issue int) string {
+	return strings.ToLower(repo) + "#" + strconv.Itoa(issue)
+}
+
+func rootKey(project string, issue int) string {
+	return project + "#" + strconv.Itoa(issue)
+}
+
+func rootConfig(roots []domain.TrackerDependencyRoot, issue int) domain.TrackerDependencyRoot {
+	for _, root := range roots {
+		if root.Issue == issue {
+			return root
+		}
+	}
+	return domain.TrackerDependencyRoot{}
+}
+
+func containsLogin(values []string, login string) bool {
+	for _, value := range values {
+		if strings.EqualFold(strings.TrimSpace(value), login) {
+			return true
+		}
+	}
+	return false
+}
+
+func containsStringFold(values []string, login string) bool { return containsLogin(values, login) }
+
+func firstNonEmpty(values ...string) string {
+	for _, value := range values {
+		if strings.TrimSpace(value) != "" {
+			return value
+		}
+	}
+	return ""
+}

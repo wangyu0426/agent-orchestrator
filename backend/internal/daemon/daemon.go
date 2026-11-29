@@ -901,6 +901,7 @@ func Run(buildVersion string) (retErr error) {
 		<-reportDeliveryDone
 	}()
 	lcStack.trackerDone = startTrackerIntake(ctx, cfg, store, sessionSvc, tracker, log)
+	lcStack.dependencyDone = startTrackerDependencyResolver(ctx, cfg, store, tracker, log)
 
 	hostCommands := systemexec.New(cfg.DataDir)
 	systemChecks := systemcheck.NewWithCommandRunner(agentSvc, hostCommands, hostCommands)

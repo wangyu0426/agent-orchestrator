@@ -9393,10 +9393,17 @@ export interface components {
             /** @description Installed shells, one per real binary. */
             shells: components["schemas"]["TerminalShellResponse"][];
         };
+        TrackerDependencyRoot: {
+            issue: number;
+            releaseAssignee: string;
+        };
         TrackerIntakeConfig: {
             assignee?: string;
+            dependencyRoots?: components["schemas"]["TrackerDependencyRoot"][];
             disabled?: boolean;
             enabled?: boolean;
+            /** @enum {string} */
+            noPRCompletionPolicy?: "closed_completed" | "never";
             /** @enum {string} */
             provider?: "github" | "gitlab";
             repo?: string;

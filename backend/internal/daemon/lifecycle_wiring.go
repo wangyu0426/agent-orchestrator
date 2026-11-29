@@ -67,6 +67,7 @@ type lifecycleStack struct {
 	autoReviewDone   <-chan struct{}
 	scmDone          <-chan struct{}
 	trackerDone      <-chan struct{}
+	dependencyDone   <-chan struct{}
 	herdr            *herdr.Server
 	automationDone   <-chan struct{}
 	// activity is the activity observer. It polls only once
@@ -236,6 +237,9 @@ func (l *lifecycleStack) Stop() {
 	}
 	if l.trackerDone != nil {
 		<-l.trackerDone
+	}
+	if l.dependencyDone != nil {
+		<-l.dependencyDone
 	}
 	if l.automationDone != nil {
 		<-l.automationDone

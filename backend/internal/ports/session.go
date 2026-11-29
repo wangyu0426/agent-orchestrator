@@ -52,7 +52,18 @@ type SpawnConfig struct {
 	// on another PR. Only ordinary repository projects can honor it.
 	BaseBranch       string
 	RequireNewBranch bool
-	Prompt           string
+	// RequireFreshDefaultBranch makes worker creation fail if the configured or
+	// repository-default remote branch cannot be refreshed before worktree
+	// creation. Tracker dependency release uses it to avoid starting on a stale
+	// base after prerequisite merges.
+	RequireFreshDefaultBranch bool
+	// RequiredBaseBranch pins dependency-gated tracker work to the expected
+	// repository target branch used for completion evidence.
+	RequiredBaseBranch string
+	// RequiredBaseCommits are verified reachable from the freshly fetched root
+	// repository branch before the worker worktree is created.
+	RequiredBaseCommits []string
+	Prompt              string
 	// AgentConfig overrides the resolved project/role agent config for this
 	// single spawn. Empty fields keep the project defaults.
 	AgentConfig AgentConfig

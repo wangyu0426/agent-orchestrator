@@ -284,8 +284,9 @@ surface (`npm run sqlc`, `npm run api`).
 
 - **Tracker mirroring**: GitHub/GitLab intake is wired and can spawn workers
   when both `AO_TRACKER_INTAKE=on` and a project assignee rule enable it.
-  It remains read-only toward issues: lifecycle-to-issue comments/transitions
-  are not implemented.
+  Explicit GitHub dependency roots also release ready descendants by adding a
+  configured assignee after dependency and merged-base verification. AO does
+  not comment on issues, transition them, or modify dependency links.
 - **Full raw PR/tracker fact surfacing**: the SCM observer writes facts and the
   desktop consumes concise PR summaries, but exposing the full raw `pr_*` /
   `tracker_*` CDC events to live consumers

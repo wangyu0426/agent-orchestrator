@@ -456,6 +456,8 @@ func classifyError(resp *http.Response, body []byte) error {
 	switch resp.StatusCode {
 	case http.StatusNotFound:
 		return fmt.Errorf("%w: %s", ErrNotFound, msg)
+	case http.StatusGone:
+		return fmt.Errorf("%w: %s", ErrDependencyEndpointUnavailable, msg)
 	case http.StatusTooManyRequests:
 		return httpkit.BuildRateLimitError(resp, msg, ErrRateLimited)
 	case http.StatusUnauthorized:

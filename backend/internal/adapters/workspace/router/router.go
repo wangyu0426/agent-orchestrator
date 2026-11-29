@@ -62,6 +62,15 @@ func (w *Workspace) FetchDefaultBranch(ctx context.Context, repoPath string, tar
 	return w.git.FetchDefaultBranch(ctx, repoPath, target)
 }
 
+// ResolveDefaultBranchCommit delegates immutable base verification to the Git adapter.
+func (w *Workspace) ResolveDefaultBranchCommit(ctx context.Context, repoPath, baseRef string, requiredCommits []string) (string, error) {
+	resolver, ok := w.git.(ports.WorkspaceDefaultBranchCommitResolver)
+	if !ok {
+		return "", errors.New("workspace router: Git adapter does not support default branch commit verification")
+	}
+	return resolver.ResolveDefaultBranchCommit(ctx, repoPath, baseRef, requiredCommits)
+}
+
 // RenameTaskBranch delegates task branch naming to the Git adapter.
 func (w *Workspace) RenameTaskBranch(ctx context.Context, info ports.WorkspaceProjectInfo, branch string) (ports.WorkspaceProjectInfo, error) {
 	namer, ok := w.git.(ports.WorkspaceTaskNamer)

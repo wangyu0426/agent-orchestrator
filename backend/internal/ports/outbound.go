@@ -422,6 +422,14 @@ type WorkspaceDefaultBranchRefresher interface {
 	FetchDefaultBranch(ctx context.Context, repoPath string, target WorkspaceDefaultBranch) error
 }
 
+// WorkspaceDefaultBranchCommitResolver resolves a fetched branch to an
+// immutable commit and verifies that each required commit is in its history.
+// Dependency-gated tracker work uses it to ensure successors start from a base
+// containing their completed prerequisites.
+type WorkspaceDefaultBranchCommitResolver interface {
+	ResolveDefaultBranchCommit(ctx context.Context, repoPath, baseRef string, requiredCommits []string) (string, error)
+}
+
 // WorkspaceDefaultBranch is a locally resolved default-branch target. BaseRef
 // is canonical (for example refs/remotes/upstream/main), so materialization
 // never has to reconstruct the remote decision from an ambiguous slash.

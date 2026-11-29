@@ -53,6 +53,13 @@ const (
 	// it moves to a newly installed harness release. Provider prompt caches
 	// expire well within it, so the move costs no cached context.
 	DefaultVersionRefreshIdle = 10 * time.Minute
+	// DefaultTrackerDependencyResolverInterval is the cadence for the opt-in
+	// GitHub dependency resolver. Its poll loop also runs once at daemon start.
+	DefaultTrackerDependencyResolverInterval = 5 * time.Minute
+	// MinTrackerDependencyResolverInterval is the shortest supported resolver cadence.
+	MinTrackerDependencyResolverInterval = time.Minute
+	// MaxTrackerDependencyResolverInterval is the longest supported resolver cadence.
+	MaxTrackerDependencyResolverInterval = 24 * time.Hour
 	// MinHarnessUpdateInterval is the shortest AO_HARNESS_UPDATE_INTERVAL accepted.
 	MinHarnessUpdateInterval = time.Hour
 	// DefaultAgent is the compatibility value used when AO_AGENT is unset. The
@@ -250,10 +257,13 @@ type Config struct {
 	GitLab GitLabConfig
 	// TrackerIntake gates the issue-intake observer daemon-wide
 	// (AO_TRACKER_INTAKE).
-	TrackerIntake     bool
-	WorkerQuota       *workerquota.Policy
-	ReviewerQuota     *workerquota.Policy
-	OrchestratorQuota *workerquota.Policy
+	TrackerIntake bool
+	// TrackerDependencyResolverInterval sets the cadence for the opt-in
+	// project-root dependency resolver (AO_TRACKER_DEPENDENCY_RESOLVER_INTERVAL).
+	TrackerDependencyResolverInterval time.Duration
+	WorkerQuota                       *workerquota.Policy
+	ReviewerQuota                     *workerquota.Policy
+	OrchestratorQuota                 *workerquota.Policy
 	// StructuredReview controls opt-in parsing and authorization of structured
 	// AO-REVIEW review-body decisions on submitted COMMENTED reviews.
 	StructuredReview structuredreview.Policy
@@ -341,16 +351,17 @@ func Load() (Config, error) {
 			Remote:      TelemetryRemoteOff,
 			PostHogHost: DefaultTelemetryPostHogHost,
 		},
-		CloudOffering:          true,
-		LocalOffering:          true,
-		HarnessUpdateChecks:    true,
-		HarnessUpdateInterval:  DefaultHarnessUpdateInterval,
-		UpdateWhileRunning:     true,
-		VersionRefresh:         true,
-		VersionRefreshIdle:     DefaultVersionRefreshIdle,
-		TUIVersionRefresh:      true,
-		UpdateWhenIdle:         true,
-		ManagedHarnessInstalls: true,
+		CloudOffering:                     true,
+		LocalOffering:                     true,
+		HarnessUpdateChecks:               true,
+		HarnessUpdateInterval:             DefaultHarnessUpdateInterval,
+		UpdateWhileRunning:                true,
+		VersionRefresh:                    true,
+		VersionRefreshIdle:                DefaultVersionRefreshIdle,
+		TUIVersionRefresh:                 true,
+		UpdateWhenIdle:                    true,
+		ManagedHarnessInstalls:            true,
+		TrackerDependencyResolverInterval: DefaultTrackerDependencyResolverInterval,
 	}
 
 	if raw := os.Getenv("AO_PORT"); raw != "" {
@@ -692,6 +703,16 @@ func Load() (Config, error) {
 			return Config{}, err
 		}
 		cfg.TrackerIntake = v
+	}
+	if raw, ok := os.LookupEnv("AO_TRACKER_DEPENDENCY_RESOLVER_INTERVAL"); ok && strings.TrimSpace(raw) != "" {
+		d, err := parsePositiveDuration("AO_TRACKER_DEPENDENCY_RESOLVER_INTERVAL", strings.TrimSpace(raw))
+		if err != nil {
+			return Config{}, err
+		}
+		if d < MinTrackerDependencyResolverInterval || d > MaxTrackerDependencyResolverInterval {
+			return Config{}, fmt.Errorf("invalid AO_TRACKER_DEPENDENCY_RESOLVER_INTERVAL %q: must be between %s and %s", raw, MinTrackerDependencyResolverInterval, MaxTrackerDependencyResolverInterval)
+		}
+		cfg.TrackerDependencyResolverInterval = d
 	}
 
 	quotas, err := loadRoleQuotas()

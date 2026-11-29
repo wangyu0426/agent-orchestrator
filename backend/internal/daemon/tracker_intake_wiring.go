@@ -5,6 +5,7 @@ import (
 	"log/slog"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/config"
+	"github.com/aoagents/agent-orchestrator/backend/internal/observe/dependencyresolver"
 	trackerintake "github.com/aoagents/agent-orchestrator/backend/internal/observe/trackerintake"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 	sessionsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/session"
@@ -28,6 +29,22 @@ func startTrackerIntake(ctx context.Context, cfg config.Config, store *sqlite.St
 		Adapter: tracker,
 	}
 	observer := trackerintake.New(resolver, store, sessions, trackerintake.Config{
+		Logger:          logger,
+		ProjectDefaults: cfg.ProjectDefaults,
+	})
+	return observer.Start(ctx)
+}
+
+// startTrackerDependencyResolver shares the normal tracker adapter and is
+// gated by the same daemon-wide kill switch as issue intake. The observer
+// itself reads project roots on every poll and starts with an immediate scan.
+func startTrackerDependencyResolver(ctx context.Context, cfg config.Config, store *sqlite.Store, tracker ports.Tracker, logger *slog.Logger) <-chan struct{} {
+	if !cfg.TrackerIntake {
+		return nil
+	}
+	resolver := trackerintake.SingleTrackerResolver{Adapter: tracker}
+	observer := dependencyresolver.New(resolver, store, dependencyresolver.Config{
+		Tick:            cfg.TrackerDependencyResolverInterval,
 		Logger:          logger,
 		ProjectDefaults: cfg.ProjectDefaults,
 	})
