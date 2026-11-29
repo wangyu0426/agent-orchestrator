@@ -281,6 +281,8 @@ var shippedMigrations = map[int64]string{
 	20261128071216331: "20261128071216331_pr_conversation_feedback_unverified.sql",
 	20261128104859986: "20261128104859986_github_review_provider_state.sql",
 	20261128123128853: "20261128123128853_github_review_request_fingerprint.sql",
+	20261128164625943: "20261128164625943_session_chat_controller_release.sql",
+	20261128184549967: "20261128184549967_session_runtime_tree_release.sql",
 }
 
 // burnedVersion reports version numbers that must never be (re)used: they
@@ -509,7 +511,7 @@ INSERT INTO projects (
 		t.Fatalf("repeat migrate on repaired schema: %v", err)
 	}
 	for table, want := range map[string][]string{
-		"sessions":      {"diff_base_sha", "diff_base_ref", "reviewer_harness", "browser_capability_verifier", "auto_inject_review", "auto_inject_ci"},
+		"sessions":      {"diff_base_sha", "diff_base_ref", "reviewer_harness", "browser_capability_verifier", "auto_inject_review", "auto_inject_ci", "controller_released_generation", "runtime_tree_released_launch_id"},
 		"pr":            {"auto_inject_ci"},
 		"notifications": {"resolved_at"},
 	} {

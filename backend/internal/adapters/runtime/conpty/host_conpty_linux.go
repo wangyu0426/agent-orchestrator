@@ -12,10 +12,12 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
 	"github.com/creack/pty"
+	"golang.org/x/sys/unix"
 )
 
 // linuxPTYConn is a native Linux pseudoterminal owned by the detached host.
@@ -37,6 +39,8 @@ type linuxPTYConn struct {
 }
 
 const linuxPTYCloseGrace = 250 * time.Millisecond
+
+var linuxPTYHostSubreaper atomic.Bool
 
 func newConPTY(cwd, shellCmd string, shellArgs []string, cols, rows uint16) (ptyConn, error) {
 	// shellCmd and shellArgs are the runtime launch argv assembled by AO's
@@ -74,6 +78,18 @@ func newConPTY(cwd, shellCmd string, shellArgs []string, cols, rows uint16) (pty
 	return c, nil
 }
 
+// preparePTYHostProcess makes the dedicated pty-host a child subreaper. When
+// the shell's descendants call setsid and their immediate parents exit, Linux
+// reparents them here instead of PID 1, so teardown can still identify and
+// verify every live descendant for this single-session host.
+func preparePTYHostProcess() error {
+	if err := unix.Prctl(unix.PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0); err != nil {
+		return fmt.Errorf("enable child subreaper: %w", err)
+	}
+	linuxPTYHostSubreaper.Store(true)
+	return nil
+}
+
 func (c *linuxPTYConn) wait() {
 	err := c.cmd.Wait()
 	code := 0
@@ -102,11 +118,12 @@ func (c *linuxPTYConn) Resize(cols, rows int) error {
 func (c *linuxPTYConn) Close() error {
 	var closeErr error
 	c.closeOnce.Do(func() {
+		var teardownErr error
 		if c.leaderPID > 0 && c.leaderStartTime > 0 {
 			// Phase 1: Discover session members and ask them to exit. SIGHUP
 			// first, as a closing terminal would: an interactive shell ignores
 			// SIGTERM, so without it every close waited out the grace.
-			procs := linuxFindSessionProcesses(c.leaderPID, c.leaderStartTime)
+			procs, _ := linuxFindSessionProcessesChecked(c.leaderPID, c.leaderStartTime)
 			if len(procs) > 0 {
 				signalValidatedSessionProcs(procs, syscall.SIGHUP)
 				signalValidatedSessionProcs(procs, syscall.SIGTERM)
@@ -119,17 +136,30 @@ func (c *linuxPTYConn) Close() error {
 			// (b) Late children spawned by a SIGTERM trap/exit handler before the parent exited.
 			// A bounded loop ensures repeated sweeps with SIGKILL until the session is empty.
 			for attempt := 0; attempt < 3; attempt++ {
-				remaining := linuxFindSessionProcesses(c.leaderPID, c.leaderStartTime)
+				remaining, scanErr := linuxFindSessionProcessesChecked(c.leaderPID, c.leaderStartTime)
+				if scanErr != nil {
+					teardownErr = errors.Join(teardownErr, fmt.Errorf("inspect PTY session %d during teardown: %w", c.leaderPID, scanErr))
+					break
+				}
 				if len(remaining) == 0 {
 					break
 				}
 				signalValidatedSessionProcs(remaining, syscall.SIGKILL)
 				_ = waitForProcIdentitiesExit(remaining, linuxPTYCloseGrace)
 			}
+			remaining, scanErr := linuxFindSessionProcessesChecked(c.leaderPID, c.leaderStartTime)
+			if scanErr != nil {
+				teardownErr = errors.Join(teardownErr, fmt.Errorf("confirm PTY session %d teardown: %w", c.leaderPID, scanErr))
+			} else if len(remaining) > 0 {
+				teardownErr = errors.Join(teardownErr, fmt.Errorf("PTY session %d still has %d process(es) after teardown", c.leaderPID, len(remaining)))
+			}
+		} else {
+			teardownErr = errors.New("PTY leader identity is unavailable; process tree teardown is unconfirmed")
 		}
 		if c.pty != nil {
 			closeErr = c.pty.Close()
 		}
+		closeErr = errors.Join(teardownErr, closeErr)
 	})
 	return closeErr
 }
@@ -180,16 +210,26 @@ func readLinuxProcInfo(pid int) (linuxProcInfo, error) {
 }
 
 func linuxFindSessionProcesses(sid int, leaderStartTime uint64) []linuxProcInfo {
+	procs, _ := linuxFindSessionProcessesChecked(sid, leaderStartTime)
+	return procs
+}
+
+// linuxFindSessionProcessesChecked returns an error when the process table
+// could not be inspected completely. Teardown may signal the identities it did
+// observe, but it may acknowledge completion only after a complete empty scan.
+func linuxFindSessionProcessesChecked(sid int, leaderStartTime uint64) ([]linuxProcInfo, error) {
 	if sid <= 0 || leaderStartTime == 0 {
-		return nil
+		return nil, errors.New("invalid PTY session identity")
 	}
 	entries, err := os.ReadDir("/proc")
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	selfPID := os.Getpid()
+	isSubreaper := linuxPTYHostSubreaper.Load()
 	procMap := make(map[int]linuxProcInfo)
 	var allProcs []linuxProcInfo
+	var scanErr error
 	for _, entry := range entries {
 		if !entry.IsDir() {
 			continue
@@ -200,6 +240,10 @@ func linuxFindSessionProcesses(sid int, leaderStartTime uint64) []linuxProcInfo 
 		}
 		info, err := readLinuxProcInfo(pid)
 		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			scanErr = errors.Join(scanErr, fmt.Errorf("read process %d: %w", pid, err))
 			continue
 		}
 		procMap[pid] = info
@@ -211,7 +255,7 @@ func linuxFindSessionProcesses(sid int, leaderStartTime uint64) []linuxProcInfo 
 		// If PID sid is occupied by a process with a different start time than our recorded
 		// leader start time, the PID has been recycled for an unrelated process or session.
 		if leaderProc.startTime != leaderStartTime {
-			return nil
+			return nil, fmt.Errorf("PTY session leader pid %d has a different start identity", sid)
 		}
 	}
 
@@ -221,6 +265,13 @@ func linuxFindSessionProcesses(sid int, leaderStartTime uint64) []linuxProcInfo 
 			if p.startTime >= leaderStartTime {
 				inSession[p.pid] = true
 			}
+		}
+		// The pty-host runs one PTY launch and is its child subreaper. Any
+		// descendant that escaped the original SID and was reparented after an
+		// ancestor exited is therefore a direct child of this host. The start
+		// time fence excludes processes that predate this PTY generation.
+		if isSubreaper && p.pid != sid && p.ppid == selfPID && p.startTime >= leaderStartTime {
+			inSession[p.pid] = true
 		}
 	}
 
@@ -245,7 +296,7 @@ func linuxFindSessionProcesses(sid int, leaderStartTime uint64) []linuxProcInfo 
 			sessionProcs = append(sessionProcs, p)
 		}
 	}
-	return sessionProcs
+	return sessionProcs, scanErr
 }
 
 // processAliveWithIdentity verifies that the process at pid is currently alive,

@@ -507,6 +507,34 @@ func (s *Store) SetSessionRuntimeReleased(ctx context.Context, id domain.Session
 	return rows > 0, nil
 }
 
+// SetSessionControllerReleased records a Chat host confirmed absent during
+// reconnect-only recovery, only while the session still names that generation.
+func (s *Store) SetSessionControllerReleased(ctx context.Context, id domain.SessionID, generation string) (bool, error) {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	rows, err := s.qw.SetSessionControllerReleased(ctx, gen.SetSessionControllerReleasedParams{
+		ID: id, ControllerGeneration: generation,
+	})
+	if err != nil {
+		return false, fmt.Errorf("set session controller release for %s: %w", id, err)
+	}
+	return rows > 0, nil
+}
+
+// SetSessionRuntimeTreeReleased records confirmed teardown only while the row
+// still names the exact runtime launch that was stopped.
+func (s *Store) SetSessionRuntimeTreeReleased(ctx context.Context, id domain.SessionID, launchID string) (bool, error) {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	rows, err := s.qw.SetSessionRuntimeTreeReleased(ctx, gen.SetSessionRuntimeTreeReleasedParams{
+		ID: id, LaunchID: launchID,
+	})
+	if err != nil {
+		return false, fmt.Errorf("set session runtime tree release for %s: %w", id, err)
+	}
+	return rows > 0, nil
+}
+
 // UpdateSessionModel changes only the selected model, leaving concurrent
 // lifecycle and controller ownership updates intact.
 func (s *Store) UpdateSessionModel(ctx context.Context, id domain.SessionID, model string) (bool, error) {
@@ -1261,6 +1289,8 @@ func rowToRecord(row gen.GetSessionRow) domain.SessionRecord {
 			RuntimeHandleID:                  row.RuntimeHandleID,
 			RuntimeLaunchID:                  row.RuntimeLaunchID,
 			RuntimeReleasedLaunchID:          row.RuntimeReleasedLaunchID,
+			ControllerReleasedGeneration:     row.ControllerReleasedGeneration,
+			RuntimeTreeReleasedLaunchID:      row.RuntimeTreeReleasedLaunchID,
 			AgentSessionID:                   row.AgentSessionID,
 			AgentSessionIDLaunchID:           row.AgentSessionIDLaunchID,
 			NativeIdentityObservedAt:         nullTimeToTime(row.NativeIdentityObservedAt),

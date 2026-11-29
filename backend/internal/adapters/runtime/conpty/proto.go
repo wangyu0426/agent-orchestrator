@@ -11,7 +11,7 @@ import (
 )
 
 const (
-	conPTYHostProtocolVersion         = 4
+	conPTYHostProtocolVersion         = 5
 	conPTYStyledOutputProtocolVersion = 2
 	// Older hosts ignore MsgWatchForegroundReq and would stream raw output.
 	conPTYForegroundProtocolVersion = 3
@@ -35,6 +35,7 @@ const (
 	MsgForegroundState    byte = 0x0c // host -> watcher: JSON ForegroundPayload, sent on change
 	MsgWatchTitleReq      byte = 0x0d // client -> host: empty; turns the connection into a title watcher
 	MsgTitleState         byte = 0x0e // host -> watcher: JSON TitlePayload, sent on change
+	MsgKillAck            byte = 0x0f // host -> client: PTY process tree teardown completed
 )
 
 // JSON payload structs shared with later tasks (kept minimal).

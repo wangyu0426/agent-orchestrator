@@ -839,6 +839,8 @@ type Session struct {
 	AcceptedDeliveryID               string
 	AcceptedDeliveryLaunchID         string
 	SessionSandbox                   string
+	ControllerReleasedGeneration     string
+	RuntimeTreeReleasedLaunchID      string
 }
 
 type SessionAgentAccount struct {

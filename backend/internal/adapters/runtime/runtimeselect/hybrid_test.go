@@ -21,6 +21,29 @@ type fakeBackend struct {
 	childErr     error
 }
 
+type treeReleaseBackend struct {
+	*fakeBackend
+	released  bool
+	confirmed bool
+	commits   int
+}
+
+func (b *treeReleaseBackend) DestroyFencedRuntime(_ context.Context, ref ports.FencedRuntimeRef) (bool, error) {
+	b.record("fenced-destroy", ref.Handle)
+	return b.released, nil
+}
+
+func (b *treeReleaseBackend) ConfirmRuntimeTreeReleased(_ context.Context, ref ports.FencedRuntimeRef) (bool, error) {
+	b.record("confirm-tree", ref.Handle)
+	return b.confirmed, nil
+}
+
+func (b *treeReleaseBackend) CommitRuntimeTreeReleased(_ context.Context, ref ports.FencedRuntimeRef) error {
+	b.record("commit-tree", ref.Handle)
+	b.commits++
+	return nil
+}
+
 func (f *fakeBackend) record(call string, handle ports.RuntimeHandle) {
 	f.calls = append(f.calls, call)
 	f.handles = append(f.handles, handle)
@@ -80,6 +103,47 @@ func TestHybridRuntimeRoutesChildLiveness(t *testing.T) {
 				t.Fatalf("child route for %q = %v, %v", prefix, backend.calls, backend.handles)
 			}
 		}
+	}
+}
+
+func TestHybridRuntimeRequiresAndRoutesTreeReleaseEvidence(t *testing.T) {
+	legacy := &fakeBackend{}
+	direct := &treeReleaseBackend{fakeBackend: &fakeBackend{}, released: true, confirmed: true}
+	runtime := newHybridRuntime(legacy, direct, nil, "Linux")
+
+	legacyRef := ports.FencedRuntimeRef{
+		Handle: ports.RuntimeHandle{ID: "legacy-session"}, SessionID: "legacy-session", Generation: "launch-legacy",
+	}
+	released, err := runtime.DestroyFencedRuntime(context.Background(), legacyRef)
+	if err != nil || released {
+		t.Fatalf("tmux tree release = (%v, %v), want successful stop without evidence", released, err)
+	}
+	if !reflect.DeepEqual(legacy.calls, []string{"destroy"}) {
+		t.Fatalf("tmux calls = %v, want only generic destroy", legacy.calls)
+	}
+
+	directRef := ports.FencedRuntimeRef{
+		Handle:    ports.RuntimeHandle{ID: directHandlePrefix + "direct-session"},
+		SessionID: "direct-session", Generation: "launch-direct",
+	}
+	released, err = runtime.DestroyFencedRuntime(context.Background(), directRef)
+	if err != nil || !released {
+		t.Fatalf("direct tree release = (%v, %v), want adapter evidence", released, err)
+	}
+	confirmed, err := runtime.ConfirmRuntimeTreeReleased(context.Background(), directRef)
+	if err != nil || !confirmed {
+		t.Fatalf("direct confirmation = (%v, %v), want adapter proof", confirmed, err)
+	}
+	if err := runtime.CommitRuntimeTreeReleased(context.Background(), directRef); err != nil {
+		t.Fatalf("direct release commit: %v", err)
+	}
+	if !reflect.DeepEqual(direct.calls, []string{"fenced-destroy", "confirm-tree", "commit-tree"}) ||
+		direct.handles[0].ID != "direct-session" || direct.handles[1].ID != "direct-session" || direct.handles[2].ID != "direct-session" || direct.commits != 1 {
+		t.Fatalf("direct routed calls = %v handles=%v commits=%d", direct.calls, direct.handles, direct.commits)
+	}
+	confirmed, err = runtime.ConfirmRuntimeTreeReleased(context.Background(), legacyRef)
+	if err != nil || confirmed {
+		t.Fatalf("tmux confirmation = (%v, %v), want fail-closed false", confirmed, err)
 	}
 }
 

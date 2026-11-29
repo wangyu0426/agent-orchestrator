@@ -27,6 +27,7 @@ const (
 	dialTimeout      = 3 * time.Second
 	getOutputTimeout = 3 * time.Second
 	isAliveTimeout   = 2 * time.Second
+	killTimeout      = 15 * time.Second
 )
 
 // dialHost opens a TCP connection to addr with a deadline. Callers close it.
@@ -311,20 +312,51 @@ func isConnRefused(err error) bool {
 // the host is already absent; other transport failures are preserved so
 // Destroy can combine them with its final PID evidence.
 func clientKill(addr string) error {
+	_, err := clientKillWithAck(addr)
+	return err
+}
+
+// clientKillWithAck reports whether the host completed its graceful PTY close.
+// A refused connection remains idempotent for callers of clientKill, but it is
+// not proof that a supervised process tree was stopped.
+func clientKillWithAck(addr string) (bool, error) {
 	conn, err := dialHost(addr, isAliveTimeout)
 	if err != nil {
 		if isConnRefused(err) {
-			return nil
+			return false, nil
 		}
-		return fmt.Errorf("dial pty-host for kill: %w", err)
+		return false, fmt.Errorf("dial pty-host for kill: %w", err)
 	}
 	defer func() { _ = conn.Close() }()
-	_ = conn.SetDeadline(time.Now().Add(isAliveTimeout))
+	_ = conn.SetDeadline(time.Now().Add(killTimeout))
 	killFrame, _ := EncodeMessage(MsgKillReq, nil) // nil payload, never overflows
 	if _, err := conn.Write(killFrame); err != nil {
-		return fmt.Errorf("write pty-host kill request: %w", err)
+		return false, fmt.Errorf("write pty-host kill request: %w", err)
 	}
-	return nil
+	ack := make(chan struct{}, 1)
+	parser := NewMessageParser(func(msgType byte, payload []byte) {
+		if msgType == MsgKillAck && len(payload) == 0 {
+			select {
+			case ack <- struct{}{}:
+			default:
+			}
+		}
+	})
+	buf := make([]byte, 32*1024)
+	for {
+		n, readErr := conn.Read(buf)
+		if n > 0 {
+			parser.Feed(buf[:n])
+			select {
+			case <-ack:
+				return true, nil
+			default:
+			}
+		}
+		if readErr != nil {
+			return false, fmt.Errorf("read pty-host teardown acknowledgement: %w", readErr)
+		}
+	}
 }
 
 // clientWatchForeground calls fn for every MsgForegroundState until ctx ends

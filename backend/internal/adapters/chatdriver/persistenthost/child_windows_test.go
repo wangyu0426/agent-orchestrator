@@ -132,7 +132,23 @@ func TestWindowsProviderJobReapsGrandchild(t *testing.T) {
 			t.Cleanup(func() {
 				_ = Shutdown(context.Background(), dataDir, cfg.SessionID)
 			})
-			d := awaitDescriptor(t, dataDir, cfg.SessionID)
+			var d Descriptor
+			descriptorDeadline := time.Now().Add(3 * time.Second)
+			for time.Now().Before(descriptorDeadline) {
+				if current, err := readDescriptor(dataDir, cfg.SessionID); err == nil {
+					d = current
+					break
+				}
+				select {
+				case runErr := <-done:
+					t.Fatalf("chat host exited before publishing its descriptor: %v", runErr)
+				default:
+				}
+				time.Sleep(20 * time.Millisecond)
+			}
+			if d.SessionID == "" {
+				t.Fatal("chat host descriptor not published before startup deadline")
+			}
 			var pid int
 			deadline := time.Now().Add(3 * time.Second)
 			for time.Now().Before(deadline) {
