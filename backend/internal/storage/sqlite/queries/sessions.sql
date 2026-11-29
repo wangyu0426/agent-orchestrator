@@ -133,6 +133,23 @@ UPDATE sessions
 SET runtime_released_launch_id = sqlc.arg(launch_id)
 WHERE id = sqlc.arg(id) AND runtime_launch_id = sqlc.arg(launch_id);
 
+-- name: SetSessionControllerReleased :execrows
+-- Records a Chat host confirmed absent by reconnect-only startup recovery.
+-- Generation fencing prevents a stale probe from releasing a replacement host.
+UPDATE sessions
+SET controller_released_generation = sqlc.arg(controller_generation)
+WHERE id = sqlc.arg(id)
+  AND session_mode = 'chat'
+  AND controller_generation = sqlc.arg(controller_generation);
+
+-- name: SetSessionRuntimeTreeReleased :execrows
+-- Records a PTY runtime launch whose complete process tree was confirmed absent.
+-- Generation fencing prevents a stale teardown from releasing a replacement launch.
+UPDATE sessions
+SET runtime_tree_released_launch_id = sqlc.arg(launch_id)
+WHERE id = sqlc.arg(id)
+  AND runtime_launch_id = sqlc.arg(launch_id);
+
 -- name: UpdateSessionArtifactOutput :execrows
 -- Narrow write for lifecycle.Manager.ReconcileSessionOutputType: touches only
 -- the two output-derivation columns. A full read-then-UpdateSession write here
@@ -297,7 +314,7 @@ SELECT id, project_id, num, issue_id, kind, harness,
     claude_activity_facts, codex_activity_facts,
     hibernated_at, stale_binary_since, stale_binary_version, stale_binary_launch, stale_binary_switch_failed_at,
     client_request_id, client_request_hash, client_request_committed,
-    runtime_released_launch_id, import_source
+    runtime_released_launch_id, controller_released_generation, runtime_tree_released_launch_id, import_source
 FROM sessions WHERE id = ?;
 
 -- name: GetSessionByAutomationRunID :one
@@ -319,7 +336,7 @@ SELECT id, project_id, num, issue_id, kind, harness,
     claude_activity_facts, codex_activity_facts,
     hibernated_at, stale_binary_since, stale_binary_version, stale_binary_launch, stale_binary_switch_failed_at,
     client_request_id, client_request_hash, client_request_committed,
-    runtime_released_launch_id, import_source
+    runtime_released_launch_id, controller_released_generation, runtime_tree_released_launch_id, import_source
 FROM sessions WHERE automation_run_id = ?;
 
 -- name: ListSessionsByProject :many
@@ -341,7 +358,7 @@ SELECT id, project_id, num, issue_id, kind, harness,
     claude_activity_facts, codex_activity_facts,
     hibernated_at, stale_binary_since, stale_binary_version, stale_binary_launch, stale_binary_switch_failed_at,
     client_request_id, client_request_hash, client_request_committed,
-    runtime_released_launch_id, import_source
+    runtime_released_launch_id, controller_released_generation, runtime_tree_released_launch_id, import_source
 FROM sessions WHERE project_id IS ? ORDER BY num;
 
 -- name: ListAllSessions :many
@@ -363,7 +380,7 @@ SELECT id, project_id, num, issue_id, kind, harness,
     claude_activity_facts, codex_activity_facts,
     hibernated_at, stale_binary_since, stale_binary_version, stale_binary_launch, stale_binary_switch_failed_at,
     client_request_id, client_request_hash, client_request_committed,
-    runtime_released_launch_id, import_source
+    runtime_released_launch_id, controller_released_generation, runtime_tree_released_launch_id, import_source
 FROM sessions ORDER BY project_id, num;
 
 -- name: ListChatHibernationCandidates :many

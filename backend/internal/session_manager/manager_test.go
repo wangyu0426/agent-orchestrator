@@ -61,6 +61,7 @@ type fakeStore struct {
 	getProjectErr                      error
 	getSessionErr                      error
 	updateSessionErr                   error
+	setRuntimeTreeReleasedErr          error
 	hibernationCASConflicts            int
 	updateBrowserCapabilityVerifierErr error
 	deletePrepErr                      error
@@ -160,7 +161,8 @@ func (f *fakeStore) UpdateSession(_ context.Context, rec domain.SessionRecord) e
 		return f.updateSessionErr
 	}
 	// Like the real store, a full-row update never writes the title,
-	// artifact_dir, session_output_type, runtime_released_launch_id or branch
+	// artifact_dir, session_output_type, runtime_released_launch_id, controller_released_generation,
+	// runtime_tree_released_launch_id or branch
 	// naming facts; only their narrow writes do. Nor does it put back a
 	// renamed task's temporary branch.
 	if existing, ok := f.sessions[rec.ID]; ok {
@@ -168,6 +170,8 @@ func (f *fakeStore) UpdateSession(_ context.Context, rec domain.SessionRecord) e
 		rec.Metadata.ArtifactDir = existing.Metadata.ArtifactDir
 		rec.OutputType = existing.OutputType
 		rec.Metadata.RuntimeReleasedLaunchID = existing.Metadata.RuntimeReleasedLaunchID
+		rec.Metadata.ControllerReleasedGeneration = existing.Metadata.ControllerReleasedGeneration
+		rec.Metadata.RuntimeTreeReleasedLaunchID = existing.Metadata.RuntimeTreeReleasedLaunchID
 		rec.BranchNaming, rec.TemporaryBranch = existing.BranchNaming, existing.TemporaryBranch
 		if existing.TemporaryBranch != "" && rec.Metadata.Branch == existing.TemporaryBranch {
 			rec.Metadata.Branch = existing.Metadata.Branch
@@ -211,6 +215,27 @@ func (f *fakeStore) SetSessionRuntimeReleased(_ context.Context, id domain.Sessi
 		return false, nil
 	}
 	rec.Metadata.RuntimeReleasedLaunchID = launchID
+	f.sessions[id] = rec
+	return true, nil
+}
+func (f *fakeStore) SetSessionControllerReleased(_ context.Context, id domain.SessionID, generation string) (bool, error) {
+	rec, ok := f.sessions[id]
+	if !ok || domain.NormalizeSessionMode(rec.Mode) != domain.SessionModeChat || rec.Metadata.ControllerGeneration != generation {
+		return false, nil
+	}
+	rec.Metadata.ControllerReleasedGeneration = generation
+	f.sessions[id] = rec
+	return true, nil
+}
+func (f *fakeStore) SetSessionRuntimeTreeReleased(_ context.Context, id domain.SessionID, launchID string) (bool, error) {
+	if f.setRuntimeTreeReleasedErr != nil {
+		return false, f.setRuntimeTreeReleasedErr
+	}
+	rec, ok := f.sessions[id]
+	if !ok || rec.Metadata.RuntimeLaunchID != launchID {
+		return false, nil
+	}
+	rec.Metadata.RuntimeTreeReleasedLaunchID = launchID
 	f.sessions[id] = rec
 	return true, nil
 }
@@ -680,10 +705,15 @@ type fakeRuntime struct {
 	supervisedSequence      []bool
 	// exitedLaunches marks launches whose managed agent child is gone even
 	// though the pane (aliveByHandle) survives, as the strict probe reports it.
-	exitedLaunches map[string]bool
-	destroyedIDs   []string
-	fencedResult   ports.FencedProbeResult
-	fencedRefs     []ports.FencedRuntimeRef
+	exitedLaunches         map[string]bool
+	destroyedIDs           []string
+	fencedResult           ports.FencedProbeResult
+	fencedRefs             []ports.FencedRuntimeRef
+	treeReleaseEvidence    bool
+	treeReleaseConfirmed   bool
+	treeReleaseConfirmErr  error
+	treeReleaseCommitErr   error
+	treeReleaseCommitCalls int
 }
 
 func (r *fakeRuntime) Interrupt(_ context.Context, handle ports.RuntimeHandle) error {
@@ -826,6 +856,22 @@ func (r *fakeRuntime) Destroy(_ context.Context, handle ports.RuntimeHandle) err
 		r.aliveByHandle[handle.ID] = false
 	}
 	return nil
+}
+
+func (r *fakeRuntime) DestroyFencedRuntime(ctx context.Context, ref ports.FencedRuntimeRef) (bool, error) {
+	if err := r.Destroy(ctx, ref.Handle); err != nil {
+		return false, err
+	}
+	return r.treeReleaseEvidence, nil
+}
+
+func (r *fakeRuntime) ConfirmRuntimeTreeReleased(context.Context, ports.FencedRuntimeRef) (bool, error) {
+	return r.treeReleaseConfirmed, r.treeReleaseConfirmErr
+}
+
+func (r *fakeRuntime) CommitRuntimeTreeReleased(context.Context, ports.FencedRuntimeRef) error {
+	r.treeReleaseCommitCalls++
+	return r.treeReleaseCommitErr
 }
 func (r *fakeRuntime) base() *fakeRuntime { return r }
 func (r *fakeRuntime) IsAlive(_ context.Context, handle ports.RuntimeHandle) (bool, error) {
@@ -2348,6 +2394,7 @@ func TestRestore_RotatesSupervisedAgentGeneration_Agy(t *testing.T) {
 
 func TestExitAgentStopsOnlyControllerAndPreservesSessionIdentity(t *testing.T) {
 	m, st, runtime, _ := newManager()
+	runtime.treeReleaseEvidence = true
 	st.sessions["mer-1"] = domain.SessionRecord{
 		ID:        "mer-1",
 		ProjectID: "mer",
@@ -2387,8 +2434,103 @@ func TestExitAgentStopsOnlyControllerAndPreservesSessionIdentity(t *testing.T) {
 	if got.Metadata.RuntimeReleasedLaunchID != "launch-current" {
 		t.Fatalf("released launch = %q, want launch-current", got.Metadata.RuntimeReleasedLaunchID)
 	}
+	if got.Metadata.RuntimeTreeReleasedLaunchID != "launch-current" {
+		t.Fatalf("tree-released launch = %q, want launch-current after successful Destroy", got.Metadata.RuntimeTreeReleasedLaunchID)
+	}
 	if releasedAtDestroy != "launch-current" {
 		t.Fatalf("released launch when the runtime was destroyed = %q, want it recorded first", releasedAtDestroy)
+	}
+}
+
+type runtimeWithoutTreeReleaseEvidence struct{ runtimeController }
+
+func TestExitAgentDoesNotPromoteGenericDestroyToTreeRelease(t *testing.T) {
+	m, st, runtime, _ := newManager()
+	st.sessions["mer-1"] = domain.SessionRecord{
+		ID: "mer-1", ProjectID: "mer", Kind: domain.KindWorker, Harness: domain.HarnessCodex,
+		Activity: domain.Activity{State: domain.ActivityIdle},
+		Metadata: domain.SessionMetadata{
+			WorkspacePath: "/ws/mer-1", Branch: "ao/mer-1", RuntimeHandleID: "tmux-mer-1",
+			RuntimeLaunchID: "launch-current", AgentSessionID: "native-thread-1",
+		},
+	}
+	runtime.aliveByHandle = map[string]bool{"tmux-mer-1": true}
+	// This wrapper exposes the generic Runtime methods but no tree-release
+	// capability, as with adapters whose Destroy only reports command success.
+	m.runtime = runtimeWithoutTreeReleaseEvidence{runtimeController: runtime}
+
+	got, err := m.ExitAgent(ctx, "mer-1")
+	if err != nil {
+		t.Fatalf("ExitAgent: %v", err)
+	}
+	if runtime.destroyed != 1 || got.Metadata.RuntimeTreeReleasedLaunchID != "" {
+		t.Fatalf("generic destroy recorded tree release: destroys=%d release=%q", runtime.destroyed, got.Metadata.RuntimeTreeReleasedLaunchID)
+	}
+	if got.Metadata.RuntimeReleasedLaunchID != "launch-current" || got.Activity.State != domain.ActivityExited {
+		t.Fatalf("generic destroy did not preserve intentional session exit: %+v", got)
+	}
+}
+
+func TestStartupTreeReleaseRetainsEvidenceUntilStoreCommit(t *testing.T) {
+	m, st, runtime, _ := newManager()
+	rec := domain.SessionRecord{
+		ID: "mer-1", ProjectID: "mer", Kind: domain.KindWorker, Harness: domain.HarnessCodex,
+		Activity: domain.Activity{State: domain.ActivityExited},
+		Metadata: domain.SessionMetadata{
+			WorkspacePath: "/ws/mer-1", Branch: "ao/mer-1", RuntimeHandleID: "ptyhost-v1:mer-1",
+			RuntimeLaunchID: "launch-current",
+		},
+	}
+	st.sessions[rec.ID] = rec
+	runtime.treeReleaseConfirmed = true
+	storeErr := errors.New("sqlite write unavailable")
+	st.setRuntimeTreeReleasedErr = storeErr
+
+	if err := m.confirmRuntimeTreeReleasedAtStartup(ctx, rec); !errors.Is(err, storeErr) {
+		t.Fatalf("confirm with failed marker write = %v, want %v", err, storeErr)
+	}
+	if runtime.treeReleaseCommitCalls != 0 {
+		t.Fatalf("adapter evidence committed before SQLite marker: calls=%d", runtime.treeReleaseCommitCalls)
+	}
+	if st.sessions[rec.ID].Metadata.RuntimeTreeReleasedLaunchID != "" {
+		t.Fatal("failed marker write changed the stored release marker")
+	}
+
+	st.setRuntimeTreeReleasedErr = nil
+	if err := m.confirmRuntimeTreeReleasedAtStartup(ctx, rec); err != nil {
+		t.Fatalf("retry tree release confirmation: %v", err)
+	}
+	if got := st.sessions[rec.ID].Metadata.RuntimeTreeReleasedLaunchID; got != "launch-current" {
+		t.Fatalf("stored release marker = %q, want launch-current", got)
+	}
+	if runtime.treeReleaseCommitCalls != 1 {
+		t.Fatalf("adapter evidence commit calls = %d, want 1 after durable marker", runtime.treeReleaseCommitCalls)
+	}
+}
+
+func TestExitAgentDoesNotTreatDeadChildProbeAsTreeRelease(t *testing.T) {
+	m, st, runtime, _ := newManager()
+	st.sessions["mer-1"] = domain.SessionRecord{
+		ID: "mer-1", ProjectID: "mer", Kind: domain.KindWorker, Harness: domain.HarnessCodex,
+		Activity: domain.Activity{State: domain.ActivityIdle},
+		Metadata: domain.SessionMetadata{
+			WorkspacePath: "/ws/mer-1", Branch: "ao/mer-1", RuntimeHandleID: "tmux-mer-1",
+			RuntimeLaunchID: "launch-current", AgentSessionID: "native-thread-1",
+		},
+	}
+	runtime.aliveByHandle = map[string]bool{"tmux-mer-1": true}
+	runtime.exitedLaunches = map[string]bool{"launch-current": true}
+	runtime.destroyErrSequence = []error{errors.New("host teardown unavailable"), errors.New("host teardown unavailable")}
+
+	got, err := m.ExitAgent(ctx, "mer-1")
+	if err != nil {
+		t.Fatalf("ExitAgent after confirmed child exit: %v", err)
+	}
+	if got.Activity.State != domain.ActivityExited || got.Metadata.RuntimeReleasedLaunchID != "launch-current" {
+		t.Fatalf("exited session did not preserve intentional stop: %+v", got)
+	}
+	if got.Metadata.RuntimeTreeReleasedLaunchID != "" {
+		t.Fatalf("dead child probe was promoted to process-tree release: %q", got.Metadata.RuntimeTreeReleasedLaunchID)
 	}
 }
 

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -34,6 +35,7 @@ type fakePTY struct {
 	doneC    chan struct{}
 	exitCode int
 	closed   bool
+	closeErr error
 	closeMu  sync.Mutex
 
 	pid int
@@ -83,7 +85,7 @@ func (f *fakePTY) Close() error {
 	_ = f.outW.Close()
 	_ = f.inW.Close()
 	f.doneOnce.Do(func() { close(f.doneC) })
-	return nil
+	return f.closeErr
 }
 
 func (f *fakePTY) Done() <-chan struct{} { return f.doneC }
@@ -838,6 +840,31 @@ func TestKillReq(t *testing.T) {
 	}
 
 	c.close()
+}
+
+func TestClientKillWaitsForCompletedPTYTeardown(t *testing.T) {
+	f := startServe(t, 110)
+	sent, err := clientKillWithAck(f.addr)
+	if err != nil || !sent {
+		t.Fatalf("clientKillWithAck = (%v, %v), want completed teardown acknowledgement", sent, err)
+	}
+	f.waitDone(t)
+	f.pty.closeMu.Lock()
+	closed := f.pty.closed
+	f.pty.closeMu.Unlock()
+	if !closed {
+		t.Fatal("host acknowledged kill before closing the PTY")
+	}
+}
+
+func TestClientKillDoesNotAcknowledgePTYCloseFailure(t *testing.T) {
+	f := startServe(t, 111)
+	f.pty.closeErr = errors.New("test PTY close failure")
+	sent, err := clientKillWithAck(f.addr)
+	if sent || err == nil {
+		t.Fatalf("clientKillWithAck after PTY close failure = (%v, %v), want no acknowledgement and an error", sent, err)
+	}
+	f.waitDone(t)
 }
 
 // TestShutdownViaCtxCancel: cancelling the context triggers graceful shutdown.

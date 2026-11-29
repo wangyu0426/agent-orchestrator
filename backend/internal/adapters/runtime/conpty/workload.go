@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
+	"github.com/aoagents/agent-orchestrator/backend/internal/processidentity"
 	"github.com/aoagents/agent-orchestrator/backend/internal/procmem"
 )
 
@@ -38,6 +39,15 @@ func (r *Runtime) RunningWorkloadCommands(ctx context.Context, handle ports.Runt
 	}
 	if sess == nil || sess.pid <= 0 || sess.launchID != ref.LaunchID {
 		return 0, errors.New("conpty: exact supervisor is not running")
+	}
+	identityState := inspectHostProcessIdentity(sess.pid, sess.processIdentity)
+	if identityState == processidentity.PreviousBoot {
+		// The runtime generation and boot identity match the requested owner;
+		// every process from that boot has ended, including agent workloads.
+		return 0, nil
+	}
+	if identityState != processidentity.Exact {
+		return 0, fmt.Errorf("conpty: supervisor process identity is %s: %w", identityState, ports.ErrRuntimeProbeInconclusive)
 	}
 	processes, err := r.processTable(ctx)
 	if err != nil {

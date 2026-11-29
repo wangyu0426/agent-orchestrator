@@ -15,6 +15,7 @@ import (
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/adapters/runtime/conpty/ptyregistry"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
+	"github.com/aoagents/agent-orchestrator/backend/internal/processidentity"
 	"github.com/aoagents/agent-orchestrator/backend/internal/procmem"
 )
 
@@ -26,6 +27,9 @@ const (
 // Ensure Runtime satisfies the port at compile time (Attach in attach.go).
 var _ ports.Runtime = (*Runtime)(nil)
 var _ ports.FencedRuntimeProber = (*Runtime)(nil)
+var _ ports.FencedRuntimeTreeDestroyer = (*Runtime)(nil)
+var _ ports.RuntimeTreeReleaseVerifier = (*Runtime)(nil)
+var _ ports.RuntimeTreeReleaseCommitter = (*Runtime)(nil)
 var _ ports.StyledTerminalOutputReader = (*Runtime)(nil)
 
 type runtimeEffectFailure struct {
@@ -56,11 +60,18 @@ var validSessionID = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
 type hostSession struct {
 	addr             string
 	pid              int
+	processIdentity  processidentity.Identity
 	launchID         string
 	currentOwner     bool
+	treeReleased     bool
 	protocolVersion  int
 	protocolResolved bool
 }
+
+var (
+	captureHostProcessIdentity = processidentity.Capture
+	inspectHostProcessIdentity = processidentity.Inspect
+)
 
 // Options configures the Runtime. All fields are optional; zero values use
 // sensible defaults. The Spawner field is injectable for tests.
@@ -79,23 +90,28 @@ type Options struct {
 	// UnregisterHost overrides durable reservation cleanup. It exists for
 	// manager-level fault-contract tests; nil uses the registry adapter.
 	UnregisterHost func(context.Context, string) error
+	// UnregisterMatchingHost removes only the exact prior-boot generation that
+	// Create observed. It exists for ownership-race tests.
+	UnregisterMatchingHost func(context.Context, ptyregistry.Entry) (bool, error)
 }
 
 // Runtime is the conpty runtime adapter.
 type Runtime struct {
-	spawner        hostSpawner
-	killHost       func(string) error
-	pidIsAlive     func(int) bool
-	processFinder  func(int) (processKiller, error)
-	registerHost   func(context.Context, ptyregistry.Entry) error
-	unregisterHost func(context.Context, string) error
-	destroyWait    time.Duration
-	destroyPoll    time.Duration
+	spawner                hostSpawner
+	killHost               func(string) (bool, error)
+	pidIsAlive             func(int) bool
+	registerHost           func(context.Context, ptyregistry.Entry) error
+	unregisterHost         func(context.Context, string) error
+	unregisterMatchingHost func(context.Context, ptyregistry.Entry) (bool, error)
+	destroyWait            time.Duration
+	destroyPoll            time.Duration
 	// processTable reads every process, for RunningWorkloadCommands.
 	processTable func(context.Context) ([]procmem.Process, error)
 
-	mu       sync.Mutex
-	sessions map[string]*hostSession // sessionID -> live session
+	mu          sync.Mutex
+	sessions    map[string]*hostSession // sessionID -> live session
+	operationMu sync.Mutex
+	operations  map[string]*sync.Mutex
 }
 
 // New creates a Runtime with the given options.
@@ -109,18 +125,38 @@ func New(opts Options) *Runtime {
 	if opts.UnregisterHost != nil {
 		unregisterHost = opts.UnregisterHost
 	}
-	return &Runtime{
-		spawner:        sp,
-		killHost:       clientKill,
-		pidIsAlive:     pidAlive,
-		processFinder:  findProcess,
-		registerHost:   ptyregistry.Register,
-		unregisterHost: unregisterHost,
-		destroyWait:    500 * time.Millisecond,
-		destroyPoll:    25 * time.Millisecond,
-		processTable:   snapshotProcesses,
-		sessions:       make(map[string]*hostSession),
+	unregisterMatchingHost := ptyregistry.UnregisterMatching
+	if opts.UnregisterMatchingHost != nil {
+		unregisterMatchingHost = opts.UnregisterMatchingHost
 	}
+	return &Runtime{
+		spawner:                sp,
+		killHost:               clientKillWithAck,
+		pidIsAlive:             pidAlive,
+		registerHost:           ptyregistry.Register,
+		unregisterHost:         unregisterHost,
+		unregisterMatchingHost: unregisterMatchingHost,
+		// The PTY host acknowledges after its child tree is closed, then still
+		// needs a short interval to close its listener and exit. Leave room for
+		// loaded and race-instrumented hosts before declaring its identity stuck.
+		destroyWait:  3 * time.Second,
+		destroyPoll:  25 * time.Millisecond,
+		processTable: snapshotProcesses,
+		sessions:     make(map[string]*hostSession),
+		operations:   make(map[string]*sync.Mutex),
+	}
+}
+
+func (r *Runtime) lockOperation(sessionID string) func() {
+	r.operationMu.Lock()
+	lock := r.operations[sessionID]
+	if lock == nil {
+		lock = &sync.Mutex{}
+		r.operations[sessionID] = lock
+	}
+	r.operationMu.Unlock()
+	lock.Lock()
+	return lock.Unlock
 }
 
 // Create spawns a detached pty-host for the session, waits for READY, stores
@@ -137,6 +173,8 @@ func (r *Runtime) Create(ctx context.Context, cfg ports.RuntimeConfig) (ports.Ru
 	if len(cfg.Argv) == 0 {
 		return ports.RuntimeHandle{}, conptyCreateFailure(fmt.Errorf("conpty: argv required"))
 	}
+	unlock := r.lockOperation(id)
+	defer unlock()
 
 	r.mu.Lock()
 	if _, dup := r.sessions[id]; dup {
@@ -149,7 +187,21 @@ func (r *Runtime) Create(ctx context.Context, cfg ports.RuntimeConfig) (ports.Ru
 		return ports.RuntimeHandle{}, conptyCreateFailure(fmt.Errorf("conpty: inspect existing ownership for %q: %w", id, resolveErr))
 	}
 	if existing != nil {
-		return ports.RuntimeHandle{}, conptyCreateFailure(fmt.Errorf("conpty: session %q already exists; destroy before re-creating", id))
+		if inspectHostProcessIdentity(existing.pid, existing.processIdentity) != processidentity.PreviousBoot {
+			return ports.RuntimeHandle{}, conptyCreateFailure(fmt.Errorf("conpty: existing session %q ownership is not confirmed absent: %w", id, ports.ErrRuntimeProbeInconclusive))
+		}
+		removed, err := r.unregisterMatchingHost(ctx, registryEntry(id, existing))
+		if err != nil {
+			return ports.RuntimeHandle{}, conptyCreateFailure(fmt.Errorf("conpty: remove prior-boot ownership for %q: %w", id, err))
+		}
+		if !removed {
+			return ports.RuntimeHandle{}, conptyCreateFailure(fmt.Errorf("conpty: ownership for %q changed during prior-boot reconciliation: %w", id, ports.ErrRuntimeProbeInconclusive))
+		}
+		r.mu.Lock()
+		if r.sessions[id] == existing {
+			delete(r.sessions, id)
+		}
+		r.mu.Unlock()
 	}
 
 	r.mu.Lock()
@@ -178,8 +230,23 @@ func (r *Runtime) Create(ctx context.Context, cfg ports.RuntimeConfig) (ports.Ru
 
 	addr, pid, err := r.spawner(ctx, id, cfg.WorkspacePath, cfg.Argv, cfg.Env,
 		HostOptions{StartOnAttach: cfg.StartOnAttach, LazySurface: cfg.LazyStyledOutput, Cols: cfg.InitialCols, Rows: cfg.InitialRows})
-	if err != nil {
-		cause := fmt.Errorf("conpty: spawn pty-host for %q: %w", id, err)
+	processIdentity := processidentity.Identity{}
+	var identityErr error
+	if pid > 0 {
+		processIdentity, identityErr = captureHostProcessIdentity(pid)
+		if identityErr == nil && processIdentity.Empty() {
+			identityErr = errors.New("captured process identity is empty")
+		}
+		if identityErr != nil {
+			identityErr = fmt.Errorf("conpty: capture pty-host process identity for %q: %w", id, identityErr)
+		}
+	}
+	if err != nil || identityErr != nil {
+		var cause error
+		if err != nil {
+			cause = fmt.Errorf("conpty: spawn pty-host for %q: %w", id, err)
+		}
+		cause = errors.Join(cause, identityErr)
 		handle := ports.RuntimeHandle{ID: id}
 		if addr == "" && pid == 0 {
 			if unregisterErr := r.unregisterHost(ctx, id); unregisterErr != nil {
@@ -199,13 +266,13 @@ func (r *Runtime) Create(ctx context.Context, cfg ports.RuntimeConfig) (ports.Ru
 			// spawner could not prove cleanup. Retain its PID and launch fence in
 			// both memory and the restart registry. The sentinel address prevents
 			// ordinary client traffic while keeping the possible handle probeable.
-			sess := &hostSession{addr: unresolvedHostAddress, pid: pid, launchID: cfg.Env[runtimeLaunchIDEnv], currentOwner: true}
+			sess := &hostSession{addr: unresolvedHostAddress, pid: pid, processIdentity: processIdentity, launchID: cfg.Env[runtimeLaunchIDEnv], currentOwner: true}
 			r.mu.Lock()
 			r.sessions[id] = sess
 			r.mu.Unlock()
 			registryErr := r.registerHost(ctx, ptyregistry.Entry{
 				SessionID: id, PtyHostPID: pid, PipePath: unresolvedHostAddress,
-				LaunchID: sess.launchID, RegisteredAt: time.Now().UTC().Format(time.RFC3339),
+				LaunchID: sess.launchID, HostIdentity: sess.processIdentity, RegisteredAt: time.Now().UTC().Format(time.RFC3339),
 			})
 			if registryErr != nil {
 				cause = errors.Join(cause, fmt.Errorf("retain unresolved pty-host ownership for %q: %w", id, registryErr))
@@ -218,11 +285,15 @@ func (r *Runtime) Create(ctx context.Context, cfg ports.RuntimeConfig) (ports.Ru
 			// absence; a later exact owner may replace or explicitly clear it.
 			return ports.RuntimeHandle{}, conptyPartialCreateFailure(cause, handle, ports.RuntimeCleanupFailed)
 		}
+		sess := &hostSession{addr: addr, pid: pid, processIdentity: processIdentity, launchID: cfg.Env[runtimeLaunchIDEnv], currentOwner: true}
 		r.mu.Lock()
-		r.sessions[id] = &hostSession{addr: addr, pid: pid, launchID: cfg.Env[runtimeLaunchIDEnv], currentOwner: true}
+		r.sessions[id] = sess
 		r.mu.Unlock()
+		if registryErr := r.registerHost(ctx, registryEntry(id, sess)); registryErr != nil {
+			cause = errors.Join(cause, fmt.Errorf("retain pty-host ownership for %q before cleanup: %w", id, registryErr))
+		}
 		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
-		cleanupErr := r.Destroy(cleanupCtx, handle)
+		cleanupErr := r.destroy(cleanupCtx, handle)
 		cancel()
 		if cleanupErr != nil {
 			return ports.RuntimeHandle{}, conptyPartialCreateFailure(errors.Join(cause, cleanupErr), handle, ports.RuntimeCleanupFailed)
@@ -231,7 +302,7 @@ func (r *Runtime) Create(ctx context.Context, cfg ports.RuntimeConfig) (ports.Ru
 	}
 
 	sess := &hostSession{
-		addr: addr, pid: pid, launchID: cfg.Env[runtimeLaunchIDEnv], currentOwner: true,
+		addr: addr, pid: pid, processIdentity: processIdentity, launchID: cfg.Env[runtimeLaunchIDEnv], currentOwner: true,
 		protocolVersion: conPTYHostProtocolVersion, protocolResolved: true,
 	}
 
@@ -244,11 +315,12 @@ func (r *Runtime) Create(ctx context.Context, cfg ports.RuntimeConfig) (ports.Ru
 		PtyHostPID:   pid,
 		PipePath:     addr, // ponytail: reuse PipePath field for loopback addr
 		LaunchID:     sess.launchID,
+		HostIdentity: sess.processIdentity,
 		RegisteredAt: time.Now().UTC().Format(time.RFC3339),
 	}); err != nil {
 		handle := ports.RuntimeHandle{ID: id}
 		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
-		cleanupErr := r.Destroy(cleanupCtx, handle)
+		cleanupErr := r.destroy(cleanupCtx, handle)
 		cancel()
 		cause := fmt.Errorf("conpty: register pty-host for %q: %w", id, err)
 		if cleanupErr != nil {
@@ -260,59 +332,227 @@ func (r *Runtime) Create(ctx context.Context, cfg ports.RuntimeConfig) (ports.Ru
 	return ports.RuntimeHandle{ID: id}, nil
 }
 
-// Destroy gracefully kills the pty-host, then force-kills it when necessary.
-// The session remains registered until its PID is confirmed gone so callers
-// never receive a false-success teardown while a provider may still be alive.
-// Unknown/already-gone sessions remain idempotent.
+// Destroy asks the pty-host to close its process tree and requires an
+// acknowledgement before releasing same-boot ownership. It never kills the
+// detached host by PID because that would not prove its PTY descendants ended.
 func (r *Runtime) Destroy(ctx context.Context, handle ports.RuntimeHandle) error {
-	sess, err := r.resolveWithEvidence(ctx, handle.ID)
+	unlock := r.lockOperation(handle.ID)
+	defer unlock()
+	_, err := r.destroyWithEvidence(ctx, handle, false)
+	return err
+}
+
+// destroy is used by create-failure cleanup while Create already owns the
+// per-session operation lock.
+func (r *Runtime) destroy(ctx context.Context, handle ports.RuntimeHandle) error {
+	_, err := r.destroyWithEvidence(ctx, handle, false)
+	return err
+}
+
+// DestroyFencedRuntime stops the exact launch and keeps its positive release
+// evidence in the registry until the session store commits the matching marker.
+func (r *Runtime) DestroyFencedRuntime(ctx context.Context, ref ports.FencedRuntimeRef) (bool, error) {
+	if ref.Handle.ID == "" || ref.SessionID == "" || ref.Generation == "" || ref.Handle.ID != string(ref.SessionID) {
+		return false, ports.ErrRuntimeProbeInconclusive
+	}
+	unlock := r.lockOperation(ref.Handle.ID)
+	defer unlock()
+	sess, err := r.resolveWithEvidence(ctx, ref.Handle.ID)
 	if err != nil {
-		return errors.Join(ports.ErrRuntimeProbeInconclusive, fmt.Errorf("conpty: resolve runtime %q for destroy: %w", handle.ID, err))
+		return false, errors.Join(ports.ErrRuntimeProbeInconclusive, err)
 	}
 	if sess == nil {
-		return nil // complete registry evidence proves the runtime is already gone
+		// Without an entry there is no evidence tying the absent registry
+		// record to this generation. A host may still be running after its
+		// ownership record was lost, so callers must keep the session live and
+		// retry reconciliation instead of recording a successful stop.
+		return false, ports.ErrRuntimeProbeInconclusive
 	}
-	if sess.addr == unresolvedHostAddress && !sess.currentOwner {
-		return fmt.Errorf("conpty: recovered unresolved ownership for %q cannot be safely killed by PID alone: %w", handle.ID, ports.ErrRuntimeProbeInconclusive)
+	if sess.launchID != ref.Generation {
+		return false, fmt.Errorf("conpty: runtime %q generation changed: %w", ref.Handle.ID, ports.ErrRuntimeProbeInconclusive)
 	}
+	return r.destroyWithEvidence(ctx, ref.Handle, true)
+}
 
-	// Ask a READY host to shut down gracefully (triggers shutdown() in Serve).
-	// A startup-unresolved host has no safe address; retain the PID fence and
-	// proceed directly to the force-kill path.
-	var gracefulErr error
-	if sess.addr != unresolvedHostAddress {
-		gracefulErr = r.killHost(sess.addr)
+// ConfirmRuntimeTreeReleased reports matching prior-boot or previously
+// acknowledged teardown evidence without consuming it. The manager commits
+// the SQLite marker before calling CommitRuntimeTreeReleased.
+func (r *Runtime) ConfirmRuntimeTreeReleased(ctx context.Context, ref ports.FencedRuntimeRef) (bool, error) {
+	if ref.Handle.ID == "" || ref.SessionID == "" || ref.Generation == "" || ref.Handle.ID != string(ref.SessionID) {
+		return false, ports.ErrRuntimeProbeInconclusive
 	}
-	exited, waitErr := r.waitForPIDExit(ctx, sess.pid)
-	if waitErr != nil {
-		return errors.Join(gracefulErr, waitErr)
+	unlock := r.lockOperation(ref.Handle.ID)
+	defer unlock()
+	sess, err := r.resolveWithEvidence(ctx, ref.Handle.ID)
+	if err != nil {
+		return false, errors.Join(ports.ErrRuntimeProbeInconclusive, err)
 	}
+	if sess == nil || sess.launchID != ref.Generation {
+		return false, ports.ErrRuntimeProbeInconclusive
+	}
+	if sess.treeReleased {
+		return true, nil
+	}
+	if sess.pid <= 0 || sess.processIdentity.Empty() ||
+		inspectHostProcessIdentity(sess.pid, sess.processIdentity) != processidentity.PreviousBoot {
+		return false, ports.ErrRuntimeProbeInconclusive
+	}
+	return true, nil
+}
 
-	var forceErr error
-	if !exited {
-		process, findErr := r.processFinder(sess.pid)
-		if findErr != nil {
-			forceErr = fmt.Errorf("find pty-host pid %d: %w", sess.pid, findErr)
-		} else if err := process.Kill(); err != nil {
-			forceErr = fmt.Errorf("force-kill pty-host pid %d: %w", sess.pid, err)
-		}
-		exited, waitErr = r.waitForPIDExit(ctx, sess.pid)
-		if waitErr != nil {
-			return errors.Join(gracefulErr, forceErr, waitErr)
-		}
+// CommitRuntimeTreeReleased removes matching adapter evidence after the
+// durable session marker has been written. It is safe to retry after restart.
+func (r *Runtime) CommitRuntimeTreeReleased(ctx context.Context, ref ports.FencedRuntimeRef) error {
+	if ref.Handle.ID == "" || ref.SessionID == "" || ref.Generation == "" || ref.Handle.ID != string(ref.SessionID) {
+		return ports.ErrRuntimeProbeInconclusive
 	}
-	if !exited {
-		return errors.Join(gracefulErr, forceErr, fmt.Errorf("conpty: pty-host pid %d is still alive after teardown", sess.pid))
+	unlock := r.lockOperation(ref.Handle.ID)
+	defer unlock()
+	sess, err := r.resolveWithEvidence(ctx, ref.Handle.ID)
+	if err != nil {
+		return errors.Join(ports.ErrRuntimeProbeInconclusive, err)
 	}
-
-	if err := r.unregisterHost(ctx, handle.ID); err != nil {
-		return fmt.Errorf("conpty: unregister destroyed session %q: %w", handle.ID, err)
+	if sess == nil {
+		return nil // already committed or no adapter evidence was present
 	}
-
+	if sess.launchID != ref.Generation {
+		return fmt.Errorf("conpty: runtime %q generation changed before release commit: %w", ref.Handle.ID, ports.ErrRuntimeProbeInconclusive)
+	}
+	confirmed := sess.treeReleased || (sess.pid > 0 && !sess.processIdentity.Empty() &&
+		inspectHostProcessIdentity(sess.pid, sess.processIdentity) == processidentity.PreviousBoot)
+	if !confirmed {
+		return fmt.Errorf("conpty: runtime %q release evidence is not confirmed: %w", ref.Handle.ID, ports.ErrRuntimeProbeInconclusive)
+	}
+	removed, err := r.unregisterMatchingHost(ctx, registryEntry(ref.Handle.ID, sess))
+	if err != nil {
+		return err
+	}
+	if !removed {
+		return ports.ErrRuntimeProbeInconclusive
+	}
 	r.mu.Lock()
-	delete(r.sessions, handle.ID)
+	if r.sessions[ref.Handle.ID] == sess {
+		delete(r.sessions, ref.Handle.ID)
+	}
 	r.mu.Unlock()
 	return nil
+}
+
+func (r *Runtime) destroyWithEvidence(ctx context.Context, handle ports.RuntimeHandle, retainEvidence bool) (bool, error) {
+	sess, err := r.resolveWithEvidence(ctx, handle.ID)
+	if err != nil {
+		return false, errors.Join(ports.ErrRuntimeProbeInconclusive, fmt.Errorf("conpty: resolve runtime %q for destroy: %w", handle.ID, err))
+	}
+	if sess == nil {
+		return false, nil // absence is not tied to a known launch generation
+	}
+	if sess.treeReleased {
+		if retainEvidence {
+			return true, nil
+		}
+		return r.finishTreeRelease(ctx, handle.ID, sess, false)
+	}
+	if sess.pid == 0 && sess.addr == unresolvedHostAddress && sess.currentOwner {
+		// This is a local prelaunch reservation whose spawner confirmed that no
+		// host process was created. Create/Destroy share a session operation lock,
+		// so a concurrent launch cannot still be filling in this reservation.
+		return r.finishTreeRelease(ctx, handle.ID, sess, retainEvidence)
+	}
+	if sess.processIdentity.Empty() {
+		if !sess.currentOwner || sess.pid <= 0 || sess.addr == unresolvedHostAddress {
+			return false, fmt.Errorf("conpty: pty-host process identity is missing: %w", ports.ErrRuntimeProbeInconclusive)
+		}
+		// Create just received this address from its own spawner. When process
+		// identity capture failed, the only safe cleanup available is the host's
+		// process-tree acknowledgement over that exact endpoint; never signal its
+		// PID. If the host cannot confirm teardown and exit, retain ownership.
+		treeStopped, killErr := r.killHost(sess.addr)
+		r.mu.Lock()
+		if r.sessions[handle.ID] == sess {
+			// The endpoint was used for one cleanup attempt. Without process
+			// identity, do not retry against an address that could later be reused.
+			sess.currentOwner = false
+		}
+		r.mu.Unlock()
+		if !treeStopped {
+			return false, errors.Join(killErr, fmt.Errorf("conpty: pty-host %q did not confirm process-tree teardown without a process identity: %w", handle.ID, ports.ErrRuntimeProbeInconclusive))
+		}
+		if err := r.waitForHostUnavailable(ctx, sess.addr); err != nil {
+			return false, errors.Join(killErr, fmt.Errorf("conpty: wait for identity-less pty-host %q to exit: %w", handle.ID, err))
+		}
+		return r.finishTreeRelease(ctx, handle.ID, sess, retainEvidence)
+	}
+	if sess.pid > 0 {
+		identityState := inspectHostProcessIdentity(sess.pid, sess.processIdentity)
+		if identityState == processidentity.PreviousBoot {
+			return r.finishTreeRelease(ctx, handle.ID, sess, retainEvidence)
+		}
+		if sess.processIdentity.Empty() || identityState != processidentity.Exact {
+			return false, fmt.Errorf("conpty: pty-host pid %d ownership is %s: %w", sess.pid, identityState, ports.ErrRuntimeProbeInconclusive)
+		}
+	} else {
+		return false, fmt.Errorf("conpty: pty-host process identity is missing: %w", ports.ErrRuntimeProbeInconclusive)
+	}
+
+	// Ask a READY host to close the PTY. The acknowledgement is sent only after
+	// the adapter's process-tree teardown completes. An absent or unresponsive
+	// host remains unresolved unless a boot change proves the old tree cannot
+	// still exist.
+	var gracefulErr error
+	treeStopped := false
+	if sess.addr != unresolvedHostAddress {
+		treeStopped, gracefulErr = r.killHost(sess.addr)
+	}
+	if !treeStopped {
+		return false, errors.Join(gracefulErr, fmt.Errorf("conpty: pty-host %q did not confirm process-tree teardown: %w", handle.ID, ports.ErrRuntimeProbeInconclusive))
+	}
+	state := inspectHostProcessIdentity(sess.pid, sess.processIdentity)
+	if state == processidentity.Exact {
+		var waitErr error
+		_, waitErr = r.waitForPIDExit(ctx, sess.pid)
+		if waitErr != nil {
+			return false, errors.Join(gracefulErr, waitErr)
+		}
+		state = inspectHostProcessIdentity(sess.pid, sess.processIdentity)
+	}
+	if state == processidentity.Exact || state == processidentity.Unknown {
+		return false, errors.Join(gracefulErr, fmt.Errorf("conpty: acknowledged PTY teardown has unresolved host identity (%s): %w", state, ports.ErrRuntimeProbeInconclusive))
+	}
+	if state != processidentity.Missing && state != processidentity.PIDReused && state != processidentity.PreviousBoot {
+		return false, errors.Join(gracefulErr, fmt.Errorf("conpty: pty-host pid %d exit remains unresolved (%s): %w", sess.pid, state, ports.ErrRuntimeProbeInconclusive))
+	}
+	return r.finishTreeRelease(ctx, handle.ID, sess, retainEvidence)
+}
+
+func (r *Runtime) finishTreeRelease(ctx context.Context, id string, sess *hostSession, retainEvidence bool) (bool, error) {
+	if retainEvidence {
+		marked, err := ptyregistry.MarkTreeReleasedMatching(ctx, registryEntry(id, sess))
+		if err != nil {
+			return false, fmt.Errorf("conpty: persist process-tree release for %q: %w", id, err)
+		}
+		if !marked {
+			return false, fmt.Errorf("conpty: ownership for %q changed during tree release: %w", id, ports.ErrRuntimeProbeInconclusive)
+		}
+		r.mu.Lock()
+		if r.sessions[id] == sess {
+			sess.treeReleased = true
+		}
+		r.mu.Unlock()
+		return true, nil
+	}
+	removed, err := r.unregisterMatchingHost(ctx, registryEntry(id, sess))
+	if err != nil {
+		return false, fmt.Errorf("conpty: unregister released session %q: %w", id, err)
+	}
+	if !removed {
+		return false, fmt.Errorf("conpty: ownership for %q changed during teardown: %w", id, ports.ErrRuntimeProbeInconclusive)
+	}
+	r.mu.Lock()
+	if r.sessions[id] == sess {
+		delete(r.sessions, id)
+	}
+	r.mu.Unlock()
+	return true, nil
 }
 
 func (r *Runtime) waitForPIDExit(ctx context.Context, pid int) (bool, error) {
@@ -348,13 +588,36 @@ func (r *Runtime) waitForPIDExit(ctx context.Context, pid int) (bool, error) {
 	}
 }
 
+func (r *Runtime) waitForHostUnavailable(ctx context.Context, addr string) error {
+	poll := r.destroyPoll
+	if poll <= 0 {
+		poll = 25 * time.Millisecond
+	}
+	ticker := time.NewTicker(poll)
+	defer ticker.Stop()
+	var lastErr error
+	for {
+		_, hostAlive, err := clientStatusContext(ctx, addr)
+		if err == nil && !hostAlive {
+			return nil
+		}
+		if err != nil {
+			lastErr = err
+		}
+		select {
+		case <-ctx.Done():
+			return errors.Join(ctx.Err(), lastErr)
+		case <-ticker.C:
+		}
+	}
+}
+
 // IsAlive distinguishes three outcomes so the reaper never spuriously reaps a
 // live session on a transient probe failure:
 //
-//   - (true, nil):  the pty-host answered a status probe -> alive.
-//   - (false, nil): DEFINITIVELY gone. Either the session resolves to nothing
-//     (no in-memory entry and no registry entry), or the dial was refused
-//     (nothing listening on the loopback addr).
+//   - (true, nil):  the exact registered pty-host process still exists.
+//   - (false, nil): the persisted process identity proves it belongs to a
+//     previous host boot.
 //   - (false, err): a TRANSIENT probe failure (loopback timeout, connected-
 //     then-failed I/O). The reaper records ProbeFailed and retries rather than
 //     treating it as a death conclusion.
@@ -367,15 +630,27 @@ func (r *Runtime) IsAlive(ctx context.Context, handle ports.RuntimeHandle) (bool
 		return false, err
 	}
 	if sess == nil {
-		return false, nil // no in-memory entry, no registry entry -> definitively gone
+		return false, fmt.Errorf("conpty: runtime ownership record is missing: %w", ports.ErrRuntimeProbeInconclusive)
 	}
-	if sess.addr == unresolvedHostAddress {
-		if sess.pid <= 0 || r.pidIsAlive(sess.pid) {
-			return false, fmt.Errorf("conpty: pty-host pid %d started without a READY address: %w", sess.pid, ports.ErrRuntimeProbeInconclusive)
-		}
+	if sess.treeReleased {
 		return false, nil
 	}
-	return clientIsAlive(sess.addr)
+	identityState := inspectHostProcessIdentity(sess.pid, sess.processIdentity)
+	if identityState == processidentity.PreviousBoot {
+		return false, nil
+	}
+	if identityState != processidentity.Exact {
+		return false, fmt.Errorf("conpty: pty-host pid %d ownership is %s: %w", sess.pid, identityState, ports.ErrRuntimeProbeInconclusive)
+	}
+	if sess.addr == unresolvedHostAddress {
+		return false, fmt.Errorf("conpty: pty-host pid %d started without a READY address and ownership is unresolved: %w", sess.pid, ports.ErrRuntimeProbeInconclusive)
+	}
+	if alive, probeErr := clientIsAlive(sess.addr); probeErr == nil && alive {
+		return true, nil
+	}
+	// The exact persisted process identity is stronger than a listener probe:
+	// if its endpoint is temporarily unavailable, the owned host is still live.
+	return true, nil
 }
 
 // IsChildAlive reads the child status, unlike IsAlive which also returns true
@@ -386,17 +661,30 @@ func (r *Runtime) IsChildAlive(ctx context.Context, handle ports.RuntimeHandle) 
 		return false, err
 	}
 	if sess == nil {
+		return false, fmt.Errorf("conpty: child ownership record is missing: %w", ports.ErrRuntimeProbeInconclusive)
+	}
+	if sess.treeReleased {
 		return false, nil
 	}
 	if sess.addr == unresolvedHostAddress {
-		if sess.pid <= 0 || r.pidIsAlive(sess.pid) {
-			return false, fmt.Errorf("conpty: child status unavailable for unresolved pty-host pid %d: %w", sess.pid, ports.ErrRuntimeProbeInconclusive)
+		if sess.pid > 0 && inspectHostProcessIdentity(sess.pid, sess.processIdentity) == processidentity.PreviousBoot {
+			return false, nil
 		}
+		return false, fmt.Errorf("conpty: child status unavailable for unresolved pty-host pid %d: %w", sess.pid, ports.ErrRuntimeProbeInconclusive)
+	}
+	identityState := inspectHostProcessIdentity(sess.pid, sess.processIdentity)
+	if identityState == processidentity.PreviousBoot {
 		return false, nil
 	}
+	if identityState != processidentity.Exact {
+		return false, fmt.Errorf("conpty: child status ownership is %s: %w", identityState, ports.ErrRuntimeProbeInconclusive)
+	}
 	status, hostAlive, err := clientStatusContext(ctx, sess.addr)
-	if err != nil || !hostAlive {
+	if err != nil {
 		return false, err
+	}
+	if !hostAlive {
+		return false, fmt.Errorf("conpty: pty-host status is unavailable: %w", ports.ErrRuntimeProbeInconclusive)
 	}
 	if !status.Alive && status.ExitCode == nil {
 		return false, fmt.Errorf("conpty: child status lacks exit evidence: %w", ports.ErrRuntimeProbeInconclusive)
@@ -426,6 +714,12 @@ func (r *Runtime) ProbeFencedRuntime(ctx context.Context, ref ports.FencedRuntim
 		return ports.FencedProbeResult{Liveness: ports.FencedUnknown, Reason: reason}
 	}
 	if sess == nil {
+		return ports.FencedProbeResult{Liveness: ports.FencedUnknown, Reason: ports.FencedReasonIdentityMissing}
+	}
+	if sess.treeReleased {
+		if sess.launchID != ref.Generation {
+			return ports.FencedProbeResult{Liveness: ports.FencedUnknown, Reason: ports.FencedReasonGenerationMismatch}
+		}
 		return ports.FencedProbeResult{Liveness: ports.FencedDead, Reason: ports.FencedReasonExactAbsent}
 	}
 	if sess.launchID == "" {
@@ -434,11 +728,18 @@ func (r *Runtime) ProbeFencedRuntime(ctx context.Context, ref ports.FencedRuntim
 	if sess.launchID != ref.Generation {
 		return ports.FencedProbeResult{Liveness: ports.FencedUnknown, Reason: ports.FencedReasonGenerationMismatch}
 	}
-	if sess.addr == unresolvedHostAddress {
-		if sess.pid <= 0 || r.pidIsAlive(sess.pid) {
-			return ports.FencedProbeResult{Liveness: ports.FencedUnknown, Reason: ports.FencedReasonProbeFailed}
-		}
+	if sess.processIdentity.Empty() {
+		return ports.FencedProbeResult{Liveness: ports.FencedUnknown, Reason: ports.FencedReasonIdentityMissing}
+	}
+	identityState := inspectHostProcessIdentity(sess.pid, sess.processIdentity)
+	if identityState == processidentity.PreviousBoot {
 		return ports.FencedProbeResult{Liveness: ports.FencedDead, Reason: ports.FencedReasonExactAbsent}
+	}
+	if identityState != processidentity.Exact {
+		return ports.FencedProbeResult{Liveness: ports.FencedUnknown, Reason: ports.FencedReasonProbeFailed}
+	}
+	if sess.addr == unresolvedHostAddress {
+		return ports.FencedProbeResult{Liveness: ports.FencedUnknown, Reason: ports.FencedReasonProbeFailed}
 	}
 	status, hostAlive, err := clientStatusContext(ctx, sess.addr)
 	if err != nil || !hostAlive {
@@ -460,7 +761,7 @@ func (r *Runtime) IsSupervisedProcessAlive(ctx context.Context, handle ports.Run
 		return false, fmt.Errorf("conpty: resolve supervised runtime %q: %w", handle.ID, err)
 	}
 	if sess == nil {
-		return false, nil
+		return false, fmt.Errorf("conpty: supervised ownership record is missing: %w", ports.ErrRuntimeProbeInconclusive)
 	}
 	if ref.SessionID != "" && string(ref.SessionID) != handle.ID {
 		return false, nil
@@ -468,12 +769,19 @@ func (r *Runtime) IsSupervisedProcessAlive(ctx context.Context, handle ports.Run
 	if ref.LaunchID != "" && (sess.launchID == "" || sess.launchID != ref.LaunchID) {
 		return false, nil
 	}
+	identityState := inspectHostProcessIdentity(sess.pid, sess.processIdentity)
+	if identityState == processidentity.PreviousBoot {
+		return false, nil
+	}
+	if identityState != processidentity.Exact {
+		return false, fmt.Errorf("conpty: supervisor ownership is %s: %w", identityState, ports.ErrRuntimeProbeInconclusive)
+	}
 	status, hostAlive, err := clientStatus(sess.addr)
 	if err != nil {
 		return false, err
 	}
 	if !hostAlive {
-		return false, nil
+		return false, fmt.Errorf("conpty: supervisor status is unavailable: %w", ports.ErrRuntimeProbeInconclusive)
 	}
 	return status.Alive, nil
 }
@@ -494,8 +802,15 @@ func (r *Runtime) ProcessRootPIDs(ctx context.Context, handle ports.RuntimeHandl
 	if err != nil {
 		return nil, fmt.Errorf("conpty: resolve runtime %q: %w", handle.ID, err)
 	}
-	if sess == nil || sess.pid <= 0 {
-		return nil, nil
+	if sess == nil {
+		return nil, fmt.Errorf("conpty: process ownership record is missing: %w", ports.ErrRuntimeProbeInconclusive)
+	}
+	if sess.pid <= 0 {
+		return nil, fmt.Errorf("conpty: process root pid is unresolved: %w", ports.ErrRuntimeProbeInconclusive)
+	}
+	identityState := inspectHostProcessIdentity(sess.pid, sess.processIdentity)
+	if identityState != processidentity.Exact {
+		return nil, fmt.Errorf("conpty: pty-host process identity is %s: %w", identityState, ports.ErrRuntimeProbeInconclusive)
 	}
 	return []int{sess.pid}, nil
 }
@@ -514,7 +829,10 @@ func (r *Runtime) HasSupervisedProcessRecord(ctx context.Context, handle ports.R
 	if err != nil {
 		return false, fmt.Errorf("conpty: resolve supervised runtime %q: %w", handle.ID, err)
 	}
-	return sess != nil && strings.TrimSpace(sess.launchID) != "", nil
+	if sess == nil {
+		return false, fmt.Errorf("conpty: supervised ownership record is missing: %w", ports.ErrRuntimeProbeInconclusive)
+	}
+	return strings.TrimSpace(sess.launchID) != "", nil
 }
 
 // SendMessage chunks message and writes it to the pty-host followed by Enter.
@@ -659,7 +977,10 @@ func (r *Runtime) resolveWithEvidence(ctx context.Context, id string) (*hostSess
 			continue
 		}
 		// Re-populate the map so subsequent calls skip the file scan.
-		recovered := &hostSession{addr: e.PipePath, pid: e.PtyHostPID, launchID: e.LaunchID}
+		recovered := &hostSession{
+			addr: e.PipePath, pid: e.PtyHostPID, processIdentity: e.HostIdentity,
+			launchID: e.LaunchID, treeReleased: e.TreeReleased,
+		}
 		r.mu.Lock()
 		// Only store if another goroutine hasn't beaten us.
 		if r.sessions[id] == nil {
@@ -673,22 +994,13 @@ func (r *Runtime) resolveWithEvidence(ctx context.Context, id string) (*hostSess
 	return nil, nil
 }
 
-// findProcess wraps os.FindProcess to make it swappable in tests.
-// ponytail: direct call; no interface needed at this scale.
-func findProcess(pid int) (processKiller, error) {
-	p, err := osProcessFinder(pid)
-	return p, err
+func registryEntry(sessionID string, sess *hostSession) ptyregistry.Entry {
+	return ptyregistry.Entry{
+		SessionID: sessionID, PtyHostPID: sess.pid, PipePath: sess.addr,
+		LaunchID: sess.launchID, HostIdentity: sess.processIdentity, TreeReleased: sess.treeReleased,
+		RegisteredAt: time.Now().UTC().Format(time.RFC3339),
+	}
 }
-
-// processKiller is the subset of *os.Process used by Destroy.
-type processKiller interface {
-	Kill() error
-}
-
-// osProcessFinder is the production implementation; tests may replace it.
-// The real defaultOSProcessFinder is in pidalive_unix.go / pidalive_windows.go
-// (same files that provide pidAlive).
-var osProcessFinder = defaultOSProcessFinder
 
 var _ ports.TerminalForegroundWatcher = (*Runtime)(nil)
 

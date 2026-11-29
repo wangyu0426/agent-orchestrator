@@ -30,8 +30,11 @@ func killProcessTree(cmd *exec.Cmd) error {
 // SIGKILL of its group would leave running. Reap the group's leader as it
 // exits, or its zombie keeps the group alive until the grace runs out.
 func TerminateGroup(pgid int, grace time.Duration) error {
-	if err := syscall.Kill(-pgid, syscall.SIGTERM); errors.Is(err, syscall.ESRCH) {
-		return nil
+	if err := syscall.Kill(-pgid, syscall.SIGTERM); err != nil {
+		if errors.Is(err, syscall.ESRCH) {
+			return nil
+		}
+		return err
 	}
 	deadline := time.Now().Add(grace)
 	for groupAlive(pgid) {
@@ -40,7 +43,17 @@ func TerminateGroup(pgid int, grace time.Duration) error {
 			if errors.Is(err, syscall.ESRCH) {
 				return nil
 			}
-			return err
+			if err != nil {
+				return err
+			}
+			killDeadline := time.Now().Add(grace)
+			for groupAlive(pgid) {
+				if time.Now().After(killDeadline) {
+					return errors.New("process group remains after SIGKILL")
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			return nil
 		}
 		time.Sleep(10 * time.Millisecond)
 	}

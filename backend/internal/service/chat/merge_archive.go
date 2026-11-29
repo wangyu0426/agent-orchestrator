@@ -26,8 +26,9 @@ func (s *Service) PrepareChatMergeArchive(ctx context.Context, expected domain.S
 		}
 	}()
 
-	matches := func(rec domain.SessionRecord) bool {
-		return rec.Kind == domain.KindWorker && rec.EligibleForChatHibernation() &&
+	matchesOwner := func(rec domain.SessionRecord) bool {
+		return rec.Kind == domain.KindWorker && !rec.IsTerminated && !rec.IsTaskPreparation &&
+			rec.ProvisionState.WithDefault() == domain.SessionProvisionReady &&
 			rec.ControllerOwner() == expected.ControllerOwner() && rec.Revision == expected.Revision &&
 			!s.isWaking(id) && !s.accountMoveAwaitingTarget(ctx, id)
 	}
@@ -35,12 +36,69 @@ func (s *Service) PrepareChatMergeArchive(ctx context.Context, expected domain.S
 	if err != nil {
 		return nil, nil, err
 	}
-	if !matches(rec) {
+	if !matchesOwner(rec) {
+		return nil, nil, ErrTurnRunning
+	}
+	liveEligible := rec.EligibleForChatHibernation()
+	released := rec.ChatControllerReleased()
+	if !liveEligible && !released {
 		return nil, nil, ErrTurnRunning
 	}
 	controller, err := s.Controller(id)
-	if err != nil {
+	controllerAbsent := errors.Is(err, ErrNoController)
+	if err != nil && !controllerAbsent {
 		return nil, nil, err
+	}
+	if controllerAbsent && !released {
+		return nil, nil, err
+	}
+	releasedController := released && (controllerAbsent || controller.State() == ports.ChatControllerStopped)
+	if releasedController {
+		conversation, err := s.store.ConversationForSession(ctx, id)
+		if err != nil {
+			return nil, nil, fmt.Errorf("read released chat conversation: %w", err)
+		}
+		if conversation.ID == "" {
+			return nil, nil, errors.New("released chat conversation ownership is unresolved")
+		}
+		branch, err := s.store.ConversationBranch(ctx, conversation.ID, conversation.ActiveBranchID)
+		if err != nil {
+			return nil, nil, fmt.Errorf("read released chat branch: %w", err)
+		}
+		if branch.ProviderConversationID == "" || branch.ProviderConversationID != rec.Metadata.ProviderConversationID {
+			return nil, nil, errors.New("released chat conversation ownership is unresolved")
+		}
+		if err := s.checkChatMergeArchiveDurableQuiescence(ctx, id, conversation.ID); err != nil {
+			return nil, nil, err
+		}
+		fresh, err := s.requireChatSession(ctx, id)
+		if err != nil {
+			return nil, nil, err
+		}
+		if !matchesOwner(fresh) || !fresh.ChatControllerReleased() || s.HasLiveChatController(id) {
+			return nil, nil, ErrTurnRunning
+		}
+		if !hold {
+			return nil, nil, nil
+		}
+		keepGate = true
+		stop := func(ctx context.Context) error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			current, err := s.requireChatSession(ctx, id)
+			if err != nil {
+				return err
+			}
+			if !matchesOwner(current) || !current.ChatControllerReleased() || s.HasLiveChatController(id) {
+				return ErrTurnRunning
+			}
+			return nil
+		}
+		return stop, gate.unlock, nil
+	}
+	if !liveEligible {
+		return nil, nil, ErrTurnRunning
 	}
 	if controller.State() != ports.ChatControllerReady || controller.generation != rec.Metadata.ControllerGeneration {
 		return nil, nil, ErrTurnRunning
@@ -70,46 +128,14 @@ func (s *Service) PrepareChatMergeArchive(ctx context.Context, expected domain.S
 		return nil, nil, ErrTurnRunning
 	}
 
-	if _, err := s.store.NextQueuedTurn(ctx, controller.conversation.ID); err == nil {
-		return nil, nil, ErrTurnRunning
-	} else if !errors.Is(err, domain.ErrNoQueuedTurn) {
+	if err := s.checkChatMergeArchiveDurableQuiescence(ctx, id, controller.conversation.ID); err != nil {
 		return nil, nil, err
-	}
-	if running, err := s.store.ListVisibleRunningTurnProviderIDs(ctx, controller.conversation.ID); err != nil {
-		return nil, nil, err
-	} else if len(running) != 0 {
-		return nil, nil, ErrTurnRunning
-	}
-	if pending, err := s.store.HasPendingConversationInteractions(ctx, controller.conversation.ID); err != nil {
-		return nil, nil, err
-	} else if pending {
-		return nil, nil, ErrTurnRunning
-	}
-	turns, ok := s.sessions.(hibernationTurnReader)
-	if !ok {
-		return nil, nil, errors.New("chat turn state is unavailable")
-	}
-	settled, err := turns.LatestVisibleUserTurnSettled(ctx, controller.conversation.ID, id)
-	if err != nil {
-		return nil, nil, err
-	}
-	if !settled {
-		return nil, nil, ErrTurnRunning
-	}
-	if s.sides != nil {
-		sides, err := s.sides.store.ListSideConversations(ctx, id, s.sides.launchID())
-		if err != nil {
-			return nil, nil, err
-		}
-		if len(sides) != 0 {
-			return nil, nil, errors.New("an independent side chat is still open")
-		}
 	}
 	fresh, err := s.requireChatSession(ctx, id)
 	if err != nil {
 		return nil, nil, err
 	}
-	if !matches(fresh) {
+	if !matchesOwner(fresh) || !fresh.EligibleForChatHibernation() {
 		return nil, nil, ErrTurnRunning
 	}
 	if !hold {
@@ -138,4 +164,46 @@ func (s *Service) PrepareChatMergeArchive(ctx context.Context, expected domain.S
 		gate.unlock()
 	}
 	return stop, release, nil
+}
+
+func (s *Service) checkChatMergeArchiveDurableQuiescence(ctx context.Context, id domain.SessionID, conversationID string) error {
+	if conversationID == "" {
+		return errors.New("chat conversation identity is unavailable")
+	}
+	if _, err := s.store.NextQueuedTurn(ctx, conversationID); err == nil {
+		return ErrTurnRunning
+	} else if !errors.Is(err, domain.ErrNoQueuedTurn) {
+		return err
+	}
+	if running, err := s.store.ListVisibleRunningTurnProviderIDs(ctx, conversationID); err != nil {
+		return err
+	} else if len(running) != 0 {
+		return ErrTurnRunning
+	}
+	if pending, err := s.store.HasPendingConversationInteractions(ctx, conversationID); err != nil {
+		return err
+	} else if pending {
+		return ErrTurnRunning
+	}
+	turns, ok := s.sessions.(hibernationTurnReader)
+	if !ok {
+		return errors.New("chat turn state is unavailable")
+	}
+	settled, err := turns.LatestVisibleUserTurnSettled(ctx, conversationID, id)
+	if err != nil {
+		return err
+	}
+	if !settled {
+		return ErrTurnRunning
+	}
+	if s.sides != nil {
+		sides, err := s.sides.store.ListSideConversations(ctx, id, s.sides.launchID())
+		if err != nil {
+			return err
+		}
+		if len(sides) != 0 {
+			return errors.New("an independent side chat is still open")
+		}
+	}
+	return nil
 }

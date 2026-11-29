@@ -259,6 +259,10 @@ type Observer struct {
 	clock func() time.Time
 	// logger receives non-fatal operational failures.
 	logger *slog.Logger
+	// lifecycleFailures rate-limits identical per-session/per-PR lifecycle
+	// failures. Failed observations remain marked for retry every poll.
+	lifecycleFailureMu sync.Mutex
+	lifecycleFailures  map[string]lifecycleFailureLog
 	// credentialsChecked records whether an optional provider credential gate ran.
 	credentialsChecked bool
 	// disabled is set while the credential gate reports unavailable credentials.
@@ -300,7 +304,7 @@ type Observer struct {
 // New constructs an Observer with default cadence/cache settings for zero
 // values in cfg.
 func New(provider Provider, store Store, lifecycle Lifecycle, cfg Config) *Observer {
-	o := &Observer{provider: provider, store: store, lifecycle: lifecycle, tick: cfg.Tick, reviewInterval: cfg.ReviewInterval, clock: cfg.Clock, logger: cfg.Logger, scopedIdentityResolver: cfg.ScopedIdentityResolver, Cache: newCache(cfg.CacheMax), rateLimitUntil: map[string]time.Time{}, branchStates: cfg.BranchStates, lifecycleTimeout: DefaultLifecycleTimeout, forcedReviews: map[string]bool{}, forcedSessions: map[domain.SessionID]bool{}, sessionRefreshDebounce: 500 * time.Millisecond, trigger: make(chan struct{}, 1)}
+	o := &Observer{provider: provider, store: store, lifecycle: lifecycle, tick: cfg.Tick, reviewInterval: cfg.ReviewInterval, clock: cfg.Clock, logger: cfg.Logger, scopedIdentityResolver: cfg.ScopedIdentityResolver, Cache: newCache(cfg.CacheMax), rateLimitUntil: map[string]time.Time{}, branchStates: cfg.BranchStates, lifecycleTimeout: DefaultLifecycleTimeout, forcedReviews: map[string]bool{}, forcedSessions: map[domain.SessionID]bool{}, lifecycleFailures: map[string]lifecycleFailureLog{}, sessionRefreshDebounce: 500 * time.Millisecond, trigger: make(chan struct{}, 1)}
 	if o.tick <= 0 {
 		o.tick = DefaultTickInterval
 	}
@@ -385,6 +389,45 @@ type persistenceOptions struct {
 	preserveLocalCIHash         bool
 	preserveLocalReviewHash     bool
 	preserveLocalReviewDecision bool
+}
+
+const lifecycleFailureLogInterval = 5 * time.Minute
+
+type lifecycleFailureLog struct {
+	signature  string
+	lastLogged time.Time
+	suppressed int
+}
+
+// shouldLogLifecycleFailure rate limits duplicate error reports without
+// changing the observer's retry behavior.
+func (o *Observer) shouldLogLifecycleFailure(key, signature string, now time.Time) (bool, int) {
+	o.lifecycleFailureMu.Lock()
+	defer o.lifecycleFailureMu.Unlock()
+	if o.lifecycleFailures == nil {
+		o.lifecycleFailures = map[string]lifecycleFailureLog{}
+	}
+	state, exists := o.lifecycleFailures[key]
+	if !exists || state.signature != signature {
+		o.lifecycleFailures[key] = lifecycleFailureLog{signature: signature, lastLogged: now}
+		return true, 0
+	}
+	if now.Sub(state.lastLogged) >= lifecycleFailureLogInterval {
+		suppressed := state.suppressed
+		state.lastLogged = now
+		state.suppressed = 0
+		o.lifecycleFailures[key] = state
+		return true, suppressed
+	}
+	state.suppressed++
+	o.lifecycleFailures[key] = state
+	return false, 0
+}
+
+func (o *Observer) clearLifecycleFailure(key string) {
+	o.lifecycleFailureMu.Lock()
+	delete(o.lifecycleFailures, key)
+	o.lifecycleFailureMu.Unlock()
 }
 
 // RequestReviewRefresh asks the poll loop to fetch prURL's metadata and review
@@ -768,11 +811,16 @@ func (o *Observer) Poll(ctx context.Context) (pollErr error) {
 			err := o.lifecycle.ApplySCMObservation(lifecycleCtx, subj.session.ID, prepared)
 			cancel()
 			if err != nil {
-				o.logger.Error("scm observer: lifecycle notification failed", "session", subj.session.ID, "pr", firstNonEmpty(prepared.PR.URL, prepared.PR.HTMLURL, local.URL), "err", err)
-				sentryobs.CaptureBackground(ctx, err, "scm", "scm_persist", map[string]string{"reason": "notify"})
+				prURL := firstNonEmpty(prepared.PR.URL, prepared.PR.HTMLURL, local.URL)
+				failureKey := string(subj.session.ID) + "\x00" + prURL
+				if shouldLog, suppressed := o.shouldLogLifecycleFailure(failureKey, err.Error(), o.clock()); shouldLog {
+					o.logger.Error("scm observer: lifecycle notification failed", "session", subj.session.ID, "pr", prURL, "err", err, "suppressedRepeats", suppressed)
+					sentryobs.CaptureBackground(ctx, err, "scm", "scm_persist", map[string]string{"reason": "notify"})
+				}
 				markRepoRefreshFailed(subj.repo)
 				continue
 			}
+			o.clearLifecycleFailure(string(subj.session.ID) + "\x00" + firstNonEmpty(prepared.PR.URL, prepared.PR.HTMLURL, local.URL))
 			if err := o.store.WriteSCMObservation(ctx, finalPR, finalChecks, nil, nil, nil, ports.ReviewWritePreserve); err != nil {
 				o.logger.Error("scm observer: DB lifecycle acknowledgement failed", "session", subj.session.ID, "pr", finalPR.URL, "err", err)
 				sentryobs.CaptureBackground(ctx, err, "scm", "scm_persist", map[string]string{"reason": "db_write"})

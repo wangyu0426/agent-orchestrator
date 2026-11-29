@@ -456,9 +456,8 @@ func (m *Manager) terminateCompletedSession(ctx context.Context, id domain.Sessi
 	} else {
 		_, err = terminator.Kill(ctx, id)
 	}
-	if err != nil {
-		slog.Default().Warn("lifecycle: merge archive deferred or failed", "sessionID", id, "error", err)
-	}
+	// The SCM observer owns reporting and retry scheduling for provider-driven
+	// merge observations. Returning the error keeps that retry path active.
 	// Cleanup can fail after the terminal write; the row decides whether the
 	// session ended (the report is claimed once per termination).
 	m.reportEndIfTerminated(ctx, before, live, err, deliverytelemetry.EndPRMerged)

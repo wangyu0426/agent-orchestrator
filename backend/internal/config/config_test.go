@@ -234,6 +234,11 @@ func TestLoadDistinctGitHubWorkerApp(t *testing.T) {
 		t.Fatalf("Worker private key path %q is not absolute", cfg.GitHubApp.WorkerPrivateKeyPath)
 	}
 
+	t.Setenv("AO_GITHUB_APP_WORKER_APP_ENABLED", "off")
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "requires AO_GITHUB_APP_WORKER_APP_ENABLED=on") {
+		t.Fatalf("broker without distinct Worker App error = %v", err)
+	}
+	t.Setenv("AO_GITHUB_APP_WORKER_APP_ENABLED", "on")
 	t.Setenv("AO_GITHUB_APP_WORKER_APP_ID", "101")
 	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "different App") {
 		t.Fatalf("same App identity error = %v, want actionable rejection", err)

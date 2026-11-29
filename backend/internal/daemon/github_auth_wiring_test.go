@@ -164,23 +164,34 @@ func TestGitHubAppWiring_RoutesWorkerBrokerThroughDistinctWorkerApp(t *testing.T
 	if issued.Token != "ghs_worker_app_token_1234567890" || installPath != "/app/installations/404/access_tokens" {
 		t.Fatalf("worker token route token=%q path=%q, want Worker installation 404", issued.Token, installPath)
 	}
-	if permissions["contents"] != "write" || permissions["pull_requests"] != "write" {
+	if permissions["contents"] != "write" || permissions["pull_requests"] != "read" {
 		t.Fatalf("Worker App permissions = %v, want broker worker permissions", permissions)
 	}
 }
 
-func TestGitHubAppWiring_PreservesLegacyBrokerReviewMode(t *testing.T) {
+func TestGitHubAppWiring_RequiresDistinctWorkerAppForBroker(t *testing.T) {
 	keyPath := writeTempAppKey(t)
-	auth, err := newGitHubAuthWiring(config.GitHubAppConfig{
+	_, err := newGitHubAuthWiring(config.GitHubAppConfig{
 		Enabled: true, AppID: 101, InstallationID: 202, PrivateKeyPath: keyPath,
 		Repositories: []string{"repo"}, InstallationOwner: "org", WorkerBrokerEnabled: true,
 		WorkerIsolationMode: "unsafe-same-uid", GrantsPath: filepath.Join(t.TempDir(), "grants.json"),
 	}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err == nil || !strings.Contains(err.Error(), "distinct Worker App") {
+		t.Fatalf("broker without a distinct Worker App error = %v", err)
+	}
+}
+
+func TestGitHubAppWiring_PreservesLegacyModeWhenBrokerDisabled(t *testing.T) {
+	keyPath := writeTempAppKey(t)
+	auth, err := newGitHubAuthWiring(config.GitHubAppConfig{
+		Enabled: true, AppID: 101, InstallationID: 202, PrivateKeyPath: keyPath,
+		Repositories: []string{"repo"}, InstallationOwner: "org",
+	}, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	if err != nil {
 		t.Fatalf("newGitHubAuthWiring: %v", err)
 	}
-	if auth.workerBroker == nil || auth.workerAppProvider != nil || auth.nativeReviewer != nil {
-		t.Fatalf("legacy broker mode unexpectedly enabled distinct-identity native reviews: %+v", auth)
+	if auth.workerBroker != nil || auth.workerAppProvider != nil {
+		t.Fatalf("broker-disabled legacy mode unexpectedly created Worker App services: %+v", auth)
 	}
 }
 

@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io/fs"
 	"log/slog"
-	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -3796,11 +3795,33 @@ func (m *Manager) exitAgent(ctx context.Context, id domain.SessionID, expected *
 	if err := m.releaseTerminalRuntime(ctx, rec); err != nil {
 		return domain.SessionRecord{}, fmt.Errorf("exit agent %s: %w", id, err)
 	}
-	if err := m.stopAgentController(ctx, rec); err != nil {
-		return domain.SessionRecord{}, fmt.Errorf("exit agent %s: %w", id, err)
+	runtimeTreeReleased := false
+	var stopErr error
+	if domain.NormalizeSessionMode(rec.Mode) == domain.SessionModeChat {
+		stopErr = m.stopAgentController(ctx, rec)
+	} else {
+		runtimeTreeReleased, stopErr = m.stopTerminalRuntimeWithEvidence(ctx, rec)
+	}
+	if stopErr != nil {
+		return domain.SessionRecord{}, fmt.Errorf("exit agent %s: %w", id, stopErr)
 	}
 	if err := m.recordAgentExited(ctx, rec); err != nil {
 		return domain.SessionRecord{}, fmt.Errorf("exit agent %s: record exit: %w", id, err)
+	}
+	if domain.NormalizeSessionMode(rec.Mode) == domain.SessionModeChat {
+		if err := m.releaseChatController(ctx, rec); err != nil {
+			return domain.SessionRecord{}, fmt.Errorf("exit agent %s: record chat controller release: %w", id, err)
+		}
+	} else if runtimeTreeReleased {
+		durable, err := m.recordRuntimeTreeReleased(ctx, rec)
+		if err != nil {
+			return domain.SessionRecord{}, fmt.Errorf("exit agent %s: record runtime tree release: %w", id, err)
+		}
+		if durable {
+			if err := m.commitRuntimeTreeReleased(ctx, rec); err != nil {
+				return domain.SessionRecord{}, fmt.Errorf("exit agent %s: commit runtime tree release: %w", id, err)
+			}
+		}
 	}
 	exited, ok, err := m.store.GetSession(ctx, id)
 	if err != nil {
@@ -3839,6 +3860,88 @@ func (m *Manager) releaseTerminalRuntime(ctx context.Context, rec domain.Session
 	return nil
 }
 
+// releaseChatController records that the exact Chat generation was stopped or
+// confirmed absent while preserving the session and its conversation history.
+func (m *Manager) releaseChatController(ctx context.Context, rec domain.SessionRecord) error {
+	generation := strings.TrimSpace(rec.Metadata.ControllerGeneration)
+	if domain.NormalizeSessionMode(rec.Mode) != domain.SessionModeChat || generation == "" {
+		return nil
+	}
+	store, ok := m.store.(interface {
+		SetSessionControllerReleased(context.Context, domain.SessionID, string) (bool, error)
+	})
+	if !ok {
+		return nil
+	}
+	released, err := store.SetSessionControllerReleased(ctx, rec.ID, generation)
+	if err != nil {
+		return fmt.Errorf("record chat controller release: %w", err)
+	}
+	if !released {
+		return fmt.Errorf("record chat controller release: generation %s is no longer the session's", generation)
+	}
+	return nil
+}
+
+func (m *Manager) recordRuntimeTreeReleased(ctx context.Context, rec domain.SessionRecord) (bool, error) {
+	launchID := strings.TrimSpace(rec.Metadata.RuntimeLaunchID)
+	if domain.NormalizeSessionMode(rec.Mode) == domain.SessionModeChat || launchID == "" {
+		return false, nil
+	}
+	store, ok := m.store.(interface {
+		SetSessionRuntimeTreeReleased(context.Context, domain.SessionID, string) (bool, error)
+	})
+	if !ok {
+		return false, nil
+	}
+	released, err := store.SetSessionRuntimeTreeReleased(ctx, rec.ID, launchID)
+	if err != nil {
+		return false, fmt.Errorf("record runtime tree release: %w", err)
+	}
+	if !released {
+		return false, fmt.Errorf("record runtime tree release: launch %s is no longer the session's", launchID)
+	}
+	return true, nil
+}
+
+func (m *Manager) commitRuntimeTreeReleased(ctx context.Context, rec domain.SessionRecord) error {
+	committer, ok := m.runtime.(ports.RuntimeTreeReleaseCommitter)
+	if !ok {
+		return nil
+	}
+	return committer.CommitRuntimeTreeReleased(ctx, ports.FencedRuntimeRef{
+		Handle:    ports.RuntimeHandle{ID: strings.TrimSpace(rec.Metadata.RuntimeHandleID)},
+		SessionID: rec.ID, Generation: strings.TrimSpace(rec.Metadata.RuntimeLaunchID),
+		NativeIdentity: strings.TrimSpace(rec.Metadata.AgentSessionID),
+	})
+}
+
+func (m *Manager) confirmRuntimeTreeReleasedAtStartup(ctx context.Context, rec domain.SessionRecord) error {
+	if strings.TrimSpace(rec.Metadata.RuntimeHandleID) == "" || strings.TrimSpace(rec.Metadata.RuntimeLaunchID) == "" {
+		return nil
+	}
+	verifier, ok := m.runtime.(ports.RuntimeTreeReleaseVerifier)
+	if !ok {
+		return nil
+	}
+	confirmed, err := verifier.ConfirmRuntimeTreeReleased(ctx, ports.FencedRuntimeRef{
+		Handle:    ports.RuntimeHandle{ID: strings.TrimSpace(rec.Metadata.RuntimeHandleID)},
+		SessionID: rec.ID, Generation: strings.TrimSpace(rec.Metadata.RuntimeLaunchID),
+		NativeIdentity: strings.TrimSpace(rec.Metadata.AgentSessionID),
+	})
+	if err != nil {
+		return fmt.Errorf("confirm runtime tree release: %w", err)
+	}
+	if !confirmed {
+		return nil
+	}
+	durable, err := m.recordRuntimeTreeReleased(ctx, rec)
+	if err != nil || !durable {
+		return err
+	}
+	return m.commitRuntimeTreeReleased(ctx, rec)
+}
+
 // stopAgentController is the single controller-stop primitive used by the
 // public exit-agent operation and coordinated Codex account switching. It
 // never terminates the AO session or releases its worktree.
@@ -3858,28 +3961,54 @@ func (m *Manager) stopAgentController(ctx context.Context, rec domain.SessionRec
 	})
 }
 
+func (m *Manager) stopTerminalRuntimeWithEvidence(ctx context.Context, rec domain.SessionRecord) (bool, error) {
+	handle := ports.RuntimeHandle{ID: strings.TrimSpace(rec.Metadata.RuntimeHandleID)}
+	launchID := strings.TrimSpace(rec.Metadata.RuntimeLaunchID)
+	if handle.ID == "" || launchID == "" {
+		return false, ErrIncompleteHandle
+	}
+	return m.stopSourceRuntimeWithEvidence(ctx, ports.FencedRuntimeRef{
+		Handle: handle, SessionID: rec.ID, Generation: launchID,
+		NativeIdentity: strings.TrimSpace(rec.Metadata.AgentSessionID),
+	})
+}
+
 // stopSourceRuntime stops one fenced TUI runtime. A failed destroy is checked
 // against the runtime's own liveness and retried once before it is reported.
 func (m *Manager) stopSourceRuntime(ctx context.Context, ref ports.FencedRuntimeRef) error {
+	_, err := m.stopSourceRuntimeWithEvidence(ctx, ref)
+	return err
+}
+
+func (m *Manager) stopSourceRuntimeWithEvidence(ctx context.Context, ref ports.FencedRuntimeRef) (bool, error) {
 	if strings.TrimSpace(ref.Handle.ID) == "" {
-		return ErrIncompleteHandle
+		return false, ErrIncompleteHandle
 	}
 	var errs []error
 	var probe ports.FencedProbeResult
 	for range 2 {
-		err := m.runtime.Destroy(ctx, ref.Handle)
+		var treeReleased bool
+		var err error
+		if destroyer, ok := m.runtime.(ports.FencedRuntimeTreeDestroyer); ok {
+			treeReleased, err = destroyer.DestroyFencedRuntime(ctx, ref)
+		} else {
+			err = m.runtime.Destroy(ctx, ref.Handle)
+		}
 		if err == nil {
-			return nil
+			return treeReleased, nil
 		}
 		errs = append(errs, err)
 		if ctx.Err() != nil {
-			return errors.Join(append(errs, ctx.Err())...)
+			return false, errors.Join(append(errs, ctx.Err())...)
 		}
-		if probe = m.runtime.ProbeFencedRuntime(ctx, ref); probe.Liveness == ports.FencedDead {
-			return nil
+		if prober, ok := m.runtime.(ports.FencedRuntimeProber); ok {
+			probe = prober.ProbeFencedRuntime(ctx, ref)
+			if probe.Liveness == ports.FencedDead {
+				return false, nil
+			}
 		}
 	}
-	return errors.Join(append(errs, fmt.Errorf("runtime ownership remains unresolved: %s", probe.Reason))...)
+	return false, errors.Join(append(errs, fmt.Errorf("runtime ownership remains unresolved: %s", probe.Reason))...)
 }
 
 func (m *Manager) recordAgentExited(ctx context.Context, rec domain.SessionRecord) error {
@@ -7373,6 +7502,8 @@ func (m *Manager) applyGitHubBrokerEnv(ctx context.Context, id domain.SessionID,
 	}
 	var repos []string
 	var repoDir string
+	repoNames := make(map[string]string)
+	repoBases := make(map[string]string)
 	if m.store != nil && project != "" {
 		proj, found, err := m.store.GetProject(ctx, string(project))
 		if err != nil {
@@ -7380,12 +7511,14 @@ func (m *Manager) applyGitHubBrokerEnv(ctx context.Context, id domain.SessionID,
 		}
 		if found {
 			repoDir = strings.TrimSpace(proj.Path)
-			ownerRepo, isGitHub, parseErr := extractOwnerRepoFromOriginURL(proj.RepoOriginURL, m.githubBroker.GitHubHost())
+			ownerRepo, isGitHub, parseErr := githubbroker.ParseOwnerRepoFromOriginURL(proj.RepoOriginURL, m.githubBroker.GitHubHost())
 			if parseErr != nil {
 				return parseErr
 			}
 			if isGitHub {
 				repos = append(repos, ownerRepo)
+				repoNames[domain.RootWorkspaceRepoName] = ownerRepo
+				repoBases[domain.RootWorkspaceRepoName] = normalizeGitHubBaseBranch(proj.Config.DefaultBranch)
 			}
 			if proj.Kind == domain.ProjectKindWorkspace {
 				wsRepos, listErr := m.store.ListWorkspaceRepos(ctx, proj.ID)
@@ -7393,25 +7526,65 @@ func (m *Manager) applyGitHubBrokerEnv(ctx context.Context, id domain.SessionID,
 					return fmt.Errorf("list workspace repos for project %s: %w", project, listErr)
 				}
 				for _, child := range wsRepos {
-					childRepo, childIsGitHub, childErr := extractOwnerRepoFromOriginURL(child.RepoOriginURL, m.githubBroker.GitHubHost())
+					childRepo, childIsGitHub, childErr := githubbroker.ParseOwnerRepoFromOriginURL(child.RepoOriginURL, m.githubBroker.GitHubHost())
 					if childErr != nil {
 						return childErr
 					}
 					if childIsGitHub {
 						repos = append(repos, childRepo)
+						repoNames[child.Name] = childRepo
+						repoBases[child.Name] = normalizeGitHubBaseBranch(child.DefaultBranch)
 					}
 				}
 			}
+			worktrees, listErr := m.store.ListSessionWorktrees(ctx, id)
+			if listErr != nil {
+				return fmt.Errorf("list session worktrees for GitHub broker session %s: %w", id, listErr)
+			}
+			branchBindings := make(map[string]githubbroker.RepositoryBranch, len(worktrees)+1)
+			for _, worktree := range worktrees {
+				repoName := worktree.RepoName
+				if repoName == "" {
+					repoName = domain.RootWorkspaceRepoName
+				}
+				fullRepo := repoNames[repoName]
+				if fullRepo == "" || strings.TrimSpace(worktree.Branch) == "" {
+					continue
+				}
+				base := normalizeGitHubBaseBranch(worktree.BaseRef)
+				if base == "" {
+					base = repoBases[repoName]
+				}
+				branchBindings[fullRepo] = githubbroker.RepositoryBranch{Head: worktree.Branch, Base: base}
+			}
+			session, sessionFound, sessionErr := m.store.GetSession(ctx, id)
+			if sessionErr != nil {
+				return fmt.Errorf("read GitHub broker session %s: %w", id, sessionErr)
+			}
+			if sessionFound {
+				if fullRepo := repoNames[domain.RootWorkspaceRepoName]; fullRepo != "" {
+					if _, exists := branchBindings[fullRepo]; !exists && strings.TrimSpace(session.Metadata.Branch) != "" {
+						base := normalizeGitHubBaseBranch(session.Metadata.DiffBaseRef)
+						if base == "" {
+							base = repoBases[domain.RootWorkspaceRepoName]
+						}
+						branchBindings[fullRepo] = githubbroker.RepositoryBranch{Head: session.Metadata.Branch, Base: base}
+					}
+				}
+			}
+			// Replace the branchless grant from older daemon versions with the
+			// current durable branch facts on every launch, restore, or failover.
+			if len(repos) > 0 {
+				brokerToken, err := m.githubBroker.RegisterSessionWithBranches(id, project, repos, branchBindings)
+				if err != nil {
+					return err
+				}
+				env[githubbroker.EnvBrokerToken] = brokerToken
+			}
 		}
 	}
-	var brokerToken string
-	if len(repos) > 0 {
-		var err error
-		brokerToken, err = m.githubBroker.RegisterSession(id, project, repos)
-		if err != nil {
-			return err
-		}
-	} else {
+	brokerToken := strings.TrimSpace(env[githubbroker.EnvBrokerToken])
+	if len(repos) == 0 {
 		m.githubBroker.RevokeSession(id)
 	}
 
@@ -7455,6 +7628,10 @@ func (m *Manager) applyGitHubBrokerEnv(ctx context.Context, id domain.SessionID,
 	return nil
 }
 
+func normalizeGitHubBaseBranch(raw string) string {
+	return githubbroker.NormalizeBaseBranchRef(raw)
+}
+
 func (m *Manager) markTerminated(ctx context.Context, id domain.SessionID) error {
 	if err := m.lcm.MarkTerminated(ctx, id); err != nil {
 		return err
@@ -7472,75 +7649,6 @@ func (m *Manager) revokeGitHubBrokerSession(id domain.SessionID) {
 		_ = os.RemoveAll(filepath.Join(m.dataDir, "runtime", "github-broker-bin", string(id)))
 		_ = os.RemoveAll(filepath.Join(m.dataDir, "runtime", "github-broker-gh", string(id)))
 	}
-}
-
-func extractOwnerRepoFromOriginURL(originURL, host string) (ownerRepo string, isGitHubHost bool, err error) {
-	raw := strings.TrimSpace(originURL)
-	if raw == "" {
-		return "", false, nil
-	}
-	h := strings.ToLower(strings.TrimSpace(host))
-	if h == "" {
-		h = githubbroker.DefaultGitHubHost
-	}
-
-	var parsedHost, pathPart string
-	if strings.Contains(raw, "://") {
-		u, parseErr := url.Parse(raw)
-		if parseErr != nil {
-			if strings.Contains(strings.ToLower(raw), h) {
-				return "", true, fmt.Errorf("%w: unrecognized GitHub origin URL", githubbroker.ErrForbiddenRepo)
-			}
-			return "", false, nil
-		}
-		parsedHost = strings.ToLower(strings.TrimSpace(u.Hostname()))
-		pathPart = u.Path
-		scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
-		if parsedHost == h {
-			if scheme == "http" {
-				return "", true, fmt.Errorf("%w: plaintext http GitHub origin URL is not supported; use https", githubbroker.ErrForbiddenRepo)
-			}
-			if scheme == "https" {
-				if u.User != nil {
-					return "", true, fmt.Errorf("%w: GitHub origin URL must not contain embedded credentials", githubbroker.ErrForbiddenRepo)
-				}
-				if u.Port() != "" {
-					return "", true, fmt.Errorf("%w: explicit port in https GitHub origin URL is not supported", githubbroker.ErrForbiddenRepo)
-				}
-			}
-			if scheme == "ssh" {
-				if !strings.HasPrefix(raw, "ssh://git@"+h+"/") && !strings.HasPrefix(raw, "ssh://git@"+h+":22/") {
-					return "", true, fmt.Errorf("%w: noncanonical SSH GitHub origin URL", githubbroker.ErrForbiddenRepo)
-				}
-			}
-		}
-	} else if atIdx := strings.Index(raw, "@"); atIdx >= 0 {
-		rest := raw[atIdx+1:]
-		if colonIdx := strings.Index(rest, ":"); colonIdx > 0 {
-			parsedHost = strings.ToLower(strings.TrimSpace(rest[:colonIdx]))
-			pathPart = rest[colonIdx+1:]
-			if parsedHost == h && !strings.HasPrefix(raw, "git@"+h+":") {
-				return "", true, fmt.Errorf("%w: noncanonical SSH GitHub origin URL", githubbroker.ErrForbiddenRepo)
-			}
-		}
-	}
-
-	if parsedHost == "" {
-		if strings.Contains(strings.ToLower(raw), h) {
-			return "", true, fmt.Errorf("%w: unrecognized GitHub origin URL", githubbroker.ErrForbiddenRepo)
-		}
-		return "", false, nil
-	}
-	if parsedHost != h {
-		return "", false, nil
-	}
-
-	clean := strings.TrimSuffix(strings.Trim(pathPart, "/"), ".git")
-	parts := strings.Split(clean, "/")
-	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
-		return "", true, fmt.Errorf("%w: unrecognized GitHub origin URL", githubbroker.ErrForbiddenRepo)
-	}
-	return parts[0] + "/" + parts[1], true, nil
 }
 
 // prepareWorkerLaunchEnv couples capability issuance with durable verifier

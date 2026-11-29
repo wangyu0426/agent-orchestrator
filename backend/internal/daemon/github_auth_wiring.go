@@ -34,6 +34,9 @@ func newGitHubAuthWiring(cfg config.GitHubAppConfig, logger *slog.Logger) (githu
 	if !cfg.Enabled {
 		return githubAuthWiring{}, nil
 	}
+	if cfg.WorkerBrokerEnabled && !cfg.WorkerAppEnabled {
+		return githubAuthWiring{appEnabled: true}, fmt.Errorf("github worker broker requires a distinct Worker App to keep worker and reviewer identities separate")
+	}
 	repos, err := githubapp.ValidateRepositories(cfg.Repositories)
 	if err != nil {
 		return githubAuthWiring{appEnabled: true}, fmt.Errorf("github app auth: %w", err)
@@ -84,13 +87,15 @@ func newGitHubAuthWiring(cfg config.GitHubAppConfig, logger *slog.Logger) (githu
 			workerKeyPath = cfg.WorkerPrivateKeyPath
 		}
 		broker, err = githubbroker.New(githubbroker.Config{
-			Provider:       workerProvider,
-			AllowedRepos:   ownerQualifiedRepos,
-			GitHubHost:     brokerHost,
-			PrivateKeyPath: workerKeyPath,
-			IsolationMode:  cfg.WorkerIsolationMode,
-			GrantsPath:     cfg.GrantsPath,
-			Logger:         logger,
+			Provider:                   workerProvider,
+			AllowedRepos:               ownerQualifiedRepos,
+			GitHubHost:                 brokerHost,
+			APIBaseURL:                 firstConfiguredURL(cfg.WorkerAPIBaseURL, baseURL),
+			PrivateKeyPath:             workerKeyPath,
+			IsolationMode:              cfg.WorkerIsolationMode,
+			GrantsPath:                 cfg.GrantsPath,
+			PullRequestCreationEnabled: true,
+			Logger:                     logger,
 		})
 		if err != nil {
 			return githubAuthWiring{appEnabled: true}, fmt.Errorf("github app worker broker: %w", err)
@@ -129,6 +134,15 @@ func newGitHubAuthWiring(cfg config.GitHubAppConfig, logger *slog.Logger) (githu
 		graphqlURL:        deriveGitHubGraphQLURL(baseURL),
 		operatorLogin:     strings.TrimSpace(strings.TrimPrefix(cfg.OperatorLogin, "@")),
 	}, nil
+}
+
+func firstConfiguredURL(values ...string) string {
+	for _, value := range values {
+		if value = strings.TrimSpace(value); value != "" {
+			return value
+		}
+	}
+	return ""
 }
 
 // attributionResolver returns a ScopedIdentityResolver for PR attribution

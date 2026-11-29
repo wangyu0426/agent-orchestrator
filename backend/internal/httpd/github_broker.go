@@ -16,12 +16,26 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/service/githubbroker"
 )
 
-const maxBrokerRequestBytes = 8 << 10 // 8 KiB
+const (
+	maxBrokerRequestBytes   = 8 << 10
+	maxBrokerPRRequestBytes = 128 << 10
+)
 
 type githubBrokerRequest struct {
 	SessionID  string `json:"session_id"`
 	Host       string `json:"host,omitempty"`
 	Repository string `json:"repository,omitempty"`
+}
+
+type githubBrokerPRCreateRequest struct {
+	SessionID  string `json:"session_id"`
+	Host       string `json:"host,omitempty"`
+	Repository string `json:"repository,omitempty"`
+	Head       string `json:"head,omitempty"`
+	Base       string `json:"base,omitempty"`
+	Title      string `json:"title"`
+	Body       string `json:"body,omitempty"`
+	Draft      bool   `json:"draft,omitempty"`
 }
 
 func mountGitHubBroker(r chi.Router, broker *githubbroker.Broker) {
@@ -77,6 +91,50 @@ func mountGitHubBroker(r chi.Router, broker *githubbroker.Broker) {
 		}
 		w.WriteHeader(http.StatusNoContent)
 	})
+
+	r.Post("/internal/github/broker/pull-requests", func(w http.ResponseWriter, req *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Pragma", "no-cache")
+		if !localControlRequest(req) {
+			envelope.WriteJSON(w, http.StatusForbidden, map[string]any{
+				"status": "forbidden", "service": daemonmeta.ServiceName,
+			})
+			return
+		}
+		if broker == nil {
+			envelope.WriteJSON(w, http.StatusServiceUnavailable, map[string]any{
+				"error": "github worker PR creation is disabled",
+			})
+			return
+		}
+		token, ok := parseBrokerBearerToken(req.Header.Get("Authorization"))
+		if !ok {
+			envelope.WriteJSON(w, http.StatusUnauthorized, map[string]any{"error": "missing or invalid bearer token"})
+			return
+		}
+		var body githubBrokerPRCreateRequest
+		dec := json.NewDecoder(io.LimitReader(req.Body, maxBrokerPRRequestBytes))
+		if err := dec.Decode(&body); err != nil {
+			envelope.WriteJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid PR create request body"})
+			return
+		}
+		resp, err := broker.CreatePullRequest(req.Context(), githubbroker.PullRequestCreateRequest{
+			SessionID:   domain.SessionID(strings.TrimSpace(body.SessionID)),
+			BrokerToken: token,
+			Host:        strings.TrimSpace(body.Host),
+			Repository:  strings.TrimSpace(body.Repository),
+			Head:        strings.TrimSpace(body.Head),
+			Base:        strings.TrimSpace(body.Base),
+			Title:       body.Title,
+			Body:        body.Body,
+			Draft:       body.Draft,
+		})
+		if err != nil {
+			writeBrokerError(w, err)
+			return
+		}
+		envelope.WriteJSON(w, http.StatusOK, resp)
+	})
 }
 
 func decodeBrokerRequest(w http.ResponseWriter, req *http.Request) (githubbroker.IssueRequest, bool) {
@@ -128,8 +186,36 @@ func writeBrokerError(w http.ResponseWriter, err error) {
 		status = http.StatusBadRequest
 	case errors.Is(err, githubbroker.ErrDisabled):
 		status = http.StatusServiceUnavailable
+	case errors.Is(err, githubbroker.ErrForbiddenBranch):
+		status = http.StatusForbidden
+	case errors.Is(err, githubbroker.ErrActorMismatch), errors.Is(err, githubbroker.ErrPullRequestMismatch), errors.Is(err, githubbroker.ErrPullRequestConflict):
+		status = http.StatusConflict
 	}
 	envelope.WriteJSON(w, status, map[string]any{
 		"error": githubapp.Redact(err.Error()),
+		"code":  brokerErrorCode(err),
 	})
+}
+
+func brokerErrorCode(err error) string {
+	switch {
+	case errors.Is(err, githubbroker.ErrUnauthorized):
+		return "GITHUB_BROKER_UNAUTHORIZED"
+	case errors.Is(err, githubbroker.ErrForbiddenRepo):
+		return "GITHUB_BROKER_REPOSITORY_FORBIDDEN"
+	case errors.Is(err, githubbroker.ErrForbiddenBranch):
+		return "GITHUB_BROKER_BRANCH_FORBIDDEN"
+	case errors.Is(err, githubbroker.ErrActorMismatch):
+		return "GITHUB_BROKER_ACTOR_MISMATCH"
+	case errors.Is(err, githubbroker.ErrPullRequestMismatch):
+		return "GITHUB_BROKER_PULL_REQUEST_MISMATCH"
+	case errors.Is(err, githubbroker.ErrPullRequestConflict):
+		return "GITHUB_BROKER_PULL_REQUEST_CONFLICT"
+	case errors.Is(err, githubbroker.ErrInvalidRequest):
+		return "GITHUB_BROKER_INVALID_REQUEST"
+	case errors.Is(err, githubbroker.ErrDisabled):
+		return "GITHUB_BROKER_DISABLED"
+	default:
+		return "GITHUB_BROKER_FAILED"
+	}
 }

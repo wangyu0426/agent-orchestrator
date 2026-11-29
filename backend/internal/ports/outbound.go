@@ -144,6 +144,26 @@ type FencedRuntimeProber interface {
 	ProbeFencedRuntime(context.Context, FencedRuntimeRef) FencedProbeResult
 }
 
+// RuntimeTreeReleaseVerifier can positively confirm the complete owned
+// runtime tree is absent without terminating a live generation. It is used at
+// startup to distinguish a prior-boot runtime from unknown legacy ownership.
+type RuntimeTreeReleaseVerifier interface {
+	ConfirmRuntimeTreeReleased(context.Context, FencedRuntimeRef) (bool, error)
+}
+
+// FencedRuntimeTreeDestroyer stops one exact runtime generation and reports
+// whether the adapter positively confirmed that its complete process tree is
+// absent. A successful generic Destroy is not sufficient evidence by itself.
+type FencedRuntimeTreeDestroyer interface {
+	DestroyFencedRuntime(context.Context, FencedRuntimeRef) (bool, error)
+}
+
+// RuntimeTreeReleaseCommitter discards adapter ownership evidence only after
+// the matching RuntimeTreeReleasedLaunchID has been durably recorded.
+type RuntimeTreeReleaseCommitter interface {
+	CommitRuntimeTreeReleased(context.Context, FencedRuntimeRef) error
+}
+
 // RuntimeEffectOutcome describes whether a failed runtime operation may have
 // applied an external side effect.
 type RuntimeEffectOutcome string

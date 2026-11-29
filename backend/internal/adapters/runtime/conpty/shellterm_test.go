@@ -5,10 +5,12 @@ import (
 	"errors"
 	"io"
 	"net"
+	"os"
 	"testing"
 	"time"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
+	"github.com/aoagents/agent-orchestrator/backend/internal/processidentity"
 	"github.com/aoagents/agent-orchestrator/backend/internal/service/shellterm"
 )
 
@@ -16,6 +18,13 @@ func TestIsChildAlivePreservesInconclusiveStatus(t *testing.T) {
 	for _, payload := range []string{`{`, `{}`, `{"alive":false}`} {
 		t.Run(payload, func(t *testing.T) {
 			isolateRegistry(t)
+			identity, err := processidentity.Capture(os.Getpid())
+			if err != nil {
+				t.Fatal(err)
+			}
+			oldInspect := inspectHostProcessIdentity
+			inspectHostProcessIdentity = func(int, processidentity.Identity) processidentity.Evidence { return processidentity.Exact }
+			t.Cleanup(func() { inspectHostProcessIdentity = oldInspect })
 			listener, err := net.Listen("tcp", "127.0.0.1:0")
 			if err != nil {
 				t.Fatal(err)
@@ -37,7 +46,7 @@ func TestIsChildAlivePreservesInconclusiveStatus(t *testing.T) {
 				_, _ = conn.Write(frame)
 			}()
 			rt := New(Options{})
-			rt.sessions["shell"] = &hostSession{addr: listener.Addr().String(), pid: deadPID()}
+			rt.sessions["shell"] = &hostSession{addr: listener.Addr().String(), pid: deadPID(), processIdentity: identity}
 			alive, err := rt.IsChildAlive(context.Background(), ports.RuntimeHandle{ID: "shell"})
 			if alive || err == nil {
 				t.Fatalf("incomplete child status %q = %v, %v; want probe error", payload, alive, err)
@@ -92,9 +101,34 @@ func TestShellReconciliationClosesHostAfterChildExit(t *testing.T) {
 	for _, path := range []string{"list", "desktop-relaunch"} {
 		t.Run(path, func(t *testing.T) {
 			isolateRegistry(t)
+			identity, err := processidentity.Capture(os.Getpid())
+			if err != nil {
+				t.Fatal(err)
+			}
+			oldCapture, oldInspect := captureHostProcessIdentity, inspectHostProcessIdentity
+			captureHostProcessIdentity = func(int) (processidentity.Identity, error) { return identity, nil }
+			ownerLive := true
+			inspectHostProcessIdentity = func(int, processidentity.Identity) processidentity.Evidence {
+				if ownerLive {
+					return processidentity.Exact
+				}
+				return processidentity.Missing
+			}
+			t.Cleanup(func() {
+				captureHostProcessIdentity = oldCapture
+				inspectHostProcessIdentity = oldInspect
+			})
 			hosts := map[string]*inProcHost{}
 			// This host runs inside the test. Never give Destroy a real PID.
 			rt := New(Options{Spawner: fakeSpawnerFor(t, hosts, deadPID())})
+			rt.pidIsAlive = func(int) bool { return ownerLive }
+			rt.killHost = func(addr string) (bool, error) {
+				sent, err := clientKillWithAck(addr)
+				if sent && err == nil {
+					ownerLive = false
+				}
+				return sent, err
+			}
 			ctx := context.Background()
 			handle, err := rt.Create(ctx, ports.RuntimeConfig{
 				SessionID: "shellterm-exit", WorkspacePath: t.TempDir(), Argv: []string{"sh"},

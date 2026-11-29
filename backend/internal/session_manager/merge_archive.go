@@ -192,7 +192,11 @@ func (m *Manager) mergeArchiveEligibility(
 		if m.chat == nil {
 			return nil, "chat_process_ownership_unknown", nil
 		}
-		if !m.chat.HasLiveChatController(rec.ID) || rec.HibernatedAt != nil {
+		liveController := m.chat.HasLiveChatController(rec.ID)
+		if liveController && rec.HibernatedAt != nil {
+			return nil, "chat_process_ownership_unknown", nil
+		}
+		if !liveController && !rec.ChatControllerReleased() {
 			return nil, "chat_process_ownership_unknown", nil
 		}
 		fence, ok := m.chat.(chatMergeArchiveFencer)
@@ -207,16 +211,17 @@ func (m *Manager) mergeArchiveEligibility(
 	} else {
 		handle := runtimeHandle(rec.Metadata)
 		launchID := strings.TrimSpace(rec.Metadata.RuntimeLaunchID)
-		if handle.ID == "" || handle.ID != string(rec.ID) || launchID == "" {
+		released := rec.RuntimeTreeReleased()
+		if handle.ID != string(rec.ID) || launchID == "" {
 			return nil, "runtime_process_ownership_unknown", nil
 		}
-		if holdInput {
+		if holdInput && !released {
 			_, release := m.fenceTerminalInput(rec)
 			if release == nil {
 				return nil, "terminal_input_ownership_unknown", nil
 			}
 			releaseInput = release
-		} else {
+		} else if !released {
 			gate, terminalID := m.terminalInputGateFor(rec)
 			if _, ok := gate.(TerminalInputObserver); !ok || terminalID == "" {
 				return nil, "terminal_input_ownership_unknown", nil
@@ -231,30 +236,36 @@ func (m *Manager) mergeArchiveEligibility(
 			current.Metadata.RuntimeLaunchID != launchID {
 			return nil, "worker_state_changed", nil
 		}
-		lastInputAt := m.lastTerminalInputAt(current)
-		if !activityExited && !m.terminalIdleForRestart(ctx, current, lastInputAt) {
-			return nil, "terminal_not_idle", nil
-		}
-		probe := m.runtime.ProbeFencedRuntime(ctx, ports.FencedRuntimeRef{
-			Handle: handle, SessionID: rec.ID, Generation: launchID,
-			NativeIdentity: rec.Metadata.AgentSessionID,
-		})
-		if probe.Liveness == ports.FencedUnknown {
-			return nil, "runtime_process_liveness_unknown", fmt.Errorf("exact runtime probe: %s", probe.Reason)
-		}
-		if activityExited && probe.Liveness != ports.FencedDead {
-			return nil, "runtime_exit_not_confirmed", nil
-		}
-		inspector, ok := m.runtime.(ports.WorkloadCommandInspector)
-		if !ok {
-			return nil, "workload_process_ownership_unknown", nil
-		}
-		commands, err := inspector.RunningWorkloadCommands(ctx, handle, ports.SupervisedProcessRef{SessionID: rec.ID, LaunchID: launchID})
-		if err != nil {
-			return nil, "workload_process_liveness_unknown", err
-		}
-		if commands > 0 {
-			return nil, "terminal_workload_running", nil
+		if released {
+			if !current.RuntimeTreeReleased() || current.Metadata.RuntimeHandleID != handle.ID {
+				return nil, "worker_state_changed", nil
+			}
+		} else {
+			lastInputAt := m.lastTerminalInputAt(current)
+			if !activityExited && !m.terminalIdleForRestart(ctx, current, lastInputAt) {
+				return nil, "terminal_not_idle", nil
+			}
+			probe := m.runtime.ProbeFencedRuntime(ctx, ports.FencedRuntimeRef{
+				Handle: handle, SessionID: rec.ID, Generation: launchID,
+				NativeIdentity: rec.Metadata.AgentSessionID,
+			})
+			if probe.Liveness == ports.FencedUnknown {
+				return nil, "runtime_process_liveness_unknown", fmt.Errorf("exact runtime probe: %s", probe.Reason)
+			}
+			if activityExited && probe.Liveness != ports.FencedDead {
+				return nil, "runtime_exit_not_confirmed", nil
+			}
+			inspector, ok := m.runtime.(ports.WorkloadCommandInspector)
+			if !ok {
+				return nil, "workload_process_ownership_unknown", nil
+			}
+			commands, err := inspector.RunningWorkloadCommands(ctx, handle, ports.SupervisedProcessRef{SessionID: rec.ID, LaunchID: launchID})
+			if err != nil {
+				return nil, "workload_process_liveness_unknown", err
+			}
+			if commands > 0 {
+				return nil, "terminal_workload_running", nil
+			}
 		}
 	}
 

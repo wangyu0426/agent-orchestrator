@@ -28,8 +28,8 @@ const (
 	actionSessionRestored      = "session.restored"
 	actionSessionAgentSwitched = "session.agent_switched"
 	actionPullRequestClaimed   = "pull_request.claimed"
-	// actionPullRequestCreated is part of the wire vocabulary. No daemon
-	// boundary creates a pull request today, so nothing emits it.
+	// actionPullRequestCreated is part of the wire vocabulary. The GitHub broker
+	// currently creates PRs without recording a conversation action.
 	actionPullRequestCreated = "pull_request.created"
 )
 

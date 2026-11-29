@@ -123,8 +123,9 @@ func TestParserByteAtATime(t *testing.T) {
 
 // TestParserInterleavedTypes feeds frames of different types and verifies order.
 func TestParserInterleavedTypes(t *testing.T) {
-	types := []byte{MsgStatusReq, MsgKillReq, MsgGetOutputReq, MsgStatusRes, MsgGetStyledOutputReq, MsgGetStyledOutputRes}
+	types := []byte{MsgStatusReq, MsgKillReq, MsgKillAck, MsgGetOutputReq, MsgStatusRes, MsgGetStyledOutputReq, MsgGetStyledOutputRes}
 	payloads := [][]byte{
+		nil,
 		nil,
 		nil,
 		[]byte(`{"lines":10}`),

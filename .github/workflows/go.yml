@@ -56,6 +56,36 @@ jobs:
           test -n "$selected"
           printf '%s\n' "$selected" | xargs go test -race -count=1 -timeout=10m
 
+  # Darwin has no Linux child-subreaper support. Exercise both chat-host and PTY
+  # process-tree verification on their native OS so escaped descendants and
+  # normal shutdown release use Darwin's process table and signal behavior.
+  chat-provider-darwin:
+    runs-on: macos-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: ./.github/actions/setup-go-cached
+        with:
+          name: chat-provider-darwin
+
+      - name: Test Darwin chat and PTY process tree release
+        run: |
+          chat_status=0
+          go test -race -count=1 -timeout=10m ./internal/adapters/chatdriver/persistenthost || chat_status=$?
+          pty_status=0
+          go test -race -count=1 -timeout=10m ./internal/adapters/runtime/conpty || pty_status=$?
+          if [ "$chat_status" -ne 0 ]; then
+            echo "Darwin Chat provider tests failed with status $chat_status" >&2
+          fi
+          if [ "$pty_status" -ne 0 ]; then
+            echo "Darwin PTY tests failed with status $pty_status" >&2
+          fi
+          test "$chat_status" -eq 0 && test "$pty_status" -eq 0
+
   # These packages run their tests serially inside one test binary, for minutes
   # each, so this job splits each across processes to use the runner's cores.
   storage-race:
@@ -108,6 +138,9 @@ jobs:
       - name: Test data-dir lock (LockFileEx)
         run: go test -race -count=1 ./internal/datadirlock/
 
+      - name: Test Windows process identity and boot ID
+        run: go test -race -count=1 ./internal/processidentity/
+
       - name: Test workspace teardown and session kill
         run: go test -race -count=1 -v -run 'Destroy|Discard|Sweep|Kill|RunPostCreate|TaskNaming|RenameTaskBranch' ./internal/adapters/workspace/... ./internal/session_manager/
 
@@ -117,8 +150,8 @@ jobs:
       - name: Test Docker Agent Windows admission and native config
         run: go test -race -count=1 -run '^(TestProbeChecksPlatformWithoutRequiringDaemonConfig|TestContextualConfigValidation)$' ./internal/adapters/chatdriver/dockeragentacp/
 
-      - name: Test Windows shell terminal start grid (pty-host --size)
-        run: go test -race -count=3 -v -run '^(TestConPTYStartsAtRequestedGrid|TestHostStartGrid|TestPtyHostArgsCarryInitialGrid|TestPtyHostArgsCarryHostOptions)$' ./internal/adapters/runtime/conpty/
+      - name: Test Windows shell terminal teardown and start grid
+        run: go test -race -count=3 -v -run '^(TestConPTYCloseVerifiesDescendantTeardownAndPreservesForeignProcess|TestConPTYStartsAtRequestedGrid|TestHostStartGrid|TestPtyHostArgsCarryInitialGrid|TestPtyHostArgsCarryHostOptions)$' ./internal/adapters/runtime/conpty/
 
       - name: Test Windows Cue shell readiness and command delivery
         run: go test -race -count=1 -timeout=10m -run '^TestCue' ./internal/service/shellterm

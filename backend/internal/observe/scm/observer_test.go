@@ -2384,6 +2384,27 @@ func TestPoll_LifecycleFailureHoldsBackHashesForDurableRetry(t *testing.T) {
 	}
 }
 
+func TestLifecycleFailureReportsAreRateLimitedWithoutDisablingRetries(t *testing.T) {
+	o := &Observer{}
+	start := time.Date(2026, 11, 28, 0, 0, 0, 0, time.UTC)
+	if log, suppressed := o.shouldLogLifecycleFailure("session-1\x00pr-1", "runtime ownership unknown", start); !log || suppressed != 0 {
+		t.Fatalf("first failure report = %v suppressed=%d; want report", log, suppressed)
+	}
+	if log, suppressed := o.shouldLogLifecycleFailure("session-1\x00pr-1", "runtime ownership unknown", start.Add(time.Minute)); log || suppressed != 0 {
+		t.Fatalf("repeat failure report = %v suppressed=%d; want suppressed", log, suppressed)
+	}
+	if log, suppressed := o.shouldLogLifecycleFailure("session-1\x00pr-1", "runtime ownership unknown", start.Add(lifecycleFailureLogInterval)); !log || suppressed != 1 {
+		t.Fatalf("periodic failure report = %v suppressed=%d; want report with repeat count", log, suppressed)
+	}
+	if log, suppressed := o.shouldLogLifecycleFailure("session-1\x00pr-1", "chat ownership unknown", start.Add(lifecycleFailureLogInterval)); !log || suppressed != 0 {
+		t.Fatalf("changed failure report = %v suppressed=%d; want immediate report", log, suppressed)
+	}
+	o.clearLifecycleFailure("session-1\x00pr-1")
+	if log, suppressed := o.shouldLogLifecycleFailure("session-1\x00pr-1", "runtime ownership unknown", start.Add(lifecycleFailureLogInterval)); !log || suppressed != 0 {
+		t.Fatalf("failure after successful retry = %v suppressed=%d; want fresh report", log, suppressed)
+	}
+}
+
 func TestPoll_WriteFailureDoesNotAdvanceGuardETags(t *testing.T) {
 	store := testStoreWithSession()
 	store.writeErr = errors.New("db down")

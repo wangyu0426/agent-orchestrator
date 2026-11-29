@@ -5735,7 +5735,7 @@ func TestACPCompactionRestoredOnLiveReconnect(t *testing.T) {
 	}
 }
 
-func TestReconnectMissingHostNeverLaunchesProvider(t *testing.T) {
+func TestReconnectWithoutOwnershipEvidenceNeverLaunchesProvider(t *testing.T) {
 	driver := New(Config{Harness: domain.HarnessClaudeCode, Launch: func(context.Context, LaunchConfig) (Launch, error) {
 		t.Fatal("health check tried to launch ACP provider")
 		return Launch{}, nil
@@ -5747,7 +5747,7 @@ func TestReconnectMissingHostNeverLaunchesProvider(t *testing.T) {
 			return nil, nil
 		},
 	})
-	if !errors.Is(err, ports.ErrChatHostNotRunning) {
+	if !errors.Is(err, ports.ErrChatRecoveryInconclusive) {
 		t.Fatalf("error=%v", err)
 	}
 }

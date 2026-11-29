@@ -327,7 +327,15 @@ type SessionMetadata struct {
 	// at startup. Its runtime's death is then not a crash. It names one launch,
 	// so a new launch is never covered.
 	RuntimeReleasedLaunchID string `json:"-"`
-	AgentSessionID          string `json:"agentSessionId,omitempty"`
+	// RuntimeTreeReleasedLaunchID records a launch whose complete process tree
+	// was confirmed absent. Older RuntimeReleasedLaunchID records predate this
+	// stronger evidence and do not imply tree teardown.
+	RuntimeTreeReleasedLaunchID string `json:"-"`
+	// ControllerReleasedGeneration records a Chat controller generation whose
+	// detached host was positively confirmed absent during reconnect-only
+	// recovery. A later controller generation never inherits this evidence.
+	ControllerReleasedGeneration string `json:"-"`
+	AgentSessionID               string `json:"agentSessionId,omitempty"`
 	// AgentSessionIDLaunchID identifies the terminal runtime generation proven to
 	// own AgentSessionID. Usually that proof comes from a provider hook. A
 	// coordinated Chat-to-TUI handoff may also establish it by launching the
@@ -681,6 +689,22 @@ func (s SessionRecord) IsStandalone() bool { return s.ProjectID == "" }
 func (s SessionRecord) RuntimeReleased() bool {
 	launch := s.Metadata.RuntimeLaunchID
 	return s.Activity.State == ActivityExited && launch != "" && s.Metadata.RuntimeReleasedLaunchID == launch
+}
+
+// RuntimeTreeReleased reports confirmed process-tree teardown for the current
+// terminal launch. A session stopped by older code must pass fresh ownership
+// checks before merge archive can rely on it.
+func (s SessionRecord) RuntimeTreeReleased() bool {
+	launch := s.Metadata.RuntimeLaunchID
+	return s.Activity.State == ActivityExited && launch != "" && s.Metadata.RuntimeTreeReleasedLaunchID == launch
+}
+
+// ChatControllerReleased reports that startup confirmed the current detached
+// Chat host absent and recorded the matching controller generation.
+func (s SessionRecord) ChatControllerReleased() bool {
+	generation := s.Metadata.ControllerGeneration
+	return NormalizeSessionMode(s.Mode) == SessionModeChat && s.Activity.State == ActivityExited &&
+		generation != "" && s.Metadata.ControllerReleasedGeneration == generation
 }
 
 // SessionControllerOwner is the durable identity of the process/controller

@@ -227,7 +227,7 @@ SELECT id, project_id, num, issue_id, kind, harness,
     claude_activity_facts, codex_activity_facts,
     hibernated_at, stale_binary_since, stale_binary_version, stale_binary_launch, stale_binary_switch_failed_at,
     client_request_id, client_request_hash, client_request_committed,
-    runtime_released_launch_id, import_source
+    runtime_released_launch_id, controller_released_generation, runtime_tree_released_launch_id, import_source
 FROM sessions WHERE id = ?
 `
 
@@ -312,6 +312,8 @@ type GetSessionRow struct {
 	ClientRequestHash                string
 	ClientRequestCommitted           bool
 	RuntimeReleasedLaunchID          string
+	ControllerReleasedGeneration     string
+	RuntimeTreeReleasedLaunchID      string
 	ImportSource                     string
 }
 
@@ -399,6 +401,8 @@ func (q *Queries) GetSession(ctx context.Context, id domain.SessionID) (GetSessi
 		&i.ClientRequestHash,
 		&i.ClientRequestCommitted,
 		&i.RuntimeReleasedLaunchID,
+		&i.ControllerReleasedGeneration,
+		&i.RuntimeTreeReleasedLaunchID,
 		&i.ImportSource,
 	)
 	return i, err
@@ -423,7 +427,7 @@ SELECT id, project_id, num, issue_id, kind, harness,
     claude_activity_facts, codex_activity_facts,
     hibernated_at, stale_binary_since, stale_binary_version, stale_binary_launch, stale_binary_switch_failed_at,
     client_request_id, client_request_hash, client_request_committed,
-    runtime_released_launch_id, import_source
+    runtime_released_launch_id, controller_released_generation, runtime_tree_released_launch_id, import_source
 FROM sessions WHERE automation_run_id = ?
 `
 
@@ -508,6 +512,8 @@ type GetSessionByAutomationRunIDRow struct {
 	ClientRequestHash                string
 	ClientRequestCommitted           bool
 	RuntimeReleasedLaunchID          string
+	ControllerReleasedGeneration     string
+	RuntimeTreeReleasedLaunchID      string
 	ImportSource                     string
 }
 
@@ -595,6 +601,8 @@ func (q *Queries) GetSessionByAutomationRunID(ctx context.Context, automationRun
 		&i.ClientRequestHash,
 		&i.ClientRequestCommitted,
 		&i.RuntimeReleasedLaunchID,
+		&i.ControllerReleasedGeneration,
+		&i.RuntimeTreeReleasedLaunchID,
 		&i.ImportSource,
 	)
 	return i, err
@@ -799,7 +807,7 @@ SELECT id, project_id, num, issue_id, kind, harness,
     claude_activity_facts, codex_activity_facts,
     hibernated_at, stale_binary_since, stale_binary_version, stale_binary_launch, stale_binary_switch_failed_at,
     client_request_id, client_request_hash, client_request_committed,
-    runtime_released_launch_id, import_source
+    runtime_released_launch_id, controller_released_generation, runtime_tree_released_launch_id, import_source
 FROM sessions ORDER BY project_id, num
 `
 
@@ -884,6 +892,8 @@ type ListAllSessionsRow struct {
 	ClientRequestHash                string
 	ClientRequestCommitted           bool
 	RuntimeReleasedLaunchID          string
+	ControllerReleasedGeneration     string
+	RuntimeTreeReleasedLaunchID      string
 	ImportSource                     string
 }
 
@@ -977,6 +987,8 @@ func (q *Queries) ListAllSessions(ctx context.Context) ([]ListAllSessionsRow, er
 			&i.ClientRequestHash,
 			&i.ClientRequestCommitted,
 			&i.RuntimeReleasedLaunchID,
+			&i.ControllerReleasedGeneration,
+			&i.RuntimeTreeReleasedLaunchID,
 			&i.ImportSource,
 		); err != nil {
 			return nil, err
@@ -1099,7 +1111,7 @@ SELECT id, project_id, num, issue_id, kind, harness,
     claude_activity_facts, codex_activity_facts,
     hibernated_at, stale_binary_since, stale_binary_version, stale_binary_launch, stale_binary_switch_failed_at,
     client_request_id, client_request_hash, client_request_committed,
-    runtime_released_launch_id, import_source
+    runtime_released_launch_id, controller_released_generation, runtime_tree_released_launch_id, import_source
 FROM sessions WHERE project_id IS ? ORDER BY num
 `
 
@@ -1184,6 +1196,8 @@ type ListSessionsByProjectRow struct {
 	ClientRequestHash                string
 	ClientRequestCommitted           bool
 	RuntimeReleasedLaunchID          string
+	ControllerReleasedGeneration     string
+	RuntimeTreeReleasedLaunchID      string
 	ImportSource                     string
 }
 
@@ -1277,6 +1291,8 @@ func (q *Queries) ListSessionsByProject(ctx context.Context, projectID *domain.P
 			&i.ClientRequestHash,
 			&i.ClientRequestCommitted,
 			&i.RuntimeReleasedLaunchID,
+			&i.ControllerReleasedGeneration,
+			&i.RuntimeTreeReleasedLaunchID,
 			&i.ImportSource,
 		); err != nil {
 			return nil, err
@@ -1863,6 +1879,29 @@ func (q *Queries) SetSessionBranchState(ctx context.Context, arg SetSessionBranc
 	return result.RowsAffected()
 }
 
+const setSessionControllerReleased = `-- name: SetSessionControllerReleased :execrows
+UPDATE sessions
+SET controller_released_generation = ?1
+WHERE id = ?2
+  AND session_mode = 'chat'
+  AND controller_generation = ?1
+`
+
+type SetSessionControllerReleasedParams struct {
+	ControllerGeneration string
+	ID                   domain.SessionID
+}
+
+// Records a Chat host confirmed absent by reconnect-only startup recovery.
+// Generation fencing prevents a stale probe from releasing a replacement host.
+func (q *Queries) SetSessionControllerReleased(ctx context.Context, arg SetSessionControllerReleasedParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, setSessionControllerReleased, arg.ControllerGeneration, arg.ID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
 const setSessionHibernated = `-- name: SetSessionHibernated :execrows
 UPDATE sessions
 SET hibernated_at = ?1
@@ -2065,6 +2104,28 @@ type SetSessionRuntimeReleasedParams struct {
 // released launch, and only while that launch is still the session's own.
 func (q *Queries) SetSessionRuntimeReleased(ctx context.Context, arg SetSessionRuntimeReleasedParams) (int64, error) {
 	result, err := q.db.ExecContext(ctx, setSessionRuntimeReleased, arg.LaunchID, arg.ID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
+const setSessionRuntimeTreeReleased = `-- name: SetSessionRuntimeTreeReleased :execrows
+UPDATE sessions
+SET runtime_tree_released_launch_id = ?1
+WHERE id = ?2
+  AND runtime_launch_id = ?1
+`
+
+type SetSessionRuntimeTreeReleasedParams struct {
+	LaunchID string
+	ID       domain.SessionID
+}
+
+// Records a PTY runtime launch whose complete process tree was confirmed absent.
+// Generation fencing prevents a stale teardown from releasing a replacement launch.
+func (q *Queries) SetSessionRuntimeTreeReleased(ctx context.Context, arg SetSessionRuntimeTreeReleasedParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, setSessionRuntimeTreeReleased, arg.LaunchID, arg.ID)
 	if err != nil {
 		return 0, err
 	}

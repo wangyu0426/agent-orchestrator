@@ -74,6 +74,7 @@ import (
 	cuesvc "github.com/aoagents/agent-orchestrator/backend/internal/service/cue"
 	devimportsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/devimport"
 	fsbrowsersvc "github.com/aoagents/agent-orchestrator/backend/internal/service/fsbrowser"
+	"github.com/aoagents/agent-orchestrator/backend/internal/service/githubbroker"
 	"github.com/aoagents/agent-orchestrator/backend/internal/service/githubpat"
 	"github.com/aoagents/agent-orchestrator/backend/internal/service/hookprocess"
 	importsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/importer"
@@ -640,6 +641,9 @@ func Run(buildVersion string) (retErr error) {
 				return false, getErr
 			}
 			return found && !rec.IsTerminated && rec.Activity.State != domain.ActivityExited, nil
+		})
+		ghAuth.workerBroker.SetSessionBranchResolver(func(checkCtx context.Context, id domain.SessionID) (map[string]githubbroker.RepositoryBranch, error) {
+			return githubBrokerSessionBranches(checkCtx, store, ghAuth.workerBroker.GitHubHost(), id)
 		})
 		ghAuth.workerBroker.ReconcileSessions(ctx)
 	}
