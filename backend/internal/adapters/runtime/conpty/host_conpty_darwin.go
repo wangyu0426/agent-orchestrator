@@ -39,9 +39,10 @@ type darwinPTYConn struct {
 }
 
 const (
-	darwinPTYCloseGrace       = 500 * time.Millisecond
-	darwinPTYTreePollInterval = 50 * time.Millisecond
-	darwinPTYTreeKillAttempts = 3
+	darwinPTYCloseGrace                      = 500 * time.Millisecond
+	darwinPTYTreePollInterval                = 50 * time.Millisecond
+	darwinPTYTreeKillAttempts                = 3
+	darwinPTYForkWatcherReconciliationPasses = 16
 )
 
 type darwinPTYProcessKey struct {
@@ -66,17 +67,18 @@ type darwinPTYProcessTree struct {
 	forkQueue    int
 	forkWatchErr error
 
-	observeMu       sync.Mutex
-	mu              sync.Mutex
-	forkMu          sync.Mutex
-	forkWatchers    map[int]processidentity.Identity
-	descendants     map[darwinPTYProcessKey]processidentity.Identity
-	observationErr  error
-	forkEvidenceErr error
-	stopping        bool
-	stopOnce        sync.Once
-	stop            chan struct{}
-	done            chan struct{}
+	observeMu           sync.Mutex
+	mu                  sync.Mutex
+	forkMu              sync.Mutex
+	forkWatchers        map[int]processidentity.Identity
+	pendingForkWatchers map[int]processidentity.Identity
+	descendants         map[darwinPTYProcessKey]processidentity.Identity
+	observationErr      error
+	forkEvidenceErr     error
+	stopping            bool
+	stopOnce            sync.Once
+	stop                chan struct{}
+	done                chan struct{}
 }
 
 func newConPTY(cwd, shellCmd string, shellArgs []string, cols, rows uint16) (ptyConn, error) {
@@ -247,12 +249,13 @@ func (c *darwinPTYConn) teardownDarwinPTYProcessTree() error {
 
 func newDarwinPTYProcessTree(rootPID int, rootIdentity processidentity.Identity) *darwinPTYProcessTree {
 	tree := &darwinPTYProcessTree{
-		rootPID:      rootPID,
-		forkQueue:    -1,
-		forkWatchers: make(map[int]processidentity.Identity),
-		descendants:  make(map[darwinPTYProcessKey]processidentity.Identity),
-		stop:         make(chan struct{}),
-		done:         make(chan struct{}),
+		rootPID:             rootPID,
+		forkQueue:           -1,
+		forkWatchers:        make(map[int]processidentity.Identity),
+		pendingForkWatchers: make(map[int]processidentity.Identity),
+		descendants:         make(map[darwinPTYProcessKey]processidentity.Identity),
+		stop:                make(chan struct{}),
+		done:                make(chan struct{}),
 	}
 	if rootIdentity.Empty() {
 		identity, err := processidentity.Capture(rootPID)
@@ -305,6 +308,20 @@ func (tree *darwinPTYProcessTree) observeLocked(requireRoot bool) error {
 	if tree.rootIdentity.Empty() {
 		return errors.New("PTY leader identity is unavailable")
 	}
+	for pass := 0; pass < darwinPTYForkWatcherReconciliationPasses; pass++ {
+		if err := tree.observeSnapshotLocked(requireRoot); err != nil {
+			return err
+		}
+		if !tree.hasPendingForkWatcherReconciliation() {
+			return nil
+		}
+	}
+	err := errors.New("Darwin PTY descendant fork watchers did not stabilize; escaped descendants may still be running")
+	tree.recordForkEvidenceError(err)
+	return err
+}
+
+func (tree *darwinPTYProcessTree) observeSnapshotLocked(requireRoot bool) error {
 	processes, err := unix.SysctlKinfoProcSlice("kern.proc.all")
 	if err != nil {
 		return fmt.Errorf("enumerate Darwin process table: %w", err)
@@ -350,6 +367,13 @@ func (tree *darwinPTYProcessTree) observeProcessSnapshotWithForkEvents(processes
 		if parentPID := int(process.Eproc.Ppid); parentPID > 0 {
 			children[parentPID] = append(children[parentPID], pid)
 		}
+	}
+	processStartTimes := make(map[int]string, len(byPID))
+	for pid, process := range byPID {
+		processStartTimes[pid] = darwinPTYProcessStartTime(process)
+	}
+	if err := tree.reconcilePendingForkWatchers(processStartTimes); err != nil {
+		return err
 	}
 	root, ok := byPID[tree.rootPID]
 	if !ok || darwinPTYProcessStartTime(root) != tree.rootIdentity.StartTime {
@@ -487,7 +511,35 @@ func (tree *darwinPTYProcessTree) watchDescendantForks(pid int, identity process
 		return err
 	}
 	tree.forkWatchers[pid] = identity
+	if tree.pendingForkWatchers == nil {
+		tree.pendingForkWatchers = make(map[int]processidentity.Identity)
+	}
+	tree.pendingForkWatchers[pid] = identity
 	return nil
+}
+
+func (tree *darwinPTYProcessTree) hasPendingForkWatcherReconciliation() bool {
+	tree.forkMu.Lock()
+	defer tree.forkMu.Unlock()
+	return len(tree.pendingForkWatchers) > 0
+}
+
+func (tree *darwinPTYProcessTree) reconcilePendingForkWatchers(processStartTimes map[int]string) error {
+	tree.forkMu.Lock()
+	var missing []int
+	for pid, identity := range tree.pendingForkWatchers {
+		if processStartTimes[pid] != identity.StartTime {
+			missing = append(missing, pid)
+		}
+		delete(tree.pendingForkWatchers, pid)
+	}
+	tree.forkMu.Unlock()
+	if len(missing) == 0 {
+		return nil
+	}
+	err := fmt.Errorf("Darwin PTY descendant pid %d exited or changed identity before its new fork watcher could be reconciled; escaped descendants may still be running", missing[0])
+	tree.recordForkEvidenceError(err)
+	return err
 }
 
 func (tree *darwinPTYProcessTree) drainForkEvents() ([]darwinPTYForkEvent, error) {

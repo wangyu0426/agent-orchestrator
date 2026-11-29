@@ -306,6 +306,35 @@ func TestDarwinPTYProcessTreeMissingRootBeforeTeardownIsInconclusive(t *testing.
 	}
 }
 
+func TestDarwinPTYProcessTreeKeepsWatcherInstallGapInconclusiveWhenSourceExits(t *testing.T) {
+	identity := processidentity.Identity{BootID: "fixture-boot", StartTime: "1:2"}
+	tree := &darwinPTYProcessTree{
+		pendingForkWatchers: map[int]processidentity.Identity{4242: identity},
+	}
+
+	err := tree.reconcilePendingForkWatchers(map[int]string{})
+	if err == nil || !strings.Contains(err.Error(), "before its new fork watcher could be reconciled") {
+		t.Fatalf("reconcile exited watcher source = %v, want inconclusive fork coverage", err)
+	}
+	if got := tree.observationError(); got == nil || !strings.Contains(got.Error(), "escaped descendants may still be running") {
+		t.Fatalf("sticky PTY observation error = %v, want unresolved escaped descendants", got)
+	}
+}
+
+func TestDarwinPTYProcessTreeClearsWatcherInstallGapAfterExactSnapshot(t *testing.T) {
+	identity := processidentity.Identity{BootID: "fixture-boot", StartTime: "1:2"}
+	tree := &darwinPTYProcessTree{
+		pendingForkWatchers: map[int]processidentity.Identity{4242: identity},
+	}
+
+	if err := tree.reconcilePendingForkWatchers(map[int]string{4242: identity.StartTime}); err != nil {
+		t.Fatalf("reconcile live watcher source: %v", err)
+	}
+	if tree.hasPendingForkWatcherReconciliation() {
+		t.Fatal("exact post-watch snapshot left fork coverage pending")
+	}
+}
+
 func TestDarwinPTYProcessTreeKeepsForkEvidenceWhenRootExitsAfterTeardownPreflight(t *testing.T) {
 	dir := t.TempDir()
 	readyFile := dir + "/root-ready"
