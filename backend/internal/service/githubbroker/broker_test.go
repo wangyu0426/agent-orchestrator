@@ -141,7 +141,7 @@ func TestBroker_ScopedIssuanceExpiryRefreshAndConcurrency(t *testing.T) {
 	if len(lastRepos) != 1 || lastRepos[0] != "agent-orchestrator" {
 		t.Fatalf("expected single-repo scope [agent-orchestrator], got %v", lastRepos)
 	}
-	if lastPerms["contents"] != "write" || lastPerms["pull_requests"] != "write" || lastPerms["administration"] != "" {
+	if lastPerms["contents"] != "write" || lastPerms["pull_requests"] != "read" || lastPerms["administration"] != "" {
 		t.Fatalf("unexpected least-privilege permissions: %v", lastPerms)
 	}
 

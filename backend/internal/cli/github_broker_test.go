@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aoagents/agent-orchestrator/backend/internal/runfile"
 	"github.com/aoagents/agent-orchestrator/backend/internal/service/githubbroker"
 )
 
@@ -148,5 +149,107 @@ func TestGitHubBroker_GitCredentialGetStoreErase(t *testing.T) {
 	}
 	if sshResolvedHostnameTargetsHost(t.Context(), []string{"-F", sshCfgPath, "gl"}, "github.com") {
 		t.Fatalf("expected SSH alias 'gl' -> gitlab.com to be allowed")
+	}
+}
+
+func TestParseGHPRCreateArgsSupportsOnlyExplicitBrokerFields(t *testing.T) {
+	tests := []struct {
+		name string
+		args []string
+		want ghPRCreateFlags
+		bad  bool
+	}{
+		{name: "explicit flags", args: []string{"pr", "create", "-R", "org/repo", "-H", "ao/session", "-B", "main", "-t", "title", "-b", "body", "--draft"}, want: ghPRCreateFlags{repository: "org/repo", head: "ao/session", base: "main", title: "title", body: "body", draft: true}},
+		{name: "body file", args: []string{"pr", "create", "--title=title", "--body-file=-"}, want: ghPRCreateFlags{title: "title", body: "piped body"}},
+		{name: "fill rejected", args: []string{"pr", "create", "--fill", "--title", "title"}, bad: true},
+		{name: "web rejected", args: []string{"pr", "create", "--web", "--title", "title"}, bad: true},
+		{name: "missing title", args: []string{"pr", "create", "--body", "body"}, bad: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, recognized, err := parseGHPRCreateArgs(tc.args, strings.NewReader("piped body"))
+			if !recognized {
+				t.Fatal("PR create command was not recognized")
+			}
+			if tc.bad {
+				if err == nil {
+					t.Fatalf("parse result = %+v, want rejection", got)
+				}
+				return
+			}
+			if err != nil || got != tc.want {
+				t.Fatalf("parse = %+v, %v; want %+v", got, err, tc.want)
+			}
+		})
+	}
+}
+
+func TestGitHubBrokerGHPRCreateUsesLoopbackDaemonOperation(t *testing.T) {
+	cfg := setConfigEnv(t)
+	t.Setenv("AO_SESSION_ID", "sess-42")
+	t.Setenv(githubbroker.EnvBrokerToken, "cap-secret-123")
+	var request brokerPRCreateRequestDTO
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/internal/github/broker/pull-requests" {
+			http.NotFound(w, r)
+			return
+		}
+		if r.Header.Get("Authorization") != "Bearer cap-secret-123" {
+			http.Error(w, "bad token", http.StatusUnauthorized)
+			return
+		}
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+			http.Error(w, "bad request", http.StatusBadRequest)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(brokerPRCreateResponseDTO{
+			URL: "https://github.com/org/repo/pull/41", Number: 41, Repository: "org/repo",
+			Head: "ao/session-1", Base: "main", Author: "yu-ao-worker[bot]",
+		})
+	}))
+	t.Cleanup(srv.Close)
+	writeRunFileFor(t, cfg, srv)
+	out, _, err := executeCLI(t, Deps{ProcessAlive: func(int) bool { return true }},
+		"github-broker", "gh", "pr", "create", "-R", "org/repo", "-H", "ao/session-1", "-B", "main", "-t", "title", "-b", "body", "--draft")
+	if err != nil {
+		t.Fatalf("broker gh pr create: %v", err)
+	}
+	if strings.TrimSpace(out) != "https://github.com/org/repo/pull/41" {
+		t.Fatalf("stdout = %q, want PR URL", out)
+	}
+	if request.SessionID != "sess-42" || request.Repository != "org/repo" || request.Head != "ao/session-1" || request.Base != "main" || request.Title != "title" || request.Body != "body" || !request.Draft {
+		t.Fatalf("daemon PR request = %+v", request)
+	}
+}
+
+func TestGitHubBrokerGHRejectsDirectPRCreationAPI(t *testing.T) {
+	for _, args := range [][]string{
+		{"api", "--method", "POST", "repos/org/repo/pulls", "-f", "title=title"},
+		{"api", "-XPOST", "--repo", "org/repo", "repos/org/repo/pulls", "-f", "title=title"},
+		{"api", "--repo", "org/repo", "--method=POST", "/repos/org/repo/pulls", "--input", "body.json"},
+		{"api", "-X=POST", "https://api.github.com/repos/org/repo/pulls", "--input", "body.json"},
+		{"api", "--method", "POST", "--repo", "org/repo", "api/v3/repos/org/repo/pulls", "--input", "body.json"},
+	} {
+		_, _, err := executeCLI(t, Deps{}, append([]string{"github-broker", "gh"}, args...)...)
+		if err == nil || !strings.Contains(err.Error(), "use `gh pr create") {
+			t.Errorf("direct PR API %q error = %v, want explicit broker-route rejection", args, err)
+		}
+	}
+}
+
+func TestGitHubBrokerPRCreateFailsClosedOnStaleRunFile(t *testing.T) {
+	cfg := setConfigEnv(t)
+	if err := runfile.Write(cfg.runFile, runfile.Info{PID: 999999999, Port: 1, StartedAt: time.Unix(100, 0)}); err != nil {
+		t.Fatalf("write stale run file: %v", err)
+	}
+	t.Setenv("AO_SESSION_ID", "sess-42")
+	t.Setenv(githubbroker.EnvBrokerToken, "cap-secret-123")
+	c := &commandContext{deps: Deps{
+		HTTPClient:   &http.Client{},
+		ProcessAlive: func(int) bool { return false },
+	}}
+	_, err := c.createWorkerPullRequest(t.Context(), "github.com", "org/repo", ghPRCreateFlags{title: "title"})
+	if err == nil || !strings.Contains(err.Error(), "stale run-file") {
+		t.Fatalf("create with stale run file error = %v, want fail-closed stale run-file error", err)
 	}
 }

@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io/fs"
 	"log/slog"
-	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -7289,6 +7288,8 @@ func (m *Manager) applyGitHubBrokerEnv(ctx context.Context, id domain.SessionID,
 	}
 	var repos []string
 	var repoDir string
+	repoNames := make(map[string]string)
+	repoBases := make(map[string]string)
 	if m.store != nil && project != "" {
 		proj, found, err := m.store.GetProject(ctx, string(project))
 		if err != nil {
@@ -7296,12 +7297,14 @@ func (m *Manager) applyGitHubBrokerEnv(ctx context.Context, id domain.SessionID,
 		}
 		if found {
 			repoDir = strings.TrimSpace(proj.Path)
-			ownerRepo, isGitHub, parseErr := extractOwnerRepoFromOriginURL(proj.RepoOriginURL, m.githubBroker.GitHubHost())
+			ownerRepo, isGitHub, parseErr := githubbroker.ParseOwnerRepoFromOriginURL(proj.RepoOriginURL, m.githubBroker.GitHubHost())
 			if parseErr != nil {
 				return parseErr
 			}
 			if isGitHub {
 				repos = append(repos, ownerRepo)
+				repoNames[domain.RootWorkspaceRepoName] = ownerRepo
+				repoBases[domain.RootWorkspaceRepoName] = normalizeGitHubBaseBranch(proj.Config.DefaultBranch)
 			}
 			if proj.Kind == domain.ProjectKindWorkspace {
 				wsRepos, listErr := m.store.ListWorkspaceRepos(ctx, proj.ID)
@@ -7309,25 +7312,65 @@ func (m *Manager) applyGitHubBrokerEnv(ctx context.Context, id domain.SessionID,
 					return fmt.Errorf("list workspace repos for project %s: %w", project, listErr)
 				}
 				for _, child := range wsRepos {
-					childRepo, childIsGitHub, childErr := extractOwnerRepoFromOriginURL(child.RepoOriginURL, m.githubBroker.GitHubHost())
+					childRepo, childIsGitHub, childErr := githubbroker.ParseOwnerRepoFromOriginURL(child.RepoOriginURL, m.githubBroker.GitHubHost())
 					if childErr != nil {
 						return childErr
 					}
 					if childIsGitHub {
 						repos = append(repos, childRepo)
+						repoNames[child.Name] = childRepo
+						repoBases[child.Name] = normalizeGitHubBaseBranch(child.DefaultBranch)
 					}
 				}
 			}
+			worktrees, listErr := m.store.ListSessionWorktrees(ctx, id)
+			if listErr != nil {
+				return fmt.Errorf("list session worktrees for GitHub broker session %s: %w", id, listErr)
+			}
+			branchBindings := make(map[string]githubbroker.RepositoryBranch, len(worktrees)+1)
+			for _, worktree := range worktrees {
+				repoName := worktree.RepoName
+				if repoName == "" {
+					repoName = domain.RootWorkspaceRepoName
+				}
+				fullRepo := repoNames[repoName]
+				if fullRepo == "" || strings.TrimSpace(worktree.Branch) == "" {
+					continue
+				}
+				base := normalizeGitHubBaseBranch(worktree.BaseRef)
+				if base == "" {
+					base = repoBases[repoName]
+				}
+				branchBindings[fullRepo] = githubbroker.RepositoryBranch{Head: worktree.Branch, Base: base}
+			}
+			session, sessionFound, sessionErr := m.store.GetSession(ctx, id)
+			if sessionErr != nil {
+				return fmt.Errorf("read GitHub broker session %s: %w", id, sessionErr)
+			}
+			if sessionFound {
+				if fullRepo := repoNames[domain.RootWorkspaceRepoName]; fullRepo != "" {
+					if _, exists := branchBindings[fullRepo]; !exists && strings.TrimSpace(session.Metadata.Branch) != "" {
+						base := normalizeGitHubBaseBranch(session.Metadata.DiffBaseRef)
+						if base == "" {
+							base = repoBases[domain.RootWorkspaceRepoName]
+						}
+						branchBindings[fullRepo] = githubbroker.RepositoryBranch{Head: session.Metadata.Branch, Base: base}
+					}
+				}
+			}
+			// Replace the branchless grant from older daemon versions with the
+			// current durable branch facts on every launch, restore, or failover.
+			if len(repos) > 0 {
+				brokerToken, err := m.githubBroker.RegisterSessionWithBranches(id, project, repos, branchBindings)
+				if err != nil {
+					return err
+				}
+				env[githubbroker.EnvBrokerToken] = brokerToken
+			}
 		}
 	}
-	var brokerToken string
-	if len(repos) > 0 {
-		var err error
-		brokerToken, err = m.githubBroker.RegisterSession(id, project, repos)
-		if err != nil {
-			return err
-		}
-	} else {
+	brokerToken := strings.TrimSpace(env[githubbroker.EnvBrokerToken])
+	if len(repos) == 0 {
 		m.githubBroker.RevokeSession(id)
 	}
 
@@ -7371,6 +7414,10 @@ func (m *Manager) applyGitHubBrokerEnv(ctx context.Context, id domain.SessionID,
 	return nil
 }
 
+func normalizeGitHubBaseBranch(raw string) string {
+	return githubbroker.NormalizeBaseBranchRef(raw)
+}
+
 func (m *Manager) markTerminated(ctx context.Context, id domain.SessionID) error {
 	if err := m.lcm.MarkTerminated(ctx, id); err != nil {
 		return err
@@ -7388,75 +7435,6 @@ func (m *Manager) revokeGitHubBrokerSession(id domain.SessionID) {
 		_ = os.RemoveAll(filepath.Join(m.dataDir, "runtime", "github-broker-bin", string(id)))
 		_ = os.RemoveAll(filepath.Join(m.dataDir, "runtime", "github-broker-gh", string(id)))
 	}
-}
-
-func extractOwnerRepoFromOriginURL(originURL, host string) (ownerRepo string, isGitHubHost bool, err error) {
-	raw := strings.TrimSpace(originURL)
-	if raw == "" {
-		return "", false, nil
-	}
-	h := strings.ToLower(strings.TrimSpace(host))
-	if h == "" {
-		h = githubbroker.DefaultGitHubHost
-	}
-
-	var parsedHost, pathPart string
-	if strings.Contains(raw, "://") {
-		u, parseErr := url.Parse(raw)
-		if parseErr != nil {
-			if strings.Contains(strings.ToLower(raw), h) {
-				return "", true, fmt.Errorf("%w: unrecognized GitHub origin URL", githubbroker.ErrForbiddenRepo)
-			}
-			return "", false, nil
-		}
-		parsedHost = strings.ToLower(strings.TrimSpace(u.Hostname()))
-		pathPart = u.Path
-		scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
-		if parsedHost == h {
-			if scheme == "http" {
-				return "", true, fmt.Errorf("%w: plaintext http GitHub origin URL is not supported; use https", githubbroker.ErrForbiddenRepo)
-			}
-			if scheme == "https" {
-				if u.User != nil {
-					return "", true, fmt.Errorf("%w: GitHub origin URL must not contain embedded credentials", githubbroker.ErrForbiddenRepo)
-				}
-				if u.Port() != "" {
-					return "", true, fmt.Errorf("%w: explicit port in https GitHub origin URL is not supported", githubbroker.ErrForbiddenRepo)
-				}
-			}
-			if scheme == "ssh" {
-				if !strings.HasPrefix(raw, "ssh://git@"+h+"/") && !strings.HasPrefix(raw, "ssh://git@"+h+":22/") {
-					return "", true, fmt.Errorf("%w: noncanonical SSH GitHub origin URL", githubbroker.ErrForbiddenRepo)
-				}
-			}
-		}
-	} else if atIdx := strings.Index(raw, "@"); atIdx >= 0 {
-		rest := raw[atIdx+1:]
-		if colonIdx := strings.Index(rest, ":"); colonIdx > 0 {
-			parsedHost = strings.ToLower(strings.TrimSpace(rest[:colonIdx]))
-			pathPart = rest[colonIdx+1:]
-			if parsedHost == h && !strings.HasPrefix(raw, "git@"+h+":") {
-				return "", true, fmt.Errorf("%w: noncanonical SSH GitHub origin URL", githubbroker.ErrForbiddenRepo)
-			}
-		}
-	}
-
-	if parsedHost == "" {
-		if strings.Contains(strings.ToLower(raw), h) {
-			return "", true, fmt.Errorf("%w: unrecognized GitHub origin URL", githubbroker.ErrForbiddenRepo)
-		}
-		return "", false, nil
-	}
-	if parsedHost != h {
-		return "", false, nil
-	}
-
-	clean := strings.TrimSuffix(strings.Trim(pathPart, "/"), ".git")
-	parts := strings.Split(clean, "/")
-	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
-		return "", true, fmt.Errorf("%w: unrecognized GitHub origin URL", githubbroker.ErrForbiddenRepo)
-	}
-	return parts[0] + "/" + parts[1], true, nil
 }
 
 // prepareWorkerLaunchEnv couples capability issuance with durable verifier

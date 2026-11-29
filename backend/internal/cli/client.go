@@ -35,6 +35,7 @@ const maxDrainedBodyBytes = 4 << 10
 // RequestID is surfaced so a failed command can be correlated with daemon logs.
 type apiError struct {
 	Message   string `json:"message"`
+	Detail    string `json:"error,omitempty"`
 	Code      string `json:"code"`
 	RequestID string `json:"requestId"`
 }
@@ -89,6 +90,9 @@ func (e apiResponseError) Error() string {
 // omitting whichever parts the daemon left empty.
 func (e apiError) String() string {
 	msg := e.Message
+	if msg == "" {
+		msg = e.Detail
+	}
 	if e.Code != "" {
 		msg = fmt.Sprintf("%s (%s)", msg, e.Code)
 	}

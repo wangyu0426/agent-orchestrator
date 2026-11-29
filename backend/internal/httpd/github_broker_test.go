@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -33,6 +34,10 @@ func (s *stubTokenMinter) MintScopedToken(_ context.Context, req githubapp.Scope
 
 func (s *stubTokenMinter) InvalidateScopedToken(_ githubapp.ScopedTokenRequest) {
 	s.invalided++
+}
+
+func (s *stubTokenMinter) AppActorLogin(context.Context) (string, error) {
+	return "yu-ao-worker[bot]", nil
 }
 
 func TestMountGitHubBroker_LoopbackAuthAndFailClosed(t *testing.T) {
@@ -114,5 +119,79 @@ func TestMountGitHubBroker_LoopbackAuthAndFailClosed(t *testing.T) {
 	lanHandler.ServeHTTP(lanRec, lanReq)
 	if lanRec.Code != http.StatusNotFound {
 		t.Fatalf("expected 404 on LAN listener, got %d", lanRec.Code)
+	}
+}
+
+func TestMountGitHubBroker_CreatePRUsesVerifiedWorkerRoute(t *testing.T) {
+	provider := &stubTokenMinter{token: "ghs_http_worker_pr_token_1234567890", expiresAt: time.Now().Add(time.Hour)}
+	github := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+provider.token {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		if r.Method == http.MethodGet && r.URL.Path == "/repos/wangyu0426/agent-orchestrator/pulls" {
+			_ = json.NewEncoder(w).Encode([]any{})
+			return
+		}
+		if r.Method == http.MethodPost && r.URL.Path == "/repos/wangyu0426/agent-orchestrator/pulls" {
+			var body map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Errorf("decode GitHub PR body: %v", err)
+			}
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"number": 17, "html_url": "https://github.com/wangyu0426/agent-orchestrator/pull/17",
+				"state": "open", "draft": body["draft"],
+				"user": map[string]any{"login": "yu-ao-worker[bot]"},
+				"head": map[string]any{"ref": body["head"], "repo": map[string]any{"full_name": "wangyu0426/agent-orchestrator"}},
+				"base": map[string]any{"ref": body["base"], "repo": map[string]any{"full_name": "wangyu0426/agent-orchestrator"}},
+			})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	t.Cleanup(github.Close)
+	broker, err := githubbroker.New(githubbroker.Config{
+		Provider: provider, AllowedRepos: []string{"wangyu0426/agent-orchestrator"},
+		APIBaseURL: github.URL, PullRequestCreationEnabled: true,
+	})
+	if err != nil {
+		t.Fatalf("githubbroker.New: %v", err)
+	}
+	capability, err := broker.RegisterSessionWithBranches("sess-pr", "proj-pr", []string{"wangyu0426/agent-orchestrator"}, map[string]githubbroker.RepositoryBranch{
+		"wangyu0426/agent-orchestrator": {Head: "ao/sess-pr", Base: "main"},
+	})
+	if err != nil {
+		t.Fatalf("RegisterSessionWithBranches: %v", err)
+	}
+	r := chi.NewRouter()
+	mountGitHubBroker(r, broker)
+	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:4242/internal/github/broker/pull-requests", bytes.NewBufferString(`{"session_id":"sess-pr","repository":"wangyu0426/agent-orchestrator","title":"worker PR","draft":true}`))
+	req.Host = "127.0.0.1:4242"
+	req.Header.Set("Authorization", "Bearer "+capability)
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("create PR status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var response githubbroker.PullRequestCreateResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &response); err != nil {
+		t.Fatalf("decode create PR response: %v", err)
+	}
+	if response.URL != "https://github.com/wangyu0426/agent-orchestrator/pull/17" || response.Author != "yu-ao-worker[bot]" || response.Head != "ao/sess-pr" || response.Base != "main" {
+		t.Fatalf("create PR response = %+v", response)
+	}
+}
+
+func TestMountGitHubBroker_PRCreateFailsClosedWhenBrokerMissing(t *testing.T) {
+	r := chi.NewRouter()
+	mountGitHubBroker(r, nil)
+	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:4242/internal/github/broker/pull-requests", bytes.NewBufferString(`{"session_id":"sess-pr","repository":"org/repo","title":"title"}`))
+	req.Host = "127.0.0.1:4242"
+	req.Header.Set("Authorization", "Bearer capability")
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+	if rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), "disabled") {
+		t.Fatalf("missing broker response status=%d body=%q", rec.Code, rec.Body.String())
 	}
 }

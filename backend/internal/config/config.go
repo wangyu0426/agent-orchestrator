@@ -619,6 +619,9 @@ func Load() (Config, error) {
 		}
 		cfg.GitHubApp.WorkerAppEnabled = v
 	}
+	if cfg.GitHubApp.WorkerBrokerEnabled && !cfg.GitHubApp.WorkerAppEnabled {
+		return Config{}, fmt.Errorf("AO_GITHUB_APP_WORKER_BROKER_ENABLED requires AO_GITHUB_APP_WORKER_APP_ENABLED=on to keep Worker and Reviewer identities separate")
+	}
 	if cfg.GitHubApp.WorkerAppEnabled {
 		if !cfg.GitHubApp.Enabled {
 			return Config{}, fmt.Errorf("AO_GITHUB_APP_WORKER_APP_ENABLED requires AO_GITHUB_APP_ENABLED=on")
