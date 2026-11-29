@@ -78,6 +78,17 @@ func startProviderProcess(cmd *exec.Cmd) (func() error, error) {
 		cleanupOnce.Do(func() {
 			groupErr := aoprocess.TerminateGroup(cmd.Process.Pid, providerStopGrace)
 			descendantsErr := terminateAdoptedProviderProcesses(os.Getpid(), cmd.Process.Pid, baseline, providerStopGrace)
+			if groupErr != nil && descendantsErr == nil {
+				// TerminateGroup can time out on zombies that were adopted by this
+				// host after their provider parent exited. The adopted-child reaper
+				// may have removed them, so only retain the old error if a fresh
+				// group probe still finds members (or cannot prove the group empty).
+				if err := syscall.Kill(-cmd.Process.Pid, 0); errors.Is(err, syscall.ESRCH) {
+					groupErr = nil
+				} else if err != nil && !errors.Is(err, syscall.EPERM) {
+					groupErr = errors.Join(groupErr, fmt.Errorf("recheck Linux provider group %d after reaping: %w", cmd.Process.Pid, err))
+				}
+			}
 			cleanupErr = errors.Join(groupErr, descendantsErr)
 			if cleanupErr != nil {
 				cleanupErr = fmt.Errorf("%w: %w", ErrOwnershipInconclusive, cleanupErr)
