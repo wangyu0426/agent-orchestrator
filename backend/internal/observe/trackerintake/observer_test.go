@@ -98,10 +98,13 @@ func TestPollDependencyGateRejectsManualAssignmentUntilBlockerCompletes(t *testi
 	blocker := tracker.observations[99]
 	blocker.Issue.State = "closed"
 	blocker.Issue.StateReason = "completed"
-	blocker.Completion = ports.GitHubCompletionEvidence{Completed: true, MergeCommitSHA: mergedSHA}
+	blocker.Completion = ports.GitHubCompletionEvidence{Completed: true, PRNumber: 1001, MergeCommitSHA: mergedSHA}
 	tracker.observations[99] = blocker
+	// A verified merge is authoritative completion even if its AO session row
+	// has not yet been terminated. The successor remains independently eligible.
+	store.sessions = []domain.SessionRecord{{ID: "blocker-session", ProjectID: "demo", IssueID: "github:acme/demo#99"}}
 	if err := observer.Poll(context.Background()); err != nil {
-		t.Fatalf("Poll after blocker merge: %v", err)
+		t.Fatalf("Poll after blocker merge with active session: %v", err)
 	}
 	if len(spawner.calls) != 1 {
 		t.Fatalf("spawn calls after blocker merge = %d, want 1", len(spawner.calls))

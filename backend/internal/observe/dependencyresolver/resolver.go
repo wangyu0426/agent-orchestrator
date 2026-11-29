@@ -459,11 +459,6 @@ func classify(issue int, repository string, noPRPolicy domain.TrackerNoPRComplet
 		memo[issue] = result
 		return result
 	}
-	if isRunning {
-		result := Result{State: StateRunning, Reason: firstNonEmpty(observation.Completion.Reason, "an active AO session or linked pull request exists"), RequiredMergeCommits: uniqueMergeCommits(mergeCommits)}
-		memo[issue] = result
-		return result
-	}
 	if observation.Completion.Completed {
 		if observation.Completion.PRNumber == 0 && noPRPolicy == domain.TrackerNoPRCompletionNever {
 			result := Result{State: StateError, Reason: "no-PR completion is disabled by project policy"}
@@ -474,6 +469,11 @@ func classify(issue int, repository string, noPRPolicy domain.TrackerNoPRComplet
 			mergeCommits = append(mergeCommits, strings.ToLower(observation.Completion.MergeCommitSHA))
 		}
 		result := Result{State: StateDone, Reason: observation.Completion.Reason, RequiredMergeCommits: uniqueMergeCommits(mergeCommits)}
+		memo[issue] = result
+		return result
+	}
+	if isRunning {
+		result := Result{State: StateRunning, Reason: firstNonEmpty(observation.Completion.Reason, "an active AO session or linked pull request exists"), RequiredMergeCommits: uniqueMergeCommits(mergeCommits)}
 		memo[issue] = result
 		return result
 	}

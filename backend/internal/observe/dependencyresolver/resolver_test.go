@@ -116,6 +116,41 @@ func TestPollDoesNotReleaseSuccessorAfterMergedBlockerIsReopened(t *testing.T) {
 	}
 }
 
+func TestPollReleasesSuccessorWhenMergedBlockerHasActiveSession(t *testing.T) {
+	const mergedSHA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	tracker := newResolverFakeTracker()
+	tracker.children[100] = []ports.GitHubIssueReference{ref(101), ref(102)}
+	tracker.observations[101] = openObservation(101)
+	tracker.complete(101, mergedSHA)
+	blocker := tracker.observations[101]
+	blocker.Completion.PRNumber = 99
+	tracker.observations[101] = blocker
+	tracker.observations[102] = openObservation(102, ref(101))
+	store := &resolverFakeStore{
+		projects: []domain.ProjectRecord{dependencyProject()},
+		sessions: []domain.SessionRecord{{ID: "blocker-session", ProjectID: "demo", IssueID: "github:acme/demo#101"}},
+	}
+	o := New(resolverFake{tracker: tracker}, store, Config{
+		Logger:         slog.New(slog.NewTextHandler(io.Discard, nil)),
+		FailureBackoff: time.Second,
+	})
+
+	if err := o.Poll(context.Background()); err != nil {
+		t.Fatalf("Poll: %v", err)
+	}
+	if got, want := tracker.assignedNumbers(), []int{102}; !equalInts(got, want) {
+		t.Fatalf("assignments = %v, want merged blocker #101 skipped and successor #102 released", got)
+	}
+
+	admission, err := CheckAdmission(context.Background(), tracker, testRepo(), 102, "main", activeIssues(store.sessions))
+	if err != nil {
+		t.Fatalf("CheckAdmission: %v", err)
+	}
+	if admission.State != StateReady || !containsString(admission.RequiredMergeCommits, mergedSHA) {
+		t.Fatalf("admission = %+v, want READY with prerequisite merge SHA despite active blocker session", admission)
+	}
+}
+
 func TestCheckAdmissionKeepsRunningSuccessorAndReportsReopenedBlockerConflict(t *testing.T) {
 	tracker := newResolverFakeTracker()
 	blocker := openObservation(101)
