@@ -18,6 +18,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -46,18 +47,39 @@ var (
 	ErrInvalidRequest = errors.New("githubbroker: invalid request")
 	// ErrUnsupportedIsolation indicates the host/sandbox configuration does not isolate the private key from workers.
 	ErrUnsupportedIsolation = errors.New("githubbroker: unsupported worker isolation configuration")
+	// ErrForbiddenBranch indicates a PR head does not match the branch bound to
+	// the worker session and repository.
+	ErrForbiddenBranch = errors.New("githubbroker: PR head branch is not authorized for session")
+	// ErrActorMismatch indicates GitHub attributed an existing or newly created
+	// PR to an actor other than the configured Worker App.
+	ErrActorMismatch = errors.New("githubbroker: pull request author does not match Worker App")
+	// ErrPullRequestMismatch indicates GitHub returned a PR for a different
+	// repository, head, or base than the operation requested.
+	ErrPullRequestMismatch = errors.New("githubbroker: pull request identity does not match request")
+	// ErrPullRequestConflict indicates the matching branch already has a PR in a
+	// state that cannot be treated as a successful create retry.
+	ErrPullRequestConflict = errors.New("githubbroker: pull request already exists in a non-open state")
 )
 
 // DefaultWorkerPermissions defines the least-privilege GitHub App permissions
-// minted for worker git push and gh PR/API operations. Administrative,
-// workflow, and organization permissions are intentionally excluded.
+// minted for worker git push and generic gh/API operations. PR creation uses
+// a separate daemon-held token. Administrative, workflow, and organization
+// permissions are intentionally excluded.
 var DefaultWorkerPermissions = map[string]string{
 	"contents":      "write",
-	"pull_requests": "write",
+	"pull_requests": "read",
 	"issues":        "write",
 	"metadata":      "read",
 	"checks":        "read",
 	"statuses":      "read",
+}
+
+// PullRequestCreatePermissions are held by the daemon during PR creation and
+// never returned to a worker process.
+var PullRequestCreatePermissions = map[string]string{
+	"contents":      "read",
+	"pull_requests": "write",
+	"metadata":      "read",
 }
 
 // TokenMinter is the subset of githubapp.Provider used by the broker.
@@ -77,7 +99,22 @@ type Config struct {
 	// GrantsPath optionally persists session grant verifiers (never raw tokens)
 	// so surviving live workers stay authorized across daemon restarts.
 	GrantsPath string
-	Logger     *slog.Logger
+	// APIBaseURL is the GitHub REST API base served by the Worker App.
+	APIBaseURL string
+	// HTTPClient is used for daemon-owned worker PR creation.
+	HTTPClient *http.Client
+	// PullRequestCreationEnabled is set only when the broker is backed by the
+	// distinct Worker App. A shared legacy App must not create worker PRs.
+	PullRequestCreationEnabled bool
+	Logger                     *slog.Logger
+}
+
+// RepositoryBranch binds one session repository to its intended branch and
+// default PR base. Base may be empty when the repository's provider default is
+// not yet known; callers then must provide --base explicitly.
+type RepositoryBranch struct {
+	Head string `json:"head"`
+	Base string `json:"base,omitempty"`
 }
 
 type sessionGrant struct {
@@ -88,6 +125,7 @@ type sessionGrant struct {
 	allowedRepos map[string]string
 	// canonicalFull maps normalized lowercase "owner/repo" -> original "owner/repo".
 	canonicalFull map[string]string
+	branches      map[string]RepositoryBranch
 	revoked       bool
 }
 
@@ -96,15 +134,20 @@ type sessionGrant struct {
 type Broker struct {
 	provider TokenMinter
 	// allowedRepos maps normalized lowercase "owner/repo" -> repo name (without owner).
-	allowedRepos  map[string]string
-	githubHost    string
-	permissions   map[string]string
-	grantsPath    string
-	logger        *slog.Logger
-	sessionActive func(ctx context.Context, id domain.SessionID) (bool, error)
+	allowedRepos   map[string]string
+	githubHost     string
+	permissions    map[string]string
+	grantsPath     string
+	apiBaseURL     string
+	httpClient     *http.Client
+	createPR       bool
+	logger         *slog.Logger
+	sessionActive  func(ctx context.Context, id domain.SessionID) (bool, error)
+	branchResolver func(ctx context.Context, id domain.SessionID) (map[string]RepositoryBranch, error)
 
-	mu     sync.RWMutex
-	grants map[domain.SessionID]*sessionGrant
+	mu         sync.RWMutex
+	createPRMu sync.Mutex
+	grants     map[domain.SessionID]*sessionGrant
 }
 
 // IssueRequest is a broker token request from an authenticated worker session.
@@ -123,6 +166,35 @@ type IssueResponse struct {
 	Username   string    `json:"username"`
 	Host       string    `json:"host"`
 	Repository string    `json:"repository"`
+}
+
+// PullRequestCreateRequest is a session-authenticated request to create a PR.
+// Head may be omitted to select the branch bound to the session; if supplied it
+// must match that branch exactly (or use the same repo owner's head selector).
+type PullRequestCreateRequest struct {
+	SessionID   domain.SessionID
+	BrokerToken string
+	Host        string
+	Repository  string
+	Head        string
+	Base        string
+	Title       string
+	Body        string
+	Draft       bool
+}
+
+// PullRequestCreateResponse is returned only after GitHub's response matches
+// the requested repo/head/base and Worker App actor.
+type PullRequestCreateResponse struct {
+	URL        string `json:"url"`
+	Number     int    `json:"number"`
+	Repository string `json:"repository"`
+	Head       string `json:"head"`
+	Base       string `json:"base"`
+	Author     string `json:"author"`
+	State      string `json:"state"`
+	Draft      bool   `json:"draft"`
+	Existing   bool   `json:"existing,omitempty"`
 }
 
 // String implements fmt.Stringer without exposing the token value.
@@ -160,6 +232,17 @@ func New(cfg Config) (*Broker, error) {
 	if host == "" {
 		host = DefaultGitHubHost
 	}
+	apiBaseURL := strings.TrimRight(strings.TrimSpace(cfg.APIBaseURL), "/")
+	if apiBaseURL == "" {
+		apiBaseURL = "https://api.github.com"
+	}
+	if err := validateAPIBaseURL(apiBaseURL); err != nil {
+		return nil, fmt.Errorf("%w: invalid GitHub API base URL: %w", ErrInvalidRequest, err)
+	}
+	httpClient := cfg.HTTPClient
+	if httpClient == nil {
+		httpClient = &http.Client{Timeout: 15 * time.Second}
+	}
 	perms := cloneMap(cfg.Permissions)
 	if len(perms) == 0 {
 		perms = cloneMap(DefaultWorkerPermissions)
@@ -178,6 +261,9 @@ func New(cfg Config) (*Broker, error) {
 		githubHost:   host,
 		permissions:  perms,
 		grantsPath:   strings.TrimSpace(cfg.GrantsPath),
+		apiBaseURL:   apiBaseURL,
+		httpClient:   httpClient,
+		createPR:     cfg.PullRequestCreationEnabled,
 		logger:       logger,
 		grants:       make(map[domain.SessionID]*sessionGrant),
 	}
@@ -207,6 +293,18 @@ func (b *Broker) SetSessionActiveChecker(fn func(ctx context.Context, id domain.
 	b.mu.Unlock()
 }
 
+// SetSessionBranchResolver installs the durable lookup used to restore branch
+// bindings for surviving workers after a daemon replacement. It updates only
+// the grant's repository branch data and never rotates the worker capability.
+func (b *Broker) SetSessionBranchResolver(fn func(ctx context.Context, id domain.SessionID) (map[string]RepositoryBranch, error)) {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	b.branchResolver = fn
+	b.mu.Unlock()
+}
+
 // ReconcileSessions prunes any persisted grants whose sessions are missing or
 // terminated according to the configured session-active checker.
 func (b *Broker) ReconcileSessions(ctx context.Context) {
@@ -215,7 +313,8 @@ func (b *Broker) ReconcileSessions(ctx context.Context) {
 	}
 	b.mu.RLock()
 	checker := b.sessionActive
-	if checker == nil {
+	branchResolver := b.branchResolver
+	if checker == nil && branchResolver == nil {
 		b.mu.RUnlock()
 		return
 	}
@@ -226,20 +325,68 @@ func (b *Broker) ReconcileSessions(ctx context.Context) {
 	b.mu.RUnlock()
 
 	for _, id := range ids {
-		active, err := checker(ctx, id)
-		if err != nil {
-			b.logger.Warn("githubbroker: skipping reconcile for session due to lookup error", "session", id, "error", err)
-			continue
+		if checker != nil {
+			active, err := checker(ctx, id)
+			if err != nil {
+				b.logger.Warn("githubbroker: skipping reconcile for session due to lookup error", "session", id, "error", githubapp.Redact(err.Error()))
+				continue
+			}
+			if !active {
+				b.RevokeSession(id)
+				continue
+			}
 		}
-		if !active {
-			b.RevokeSession(id)
+		if branchResolver != nil {
+			branches, err := branchResolver(ctx, id)
+			if err != nil {
+				b.logger.Warn("githubbroker: skipping branch binding reconcile for session due to lookup error", "session", id, "error", githubapp.Redact(err.Error()))
+				continue
+			}
+			if err := b.updateSessionBranches(id, branches); err != nil {
+				b.logger.Warn("githubbroker: failed to persist reconciled branch bindings", "session", id, "error", githubapp.Redact(err.Error()))
+			}
 		}
 	}
+}
+
+func (b *Broker) updateSessionBranches(sessionID domain.SessionID, branches map[string]RepositoryBranch) error {
+	branchMap := make(map[string]RepositoryBranch, len(branches))
+	for raw, binding := range branches {
+		full, _, err := parseOwnerRepo(raw)
+		if err != nil || !validBranchName(binding.Head) || (binding.Base != "" && !validBranchName(binding.Base)) {
+			continue
+		}
+		branchMap[strings.ToLower(full)] = RepositoryBranch{Head: binding.Head, Base: binding.Base}
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	grant := b.grants[sessionID]
+	if grant == nil {
+		return nil
+	}
+	for repo := range branchMap {
+		if _, ok := grant.allowedRepos[repo]; !ok {
+			delete(branchMap, repo)
+		}
+	}
+	previous := grant.branches
+	grant.branches = branchMap
+	if err := b.persistGrantsLocked(); err != nil {
+		grant.branches = previous
+		return err
+	}
+	return nil
 }
 
 // RegisterSession binds a fresh unguessable broker capability token to
 // sessionID and its registered repository identities ("owner/repo").
 func (b *Broker) RegisterSession(sessionID domain.SessionID, projectID domain.ProjectID, registeredRepos []string) (string, error) {
+	return b.RegisterSessionWithBranches(sessionID, projectID, registeredRepos, nil)
+}
+
+// RegisterSessionWithBranches binds a fresh broker capability to the session's
+// registered repositories and their durable worktree branch/base facts.
+func (b *Broker) RegisterSessionWithBranches(sessionID domain.SessionID, projectID domain.ProjectID, registeredRepos []string, branches map[string]RepositoryBranch) (string, error) {
 	if b == nil {
 		return "", ErrDisabled
 	}
@@ -252,6 +399,7 @@ func (b *Broker) RegisterSession(sessionID domain.SessionID, projectID domain.Pr
 
 	allowedMap := make(map[string]string, len(registeredRepos))
 	canonicalMap := make(map[string]string, len(registeredRepos))
+	branchMap := make(map[string]RepositoryBranch, len(branches))
 	for _, raw := range registeredRepos {
 		full, repoName, err := parseOwnerRepo(raw)
 		if err != nil {
@@ -263,6 +411,22 @@ func (b *Broker) RegisterSession(sessionID domain.SessionID, projectID domain.Pr
 		}
 		allowedMap[key] = repoName
 		canonicalMap[key] = full
+	}
+	for raw, binding := range branches {
+		full, _, err := parseOwnerRepo(raw)
+		if err != nil {
+			return "", fmt.Errorf("%w: invalid branch binding repository: %w", ErrForbiddenRepo, err)
+		}
+		key := strings.ToLower(full)
+		if _, ok := allowedMap[key]; !ok {
+			return "", fmt.Errorf("%w: branch binding repository %q is not registered", ErrForbiddenRepo, full)
+		}
+		binding.Head = strings.TrimSpace(binding.Head)
+		binding.Base = strings.TrimSpace(binding.Base)
+		if !validBranchName(binding.Head) || (binding.Base != "" && !validBranchName(binding.Base)) {
+			return "", fmt.Errorf("%w: invalid branch binding for repository %q", ErrInvalidRequest, full)
+		}
+		branchMap[key] = binding
 	}
 
 	raw := make([]byte, sha256.Size)
@@ -279,6 +443,7 @@ func (b *Broker) RegisterSession(sessionID domain.SessionID, projectID domain.Pr
 		verifier:      tokenVerifier(sessionID, token),
 		allowedRepos:  allowedMap,
 		canonicalFull: canonicalMap,
+		branches:      branchMap,
 	}
 	if persistErr := b.persistGrantsLocked(); persistErr != nil {
 		if hadPrev {
@@ -468,10 +633,11 @@ func cloneMap(in map[string]string) map[string]string {
 }
 
 type persistedGrant struct {
-	SessionID domain.SessionID `json:"session_id"`
-	ProjectID domain.ProjectID `json:"project_id"`
-	Verifier  string           `json:"verifier"`
-	Repos     []string         `json:"repos"`
+	SessionID domain.SessionID            `json:"session_id"`
+	ProjectID domain.ProjectID            `json:"project_id"`
+	Verifier  string                      `json:"verifier"`
+	Repos     []string                    `json:"repos"`
+	Branches  map[string]RepositoryBranch `json:"branches,omitempty"`
 }
 
 func (b *Broker) loadGrants() error {
@@ -510,12 +676,24 @@ func (b *Broker) loadGrants() error {
 		if len(allowedMap) == 0 {
 			continue
 		}
+		branchMap := make(map[string]RepositoryBranch, len(rec.Branches))
+		for raw, binding := range rec.Branches {
+			full, _, err := parseOwnerRepo(raw)
+			if err != nil || !validBranchName(binding.Head) || (binding.Base != "" && !validBranchName(binding.Base)) {
+				continue
+			}
+			key := strings.ToLower(full)
+			if _, ok := allowedMap[key]; ok {
+				branchMap[key] = binding
+			}
+		}
 		b.grants[rec.SessionID] = &sessionGrant{
 			sessionID:     rec.SessionID,
 			projectID:     rec.ProjectID,
 			verifier:      rec.Verifier,
 			allowedRepos:  allowedMap,
 			canonicalFull: canonicalMap,
+			branches:      branchMap,
 		}
 	}
 	return nil
@@ -534,11 +712,18 @@ func (b *Broker) persistGrantsLocked() error {
 		for _, full := range g.canonicalFull {
 			repos = append(repos, full)
 		}
+		branches := make(map[string]RepositoryBranch, len(g.branches))
+		for key, binding := range g.branches {
+			if full, ok := g.canonicalFull[key]; ok {
+				branches[full] = binding
+			}
+		}
 		records = append(records, persistedGrant{
 			SessionID: g.sessionID,
 			ProjectID: g.projectID,
 			Verifier:  g.verifier,
 			Repos:     repos,
+			Branches:  branches,
 		})
 	}
 	data, err := json.Marshal(records)

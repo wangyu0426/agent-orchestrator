@@ -187,6 +187,73 @@ func WorkerEnv(opts WorkerEnvOptions) map[string]string {
 	return env
 }
 
+// ParseOwnerRepoFromOriginURL accepts the canonical HTTPS, SSH URL, and SCP
+// forms that WorkerEnv can route through the broker. Other providers return
+// isGitHubHost=false; malformed GitHub-looking origins fail closed.
+func ParseOwnerRepoFromOriginURL(originURL, host string) (ownerRepo string, isGitHubHost bool, err error) {
+	raw := strings.TrimSpace(originURL)
+	if raw == "" {
+		return "", false, nil
+	}
+	h := strings.ToLower(strings.TrimSpace(host))
+	if h == "" {
+		h = DefaultGitHubHost
+	}
+	var parsedHost, pathPart string
+	if strings.Contains(raw, "://") {
+		u, parseErr := url.Parse(raw)
+		if parseErr != nil {
+			if strings.Contains(strings.ToLower(raw), h) {
+				return "", true, fmt.Errorf("%w: unrecognized GitHub origin URL", ErrForbiddenRepo)
+			}
+			return "", false, nil
+		}
+		parsedHost = strings.ToLower(strings.TrimSpace(u.Hostname()))
+		pathPart = u.Path
+		scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
+		if parsedHost == h {
+			if scheme == "http" {
+				return "", true, fmt.Errorf("%w: plaintext http GitHub origin URL is not supported; use https", ErrForbiddenRepo)
+			}
+			if scheme == "https" {
+				if u.User != nil {
+					return "", true, fmt.Errorf("%w: GitHub origin URL must not contain embedded credentials", ErrForbiddenRepo)
+				}
+				if u.Port() != "" {
+					return "", true, fmt.Errorf("%w: explicit port in https GitHub origin URL is not supported", ErrForbiddenRepo)
+				}
+			}
+			if scheme == "ssh" && !strings.HasPrefix(raw, "ssh://git@"+h+"/") && !strings.HasPrefix(raw, "ssh://git@"+h+":22/") {
+				return "", true, fmt.Errorf("%w: noncanonical SSH GitHub origin URL", ErrForbiddenRepo)
+			}
+		}
+	} else if atIdx := strings.Index(raw, "@"); atIdx >= 0 {
+		rest := raw[atIdx+1:]
+		if colonIdx := strings.Index(rest, ":"); colonIdx > 0 {
+			parsedHost = strings.ToLower(strings.TrimSpace(rest[:colonIdx]))
+			pathPart = rest[colonIdx+1:]
+			if parsedHost == h && !strings.HasPrefix(raw, "git@"+h+":") {
+				return "", true, fmt.Errorf("%w: noncanonical SSH GitHub origin URL", ErrForbiddenRepo)
+			}
+		}
+	}
+	if parsedHost == "" {
+		if strings.Contains(strings.ToLower(raw), h) {
+			return "", true, fmt.Errorf("%w: unrecognized GitHub origin URL", ErrForbiddenRepo)
+		}
+		return "", false, nil
+	}
+	if parsedHost != h {
+		return "", false, nil
+	}
+	clean := strings.TrimSuffix(strings.Trim(pathPart, "/"), ".git")
+	parts := strings.Split(clean, "/")
+	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+		return "", true, fmt.Errorf("%w: unrecognized GitHub origin URL", ErrForbiddenRepo)
+	}
+	return parts[0] + "/" + parts[1], true, nil
+}
+
 // EnsureGHShim writes a thin `gh` executable shim into dir that delegates every
 // `gh` invocation to `<aoBinary> github-broker gh -- "$@"`.
 func EnsureGHShim(dir, aoBinary string) (string, error) {

@@ -1,15 +1,15 @@
 # Repo-Scoped GitHub App Credential Broker for Workers
 
-The worker credential broker extends [GitHub App Authentication for AO Daemon](github-app-auth.md) so worker `git push` and `gh` API/PR operations authenticate as the GitHub App installation instead of the operator's personal credentials.
+The worker credential broker extends [GitHub App Authentication for AO Daemon](github-app-auth.md). In broker mode, worker pushes use a repo-scoped Worker App token, and supported PR creation goes through a daemon operation that verifies the Worker App actor before reporting success. Commit author metadata remains independent of both identities.
 
 ## Architecture & Trust Boundary
 
 - **Daemon-side only**: The GitHub App RSA private key and `githubapp.Provider` remain strictly inside the AO daemon process.
 - **Per-session capability**: Each worker session receives an unguessable per-session bearer token (`AO_GITHUB_BROKER_TOKEN`) bound to its `AO_SESSION_ID` and registered project repository identities (`owner/repo`). The daemon stores only a constant-time-verified SHA-256 digest bound to the session ID.
 - **Loopback-only HTTP API**: Workers request short-lived tokens on demand via `POST /internal/github/broker/token` (and evict rejected tokens via `POST /internal/github/broker/invalidate`). Both routes are blocked on the LAN/mobile listener (`lanControlBlock` on `/internal/`) and require loopback host validation plus `Authorization: Bearer <AO_GITHUB_BROKER_TOKEN>`.
-- **Least-privilege, single-repository tokens**: The broker mints installation access tokens scoped to a single registered repository (verified against both the session's registered repo(s) and `AO_GITHUB_APP_REPOSITORIES`) with least-privilege permissions:
+- **Least-privilege, single-repository worker tokens**: The broker mints installation access tokens scoped to a single registered repository (verified against both the session's registered repo(s) and `AO_GITHUB_APP_REPOSITORIES`) with least-privilege permissions:
   - `contents: write`
-  - `pull_requests: write`
+  - `pull_requests: read`
   - `issues: write`
   - `metadata: read`
   - `checks: read`
@@ -17,7 +17,9 @@ The worker credential broker extends [GitHub App Authentication for AO Daemon](g
   - Administrative, workflow, and organization permissions are excluded.
 - **No static `GH_TOKEN` & no global `gh` mutation**:
   - Git operations use `ao github-broker git-credential` (`get` fetches/refreshes on demand, `store` is a no-op, `erase` invalidates the cached token).
-  - `gh` operations run through a session-scoped `gh` shim (`ao github-broker gh`) that fetches a fresh token on demand, injects `GH_TOKEN` into only that single child `gh` process, and sets `GH_CONFIG_DIR` to an isolated temporary directory so `~/.config/gh` is never read or mutated.
+  - Read-only and other supported `gh` operations run through a session-scoped `gh` shim (`ao github-broker gh`) that fetches a fresh token on demand, injects it into only that child `gh` process, and sets `GH_CONFIG_DIR` to an isolated temporary directory.
+  - `gh pr create` is parsed and sent to the daemon's loopback-only `/internal/github/broker/pull-requests` operation. The daemon binds the request to the session's durable repository and head branch, creates with a separate Worker App token (`contents:read`, `pull_requests:write`, `metadata:read`), and verifies the returned repository, head, base, and author. The ordinary worker token has no `pull_requests:write` permission.
+  - The brokered command accepts explicit `--title`, optional `--body`/`--body-file`, `--base`, `--head`, `--repo`, and `--draft`; unsupported prompt, fill, web, and direct `gh api POST .../pulls` flows fail closed. If AO has no durable base branch, pass `--base`.
   - Sessions exceeding the 1-hour GitHub App token lifetime refresh transparently.
 
 ## Configuration
@@ -53,9 +55,24 @@ When broker mode is active, `githubbroker.WorkerEnv` enforces the following acro
 | **Global `gh` auth state** (`~/.config/gh/hosts.yml`) | `GH_CONFIG_DIR` is pointed to an isolated empty directory; global `gh` auth is never read or mutated. |
 | **Commit author metadata vs push actor** | `GIT_AUTHOR_NAME`/`GIT_AUTHOR_EMAIL` and `GIT_COMMITTER_*` are untouched. Commits retain their configured author metadata while the authenticated GitHub push/PR actor is the GitHub App installation (`<app-slug>[bot]`). |
 
+The broker-enabled daemon requires `AO_GITHUB_APP_WORKER_APP_ENABLED=on` and a
+distinct Worker App. It does not route PR creation through the Reviewer App or a
+personal token. The built-in worker PR-create route found in this repository is
+the `gh pr create` shim path; direct `gh api` PR POSTs are rejected and the
+generic worker token lacks pull-request write permission. External MCP servers
+or tools that bring their own GitHub credentials are outside this boundary and
+must not be configured as worker PR creators in broker mode.
+
+The shim is routing and credential hygiene, not an adversarial sandbox. A
+same-UID process can bypass PATH wrappers, invoke another `gh` binary, unset
+environment protections, or inspect same-UID process state. Use a real external
+sandbox that withholds the App key and unrelated credentials when workers are
+adversarial or untrusted. `unsafe-same-uid` does not provide that isolation.
+
 ## Preserved Invariants
 
 - **Legacy auth mode**: When `AO_GITHUB_APP_WORKER_BROKER_ENABLED` is unset/off, existing `AO_GITHUB_TOKEN` / `GITHUB_TOKEN` / `gh auth` behavior is unchanged.
+- **Separated actors**: Worker pushes and daemon-verified PR creation use the Worker App; formal native reviews use the Reviewer App; the operator keeps the human merge gate. PR commit author metadata is not treated as the push or PR creation actor.
 - **Human final merge gate & branch protection**: The broker does not add any automatic merge path and respects repository branch protection rules.
 - **Feedback routing**: Human review feedback continues to route to workers; App-authored status comments do not self-loop.
 
@@ -63,18 +80,37 @@ When broker mode is active, `githubbroker.WorkerEnv` enforces the following acro
 
 Production deployment must be operator-approved (never performed automatically by a worker).
 
+The reported #77/#78/WebPoB identity difference cannot be assigned to a
+specific command or tool from the available evidence: the issue contains no
+retained PR-create invocation or MCP call, and pre-change broker logs did not
+attribute token requests to a session. The existing shim could forward PR
+creation to native `gh` with the generic broker token; this implementation
+closes that supported path, but does not establish which path created the
+reported PRs. A stale `running.json` makes broker CLI routing fail closed
+before it sends the request to a daemon. A subsequent daemon startup atomically
+writes a fresh run-file; `ao start` opens the desktop app that owns that daemon.
+This affects routing availability only and is not evidence of the observed PR
+author.
+
 ### Rollout / Live Smoke Verification Checklist
 
-1. Configure `AO_GITHUB_APP_ENABLED=on` and `AO_GITHUB_APP_WORKER_BROKER_ENABLED=on` with an appropriate `AO_GITHUB_APP_WORKER_ISOLATION` setting.
-2. Verify **Codex** and **AGY** workers separately:
-   - Push a branch and create a PR as the GitHub App installation (including after a token refresh/expiry).
-   - Confirm attempts to access another repository or read the private key fail closed.
-   - Confirm human review feedback reaches the worker and App-generated status updates do not loop.
-   - Confirm branch protection is enforced and no automatic merge path exists.
+1. Obtain operator approval before running any live smoke; this change does not create live PRs or deploy.
+2. Configure distinct Reviewer and Worker Apps, `AO_GITHUB_APP_WORKER_APP_ENABLED=on`, `AO_GITHUB_APP_WORKER_BROKER_ENABLED=on`, and an appropriate `AO_GITHUB_APP_WORKER_ISOLATION` setting.
+3. In a disposable repository/branch, exercise **Codex** and **AGY** separately:
+   - Push with the Worker App, then create through `gh pr create`; confirm the PR author is the Worker App bot, including after token refresh/expiry.
+   - Try a wrong session, repository, or head branch and direct `gh api POST .../pulls`; confirm each fails without a personal-token fallback.
+   - Submit the native review and confirm its actor is the Reviewer App.
+   - Confirm the operator remains the final merge actor and repository branch protection still applies.
+   - Confirm a stale run file fails closed; start the desktop app/daemon again and retry only after the new daemon has written its run file.
 
 ### Rollback
 
 1. Unset `AO_GITHUB_APP_WORKER_BROKER_ENABLED` (or set it to `off`) to revert worker credentials while keeping daemon App auth, or also unset `AO_GITHUB_APP_ENABLED` to return fully to legacy PAT/`gh` mode.
 2. Restart the AO daemon.
 3. Restart/relaunch any live worker sessions that were started while broker mode was enabled. Because daemon startup adopts surviving worker runtimes, those existing processes still carry the broker `PATH` shim and scrubbed personal credentials in their environment and will receive `503` from the disabled broker until relaunched.
-4. Verify newly launched workers resume using the configured legacy credential chain.
+4. Verify newly launched workers resume using the configured legacy credential chain. A forward deployment that keeps broker mode enabled requires the distinct Worker App and its repository `Pull requests: write` permission; older persisted grants regain branch bindings from durable session/worktree state at daemon startup without rotating their session capability.
+
+Workers that already received an installation token from an older daemon may
+hold its previous permission set until that token expires (at most one hour).
+Restart workers after upgrading and allow any previously issued token to expire
+before treating the permission reduction as complete.

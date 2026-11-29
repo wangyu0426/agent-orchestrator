@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -36,6 +37,36 @@ type brokerTokenResponseDTO struct {
 	Username   string    `json:"username"`
 	Host       string    `json:"host"`
 	Repository string    `json:"repository"`
+}
+
+type brokerPRCreateRequestDTO struct {
+	SessionID  string `json:"session_id"`
+	Host       string `json:"host,omitempty"`
+	Repository string `json:"repository,omitempty"`
+	Head       string `json:"head,omitempty"`
+	Base       string `json:"base,omitempty"`
+	Title      string `json:"title"`
+	Body       string `json:"body,omitempty"`
+	Draft      bool   `json:"draft,omitempty"`
+}
+
+type brokerPRCreateResponseDTO struct {
+	URL        string `json:"url"`
+	Number     int    `json:"number"`
+	Repository string `json:"repository"`
+	Head       string `json:"head"`
+	Base       string `json:"base"`
+	Author     string `json:"author"`
+	Existing   bool   `json:"existing,omitempty"`
+}
+
+type ghPRCreateFlags struct {
+	repository string
+	head       string
+	base       string
+	title      string
+	body       string
+	draft      bool
 }
 
 func newGitHubBrokerCommand(ctx *commandContext) *cobra.Command {
@@ -176,6 +207,27 @@ func newGitHubBrokerGHCommand(ctx *commandContext) *cobra.Command {
 			if len(args) > 0 && args[0] == "--" {
 				args = args[1:]
 			}
+			if flags, ok, err := parseGHPRCreateArgs(args, cmd.InOrStdin()); ok {
+				if err != nil {
+					return err
+				}
+				host := strings.TrimSpace(os.Getenv(githubbroker.EnvBrokerHost))
+				repo := flags.repository
+				if repo == "" {
+					repo = detectGitOriginRepo(cmd.Context(), host)
+				} else {
+					host, repo = splitGHRepoSelector(repo, host)
+				}
+				resp, err := ctx.createWorkerPullRequest(cmd.Context(), host, repo, flags)
+				if err != nil {
+					return err
+				}
+				_, _ = fmt.Fprintln(cmd.OutOrStdout(), resp.URL)
+				return nil
+			}
+			if isGHAPIPullRequestCreate(args) {
+				return errors.New("github-broker: direct gh api pull request creation is disabled; use `gh pr create --title ... --body ...` so AO can verify session and Worker App identity")
+			}
 			repo := extractGHRepoFlag(args)
 			host := strings.TrimSpace(os.Getenv(githubbroker.EnvBrokerHost))
 			if repo == "" {
@@ -219,6 +271,184 @@ func newGitHubBrokerGHCommand(ctx *commandContext) *cobra.Command {
 			return nil
 		},
 	}
+}
+
+func parseGHPRCreateArgs(args []string, stdin io.Reader) (ghPRCreateFlags, bool, error) {
+	if len(args) < 2 || args[0] != "pr" || args[1] != "create" {
+		return ghPRCreateFlags{}, false, nil
+	}
+	flags := ghPRCreateFlags{}
+	set := func(name, value string) error {
+		if value == "" {
+			return fmt.Errorf("github-broker: `gh pr create` requires a value for %s", name)
+		}
+		switch name {
+		case "--repo":
+			flags.repository = value
+		case "--head":
+			flags.head = value
+		case "--base":
+			flags.base = value
+		case "--title":
+			flags.title = value
+		case "--body":
+			flags.body = value
+		}
+		return nil
+	}
+	for i := 2; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--help" || arg == "-h" {
+			return ghPRCreateFlags{}, false, nil
+		}
+		if arg == "--draft" {
+			flags.draft = true
+			continue
+		}
+		if arg == "--draft=false" {
+			flags.draft = false
+			continue
+		}
+		name, value, hasValue := strings.Cut(arg, "=")
+		switch name {
+		case "--repo", "-R", "--head", "-H", "--base", "-B", "--title", "-t", "--body", "-b":
+			canonical := map[string]string{"-R": "--repo", "-H": "--head", "-B": "--base", "-t": "--title", "-b": "--body"}[name]
+			if canonical == "" {
+				canonical = name
+			}
+			if !hasValue {
+				i++
+				if i >= len(args) {
+					return flags, true, fmt.Errorf("github-broker: `gh pr create` requires a value for %s", name)
+				}
+				value = args[i]
+			}
+			if err := set(canonical, value); err != nil {
+				return flags, true, err
+			}
+		case "--body-file":
+			if !hasValue {
+				i++
+				if i >= len(args) {
+					return flags, true, errors.New("github-broker: `gh pr create` requires a value for --body-file")
+				}
+				value = args[i]
+			}
+			var data []byte
+			var err error
+			if value == "-" {
+				data, err = io.ReadAll(io.LimitReader(stdin, (64<<10)+1))
+			} else {
+				var file *os.File
+				file, err = os.Open(value)
+				if err == nil {
+					data, err = io.ReadAll(io.LimitReader(file, (64<<10)+1))
+					if closeErr := file.Close(); err == nil {
+						err = closeErr
+					}
+				}
+			}
+			if err != nil {
+				return flags, true, fmt.Errorf("github-broker: read PR body file: %w", err)
+			}
+			if len(data) > 64<<10 {
+				return flags, true, errors.New("github-broker: PR body file exceeds 64 KiB")
+			}
+			flags.body = string(data)
+		default:
+			if strings.HasPrefix(arg, "-") {
+				return flags, true, fmt.Errorf("github-broker: unsupported `gh pr create` option %q in broker mode; use --title, --body, --base, --head, --repo, or --draft", arg)
+			}
+			return flags, true, fmt.Errorf("github-broker: positional arguments are unsupported for `gh pr create` in broker mode: %q", arg)
+		}
+	}
+	if strings.TrimSpace(flags.title) == "" {
+		return flags, true, errors.New("github-broker: `gh pr create` requires --title in broker mode")
+	}
+	return flags, true, nil
+}
+
+func isGHAPIPullRequestCreate(args []string) bool {
+	if len(args) < 2 || args[0] != "api" {
+		return false
+	}
+	method, endpoint := "GET", ""
+	hasFields := false
+	for i := 1; i < len(args); i++ {
+		arg := args[i]
+		switch {
+		case arg == "-X" || arg == "--method" || arg == "-R" || arg == "--repo" || arg == "-H" || arg == "--hostname":
+			if i+1 < len(args) {
+				option := arg
+				i++
+				if option == "-X" || option == "--method" {
+					method = strings.ToUpper(args[i])
+				}
+			}
+		case strings.HasPrefix(arg, "--method="):
+			method = strings.ToUpper(strings.TrimPrefix(arg, "--method="))
+		case strings.HasPrefix(arg, "-X="):
+			method = strings.ToUpper(strings.TrimPrefix(arg, "-X="))
+		case strings.HasPrefix(arg, "-X") && len(arg) > 2:
+			method = strings.ToUpper(strings.TrimPrefix(arg, "-X"))
+		case strings.HasPrefix(arg, "--repo=") || strings.HasPrefix(arg, "--hostname="):
+			// These options consume their value in the same argument.
+		case arg == "-f" || arg == "--field" || arg == "-F" || arg == "--raw-field":
+			hasFields = true
+			i++
+		case strings.HasPrefix(arg, "--field=") || strings.HasPrefix(arg, "--raw-field="):
+			hasFields = true
+		case arg == "--input":
+			hasFields = true
+			i++
+		case strings.HasPrefix(arg, "--input="):
+			hasFields = true
+		case strings.HasPrefix(arg, "-"):
+			continue
+		case endpoint == "":
+			endpoint = strings.Trim(strings.TrimSpace(arg), "/")
+		}
+	}
+	if hasFields && method == "GET" {
+		method = "POST"
+	}
+	if !strings.EqualFold(method, http.MethodPost) {
+		return false
+	}
+	parsed, err := url.Parse(endpoint)
+	if err != nil {
+		return false
+	}
+	path := strings.Trim(parsed.Path, "/")
+	parts := strings.Split(path, "/")
+	return len(parts) >= 4 && strings.EqualFold(parts[len(parts)-4], "repos") &&
+		parts[len(parts)-3] != "" && parts[len(parts)-2] != "" && strings.EqualFold(parts[len(parts)-1], "pulls")
+}
+
+func (c *commandContext) createWorkerPullRequest(ctx context.Context, host, repo string, flags ghPRCreateFlags) (brokerPRCreateResponseDTO, error) {
+	sessionID := strings.TrimSpace(os.Getenv("AO_SESSION_ID"))
+	brokerToken := strings.TrimSpace(os.Getenv(githubbroker.EnvBrokerToken))
+	if sessionID == "" || brokerToken == "" {
+		return brokerPRCreateResponseDTO{}, errors.New("github-broker: missing AO_SESSION_ID or AO_GITHUB_BROKER_TOKEN")
+	}
+	var resp brokerPRCreateResponseDTO
+	err := c.doJSONPathWithHeaders(ctx, http.MethodPost, "/internal/github/broker/pull-requests", brokerPRCreateRequestDTO{
+		SessionID:  sessionID,
+		Host:       host,
+		Repository: repo,
+		Head:       flags.head,
+		Base:       flags.base,
+		Title:      flags.title,
+		Body:       flags.body,
+		Draft:      flags.draft,
+	}, &resp, map[string]string{"Authorization": "Bearer " + brokerToken})
+	if err != nil {
+		return brokerPRCreateResponseDTO{}, fmt.Errorf("github-broker: create pull request: %w", err)
+	}
+	if strings.TrimSpace(resp.URL) == "" || resp.Number <= 0 || strings.TrimSpace(resp.Author) == "" {
+		return brokerPRCreateResponseDTO{}, errors.New("github-broker: daemon returned an incomplete verified pull request")
+	}
+	return resp, nil
 }
 
 func parseGitCredentialInput(r io.Reader) map[string]string {

@@ -10,14 +10,15 @@ account for independent reviews and final merge authorization.
 
 | Role | Effective actor | Credential boundary | Repository permissions |
 | --- | --- | --- | --- |
-| Worker | Worker App bot, such as `yu-ao-worker[bot]` | The daemon's repo-scoped broker mints a short-lived, single-repository installation token. The token is provided to the worker's Git operations; the App key stays in the daemon. | Existing broker defaults: `contents:write`, `pull_requests:write`, `issues:write`, `metadata:read`, `checks:read`, `statuses:read`. No `workflows` or administrative permission. |
+| Worker | Worker App bot, such as `yu-ao-worker[bot]` | The daemon's repo-scoped broker mints a short-lived, single-repository token for worker Git operations. A daemon-only PR-create operation uses a separate scoped Worker App token and verifies the returned PR actor, repository, head, and base. The App key stays in the daemon. | Worker token: `contents:write`, `pull_requests:read`, `issues:write`, `metadata:read`, `checks:read`, `statuses:read`. PR-create token: `contents:read`, `pull_requests:write`, `metadata:read`. No `workflows` or administrative permission. |
 | Reviewer | Daemon App bot, such as `yu-ao-bot[bot]` | The reviewer submits structured AO results. The daemon mints its own short-lived token with `pull_requests:write` and `metadata:read`; no App token or private key enters the reviewer harness. | Pull request reviews and metadata for configured repositories. |
 | Operator | A human GitHub account | Normal interactive GitHub login, kept separate from both App identities. `AO_GITHUB_APP_OPERATOR_LOGIN` is attribution metadata only; it does not authenticate or authorize provider actions. | Repository permissions assigned to the human by its owner. Use a human reviewer for the final merge gate. |
 
 GitHub's create-review endpoint requires repository `Pull requests: write`.
 The reviewer token is restricted to the one configured repository and those
-permissions. The Worker App uses the existing #60 broker; this feature does not
-add another token broker. GitHub documents the [review endpoint and permission](https://docs.github.com/en/rest/pulls/reviews#create-a-review-for-a-pull-request)
+permissions. Workers create PRs through the daemon-owned `gh pr create`
+boundary; the generic worker token has no `pull_requests:write` permission.
+GitHub documents the [review endpoint and permission](https://docs.github.com/en/rest/pulls/reviews#create-a-review-for-a-pull-request)
 and the [line and side fields for inline comments](https://docs.github.com/en/rest/pulls/comments#create-a-review-comment-for-a-pull-request).
 
 ## Configuration

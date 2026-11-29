@@ -2,6 +2,7 @@ package sessionmanager
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -42,6 +43,13 @@ func TestManager_GitHubBrokerLifecycleWiring(t *testing.T) {
 		ID:            "proj-1",
 		RepoOriginURL: "https://github.com/wangyu0426/agent-orchestrator.git",
 	}
+	store.sessions["sess-broker-1"] = domain.SessionRecord{ID: "sess-broker-1", ProjectID: "proj-1", Metadata: domain.SessionMetadata{
+		Branch: "ao/sess-broker-1", DiffBaseRef: "refs/remotes/origin/main",
+	}}
+	store.worktrees["sess-broker-1"] = []domain.SessionWorktreeRecord{{
+		SessionID: "sess-broker-1", RepoName: domain.RootWorkspaceRepoName,
+		Branch: "ao/sess-broker-1", BaseRef: "refs/remotes/origin/main",
+	}}
 	dataDir := t.TempDir()
 	mgr := &Manager{
 		store:        store,
@@ -232,5 +240,70 @@ func TestManager_GitHubBrokerLifecycleWiring(t *testing.T) {
 	}
 	if _, _, err := mgr.launchRuntimeEnvForHarness(context.Background(), "sess-unlisted", "proj-unlisted", "", nil, domain.AgentHarness("codex")); !errors.Is(err, githubbroker.ErrForbiddenRepo) {
 		t.Fatalf("expected ErrForbiddenRepo for unlisted GitHub repo, got %v", err)
+	}
+}
+
+func TestManager_GitHubBrokerRebindsCodexAGYResumeAndFailoverLaunches(t *testing.T) {
+	grantsPath := filepath.Join(t.TempDir(), "grants.json")
+	broker, err := githubbroker.New(githubbroker.Config{
+		Provider:     stubBrokerMinter{},
+		AllowedRepos: []string{"wangyu0426/agent-orchestrator"},
+		GrantsPath:   grantsPath,
+	})
+	if err != nil {
+		t.Fatalf("githubbroker.New: %v", err)
+	}
+	store := newFakeStore()
+	store.projects["proj-1"] = domain.ProjectRecord{
+		ID: "proj-1", RepoOriginURL: "https://github.com/wangyu0426/agent-orchestrator.git",
+	}
+	store.sessions["sess-replace"] = domain.SessionRecord{ID: "sess-replace", ProjectID: "proj-1", Metadata: domain.SessionMetadata{
+		Branch: "ao/original", DiffBaseRef: "refs/remotes/origin/main",
+	}}
+	store.worktrees["sess-replace"] = []domain.SessionWorktreeRecord{{
+		SessionID: "sess-replace", RepoName: domain.RootWorkspaceRepoName,
+		Branch: "ao/original", BaseRef: "refs/remotes/origin/main",
+	}}
+	mgr := &Manager{
+		store: store, dataDir: t.TempDir(), githubBroker: broker,
+		executable: func() (string, error) { return "/usr/local/bin/ao", nil },
+	}
+
+	var previousToken string
+	for _, harness := range []domain.AgentHarness{"codex", "agy", "codex"} {
+		env, _, err := mgr.launchRuntimeEnvForHarness(context.Background(), "sess-replace", "proj-1", "", map[string]string{}, harness)
+		if err != nil {
+			t.Fatalf("launch %s: %v", harness, err)
+		}
+		currentToken := env[githubbroker.EnvBrokerToken]
+		if currentToken == "" || currentToken == previousToken {
+			t.Fatalf("launch %s broker token = %q, previous=%q", harness, currentToken, previousToken)
+		}
+		if previousToken != "" {
+			if _, err := broker.IssueToken(context.Background(), githubbroker.IssueRequest{
+				SessionID: "sess-replace", BrokerToken: previousToken, Repository: "wangyu0426/agent-orchestrator",
+			}); !errors.Is(err, githubbroker.ErrUnauthorized) {
+				t.Fatalf("prior token after %s replacement error = %v, want ErrUnauthorized", harness, err)
+			}
+		}
+		if _, err := broker.IssueToken(context.Background(), githubbroker.IssueRequest{
+			SessionID: "sess-replace", BrokerToken: currentToken, Repository: "wangyu0426/agent-orchestrator",
+		}); err != nil {
+			t.Fatalf("current token after %s launch: %v", harness, err)
+		}
+		previousToken = currentToken
+	}
+	var persisted []struct {
+		Branches map[string]githubbroker.RepositoryBranch `json:"branches"`
+	}
+	data, err := os.ReadFile(grantsPath)
+	if err != nil {
+		t.Fatalf("read persisted grants: %v", err)
+	}
+	if err := json.Unmarshal(data, &persisted); err != nil {
+		t.Fatalf("decode persisted grants: %v", err)
+	}
+	if len(persisted) != 1 || persisted[0].Branches["wangyu0426/agent-orchestrator"] != (githubbroker.RepositoryBranch{Head: "ao/original", Base: "main"}) {
+		t.Fatalf("persisted branch binding = %+v", persisted)
 	}
 }
