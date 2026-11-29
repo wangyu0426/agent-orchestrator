@@ -32,14 +32,15 @@ type darwinProviderTree struct {
 	forkQueue    int
 	forkWatchErr error
 
-	mu             sync.Mutex
-	forkMu         sync.Mutex
-	descendants    map[darwinProcessKey]processidentity.Identity
-	observationErr error
-	rootExitErr    error
-	stopping       bool
-	stop           chan struct{}
-	done           chan struct{}
+	mu               sync.Mutex
+	forkMu           sync.Mutex
+	descendants      map[darwinProcessKey]processidentity.Identity
+	observationErr   error
+	rootExitErr      error
+	stopping         bool
+	providerReleased bool
+	stop             chan struct{}
+	done             chan struct{}
 }
 
 func configureProviderProcess(cmd *exec.Cmd) {
@@ -52,7 +53,8 @@ func startProviderProcess(cmd *exec.Cmd) (func() error, error) {
 }
 
 func startProviderProcessWithPollInterval(cmd *exec.Cmd, pollInterval time.Duration) (func() error, *darwinProviderTree, error) {
-	if err := cmd.Start(); err != nil {
+	gateWriter, err := startDarwinProviderBehindGate(cmd)
+	if err != nil {
 		return nil, nil, err
 	}
 
@@ -69,9 +71,9 @@ func startProviderProcessWithPollInterval(cmd *exec.Cmd, pollInterval time.Durat
 	} else {
 		tree.forkQueue = fd
 	}
-	identity, err := processidentity.Capture(cmd.Process.Pid)
-	if err != nil {
-		tree.recordObservationError(fmt.Errorf("capture Darwin provider process identity: %w", err))
+	identity, identityErr := processidentity.Capture(cmd.Process.Pid)
+	if identityErr != nil {
+		tree.recordObservationError(fmt.Errorf("capture Darwin provider process identity: %w", identityErr))
 	} else {
 		tree.rootIdentity = identity
 		if err := tree.observe(); err != nil {
@@ -106,10 +108,54 @@ func startProviderProcessWithPollInterval(cmd *exec.Cmd, pollInterval time.Durat
 		})
 		return closeErr
 	}
-	if err != nil {
-		return closeTree, tree, fmt.Errorf("capture Darwin provider process identity: %w", err)
+	if tree.forkWatchErr != nil || identityErr != nil {
+		_ = gateWriter.Close()
+		var identityCaptureErr error
+		if identityErr != nil {
+			identityCaptureErr = fmt.Errorf("capture Darwin provider process identity: %w", identityErr)
+		}
+		return closeTree, tree, errors.Join(tree.forkWatchErr, identityCaptureErr)
 	}
+	tree.mu.Lock()
+	tree.providerReleased = true
+	tree.mu.Unlock()
+	if _, err := gateWriter.Write([]byte("start\n")); err != nil {
+		tree.mu.Lock()
+		tree.providerReleased = false
+		tree.mu.Unlock()
+		_ = gateWriter.Close()
+		return closeTree, tree, fmt.Errorf("release Darwin provider start gate: %w", err)
+	}
+	_ = gateWriter.Close()
 	return closeTree, tree, nil
+}
+
+func startDarwinProviderBehindGate(cmd *exec.Cmd) (*os.File, error) {
+	// Keep provider code from running until its root has a NOTE_FORK watcher.
+	// The temporary shell execs the original command in-place after the host
+	// captures the root identity and registers the watcher.
+	if cmd.Path == "" || len(cmd.Args) == 0 {
+		return nil, errors.New("Darwin provider command requires a path and argv")
+	}
+	gateReader, gateWriter, err := os.Pipe()
+	if err != nil {
+		return nil, fmt.Errorf("create Darwin provider start gate: %w", err)
+	}
+	originalPath, originalArgs, originalExtraFiles := cmd.Path, cmd.Args, cmd.ExtraFiles
+	gateFD := 3 + len(originalExtraFiles)
+	script := fmt.Sprintf("if ! IFS= read -r _ <&%d; then exit 127; fi; exec %d<&-; provider_path=$1; shift; exec \"$provider_path\" \"$@\"", gateFD, gateFD)
+	cmd.Path = "/bin/sh"
+	cmd.Args = []string{"/bin/sh", "-c", script, "ao-provider", originalPath}
+	cmd.Args = append(cmd.Args, originalArgs...)
+	cmd.ExtraFiles = append(append([]*os.File(nil), originalExtraFiles...), gateReader)
+	startErr := cmd.Start()
+	cmd.Path, cmd.Args, cmd.ExtraFiles = originalPath, originalArgs, originalExtraFiles
+	_ = gateReader.Close()
+	if startErr != nil {
+		_ = gateWriter.Close()
+		return nil, startErr
+	}
+	return gateWriter, nil
 }
 
 // monitor records descendants while their ancestry still connects them to the
@@ -169,7 +215,7 @@ func (tree *darwinProviderTree) observe() error {
 		// have been reparented before the ancestry scan could record it.
 		tree.mu.Lock()
 		defer tree.mu.Unlock()
-		if !tree.stopping && (forkEvent || tree.forkWatchErr != nil) {
+		if !tree.stopping && tree.providerReleased && (forkEvent || tree.forkWatchErr != nil) {
 			if tree.rootExitErr == nil {
 				tree.rootExitErr = fmt.Errorf("Darwin provider root pid %d exited before a complete descendant inventory was captured", tree.rootPID)
 			}
@@ -202,7 +248,7 @@ func (tree *darwinProviderTree) observe() error {
 	}
 
 	tree.mu.Lock()
-	if forkEvent && len(observed) == 0 && len(tree.descendants) == 0 && tree.rootExitErr == nil {
+	if tree.providerReleased && forkEvent && len(observed) == 0 && len(tree.descendants) == 0 && tree.rootExitErr == nil {
 		tree.rootExitErr = fmt.Errorf("Darwin provider root pid %d forked without an observable descendant inventory", tree.rootPID)
 	}
 	for key, identity := range observed {
@@ -296,6 +342,9 @@ func (tree *darwinProviderTree) stopAndVerify() error {
 
 	tree.mu.Lock()
 	defer tree.mu.Unlock()
+	if !tree.providerReleased {
+		return nil
+	}
 	var errs []error
 	if tree.observationErr != nil {
 		errs = append(errs, tree.observationErr)
@@ -303,7 +352,7 @@ func (tree *darwinProviderTree) stopAndVerify() error {
 	if tree.rootExitErr != nil {
 		errs = append(errs, tree.rootExitErr)
 	}
-	if tree.forkWatchErr != nil {
+	if tree.providerReleased && tree.forkWatchErr != nil {
 		errs = append(errs, tree.forkWatchErr)
 	}
 	for key, identity := range tree.descendants {
