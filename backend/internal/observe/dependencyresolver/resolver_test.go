@@ -235,14 +235,17 @@ func TestPollGraphUsesCompletedConfiguredRootAsPrerequisiteAndReleasesChild(t *t
 }
 
 func TestSafeScanErrorRedactsCredentials(t *testing.T) {
-	got := safeScanError(errors.New(`authorization: Bearer abc.def token=ghp_abcdefghijklmnopqrstuvwxyz123456 response={"access_token":"secret-value","password": "private-value"}`))
-	for _, secret := range []string{"abc.def", "ghp_abcdefghijklmnopqrstuvwxyz123456", "secret-value", "private-value"} {
+	got := safeScanError(errors.New(`authorization: Bearer abc.def token=ghp_abcdefghijklmnopqrstuvwxyz123456 response={"access_token":"secret-value","password": "private-value"}; Authorization: Basic dXNlcjpwYXNz`))
+	for _, secret := range []string{"abc.def", "ghp_abcdefghijklmnopqrstuvwxyz123456", "secret-value", "private-value", "dXNlcjpwYXNz"} {
 		if strings.Contains(got, secret) {
 			t.Fatalf("safe scan error = %q, still contains %q", got, secret)
 		}
 	}
 	if !strings.Contains(got, "[redacted]") {
 		t.Fatalf("safe scan error = %q, want credential values redacted", got)
+	}
+	if !strings.Contains(got, "Authorization: [redacted]") {
+		t.Fatalf("safe scan error = %q, want the full Basic authorization value redacted", got)
 	}
 }
 

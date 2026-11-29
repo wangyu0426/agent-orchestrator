@@ -21,10 +21,11 @@ const (
 )
 
 var (
-	secretAssignmentPattern = regexp.MustCompile(`(?i)(["']?(?:authorization|access[_ -]?token|token|password|secret)["']?\s*[:=]\s*["']?)([^"'\s,;}]+)`)
-	bearerPattern           = regexp.MustCompile(`(?i)\bBearer\s+[A-Za-z0-9._~+/-]+=*`)
-	githubTokenPattern      = regexp.MustCompile(`\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,})\b`)
-	urlCredentialPattern    = regexp.MustCompile(`(?i)(https?://)[^/@\s]+@`)
+	authorizationValuePattern = regexp.MustCompile(`(?i)(["']?authorization["']?\s*[:=]\s*["']?)([^"'\r\n,;}]+)`)
+	secretAssignmentPattern   = regexp.MustCompile(`(?i)(["']?(?:authorization|access[_ -]?token|token|password|secret)["']?\s*[:=]\s*["']?)([^"'\s,;}]+)`)
+	bearerPattern             = regexp.MustCompile(`(?i)\bBearer\s+[A-Za-z0-9._~+/-]+=*`)
+	githubTokenPattern        = regexp.MustCompile(`\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,})\b`)
+	urlCredentialPattern      = regexp.MustCompile(`(?i)(https?://)[^/@\s]+@`)
 )
 
 func makeGraphSnapshot(projectID, snapshotID string, observedAt time.Time, configuredRoots []domain.TrackerDependencyRoot, snapshots []rootSnapshot, owners map[int][]rootSnapshot, rootIDs map[int]bool, active map[string]bool, sessions []domain.SessionRecord, resolverInputs domain.TrackerDependencyGraphResolverInputs) domain.TrackerDependencyGraphSnapshot {
@@ -166,6 +167,7 @@ func safeScanError(err error) string {
 	}
 	value := strings.TrimSpace(err.Error())
 	value = urlCredentialPattern.ReplaceAllString(value, `${1}[redacted]@`)
+	value = authorizationValuePattern.ReplaceAllString(value, `${1}[redacted]`)
 	value = bearerPattern.ReplaceAllString(value, "Bearer [redacted]")
 	value = secretAssignmentPattern.ReplaceAllString(value, `${1}[redacted]`)
 	value = githubTokenPattern.ReplaceAllString(value, "[redacted]")
