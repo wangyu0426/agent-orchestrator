@@ -384,6 +384,24 @@ func TestBroker_AcceptsSafeEnterpriseAPIPathPrefix(t *testing.T) {
 	}
 }
 
+func TestNormalizeBaseBranchRefStripsRemoteComponent(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		ref  string
+		want string
+	}{
+		{name: "origin remote", ref: "refs/remotes/origin/main", want: "main"},
+		{name: "upstream remote", ref: "refs/remotes/upstream/main", want: "main"},
+		{name: "upstream remote with nested branch", ref: "refs/remotes/upstream/feature/review", want: "feature/review"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := NormalizeBaseBranchRef(tc.ref); got != tc.want {
+				t.Fatalf("NormalizeBaseBranchRef(%q) = %q, want %q", tc.ref, got, tc.want)
+			}
+		})
+	}
+}
+
 func TestBroker_CreatePullRequestRequiresBranchBindingAndDistinctApp(t *testing.T) {
 	state := &prTestState{}
 	srv := httptest.NewServer(http.HandlerFunc(state.serveHTTP))

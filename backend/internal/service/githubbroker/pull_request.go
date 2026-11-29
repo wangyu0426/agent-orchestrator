@@ -455,10 +455,10 @@ func NormalizeBaseBranchRef(raw string) string {
 	if base == "" || strings.EqualFold(base, domain.DefaultBranchAuto) {
 		return ""
 	}
-	if strings.HasPrefix(base, "refs/remotes/") {
-		parts := strings.SplitN(strings.TrimPrefix(base, "refs/remotes/"), "/", 2)
-		if len(parts) == 2 {
-			return parts[1]
+	if remoteRef, ok := strings.CutPrefix(base, "refs/remotes/"); ok {
+		remote, branch, hasBranch := strings.Cut(remoteRef, "/")
+		if hasBranch && remote != "" && branch != "" {
+			return branch
 		}
 	}
 	for _, prefix := range []string{"refs/heads/", "origin/"} {
