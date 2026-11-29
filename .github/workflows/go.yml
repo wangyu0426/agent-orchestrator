@@ -72,11 +72,19 @@ jobs:
         with:
           name: chat-provider-darwin
 
-      - name: Test Darwin Chat provider tree release
-        run: go test -race -count=1 -timeout=10m ./internal/adapters/chatdriver/persistenthost
-
-      - name: Test Darwin PTY process tree release
-        run: go test -race -count=1 -timeout=10m ./internal/adapters/runtime/conpty
+      - name: Test Darwin chat and PTY process tree release
+        run: |
+          chat_status=0
+          go test -race -count=1 -timeout=10m ./internal/adapters/chatdriver/persistenthost || chat_status=$?
+          pty_status=0
+          go test -race -count=1 -timeout=10m ./internal/adapters/runtime/conpty || pty_status=$?
+          if [ "$chat_status" -ne 0 ]; then
+            echo "Darwin Chat provider tests failed with status $chat_status" >&2
+          fi
+          if [ "$pty_status" -ne 0 ]; then
+            echo "Darwin PTY tests failed with status $pty_status" >&2
+          fi
+          test "$chat_status" -eq 0 && test "$pty_status" -eq 0
 
   # These packages run their tests serially inside one test binary, for minutes
   # each, so this job splits each across processes to use the runner's cores.
