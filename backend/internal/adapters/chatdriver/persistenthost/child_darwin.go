@@ -228,6 +228,7 @@ func (tree *darwinProviderTree) observe() error {
 	queue := []int{tree.rootPID}
 	seen := map[int]struct{}{tree.rootPID: {}}
 	observed := make(map[darwinProcessKey]processidentity.Identity)
+	directChildren := make(map[darwinProcessKey]struct{})
 	for len(queue) > 0 {
 		parentPID := queue[0]
 		queue = queue[1:]
@@ -245,12 +246,24 @@ func (tree *darwinProviderTree) observe() error {
 			}
 			key := darwinProcessKey{pid: pid, startTime: startTime}
 			observed[key] = processidentity.Identity{BootID: tree.rootIdentity.BootID, StartTime: startTime}
+			if parentPID == tree.rootPID {
+				directChildren[key] = struct{}{}
+			}
 		}
 	}
 
 	tree.mu.Lock()
-	if tree.providerReleased && forkEvent && len(observed) == 0 && len(tree.descendants) == 0 && tree.rootExitErr == nil {
-		tree.rootExitErr = fmt.Errorf("Darwin provider root pid %d forked without an observable descendant inventory", tree.rootPID)
+	if tree.providerReleased && forkEvent && tree.rootExitErr == nil {
+		matchedDirectChild := false
+		for key := range directChildren {
+			if _, previouslyObserved := tree.descendants[key]; !previouslyObserved {
+				matchedDirectChild = true
+				break
+			}
+		}
+		if !matchedDirectChild {
+			tree.rootExitErr = fmt.Errorf("Darwin provider root pid %d forked without a newly observed direct-child identity; escaped descendants may still be running", tree.rootPID)
+		}
 	}
 	for key, identity := range observed {
 		tree.descendants[key] = identity
