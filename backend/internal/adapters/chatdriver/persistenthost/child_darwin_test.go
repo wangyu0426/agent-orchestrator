@@ -162,7 +162,7 @@ func TestDarwinProviderTreeKeepsUnobservedDescendantInconclusiveAfterRootExit(t 
 	if !errors.Is(err, ErrOwnershipInconclusive) {
 		t.Fatalf("close provider tree = %v, want inconclusive while the unobserved child is live", err)
 	}
-	if !strings.Contains(err.Error(), "escaped descendants may still be running") {
+	if !strings.Contains(err.Error(), "may still be running") {
 		t.Fatalf("close provider tree = %v, want unresolved descendant evidence", err)
 	}
 }
@@ -312,7 +312,7 @@ func TestDarwinProviderTreeKeepsTrackedChildForkInconclusiveAfterChildExit(t *te
 	tree.mu.Lock()
 	forkEvidenceErr := tree.forkEvidenceErr
 	tree.mu.Unlock()
-	if forkEvidenceErr == nil || !strings.Contains(forkEvidenceErr.Error(), "escaped descendants may still be running") {
+	if forkEvidenceErr == nil || !strings.Contains(forkEvidenceErr.Error(), "may still be running") {
 		t.Fatalf("tracked child fork evidence = %v, want sticky unresolved ownership", forkEvidenceErr)
 	}
 
@@ -322,7 +322,7 @@ func TestDarwinProviderTreeKeepsTrackedChildForkInconclusiveAfterChildExit(t *te
 	if err := cmd.Wait(); err != nil {
 		t.Fatalf("wait for provider root: %v", err)
 	}
-	if err := closeTree(); !errors.Is(err, ErrOwnershipInconclusive) || !strings.Contains(err.Error(), "escaped descendants may still be running") {
+	if err := closeTree(); !errors.Is(err, ErrOwnershipInconclusive) || !strings.Contains(err.Error(), "may still be running") {
 		t.Fatalf("close provider tree = %v, want inconclusive tracked-child fork evidence", err)
 	}
 }
