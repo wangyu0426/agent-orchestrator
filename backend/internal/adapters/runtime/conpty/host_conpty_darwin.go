@@ -12,28 +12,54 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/aoagents/agent-orchestrator/backend/internal/processidentity"
 	"github.com/creack/pty"
 	"golang.org/x/sys/unix"
 )
 
 // darwinPTYConn is a native macOS pseudoterminal owned by the detached host.
 // The child starts in its own session/process group (creack/pty's StartWithSize
-// does this), so teardown can reap the whole launched process tree rather than
-// leaving dev servers or other descendants behind.
+// does this). Teardown also tracks descendant identities before their ancestry
+// can be lost to setsid or an exiting parent.
 type darwinPTYConn struct {
 	pty               *os.File
 	cmd               *exec.Cmd
 	processGroupToken uintptr
 	processGroupErr   error
+	processTree       *darwinPTYProcessTree
 
-	closeOnce sync.Once
-	doneC     chan struct{}
-	exitMu    sync.Mutex
-	exitCode  int
-	exited    bool
+	closeMu       sync.Mutex
+	closeComplete bool
+	ptyClosed     bool
+	ptyCloseErr   error
+	doneC         chan struct{}
+	exitMu        sync.Mutex
+	exitCode      int
+	exited        bool
 }
 
-const darwinPTYCloseGrace = 500 * time.Millisecond
+const (
+	darwinPTYCloseGrace       = 500 * time.Millisecond
+	darwinPTYTreePollInterval = 50 * time.Millisecond
+	darwinPTYTreeKillAttempts = 3
+)
+
+type darwinPTYProcessKey struct {
+	pid       int
+	startTime string
+}
+
+type darwinPTYProcessTree struct {
+	rootPID      int
+	rootIdentity processidentity.Identity
+
+	mu             sync.Mutex
+	descendants    map[darwinPTYProcessKey]processidentity.Identity
+	observationErr error
+	stopOnce       sync.Once
+	stop           chan struct{}
+	done           chan struct{}
+}
 
 func newConPTY(cwd, shellCmd string, shellArgs []string, cols, rows uint16) (ptyConn, error) {
 	// shellCmd and shellArgs are the runtime launch argv assembled by AO's
@@ -53,6 +79,7 @@ func newConPTY(cwd, shellCmd string, shellArgs []string, cols, rows uint16) (pty
 
 	c := &darwinPTYConn{pty: f, cmd: cmd, doneC: make(chan struct{})}
 	if cmd.Process != nil {
+		c.processTree = newDarwinPTYProcessTree(cmd.Process.Pid)
 		c.processGroupToken, c.processGroupErr = darwinProcessGroupToken(cmd.Process.Pid)
 	}
 	go c.wait()
@@ -85,41 +112,342 @@ func (c *darwinPTYConn) Resize(cols, rows int) error {
 }
 
 func (c *darwinPTYConn) Close() error {
+	c.closeMu.Lock()
+	defer c.closeMu.Unlock()
+	if c.closeComplete {
+		return nil
+	}
+
 	var closeErr error
-	c.closeOnce.Do(func() {
-		if c.cmd.Process == nil || c.processGroupToken == 0 {
-			closeErr = errors.Join(errors.New("darwin PTY process-group identity is unavailable"), c.processGroupErr)
-		} else {
-			pgid := c.cmd.Process.Pid
-			alive, err := darwinOwnedProcessGroupAlive(pgid, c.processGroupToken)
-			if err != nil {
-				closeErr = fmt.Errorf("inspect owned PTY process group %d: %w", pgid, err)
-			} else if alive {
-				// The PTY child is a session leader. Its kernel process-group token
-				// distinguishes this group from an unrelated group that later reuses
-				// the numeric pgid after the shell exits.
-				_ = syscall.Kill(-pgid, syscall.SIGHUP)
-				_ = syscall.Kill(-pgid, syscall.SIGTERM)
-				if !waitForDarwinOwnedProcessGroupExit(pgid, c.processGroupToken, darwinPTYCloseGrace) {
-					stillOwned, inspectErr := darwinOwnedProcessGroupAlive(pgid, c.processGroupToken)
-					if inspectErr != nil {
-						closeErr = errors.Join(closeErr, fmt.Errorf("recheck owned PTY process group %d: %w", pgid, inspectErr))
-					} else if stillOwned {
-						_ = syscall.Kill(-pgid, syscall.SIGKILL)
-						_ = waitForDarwinOwnedProcessGroupExit(pgid, c.processGroupToken, darwinPTYCloseGrace)
-					}
-				}
-				stillOwned, inspectErr := darwinOwnedProcessGroupAlive(pgid, c.processGroupToken)
-				if inspectErr != nil {
-					closeErr = errors.Join(closeErr, fmt.Errorf("confirm owned PTY process group %d teardown: %w", pgid, inspectErr))
-				} else if stillOwned {
-					closeErr = errors.Join(closeErr, fmt.Errorf("owned PTY process group %d remains after teardown", pgid))
-				}
+	if c.processTree != nil {
+		closeErr = c.teardownDarwinPTYProcessTree()
+	} else {
+		closeErr = errors.New("darwin PTY process tree identity is unavailable")
+	}
+	if !c.ptyClosed {
+		c.ptyCloseErr = c.pty.Close()
+		c.ptyClosed = true
+	}
+	closeErr = errors.Join(closeErr, c.ptyCloseErr)
+	if closeErr == nil {
+		c.closeComplete = true
+	}
+	return closeErr
+}
+
+func (c *darwinPTYConn) teardownDarwinPTYProcessTree() error {
+	tree := c.processTree
+	pgid := c.PID()
+	token := c.processGroupToken
+	var errs []error
+	if pgid <= 0 || token == 0 {
+		errs = append(errs, errors.Join(errors.New("darwin PTY process-group identity is unavailable"), c.processGroupErr))
+	}
+	if err := tree.observe(); err != nil {
+		tree.recordObservationError(err)
+	}
+	if pgid > 0 && token != 0 {
+		if alive, err := darwinOwnedProcessGroupAlive(pgid, token); err == nil && alive {
+			// The PTY child is a session leader. Its kernel process-group token
+			// distinguishes this group from an unrelated group that later reuses
+			// the numeric pgid after the shell exits.
+			_ = syscall.Kill(-pgid, syscall.SIGHUP)
+			_ = syscall.Kill(-pgid, syscall.SIGTERM)
+		}
+	}
+	_ = tree.signalLiveDescendants(syscall.SIGHUP)
+	_ = tree.signalLiveDescendants(syscall.SIGTERM)
+
+	deadline := time.Now().Add(darwinPTYCloseGrace)
+	for time.Now().Before(deadline) {
+		if err := tree.observe(); err != nil {
+			tree.recordObservationError(err)
+		}
+		groupAlive, groupErr := darwinOwnedProcessGroupAlive(pgid, token)
+		live, liveErr := tree.liveDescendants()
+		if groupErr == nil && !groupAlive && liveErr == nil && len(live) == 0 {
+			break
+		}
+		time.Sleep(darwinPTYTreePollInterval)
+	}
+
+	for attempt := 0; attempt < darwinPTYTreeKillAttempts; attempt++ {
+		if err := tree.observe(); err != nil {
+			tree.recordObservationError(err)
+		}
+		groupAlive := false
+		var groupErr error
+		if pgid > 0 && token != 0 {
+			groupAlive, groupErr = darwinOwnedProcessGroupAlive(pgid, token)
+			if groupErr == nil && groupAlive {
+				_ = syscall.Kill(-pgid, syscall.SIGKILL)
 			}
 		}
-		closeErr = errors.Join(closeErr, c.pty.Close())
-	})
-	return closeErr
+		live, liveErr := tree.liveDescendants()
+		if liveErr == nil && len(live) == 0 && groupErr == nil && !groupAlive {
+			break
+		} else {
+			_ = tree.signalProcesses(live, syscall.SIGKILL)
+		}
+		if pgid > 0 && token != 0 {
+			_ = waitForDarwinOwnedProcessGroupExit(pgid, token, darwinPTYCloseGrace)
+		}
+		tree.waitForDescendantsExit(live, darwinPTYCloseGrace)
+	}
+
+	if err := tree.observe(); err != nil {
+		tree.recordObservationError(err)
+	}
+	var groupAlive bool
+	if pgid > 0 && token != 0 {
+		stillOwned, err := darwinOwnedProcessGroupAlive(pgid, token)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("confirm owned PTY process group %d teardown: %w", pgid, err))
+		} else if stillOwned {
+			errs = append(errs, fmt.Errorf("owned PTY process group %d remains after teardown", pgid))
+		}
+		groupAlive = stillOwned
+	}
+	live, liveErr := tree.liveDescendants()
+	if liveErr != nil {
+		errs = append(errs, fmt.Errorf("confirm owned PTY descendant identities: %w", liveErr))
+	} else {
+		for _, descendant := range live {
+			errs = append(errs, fmt.Errorf("owned PTY descendant pid %d (started %s) remains after teardown", descendant.pid, descendant.startTime))
+		}
+	}
+	if observationErr := tree.observationError(); observationErr != nil {
+		errs = append(errs, observationErr)
+	}
+	if len(errs) == 0 && !groupAlive && len(live) == 0 {
+		if err := tree.stopAndVerify(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func newDarwinPTYProcessTree(rootPID int) *darwinPTYProcessTree {
+	tree := &darwinPTYProcessTree{
+		rootPID:     rootPID,
+		descendants: make(map[darwinPTYProcessKey]processidentity.Identity),
+		stop:        make(chan struct{}),
+		done:        make(chan struct{}),
+	}
+	identity, err := processidentity.Capture(rootPID)
+	if err != nil {
+		tree.recordObservationError(fmt.Errorf("capture Darwin PTY leader identity: %w", err))
+	} else {
+		tree.rootIdentity = identity
+		if err := tree.observe(); err != nil {
+			tree.recordObservationError(fmt.Errorf("capture initial Darwin PTY process tree: %w", err))
+		}
+	}
+	go tree.monitor()
+	return tree
+}
+
+func (tree *darwinPTYProcessTree) monitor() {
+	defer close(tree.done)
+	ticker := time.NewTicker(darwinPTYTreePollInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-tree.stop:
+			return
+		case <-ticker.C:
+			if err := tree.observe(); err != nil {
+				tree.recordObservationError(err)
+			}
+		}
+	}
+}
+
+func (tree *darwinPTYProcessTree) observe() error {
+	if tree.rootIdentity.Empty() {
+		return errors.New("PTY leader identity is unavailable")
+	}
+	processes, err := unix.SysctlKinfoProcSlice("kern.proc.all")
+	if err != nil {
+		return fmt.Errorf("enumerate Darwin process table: %w", err)
+	}
+	children := make(map[int][]int, len(processes))
+	byPID := make(map[int]*unix.KinfoProc, len(processes))
+	for i := range processes {
+		process := &processes[i]
+		pid := int(process.Proc.P_pid)
+		if pid <= 0 {
+			continue
+		}
+		byPID[pid] = process
+		if parentPID := int(process.Eproc.Ppid); parentPID > 0 {
+			children[parentPID] = append(children[parentPID], pid)
+		}
+	}
+	root, ok := byPID[tree.rootPID]
+	if !ok || darwinPTYProcessStartTime(root) != tree.rootIdentity.StartTime {
+		// Once the root exits, descendants observed earlier remain tracked by
+		// their own kernel start identities, including those that changed SID.
+		return nil
+	}
+
+	queue := []int{tree.rootPID}
+	seen := map[int]struct{}{tree.rootPID: {}}
+	observed := make(map[darwinPTYProcessKey]processidentity.Identity)
+	for len(queue) > 0 {
+		parentPID := queue[0]
+		queue = queue[1:]
+		for _, childPID := range children[parentPID] {
+			if _, alreadySeen := seen[childPID]; alreadySeen {
+				continue
+			}
+			seen[childPID] = struct{}{}
+			queue = append(queue, childPID)
+			child := byPID[childPID]
+			startTime := darwinPTYProcessStartTime(child)
+			if startTime == "" {
+				return fmt.Errorf("Darwin PTY descendant %d has no kernel start time", childPID)
+			}
+			key := darwinPTYProcessKey{pid: childPID, startTime: startTime}
+			observed[key] = processidentity.Identity{BootID: tree.rootIdentity.BootID, StartTime: startTime}
+		}
+	}
+
+	tree.mu.Lock()
+	for key, identity := range observed {
+		tree.descendants[key] = identity
+	}
+	tree.mu.Unlock()
+	return nil
+}
+
+func darwinPTYProcessStartTime(process *unix.KinfoProc) string {
+	if process == nil || process.Proc.P_starttime.Sec <= 0 {
+		return ""
+	}
+	return fmt.Sprintf("%d:%d", process.Proc.P_starttime.Sec, process.Proc.P_starttime.Usec)
+}
+
+func (tree *darwinPTYProcessTree) recordObservationError(err error) {
+	tree.mu.Lock()
+	defer tree.mu.Unlock()
+	if tree.observationErr == nil {
+		tree.observationErr = err
+	}
+}
+
+func (tree *darwinPTYProcessTree) observationError() error {
+	tree.mu.Lock()
+	defer tree.mu.Unlock()
+	return tree.observationErr
+}
+
+func (tree *darwinPTYProcessTree) trackedDescendants() map[darwinPTYProcessKey]processidentity.Identity {
+	tree.mu.Lock()
+	defer tree.mu.Unlock()
+	tracked := make(map[darwinPTYProcessKey]processidentity.Identity, len(tree.descendants))
+	for key, identity := range tree.descendants {
+		tracked[key] = identity
+	}
+	return tracked
+}
+
+func (tree *darwinPTYProcessTree) liveDescendants() ([]darwinPTYProcessKey, error) {
+	tracked := tree.trackedDescendants()
+	var live []darwinPTYProcessKey
+	var errs []error
+	for key, identity := range tracked {
+		switch evidence := processidentity.Inspect(key.pid, identity); evidence {
+		case processidentity.Missing, processidentity.PIDReused, processidentity.PreviousBoot:
+			// These identities are confirmed absent or belong to another generation.
+		case processidentity.Exact:
+			live = append(live, key)
+		default:
+			errs = append(errs, fmt.Errorf("PTY descendant pid %d (started %s) has %s identity evidence", key.pid, key.startTime, evidence))
+		}
+	}
+	return live, errors.Join(errs...)
+}
+
+func (tree *darwinPTYProcessTree) signalProcesses(processes []darwinPTYProcessKey, signal syscall.Signal) error {
+	tracked := tree.trackedDescendants()
+	var errs []error
+	for _, process := range processes {
+		identity, ok := tracked[process]
+		if !ok || processidentity.Inspect(process.pid, identity) != processidentity.Exact {
+			continue
+		}
+		if err := syscall.Kill(process.pid, signal); err != nil && !errors.Is(err, syscall.ESRCH) {
+			errs = append(errs, fmt.Errorf("signal PTY descendant %d: %w", process.pid, err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func (tree *darwinPTYProcessTree) signalLiveDescendants(signal syscall.Signal) error {
+	live, err := tree.liveDescendants()
+	return errors.Join(err, tree.signalProcesses(live, signal))
+}
+
+func (tree *darwinPTYProcessTree) waitForDescendantsExit(processes []darwinPTYProcessKey, timeout time.Duration) {
+	deadline := time.Now().Add(timeout)
+	ticker := time.NewTicker(darwinPTYTreePollInterval)
+	defer ticker.Stop()
+	for {
+		live := false
+		tracked := tree.trackedDescendants()
+		for _, process := range processes {
+			identity, ok := tracked[process]
+			if ok && processidentity.Inspect(process.pid, identity) == processidentity.Exact {
+				live = true
+				break
+			}
+		}
+		if !live || time.Now().After(deadline) {
+			return
+		}
+		select {
+		case <-ticker.C:
+		case <-time.After(time.Until(deadline)):
+			return
+		}
+	}
+}
+
+func (tree *darwinPTYProcessTree) stopAndVerify() error {
+	tree.stopOnce.Do(func() { close(tree.stop) })
+	<-tree.done
+	if err := tree.observe(); err != nil {
+		tree.recordObservationError(err)
+	}
+	tracked := tree.trackedDescendants()
+	tree.mu.Lock()
+	observationErr := tree.observationErr
+	tree.mu.Unlock()
+	var errs []error
+	if observationErr != nil {
+		errs = append(errs, observationErr)
+	}
+	for key, identity := range tracked {
+		switch evidence := processidentity.Inspect(key.pid, identity); evidence {
+		case processidentity.Missing, processidentity.PIDReused, processidentity.PreviousBoot:
+			// The recorded identity is positively absent.
+		case processidentity.Exact:
+			errs = append(errs, fmt.Errorf("PTY descendant pid %d (started %s) remains live", key.pid, key.startTime))
+		default:
+			errs = append(errs, fmt.Errorf("PTY descendant pid %d (started %s) has %s identity evidence", key.pid, key.startTime, evidence))
+		}
+	}
+	if len(errs) == 0 {
+		return nil
+	}
+	tree.mu.Lock()
+	tree.stop = make(chan struct{})
+	tree.done = make(chan struct{})
+	tree.stopOnce = sync.Once{}
+	tree.mu.Unlock()
+	go tree.monitor()
+	return errors.Join(errs...)
 }
 
 func darwinProcessGroupToken(pid int) (uintptr, error) {

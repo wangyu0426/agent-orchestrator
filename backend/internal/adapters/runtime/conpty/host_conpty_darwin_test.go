@@ -5,12 +5,17 @@ package conpty
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"os"
+	"os/exec"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
+	"github.com/aoagents/agent-orchestrator/backend/internal/processidentity"
 	"github.com/creack/pty"
 )
 
@@ -192,6 +197,106 @@ func TestDarwinPTYCloseReapsProcessGroupAfterLeaderExit(t *testing.T) {
 	}
 	if alive, err := darwinOwnedProcessGroupAlive(pgid, conn.(*darwinPTYConn).processGroupToken); err != nil || alive {
 		t.Fatalf("owned process group after cleanup = (%v, %v), want absent", alive, err)
+	}
+}
+
+func TestDarwinPTYCloseReapsEscapedDescendantAfterLeaderExit(t *testing.T) {
+	pidFile := t.TempDir() + "/escaped-child.pid"
+	t.Setenv("AO_DARWIN_PTY_FIXTURE", "root")
+	t.Setenv("AO_DARWIN_PTY_PID_FILE", pidFile)
+	conn, err := newConPTY(t.TempDir(), os.Args[0], []string{"-test.run=^TestDarwinPTYEscapedDescendantFixture$"}, initialConPTYColumns, initialConPTYRows)
+	if err != nil {
+		t.Fatal(err)
+	}
+	darwinConn := conn.(*darwinPTYConn)
+
+	var childPID int
+	var childIdentity processidentity.Identity
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		data, readErr := os.ReadFile(pidFile)
+		if readErr == nil {
+			fields := strings.Fields(string(data))
+			if len(fields) == 3 {
+				childPID, err = strconv.Atoi(fields[0])
+				if err != nil || childPID <= 0 {
+					t.Fatalf("escaped child fixture published invalid PID %q", fields[0])
+				}
+				childIdentity = processidentity.Identity{BootID: fields[1], StartTime: fields[2]}
+				break
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if childIdentity.Empty() {
+		t.Fatalf("escaped child fixture did not publish its identity")
+	}
+	t.Cleanup(func() {
+		if processidentity.Inspect(childPID, childIdentity) == processidentity.Exact {
+			_ = syscall.Kill(childPID, syscall.SIGKILL)
+		}
+	})
+
+	childKey := darwinPTYProcessKey{pid: childPID, startTime: childIdentity.StartTime}
+	deadline = time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if _, ok := darwinConn.processTree.trackedDescendants()[childKey]; ok {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if _, ok := darwinConn.processTree.trackedDescendants()[childKey]; !ok {
+		t.Fatalf("PTY process monitor did not capture escaped child pid %d before leader exit", childPID)
+	}
+
+	select {
+	case <-conn.Done():
+	case <-time.After(3 * time.Second):
+		t.Fatal("PTY leader did not exit")
+	}
+	if alive, err := darwinOwnedProcessGroupAlive(conn.PID(), darwinConn.processGroupToken); err != nil || alive {
+		t.Fatalf("original PTY process group after leader exit = (%v, %v), want empty", alive, err)
+	}
+	if err := conn.Close(); err != nil {
+		t.Fatalf("Close with escaped descendant: %v", err)
+	}
+	if evidence := processidentity.Inspect(childPID, childIdentity); evidence == processidentity.Exact {
+		t.Fatalf("escaped PTY descendant pid %d remains live after Close", childPID)
+	}
+}
+
+func TestDarwinPTYEscapedDescendantFixture(t *testing.T) {
+	switch os.Getenv("AO_DARWIN_PTY_FIXTURE") {
+	case "root":
+		pidFile := os.Getenv("AO_DARWIN_PTY_PID_FILE")
+		child := exec.Command(os.Args[0], "-test.run=^TestDarwinPTYEscapedDescendantFixture$")
+		child.Env = append(os.Environ(), "AO_DARWIN_PTY_FIXTURE=child", "AO_DARWIN_PTY_PID_FILE="+pidFile)
+		child.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+		if err := child.Start(); err != nil {
+			t.Fatal(err)
+		}
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if _, err := os.Stat(pidFile); err == nil {
+				// Leave the parent alive for several process-table scans so the
+				// tracker records the child before it is reparented.
+				time.Sleep(300 * time.Millisecond)
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatal("escaped child did not publish its PID")
+	case "child":
+		identity, err := processidentity.Capture(os.Getpid())
+		if err != nil {
+			t.Fatal(err)
+		}
+		pidFile := os.Getenv("AO_DARWIN_PTY_PID_FILE")
+		data := fmt.Sprintf("%d %s %s\n", os.Getpid(), identity.BootID, identity.StartTime)
+		if err := os.WriteFile(pidFile, []byte(data), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(5 * time.Second)
 	}
 }
 
