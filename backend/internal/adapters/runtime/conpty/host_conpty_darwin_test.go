@@ -173,12 +173,11 @@ func TestDarwinPTYCloseReapsTermIgnoringProcessGroup(t *testing.T) {
 
 func TestDarwinPTYCloseReapsProcessGroupAfterLeaderExit(t *testing.T) {
 	conn, err := newConPTY(t.TempDir(), "/bin/sh", []string{
-		"-c", `set -m; (trap '' TERM HUP; printf 'orphan-ready\\n'; sleep 30) & exit 0`,
+		"-c", `(trap '' TERM HUP; printf 'orphan-ready\\n'; sleep 30) & sleep 0.3; exit 0`,
 	}, initialConPTYColumns, initialConPTYRows)
 	if err != nil {
 		t.Fatal(err)
 	}
-	pgid := conn.PID()
 	ready := make([]byte, 128)
 	n, err := conn.Read(ready)
 	if err != nil || !strings.Contains(string(ready[:n]), "orphan-ready") {
@@ -189,13 +188,14 @@ func TestDarwinPTYCloseReapsProcessGroupAfterLeaderExit(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("PTY leader did not exit")
 	}
-	if alive, err := darwinOwnedProcessGroupAlive(pgid, conn.(*darwinPTYConn).processGroupToken); err != nil || !alive {
+	darwinConn := conn.(*darwinPTYConn)
+	if alive, err := darwinConn.processTree.ownedProcessGroupAlive(darwinConn.processGroup); err != nil || !alive {
 		t.Fatalf("owned process group before cleanup = (%v, %v), want live", alive, err)
 	}
 	if err := conn.Close(); err != nil {
 		t.Fatalf("Close after leader exit: %v", err)
 	}
-	if alive, err := darwinOwnedProcessGroupAlive(pgid, conn.(*darwinPTYConn).processGroupToken); err != nil || alive {
+	if alive, err := darwinConn.processTree.ownedProcessGroupAlive(darwinConn.processGroup); err != nil || alive {
 		t.Fatalf("owned process group after cleanup = (%v, %v), want absent", alive, err)
 	}
 }
@@ -254,7 +254,7 @@ func TestDarwinPTYCloseReapsEscapedDescendantAfterLeaderExit(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("PTY leader did not exit")
 	}
-	if alive, err := darwinOwnedProcessGroupAlive(conn.PID(), darwinConn.processGroupToken); err != nil || alive {
+	if alive, err := darwinConn.processTree.ownedProcessGroupAlive(darwinConn.processGroup); err != nil || alive {
 		t.Fatalf("original PTY process group after leader exit = (%v, %v), want empty", alive, err)
 	}
 	if err := conn.Close(); err != nil {
