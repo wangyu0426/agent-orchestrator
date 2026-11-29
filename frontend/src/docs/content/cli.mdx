@@ -14,7 +14,7 @@ ao
 ├── status                        Show daemon health
 ├── doctor                        Check the local Orchestrator environment
 ├── agent ls                      List built-in agent adapters and readiness
-├── project                       add, ls, get, set-config, rm
+├── project                       add, ls, get, dependency-graph, set-config, rm
 ├── spawn                         Create a worker or orchestrator session
 ├── session                       ls, get, kill, restore, rename, cleanup, delete,
 │                                 claim-pr, exit-agent, resume-agent
@@ -94,6 +94,7 @@ Agent adapters are compiled into Orchestrator. There is no plugin marketplace or
 | `ao project add` | Register a local Git repository or multi-repository workspace. Scratch is an Orchestrator-managed built-in project. |
 | `ao project ls` | List registered projects. |
 | `ao project get <id>` | Show one project and its resolved configuration. |
+| `ao project dependency-graph <id>` | Read the project's last dependency resolver graph; `--json` prints the typed API response. |
 | `ao project set-config <id>` | Update typed per-project configuration. |
 | `ao project rm <id>` | Remove a project registration. |
 

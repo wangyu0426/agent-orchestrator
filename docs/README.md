@@ -26,6 +26,7 @@ in [gemini-cli.md](gemini-cli.md).
 | [documentation-coverage.md](documentation-coverage.md) | Stable-release baseline, covered user paths, and hands-on verification still needed. |
 | [Public manual sources](../frontend/src/docs/content/index.mdx) | Existing user guides, configuration, capability catalog, CLI reference, and mobile access pages. |
 | [architecture.md](architecture.md)                     | Current backend model, package layout, status derivation, persistence/CDC, and load-bearing rules.                    |
+| [dependency-graph-api.md](dependency-graph-api.md) | Project-scoped resolver graph API, snapshot freshness, bounds, and dashboard gateway contract. |
 | [scm-observer.md](scm-observer.md)                     | SCM subsystem: polling pipeline, durable-state invariants, PR identity model, and the rename/transfer design.         |
 | [github-review-identities.md](github-review-identities.md) | Separate Worker and Reviewer GitHub Apps, native review events, permissions, ruleset effects, migration, and rollback. |
 | [worker-quota-failover.md](worker-quota-failover.md) | Daemon-wide worker quota routing, Quotum configuration, and session recovery. |

@@ -5294,6 +5294,40 @@ paths:
       summary: Replace a project's per-project config
       tags:
       - projects
+  /api/v1/projects/{id}/dependency-graph:
+    get:
+      operationId: getProjectDependencyGraph
+      parameters:
+      - description: Project identifier (registry key).
+        in: path
+        name: id
+        required: true
+        schema:
+          description: Project identifier (registry key).
+          type: string
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TrackerDependencyGraphView'
+          description: OK
+        "404":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Found
+        "500":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Internal Server Error
+      summary: Read the last complete dependency resolver graph observation for one
+        project
+      tags:
+      - projects
   /api/v1/projects/{id}/permissions:
     delete:
       operationId: forgetProjectPermissions
@@ -26469,6 +26503,174 @@ components:
       required:
       - default
       - shells
+      type: object
+    TrackerDependencyGraphCompletion:
+      properties:
+        completed:
+          type: boolean
+        error:
+          type: string
+        mergeCommitSha:
+          type: string
+        prNumber:
+          minimum: 1
+          type: integer
+        reason:
+          type: string
+        running:
+          type: boolean
+      required:
+      - completed
+      - running
+      type: object
+    TrackerDependencyGraphEdge:
+      properties:
+        fromIssue:
+          minimum: 1
+          type: integer
+        kind:
+          enum:
+          - parent
+          - blocked_by
+          type: string
+        toIssue:
+          minimum: 1
+          type: integer
+      required:
+      - fromIssue
+      - toIssue
+      - kind
+      type: object
+    TrackerDependencyGraphIssue:
+      properties:
+        blockedBy:
+          items:
+            type: integer
+          type: array
+        blockers:
+          items:
+            type: string
+          type: array
+        completion:
+          $ref: '#/components/schemas/TrackerDependencyGraphCompletion'
+        issueState:
+          type: string
+        number:
+          minimum: 1
+          type: integer
+        parentIssue:
+          minimum: 1
+          type: integer
+        reason:
+          type: string
+        requiredMergeCommits:
+          items:
+            type: string
+          type: array
+        resolverState:
+          enum:
+          - READY
+          - BLOCKED
+          - RUNNING
+          - DONE
+          - ERROR
+          type: string
+        scope:
+          enum:
+          - child
+          - prerequisite
+          - root
+          type: string
+        sessionIds:
+          items:
+            type: string
+          type: array
+        sessionIdsTruncated:
+          type: boolean
+        stateReason:
+          type: string
+        title:
+          type: string
+      required:
+      - number
+      - issueState
+      - scope
+      - resolverState
+      - reason
+      - blockers
+      - requiredMergeCommits
+      - blockedBy
+      - completion
+      - sessionIds
+      - sessionIdsTruncated
+      type: object
+    TrackerDependencyGraphRoot:
+      properties:
+        issue:
+          minimum: 1
+          type: integer
+        issueState:
+          type: string
+        releaseAssignee:
+          type: string
+        title:
+          type: string
+      required:
+      - issue
+      - releaseAssignee
+      type: object
+    TrackerDependencyGraphView:
+      properties:
+        complete:
+          type: boolean
+        configuredRoots:
+          items:
+            $ref: '#/components/schemas/TrackerDependencyRoot'
+          type: array
+        edges:
+          items:
+            $ref: '#/components/schemas/TrackerDependencyGraphEdge'
+          type: array
+        freshness:
+          enum:
+          - fresh
+          - stale
+          - unavailable
+          type: string
+        issues:
+          items:
+            $ref: '#/components/schemas/TrackerDependencyGraphIssue'
+          type: array
+        lastAttemptAt:
+          format: date-time
+          type:
+          - "null"
+          - string
+        lastScanError:
+          type: string
+        observedAt:
+          format: date-time
+          type:
+          - "null"
+          - string
+        projectId:
+          type: string
+        snapshotId:
+          type: string
+        snapshotRoots:
+          items:
+            $ref: '#/components/schemas/TrackerDependencyGraphRoot'
+          type: array
+        staleReason:
+          type: string
+      required:
+      - projectId
+      - freshness
+      - complete
+      - configuredRoots
+      - snapshotRoots
+      - issues
+      - edges
       type: object
     TrackerDependencyRoot:
       properties:

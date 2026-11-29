@@ -177,6 +177,7 @@ var legacyActorlessUserCLICommands = map[string]struct{}{
 	"ao preview stop":                           {},
 	"ao project":                                {},
 	"ao project add":                            {},
+	"ao project dependency-graph":               {},
 	"ao project rm":                             {},
 	"ao project set-config":                     {},
 	"ao remote-host":                            {},

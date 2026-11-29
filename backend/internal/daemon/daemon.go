@@ -72,6 +72,7 @@ import (
 	chatsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/chat"
 	"github.com/aoagents/agent-orchestrator/backend/internal/service/computeruse"
 	cuesvc "github.com/aoagents/agent-orchestrator/backend/internal/service/cue"
+	dependencygraphsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/dependencygraph"
 	devimportsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/devimport"
 	fsbrowsersvc "github.com/aoagents/agent-orchestrator/backend/internal/service/fsbrowser"
 	"github.com/aoagents/agent-orchestrator/backend/internal/service/githubbroker"
@@ -879,6 +880,7 @@ func Run(buildVersion string) (retErr error) {
 		OrchestratorQuota: cfg.OrchestratorQuota,
 		Tracker:           tracker,
 	})
+	dependencyGraphSvc := dependencygraphsvc.New(store, 2*cfg.TrackerDependencyResolverInterval, cfg.ProjectDefaults)
 	go projectSvc.WarmCanonicalRepos(ctx)
 	reportSessions, ok := sessMgr.(reportSemanticSession)
 	if !ok {
@@ -1356,6 +1358,7 @@ func Run(buildVersion string) (retErr error) {
 		SessionForks:       sessionForkSvc,
 		Awake:              awakeSvc,
 		Projects:           projectSvc,
+		DependencyGraphs:   dependencyGraphSvc,
 		ArtifactVersions:   lcStack.ArtifactVersions,
 		HostID:             hostIdentity.HostID,
 		Endpoints:          bs,

@@ -550,6 +550,57 @@ func TestProjectGet_NotFound(t *testing.T) {
 	}
 }
 
+func TestProjectDependencyGraph_JSONAndText(t *testing.T) {
+	response := `{"projectId":"demo","freshness":"fresh","complete":true,"configuredRoots":[{"issue":100,"releaseAssignee":"alice"}],"snapshotRoots":[{"issue":100,"releaseAssignee":"alice","title":"Root","issueState":"open"}],"snapshotId":"snapshot-1","observedAt":"2026-11-29T14:00:00Z","lastAttemptAt":"2026-11-29T14:00:00Z","issues":[{"number":101,"title":"Ready child","issueState":"open","scope":"child","resolverState":"READY","reason":"all explicit prerequisites are complete","blockers":[],"requiredMergeCommits":[],"blockedBy":[],"completion":{"completed":false,"running":false},"sessionIds":[],"sessionIdsTruncated":false}],"edges":[{"fromIssue":100,"toIssue":101,"kind":"parent"}]}`
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{name: "text"},
+		{name: "json", args: []string{"--json"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := setConfigEnv(t)
+			srv, capture := projectServer(t, http.StatusOK, response)
+			writeRunFileFor(t, cfg, srv)
+			args := append([]string{"project", "dependency-graph", "demo"}, tc.args...)
+			out, errOut, err := executeCLI(t, Deps{ProcessAlive: func(int) bool { return true }}, args...)
+			if err != nil {
+				t.Fatalf("unexpected error: %v\nstderr=%s", err, errOut)
+			}
+			if capture.method != http.MethodGet || capture.path != "/api/v1/projects/demo/dependency-graph" {
+				t.Fatalf("request = %s %s, want GET /api/v1/projects/demo/dependency-graph", capture.method, capture.path)
+			}
+			if tc.name == "json" {
+				var got dependencyGraphResponse
+				if err := json.Unmarshal([]byte(out), &got); err != nil {
+					t.Fatalf("decode output: %v\n%s", err, out)
+				}
+				if got.ProjectID != "demo" || got.Freshness != "fresh" || len(got.Issues) != 1 || got.Issues[0].ResolverState != "READY" {
+					t.Fatalf("graph output = %#v", got)
+				}
+			} else {
+				for _, want := range []string{"Freshness: fresh", "#100  alice", "#101  READY  Ready child", "not a release order"} {
+					if !strings.Contains(out, want) {
+						t.Fatalf("output missing %q:\n%s", want, out)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestProjectDependencyGraph_MissingArg(t *testing.T) {
+	setConfigEnv(t)
+	_, _, err := executeCLI(t, Deps{}, "project", "dependency-graph")
+	if err == nil {
+		t.Fatal("expected missing arg error")
+	}
+	if got := ExitCode(err); got != 2 {
+		t.Fatalf("exit code = %d, want 2", got)
+	}
+}
+
 func TestProjectSetConfig_RulesFlags(t *testing.T) {
 	cfg := setConfigEnv(t)
 	srv, capture := projectServer(t, http.StatusOK, `{"status":"ok","project":{"id":"demo","config":{"agentRules":"Run tests.","agentRulesFile":"docs/rules.md","orchestratorRules":"Delegate.","orchestratorRulesFile":"docs/orch.md"}}}`)

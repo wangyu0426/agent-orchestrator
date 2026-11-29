@@ -30,6 +30,7 @@ func TestCLIActorTypeKeepsKnownLegacyUserCommands(t *testing.T) {
 		"ao agent ls",
 		"ao session claim-pr",
 		"ao dev import-projects",
+		"ao project dependency-graph",
 		"ao project orchestration get",
 		"ao project orchestration set",
 		"ao handoff",

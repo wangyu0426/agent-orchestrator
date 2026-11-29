@@ -41,6 +41,64 @@ type projectGetOptions struct {
 	json bool
 }
 
+type projectDependencyGraphOptions struct {
+	json bool
+}
+
+type dependencyGraphResponse struct {
+	ProjectID       string                 `json:"projectId"`
+	Freshness       string                 `json:"freshness"`
+	Complete        bool                   `json:"complete"`
+	StaleReason     string                 `json:"staleReason,omitempty"`
+	ConfiguredRoots []dependencyGraphRoot  `json:"configuredRoots"`
+	SnapshotRoots   []dependencyGraphRoot  `json:"snapshotRoots"`
+	SnapshotID      string                 `json:"snapshotId,omitempty"`
+	ObservedAt      string                 `json:"observedAt,omitempty"`
+	LastAttemptAt   string                 `json:"lastAttemptAt,omitempty"`
+	LastScanError   string                 `json:"lastScanError,omitempty"`
+	Issues          []dependencyGraphIssue `json:"issues"`
+	Edges           []dependencyGraphEdge  `json:"edges"`
+}
+
+type dependencyGraphRoot struct {
+	Issue           int    `json:"issue"`
+	ReleaseAssignee string `json:"releaseAssignee"`
+	Title           string `json:"title,omitempty"`
+	IssueState      string `json:"issueState,omitempty"`
+}
+
+type dependencyGraphIssue struct {
+	Number               int                       `json:"number"`
+	Title                string                    `json:"title,omitempty"`
+	IssueState           string                    `json:"issueState"`
+	StateReason          string                    `json:"stateReason,omitempty"`
+	Scope                string                    `json:"scope"`
+	ParentIssue          int                       `json:"parentIssue,omitempty"`
+	ResolverState        string                    `json:"resolverState"`
+	Reason               string                    `json:"reason"`
+	Blockers             []string                  `json:"blockers"`
+	RequiredMergeCommits []string                  `json:"requiredMergeCommits"`
+	BlockedBy            []int                     `json:"blockedBy"`
+	Completion           dependencyGraphCompletion `json:"completion"`
+	SessionIDs           []string                  `json:"sessionIds"`
+	SessionIDsTruncated  bool                      `json:"sessionIdsTruncated"`
+}
+
+type dependencyGraphCompletion struct {
+	Completed      bool   `json:"completed"`
+	Running        bool   `json:"running"`
+	Error          string `json:"error,omitempty"`
+	Reason         string `json:"reason,omitempty"`
+	PRNumber       int    `json:"prNumber,omitempty"`
+	MergeCommitSHA string `json:"mergeCommitSha,omitempty"`
+}
+
+type dependencyGraphEdge struct {
+	FromIssue int    `json:"fromIssue"`
+	ToIssue   int    `json:"toIssue"`
+	Kind      string `json:"kind"`
+}
+
 type projectRemoveOptions struct {
 	json bool
 	yes  bool
@@ -276,6 +334,7 @@ func newProjectCommand(ctx *commandContext) *cobra.Command {
 	}
 	cmd.AddCommand(newProjectListCommand(ctx))
 	cmd.AddCommand(newProjectGetCommand(ctx))
+	cmd.AddCommand(newProjectDependencyGraphCommand(ctx))
 	cmd.AddCommand(newProjectAddCommand(ctx))
 	cmd.AddCommand(newProjectSetConfigCommand(ctx))
 	cmd.AddCommand(newProjectRemoveCommand(ctx))
@@ -335,6 +394,82 @@ func newProjectGetCommand(ctx *commandContext) *cobra.Command {
 	}
 	cmd.Flags().BoolVar(&opts.json, "json", false, "Output project as JSON")
 	return cmd
+}
+
+func newProjectDependencyGraphCommand(ctx *commandContext) *cobra.Command {
+	var opts projectDependencyGraphOptions
+	cmd := &cobra.Command{
+		Use:   "dependency-graph <id>",
+		Short: "Read a project's last dependency resolver graph snapshot",
+		Args: func(cmd *cobra.Command, args []string) error {
+			if err := cobra.ExactArgs(1)(cmd, args); err != nil {
+				return usageError{err}
+			}
+			if strings.TrimSpace(args[0]) == "" {
+				return usageError{errors.New("usage: project id is required")}
+			}
+			return nil
+		},
+		RunE: func(cmd *cobra.Command, args []string) error {
+			id := strings.TrimSpace(args[0])
+			var response dependencyGraphResponse
+			path := "projects/" + url.PathEscape(id) + "/dependency-graph"
+			if err := ctx.getJSON(cmd.Context(), path, &response); err != nil {
+				return err
+			}
+			if opts.json {
+				return writeJSON(cmd.OutOrStdout(), response)
+			}
+			return writeDependencyGraph(cmd, response)
+		},
+	}
+	cmd.Flags().BoolVar(&opts.json, "json", false, "Output dependency graph as JSON")
+	return cmd
+}
+
+func writeDependencyGraph(cmd *cobra.Command, response dependencyGraphResponse) error {
+	out := cmd.OutOrStdout()
+	if _, err := fmt.Fprintf(out, "Project: %s\nFreshness: %s\nComplete: %t\n", response.ProjectID, response.Freshness, response.Complete); err != nil {
+		return err
+	}
+	if response.SnapshotID != "" {
+		if _, err := fmt.Fprintf(out, "Snapshot: %s\nObserved: %s\n", response.SnapshotID, response.ObservedAt); err != nil {
+			return err
+		}
+	}
+	if response.StaleReason != "" {
+		if _, err := fmt.Fprintf(out, "Stale reason: %s\n", response.StaleReason); err != nil {
+			return err
+		}
+	}
+	if response.LastScanError != "" {
+		if _, err := fmt.Fprintf(out, "Last scan error: %s\n", response.LastScanError); err != nil {
+			return err
+		}
+	}
+	w := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
+	if _, err := fmt.Fprintln(w, "Configured roots:"); err != nil {
+		return err
+	}
+	for _, root := range response.ConfiguredRoots {
+		if _, err := fmt.Fprintf(w, "  #%d\t%s\n", root.Issue, root.ReleaseAssignee); err != nil {
+			return err
+		}
+	}
+	if _, err := fmt.Fprintln(w, "Issues by number (not a release order):"); err != nil {
+		return err
+	}
+	for _, issue := range response.Issues {
+		if _, err := fmt.Fprintf(w, "  #%d\t%s\t%s\n", issue.Number, issue.ResolverState, issue.Title); err != nil {
+			return err
+		}
+		if len(issue.Blockers) > 0 {
+			if _, err := fmt.Fprintf(w, "    blockers:\t%s\n", strings.Join(issue.Blockers, ", ")); err != nil {
+				return err
+			}
+		}
+	}
+	return w.Flush()
 }
 
 func newProjectAddCommand(ctx *commandContext) *cobra.Command {

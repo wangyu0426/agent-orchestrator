@@ -84,6 +84,7 @@ See the [command reference](../../backend/internal/skillassets/using-ao/commands
 | `ao project add`                    | `POST /api/v1/projects`                        |
 | `ao project ls`                     | `GET /api/v1/projects`                         |
 | `ao project get <id>`               | `GET /api/v1/projects/{id}`                    |
+| `ao project dependency-graph <id>`  | `GET /api/v1/projects/{id}/dependency-graph`   |
 | `ao project set-config <id>`        | `PUT /api/v1/projects/{id}/config`             |
 | `ao project rm <id>`                | `DELETE /api/v1/projects/{id}`                 |
 | `ao agent ls`                       | `POST /api/v1/agents/readiness/ensure` (`display`) |
