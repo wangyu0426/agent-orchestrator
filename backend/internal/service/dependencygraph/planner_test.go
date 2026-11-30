@@ -559,6 +559,51 @@ func TestApplyPublishesNativeGraphUnassignedAndRetriesWithoutDuplicates(t *testi
 	}
 }
 
+func TestApplyBlockerScanReservesCapacityForNewPlanIssues(t *testing.T) {
+	planner, store, writer, _ := graphPlannerFixture(t)
+	writer.nextIssue = 1000
+	writer.blockedBy[100] = []int{900}
+
+	plan := domain.TrackerDependencyGraphPlanRequest{
+		RootKey: "root", ReleaseAssignee: "alice", CompletionPolicy: domain.TrackerNoPRCompletionClosedCompleted,
+		Nodes: []domain.TrackerDependencyGraphPlanNode{{Key: "root", Issue: "#100"}},
+	}
+	parentKey := "root"
+	for number := 101; number <= 298; number++ {
+		key := "node-" + strconv.Itoa(number)
+		writer.issues[number] = ports.GitHubDependencyIssue{
+			Number: number, DatabaseID: int64(number * 10), Title: "Existing " + strconv.Itoa(number), State: "open",
+		}
+		writer.parents[number] = number - 1
+		writer.children[number-1] = append(writer.children[number-1], number)
+		plan.Nodes = append(plan.Nodes, domain.TrackerDependencyGraphPlanNode{
+			Key: key, Issue: "#" + strconv.Itoa(number), ParentKey: parentKey,
+		})
+		parentKey = key
+	}
+	plan.Nodes = append(plan.Nodes, domain.TrackerDependencyGraphPlanNode{
+		Key: "new", NewIssue: &domain.TrackerDependencyGraphNewIssue{Title: "New task"}, ParentKey: parentKey,
+	})
+
+	if len(plan.Nodes) != domain.MaxTrackerDependencyPlanNodes {
+		t.Fatalf("plan node count = %d, want %d", len(plan.Nodes), domain.MaxTrackerDependencyPlanNodes)
+	}
+	preview, err := planner.Preview(context.Background(), "demo", plan)
+	if err != nil {
+		t.Fatalf("Preview with 199 existing issues and one external blocker: %v", err)
+	}
+	result, err := planner.Apply(context.Background(), "demo", approvedApply("demo", plan, preview))
+	if err != nil || result.State != "published" || result.RepairRequired {
+		t.Fatalf("Apply at the blocker scan limit = %#v, err=%v", result, err)
+	}
+	if result.IssueNumbers["new"] != 1000 || writer.createCalls != 1 || writer.parentWrites != 1 || writer.blockedWrites != 0 {
+		t.Fatalf("published graph calls: issue=%d creates=%d parents=%d blockers=%d", result.IssueNumbers["new"], writer.createCalls, writer.parentWrites, writer.blockedWrites)
+	}
+	if store.active || store.operation[preview.IdempotencyKey].State != "published" {
+		t.Fatalf("successful operation remained fenced: active=%t operation=%#v", store.active, store.operation[preview.IdempotencyKey])
+	}
+}
+
 type graphIntakeSpawner struct{ calls []ports.SpawnConfig }
 
 type graphTrackerResolver struct{ tracker ports.Tracker }

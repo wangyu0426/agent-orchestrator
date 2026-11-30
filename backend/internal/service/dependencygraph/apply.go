@@ -333,7 +333,9 @@ func (p *Planner) verifyCurrentFacts(ctx context.Context, repo domain.TrackerRep
 		if number == 0 {
 			continue
 		}
-		starts = append(starts, number)
+		if precondition, exists := operation.Preconditions[node.Key]; exists && precondition.Number == number {
+			starts = append(starts, number)
+		}
 		issue, err := p.tracker.GetDependencyIssue(ctx, repo, number)
 		if err != nil {
 			return err
@@ -422,15 +424,29 @@ func (p *Planner) verifyCurrentFacts(ctx context.Context, repo domain.TrackerRep
 			return &repairError{message: "native sub-issues differ from the approved additive plan; operator repair is required"}
 		}
 	}
-	currentBlockers, blockerErr := p.currentBlockedByGraph(ctx, repo, starts, knownBlockers)
+	if operation.BlockerGraph == nil {
+		return &repairError{message: "the approved prerequisite paths are unavailable; a new preview and operator repair are required"}
+	}
+	blockerScanKnown := make(map[int][]int, len(knownBlockers))
+	for issue, blockers := range knownBlockers {
+		blockerScanKnown[issue] = append([]int(nil), blockers...)
+	}
+	for _, node := range operation.Plan.Nodes {
+		issue := operation.IssueNumbers[node.Key]
+		approvedBlockers := operation.BlockerGraph[issue]
+		for _, prerequisiteKey := range node.PrerequisiteKeys {
+			blocker := operation.IssueNumbers[prerequisiteKey]
+			if blocker > 0 && !containsNumber(approvedBlockers, blocker) {
+				blockerScanKnown[issue] = withoutNumber(blockerScanKnown[issue], blocker)
+			}
+		}
+	}
+	currentBlockers, blockerErr := p.currentBlockedByGraph(ctx, repo, starts, blockerScanKnown)
 	if errors.Is(blockerErr, errBlockerGraphScanLimit) || errors.Is(blockerErr, errInvalidBlockerGraphRef) {
 		return &repairError{message: "current GitHub prerequisite paths could not be safely verified; operator repair is required"}
 	}
 	if blockerErr != nil {
 		return blockerErr
-	}
-	if operation.BlockerGraph == nil {
-		return &repairError{message: "the approved prerequisite paths are unavailable; a new preview and operator repair are required"}
 	}
 	approvedClosure, closureErr := approvedBlockerClosure(currentBlockers, operation)
 	if closureErr != nil || !equalBlockerGraphs(approvedClosure, operation.BlockerGraph) {
