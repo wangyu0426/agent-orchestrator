@@ -710,6 +710,36 @@ func TestProjectDependencyGraphOperationRecoversByIdempotencyKey(t *testing.T) {
 	}
 }
 
+func TestProjectDependencyGraphOperationInspectsByOperationID(t *testing.T) {
+	cfg := setConfigEnv(t)
+	srv, capture := projectServer(t, http.StatusOK, `{"id":"op-1","projectId":"demo","planHash":"hash","idempotencyKey":"dag-key-00000001","state":"needs_repair"}`)
+	writeRunFileFor(t, cfg, srv)
+	out, errOut, err := executeCLI(t, Deps{ProcessAlive: func(int) bool { return true }}, "project", "dependency-graph", "operation", "demo", "--operation-id", "op-1")
+	if err != nil {
+		t.Fatalf("operation command: %v\nstderr=%s", err, errOut)
+	}
+	if capture.method != http.MethodGet || capture.path != "/api/v1/projects/demo/dependency-graph/operations/op-1" {
+		t.Fatalf("request = %s %s", capture.method, capture.path)
+	}
+	var response map[string]any
+	if err := json.Unmarshal([]byte(out), &response); err != nil || response["id"] != "op-1" {
+		t.Fatalf("operation output = %s err=%v", out, err)
+	}
+}
+
+func TestProjectDependencyGraphOperationRequiresExactlyOneLookupSelector(t *testing.T) {
+	setConfigEnv(t)
+	for _, args := range [][]string{
+		{"project", "dependency-graph", "operation", "demo"},
+		{"project", "dependency-graph", "operation", "demo", "--operation-id", "op-1", "--idempotency-key", "dag-key-00000001"},
+	} {
+		_, _, err := executeCLI(t, Deps{}, args...)
+		if err == nil || ExitCode(err) != 2 {
+			t.Errorf("operation command %v error = %v, want usage error", args, err)
+		}
+	}
+}
+
 func TestProjectDependencyGraphRecoverPostsExactIdentityAndQuarantineAction(t *testing.T) {
 	cfg := setConfigEnv(t)
 	srv, capture := projectServer(t, http.StatusOK, `{"id":"op-1","state":"quarantined"}`)

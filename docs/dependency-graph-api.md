@@ -249,6 +249,7 @@ automatically.
 The CLI equivalents are:
 
 ```bash
+ao project dependency-graph operation <project-id> --operation-id <operation-id>
 ao project dependency-graph operation <project-id> --idempotency-key <key>
 ao project dependency-graph recover <project-id> --operation-id <operation-id> \
   --plan-hash <hash> --idempotency-key <key> --reason "verified no provider writes" \

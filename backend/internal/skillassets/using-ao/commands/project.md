@@ -96,10 +96,11 @@ ao project get agent-orchestrator
 
 ### ao project dependency-graph operation
 
-Inspect a durable dependency graph publication by its exact preview idempotency key. This also recovers the operation ID if the apply response was lost.
+Inspect a durable dependency graph publication by its exact operation ID or preview idempotency key. Use the key when the apply response was lost; use the operation ID when apply returned it.
 
 **Syntax:**
 ```
+ao project dependency-graph operation <id> --operation-id <operation-id>
 ao project dependency-graph operation <id> --idempotency-key <key>
 ```
 

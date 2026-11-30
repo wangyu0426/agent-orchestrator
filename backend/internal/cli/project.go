@@ -61,6 +61,7 @@ type dependencyGraphApplyOptions struct {
 }
 
 type dependencyGraphOperationOptions struct {
+	operationID    string
 	idempotencyKey string
 	json           bool
 }
@@ -606,19 +607,24 @@ func newProjectDependencyGraphOperationCommand(ctx *commandContext) *cobra.Comma
 	var opts dependencyGraphOperationOptions
 	cmd := &cobra.Command{
 		Use:   "operation <id>",
-		Short: "Inspect a durable dependency graph operation by its preview key",
+		Short: "Inspect a durable dependency graph operation by exact ID or preview key",
 		Args: func(cmd *cobra.Command, args []string) error {
 			if err := cobra.ExactArgs(1)(cmd, args); err != nil {
 				return usageError{err}
 			}
-			if strings.TrimSpace(args[0]) == "" || strings.TrimSpace(opts.idempotencyKey) == "" {
-				return usageError{errors.New("usage: project dependency-graph operation <id> --idempotency-key <key>")}
+			if strings.TrimSpace(args[0]) == "" || (strings.TrimSpace(opts.operationID) == "") == (strings.TrimSpace(opts.idempotencyKey) == "") {
+				return usageError{errors.New("usage: project dependency-graph operation <id> (--operation-id <operation> | --idempotency-key <key>)")}
 			}
 			return nil
 		},
 		RunE: func(cmd *cobra.Command, args []string) error {
 			id := strings.TrimSpace(args[0])
-			path := "projects/" + url.PathEscape(id) + "/dependency-graph/operations/by-key/" + url.PathEscape(strings.TrimSpace(opts.idempotencyKey))
+			path := "projects/" + url.PathEscape(id) + "/dependency-graph/operations/"
+			if operationID := strings.TrimSpace(opts.operationID); operationID != "" {
+				path += url.PathEscape(operationID)
+			} else {
+				path += "by-key/" + url.PathEscape(strings.TrimSpace(opts.idempotencyKey))
+			}
 			var response json.RawMessage
 			if err := ctx.getJSON(cmd.Context(), path, &response); err != nil {
 				return err
@@ -626,6 +632,7 @@ func newProjectDependencyGraphOperationCommand(ctx *commandContext) *cobra.Comma
 			return writeDependencyGraphOperationRecord(cmd, response, opts.json)
 		},
 	}
+	cmd.Flags().StringVar(&opts.operationID, "operation-id", "", "Exact operationId returned by apply")
 	cmd.Flags().StringVar(&opts.idempotencyKey, "idempotency-key", "", "Exact idempotencyKey returned by preview")
 	cmd.Flags().BoolVar(&opts.json, "json", true, "Output the durable operation as JSON")
 	return cmd

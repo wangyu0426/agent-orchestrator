@@ -87,7 +87,7 @@ See the [command reference](../../backend/internal/skillassets/using-ao/commands
 | `ao project dependency-graph <id>`  | `GET /api/v1/projects/{id}/dependency-graph`   |
 | `ao project dependency-graph preview <id>` | `POST /api/v1/projects/{id}/dependency-graph/preview` (read-only plan validation) |
 | `ao project dependency-graph apply <id>` | `POST /api/v1/projects/{id}/dependency-graph/apply` (explicit approved plan, resumable by idempotency key) |
-| `ao project dependency-graph operation <id>` | `GET /api/v1/projects/{id}/dependency-graph/operations/by-key/{idempotencyKey}` (inspect a durable operation, including after a lost apply response) |
+| `ao project dependency-graph operation <id>` | `GET /api/v1/projects/{id}/dependency-graph/operations/{operationID}` or `GET /api/v1/projects/{id}/dependency-graph/operations/by-key/{idempotencyKey}` (inspect a durable operation by exact ID or preview key) |
 | `ao project dependency-graph recover <id>` | `POST /api/v1/projects/{id}/dependency-graph/operations/{operationID}/recover` (explicit no-write cancellation or quarantine) |
 | `ao project set-config <id>`        | `PUT /api/v1/projects/{id}/config`             |
 | `ao project rm <id>`                | `DELETE /api/v1/projects/{id}`                 |
@@ -113,7 +113,8 @@ preview <id> --plan-file plan.json` and retain its `planHash`, `identity`,
 `idempotencyKey`, and `approvalToken`. After approving that exact plan, pass
 those values and the returned `--idempotency-key` to the matching `apply` command. The same key and
 body resume a partial operation safely. Use `operation` to recover the exact
-operation ID by key if the apply response was lost. Use `recover` only after
+operation by key if the apply response was lost, or inspect directly by operation
+ID when apply returned it. Use `recover` only after
 inspecting the operation: confirm no writes if you verified GitHub stayed
 unchanged, or quarantine ambiguous/partial changes. Quarantine preserves
 issues and edges while fencing affected issue IDs and unresolved create markers.
