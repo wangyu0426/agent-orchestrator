@@ -196,6 +196,17 @@ func newGraphWriterFake() *graphWriterFake {
 	}
 }
 
+func addConfiguredResolverRootTree(writer *graphWriterFake, root, firstChild, childCount int) {
+	writer.issues[root] = ports.GitHubDependencyIssue{Number: root, DatabaseID: int64(root * 10), Title: "Configured root", State: "open"}
+	children := make([]int, 0, childCount)
+	for offset := 0; offset < childCount; offset++ {
+		issue := firstChild + offset
+		children = append(children, issue)
+		writer.issues[issue] = ports.GitHubDependencyIssue{Number: issue, DatabaseID: int64(issue * 10), Title: "Configured child", State: "open"}
+	}
+	writer.children[root] = children
+}
+
 func (w *graphWriterFake) AuthenticatedLogin(context.Context) (string, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -581,13 +592,17 @@ func TestApplyCreatesMaxSizeNewTreeInTopologicalOrder(t *testing.T) {
 		RootKey: "root", ReleaseAssignee: "alice", CompletionPolicy: domain.TrackerNoPRCompletionClosedCompleted,
 		Nodes: []domain.TrackerDependencyGraphPlanNode{{Key: "root", NewIssue: &domain.TrackerDependencyGraphNewIssue{Title: "Root"}}},
 	}
-	parentKey := "root"
-	for index := 1; index < domain.MaxTrackerDependencyPlanNodes; index++ {
+	for index := 0; index < 100; index++ {
 		key := "node-" + strconv.Itoa(index)
 		plan.Nodes = append(plan.Nodes, domain.TrackerDependencyGraphPlanNode{
-			Key: key, NewIssue: &domain.TrackerDependencyGraphNewIssue{Title: "Task " + strconv.Itoa(index)}, ParentKey: parentKey,
+			Key: key, NewIssue: &domain.TrackerDependencyGraphNewIssue{Title: "Task " + strconv.Itoa(index)}, ParentKey: "root",
 		})
-		parentKey = key
+	}
+	for index := 100; index < domain.MaxTrackerDependencyPlanNodes-1; index++ {
+		key := "node-" + strconv.Itoa(index)
+		plan.Nodes = append(plan.Nodes, domain.TrackerDependencyGraphPlanNode{
+			Key: key, NewIssue: &domain.TrackerDependencyGraphNewIssue{Title: "Task " + strconv.Itoa(index)}, ParentKey: "node-0",
+		})
 	}
 
 	if len(plan.Nodes) != domain.MaxTrackerDependencyPlanNodes {
@@ -601,11 +616,94 @@ func TestApplyCreatesMaxSizeNewTreeInTopologicalOrder(t *testing.T) {
 	if err != nil || result.State != "published" || result.RepairRequired {
 		t.Fatalf("Apply max-size new tree = %#v, err=%v", result, err)
 	}
-	if result.IssueNumbers["root"] != 1000 || result.IssueNumbers["node-199"] != 1199 || writer.createCalls != domain.MaxTrackerDependencyPlanNodes || writer.parentWrites != domain.MaxTrackerDependencyPlanNodes-1 || writer.blockedWrites != 0 {
-		t.Fatalf("published graph calls: root=%d last=%d creates=%d parents=%d blockers=%d", result.IssueNumbers["root"], result.IssueNumbers["node-199"], writer.createCalls, writer.parentWrites, writer.blockedWrites)
+	if result.IssueNumbers["root"] != 1000 || len(result.IssueNumbers) != domain.MaxTrackerDependencyPlanNodes || writer.createCalls != domain.MaxTrackerDependencyPlanNodes || writer.parentWrites != domain.MaxTrackerDependencyPlanNodes-1 || writer.blockedWrites != 0 {
+		t.Fatalf("published graph calls: root=%d issues=%d creates=%d parents=%d blockers=%d", result.IssueNumbers["root"], len(result.IssueNumbers), writer.createCalls, writer.parentWrites, writer.blockedWrites)
 	}
 	if store.active || store.operation[preview.IdempotencyKey].State != "published" {
 		t.Fatalf("successful operation remained fenced: active=%t operation=%#v", store.active, store.operation[preview.IdempotencyKey])
+	}
+}
+
+func TestPreviewEnforcesResolverDepthLimit(t *testing.T) {
+	for _, test := range []struct {
+		depth        int
+		wantRejected bool
+	}{{depth: domain.MaxTrackerDependencyDepth}, {depth: domain.MaxTrackerDependencyDepth + 1, wantRejected: true}} {
+		t.Run(strconv.Itoa(test.depth), func(t *testing.T) {
+			planner, store, writer, _ := graphPlannerFixture(t)
+			plan := domain.TrackerDependencyGraphPlanRequest{
+				RootKey: "root", ReleaseAssignee: "alice", CompletionPolicy: domain.TrackerNoPRCompletionClosedCompleted,
+				Nodes: []domain.TrackerDependencyGraphPlanNode{{Key: "root", NewIssue: &domain.TrackerDependencyGraphNewIssue{Title: "Root"}}},
+			}
+			parent := "root"
+			for depth := 1; depth <= test.depth; depth++ {
+				key := "node-" + strconv.Itoa(depth)
+				plan.Nodes = append(plan.Nodes, domain.TrackerDependencyGraphPlanNode{
+					Key: key, ParentKey: parent,
+					NewIssue: &domain.TrackerDependencyGraphNewIssue{Title: "Task " + strconv.Itoa(depth)},
+				})
+				parent = key
+			}
+
+			_, err := planner.Preview(context.Background(), "demo", plan)
+			if test.wantRejected {
+				var apiError *apierr.Error
+				if !errors.As(err, &apiError) || apiError.Code != "DEPENDENCY_GRAPH_INVALID" {
+					t.Fatalf("Preview depth %d error = %v, want resolver depth rejection", test.depth, err)
+				}
+			} else if err != nil {
+				t.Fatalf("Preview at resolver depth %d: %v", test.depth, err)
+			}
+			if store.creates != 0 || store.active || writer.createCalls != 0 || writer.parentWrites != 0 || writer.blockedWrites != 0 {
+				t.Fatalf("depth %d preview caused side effects: operation=%d active=%t creates=%d parents=%d blocked=%d", test.depth, store.creates, store.active, writer.createCalls, writer.parentWrites, writer.blockedWrites)
+			}
+		})
+	}
+}
+
+func TestPreviewRejectsProjectedCapacityAcrossConfiguredRootDescendants(t *testing.T) {
+	planner, store, writer, plan := graphPlannerFixture(t)
+	store.project.Config.TrackerIntake.DependencyRoots = []domain.TrackerDependencyRoot{
+		{Issue: 3000, ReleaseAssignee: "alice"},
+		{Issue: 4000, ReleaseAssignee: "alice"},
+	}
+	addConfiguredResolverRootTree(writer, 3000, 10000, domain.MaxTrackerDependencyIssuesPerRoot-1)
+	addConfiguredResolverRootTree(writer, 4000, 11000, domain.MaxTrackerDependencyIssuesPerRoot-1)
+
+	_, err := planner.Preview(context.Background(), "demo", plan)
+	var apiError *apierr.Error
+	if !errors.As(err, &apiError) || apiError.Code != "DEPENDENCY_GRAPH_INVALID" || !strings.Contains(err.Error(), "project would observe 1003 issues") {
+		t.Fatalf("Preview with full existing roots error = %v, want projected project-capacity rejection", err)
+	}
+	if store.creates != 0 || store.active || writer.createCalls != 0 || writer.parentWrites != 0 || writer.blockedWrites != 0 {
+		t.Fatalf("over-capacity preview caused side effects: operation=%d active=%t creates=%d parents=%d blocked=%d", store.creates, store.active, writer.createCalls, writer.parentWrites, writer.blockedWrites)
+	}
+}
+
+func TestApplyRechecksProjectedCapacityBeforePublication(t *testing.T) {
+	planner, store, writer, plan := graphPlannerFixture(t)
+	preview, err := planner.Preview(context.Background(), "demo", plan)
+	if err != nil {
+		t.Fatalf("Preview: %v", err)
+	}
+	writer.afterBlockedWrite = func() {
+		addConfiguredResolverRootTree(writer, 3000, 10000, domain.MaxTrackerDependencyIssuesPerRoot-1)
+		addConfiguredResolverRootTree(writer, 4000, 11000, domain.MaxTrackerDependencyIssuesPerRoot-1)
+		store.mu.Lock()
+		store.project.Config.TrackerIntake.DependencyRoots = []domain.TrackerDependencyRoot{
+			{Issue: 3000, ReleaseAssignee: "alice"},
+			{Issue: 4000, ReleaseAssignee: "alice"},
+		}
+		store.mu.Unlock()
+	}
+
+	result, err := planner.Apply(context.Background(), "demo", approvedApply("demo", plan, preview))
+	if err != nil || result.State != "needs_repair" || !result.RepairRequired {
+		t.Fatalf("Apply after project capacity drift = %#v, err=%v; want fenced needs_repair", result, err)
+	}
+	operation := store.operation[preview.IdempotencyKey]
+	if !store.active || operation.State != "needs_repair" || operation.GraphVerified || len(store.project.Config.TrackerIntake.DependencyRoots) != 2 {
+		t.Fatalf("capacity drift was published or unfenced: active=%t operation=%#v roots=%#v", store.active, operation, store.project.Config.TrackerIntake.DependencyRoots)
 	}
 }
 
