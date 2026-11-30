@@ -573,6 +573,51 @@ func TestApplyPublishesNativeGraphUnassignedAndRetriesWithoutDuplicates(t *testi
 	}
 }
 
+func TestApplyRejectsLegacyStoredPlanOutsideRootSubtreeBeforeRecoveryWrites(t *testing.T) {
+	for _, state := range []string{"applying", "needs_repair"} {
+		t.Run(state, func(t *testing.T) {
+			planner, store, writer, _ := graphPlannerFixture(t)
+			plan := domain.TrackerDependencyGraphPlanRequest{
+				RootKey: "r", ReleaseAssignee: "alice", CompletionPolicy: domain.TrackerNoPRCompletionClosedCompleted,
+				Nodes: []domain.TrackerDependencyGraphPlanNode{
+					{Key: "r", NewIssue: &domain.TrackerDependencyGraphNewIssue{Title: "Root"}},
+					{Key: "b", NewIssue: &domain.TrackerDependencyGraphNewIssue{Title: "Child B"}, ParentKey: "r", PrerequisiteKeys: []string{"a"}},
+					{Key: "a", NewIssue: &domain.TrackerDependencyGraphNewIssue{Title: "Prerequisite A"}},
+				},
+			}
+			storedPlan, err := canonicalPlanForRepository(plan, "acme/demo", plan.CompletionPolicy)
+			if err != nil {
+				t.Fatalf("canonicalize legacy plan: %v", err)
+			}
+
+			const idempotencyKey = "legacy-release-root-key"
+			operation := domain.TrackerDependencyGraphOperation{
+				ID: "legacy-operation", ProjectID: "demo", Repository: "acme/demo", Identity: "alice",
+				PlanHash: "legacy-plan-hash", IdempotencyKey: idempotencyKey, State: state, Plan: storedPlan,
+				DefaultBranchSetting: "auto", ExpectedBase: "main", Preconditions: map[string]domain.TrackerDependencyGraphNodePrecondition{},
+				BlockerGraph: map[int][]int{}, IssueNumbers: map[string]int{}, IssueCreateAttempted: map[string]bool{},
+			}
+			store.operation = map[string]domain.TrackerDependencyGraphOperation{idempotencyKey: operation}
+			store.active = true
+
+			result, err := planner.Apply(context.Background(), "demo", domain.TrackerDependencyGraphApplyRequest{
+				Plan: plan, ApprovedProjectID: "demo", ApprovedIdentity: "alice", ApprovedPlanHash: operation.PlanHash,
+				IdempotencyKey: idempotencyKey,
+			})
+			if err != nil || result.State != "needs_repair" || !result.RepairRequired || !strings.Contains(result.LastError, "projected parent edges") {
+				t.Fatalf("Apply legacy %s operation = %#v, err=%v; want fenced reachability repair", state, result, err)
+			}
+			persisted := store.operation[idempotencyKey]
+			if persisted.State != "needs_repair" || !persisted.RepairRequired || !store.active || len(store.project.Config.TrackerIntake.DependencyRoots) != 0 {
+				t.Fatalf("legacy operation was not kept fenced: operation=%#v active=%t roots=%#v", persisted, store.active, store.project.Config.TrackerIntake.DependencyRoots)
+			}
+			if writer.createCalls != 0 || writer.parentWrites != 0 || writer.blockedWrites != 0 || store.creates != 0 {
+				t.Fatalf("legacy recovery wrote before rejecting reachability: issues=%d parents=%d blockers=%d operations=%d", writer.createCalls, writer.parentWrites, writer.blockedWrites, store.creates)
+			}
+		})
+	}
+}
+
 func TestApplyCreatesMaxSizeNewTreeInTopologicalOrder(t *testing.T) {
 	planner, store, writer, _ := graphPlannerFixture(t)
 	writer.nextIssue = 1000
