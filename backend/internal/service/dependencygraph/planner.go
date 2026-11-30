@@ -110,6 +110,9 @@ func (p *Planner) validatePlan(ctx context.Context, projectID domain.ProjectID, 
 	if err := request.ValidateShape(); err != nil {
 		return invalid(err.Error())
 	}
+	if err := validateNewTasksReachableByParentEdges(request.RootKey, request.Nodes); err != nil {
+		return invalid(err.Error())
+	}
 	if err := validateIssueCreationBodies(request, strings.Repeat("0", graphOperationIDBytes*2)); err != nil {
 		return invalid(err.Error())
 	}
@@ -477,6 +480,38 @@ func validatePlanCycles(request domain.TrackerDependencyGraphPlanRequest, nodes 
 	}
 	if len(seen) != len(nodes) {
 		return fmt.Errorf("every plan node must connect to rootKey through a parent or prerequisite edge")
+	}
+	return nil
+}
+
+// validateNewTasksReachableByParentEdges ensures every new worker task is in
+// the release root's projected sub-issue tree. Prerequisite edges can order
+// tasks, but they do not make a task eligible for root-based release.
+func validateNewTasksReachableByParentEdges(rootKey string, nodes []domain.TrackerDependencyGraphPlanNode) error {
+	children := make(map[string][]string, len(nodes))
+	for _, node := range nodes {
+		if node.ParentKey != "" {
+			children[node.ParentKey] = append(children[node.ParentKey], node.Key)
+		}
+	}
+
+	reachable := map[string]bool{rootKey: true}
+	queue := []string{rootKey}
+	for len(queue) > 0 {
+		key := queue[0]
+		queue = queue[1:]
+		for _, child := range children[key] {
+			if !reachable[child] {
+				reachable[child] = true
+				queue = append(queue, child)
+			}
+		}
+	}
+
+	for _, node := range nodes {
+		if node.NewIssue != nil && node.Key != rootKey && !reachable[node.Key] {
+			return fmt.Errorf("new worker node %q is not reachable from rootKey through projected parent edges", node.Key)
+		}
 	}
 	return nil
 }

@@ -106,6 +106,12 @@ func (p *Planner) resumeOperation(ctx context.Context, operation domain.TrackerD
 	if operation.State == "published" {
 		return operationResult(operation), nil
 	}
+	// Durable operations may have been approved by an older version that did
+	// not enforce release-root reachability. Recheck before recovery writes so
+	// an orphan prerequisite cannot be materialized or published on retry.
+	if err := validateNewTasksReachableByParentEdges(operation.Plan.RootKey, operation.Plan.Nodes); err != nil {
+		return p.persistFailure(ctx, operation, "stored plan violates release-root reachability: "+err.Error(), true)
+	}
 	if operation.State == "needs_repair" {
 		// An explicit retry is the repair transition: keep the operation active
 		// and fenced while rechecking every stored precondition and intended edge.
