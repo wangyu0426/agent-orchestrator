@@ -68,8 +68,8 @@ func (p TrackerDependencyGraphPlanRequest) ValidateShape() error {
 	if p.RootKey == "" || len(p.RootKey) > 64 || !validDependencyNodeKey(p.RootKey) {
 		return fmt.Errorf("rootKey must be a stable 1-64 character node key")
 	}
-	if strings.TrimSpace(p.ReleaseAssignee) != p.ReleaseAssignee || p.ReleaseAssignee == "" || strings.ContainsAny(p.ReleaseAssignee, " /\\\t\n\r") {
-		return fmt.Errorf("releaseAssignee must be one GitHub login without whitespace")
+	if !validDependencyGraphGitHubLogin(p.ReleaseAssignee) {
+		return fmt.Errorf("releaseAssignee must be a valid GitHub login with at most 39 characters")
 	}
 	if p.CompletionPolicy != "" && p.CompletionPolicy != TrackerNoPRCompletionClosedCompleted && p.CompletionPolicy != TrackerNoPRCompletionNever {
 		return fmt.Errorf("completionPolicy is unsupported")
@@ -149,6 +149,19 @@ func validDependencyNodeKey(value string) bool {
 		return false
 	}
 	return value != ""
+}
+
+func validDependencyGraphGitHubLogin(value string) bool {
+	if value == "" || len(value) > 39 || strings.TrimSpace(value) != value || strings.HasPrefix(value, "-") || strings.HasSuffix(value, "-") || strings.Contains(value, "--") {
+		return false
+	}
+	for _, r := range value {
+		if r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-' {
+			continue
+		}
+		return false
+	}
+	return true
 }
 
 // TrackerDependencyGraphPreview is a read-only, identity- and freshness-bound

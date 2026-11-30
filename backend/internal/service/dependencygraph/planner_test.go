@@ -175,6 +175,7 @@ type graphWriterFake struct {
 	blockedWrites        int
 	writeAccess          bool
 	assigneeValid        bool
+	assigneeValidations  int
 	ambiguousCreate      bool
 	rootTitleAfterCreate string
 	afterBlockedWrite    func()
@@ -194,6 +195,9 @@ func (w *graphWriterFake) HasRepositoryWriteAccess(context.Context, domain.Track
 	return w.writeAccess, nil
 }
 func (w *graphWriterFake) ValidateAssignee(context.Context, domain.TrackerRepo, string) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.assigneeValidations++
 	if !w.assigneeValid {
 		return errors.New("not assignable")
 	}
@@ -829,6 +833,45 @@ func TestPreviewRejectsForeignReferencesCyclesAndInvalidAssignee(t *testing.T) {
 			}
 			if writer.createCalls != 0 || writer.parentWrites != 0 || writer.blockedWrites != 0 {
 				t.Fatal("invalid preview caused provider writes")
+			}
+		})
+	}
+}
+
+func TestPreviewValidatesReleaseAssigneeBeforeProviderCall(t *testing.T) {
+	tests := []struct {
+		name  string
+		login string
+		valid bool
+	}{
+		{name: "39 characters", login: strings.Repeat("a", 39), valid: true},
+		{name: "over 39 characters", login: strings.Repeat("a", 40)},
+		{name: "slash", login: "alice/team"},
+		{name: "underscore", login: "alice_team"},
+		{name: "leading hyphen", login: "-alice"},
+		{name: "trailing hyphen", login: "alice-"},
+		{name: "consecutive hyphens", login: "alice--team"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			planner, _, writer, plan := graphPlannerFixture(t)
+			plan.ReleaseAssignee = test.login
+			_, err := planner.Preview(context.Background(), "demo", plan)
+			if test.valid {
+				if err != nil {
+					t.Fatalf("Preview rejected valid boundary login: %v", err)
+				}
+				if writer.assigneeValidations != 1 {
+					t.Fatalf("provider assignee validations = %d, want 1", writer.assigneeValidations)
+				}
+				return
+			}
+			var apiError *apierr.Error
+			if !errors.As(err, &apiError) || apiError.Code != "DEPENDENCY_GRAPH_INVALID" {
+				t.Fatalf("Preview error = %v, want local dependency graph validation error", err)
+			}
+			if writer.assigneeValidations != 0 {
+				t.Fatalf("invalid login reached provider validation %d times", writer.assigneeValidations)
 			}
 		})
 	}
