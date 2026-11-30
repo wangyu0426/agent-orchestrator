@@ -302,6 +302,30 @@ allow their hosts to be replaced through normal session lifecycle before
 expecting a new value. Do not interrupt active workers just to apply this
 setting.
 
+#### Recovering an already-running Linux chat host
+
+A daemon update does not update a detached host that is already running an
+older binary. For an affected host, first ask the worker to finish or checkpoint
+its current turn and record the session, worktree, and outstanding changes. Once
+the work can be stopped safely:
+
+1. Record the host PID from its `host.json` descriptor and the PIDs listed in
+   `/proc/<host-pid>/task/*/children`.
+2. Stop the session through AO's normal lifecycle, for example
+   `ao session kill <session-id> -p <project-id>`. Keep the daemon available so
+   it can perform the host's explicit provider-tree teardown.
+3. Confirm the old host PID and recorded child PIDs have exited, and that AO
+   released the host descriptor and launch lock. If AO reports inconclusive
+   ownership or leaves those records in place, preserve them and investigate
+   before starting a replacement. Do not remove host files manually, kill the
+   host process directly, or change the systemd `KillMode` setting.
+4. Restore or reopen the session through AO, then verify its conversation
+   state, worktree changes, and provider response before resuming or reissuing
+   unfinished work.
+
+This controlled replacement is required for hosts that predate runtime
+adopted-child reaping; replacing the daemon binary alone does not change them.
+
 Session workers receive private `TMPDIR`, `TMP`, and `TEMP` paths under
 `AO_TEMP_ROOT`. Point it at a local persistent filesystem with enough space
 before starting the daemon when the home filesystem is not suitable. AO does
