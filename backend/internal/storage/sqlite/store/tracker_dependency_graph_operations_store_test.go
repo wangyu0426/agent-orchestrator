@@ -304,8 +304,11 @@ func TestTrackerDependencyGraphPublicationUsesEffectiveDefaultAssignee(t *testin
 				t.Fatalf("read operation: found=%v err=%v", found, readErr)
 			}
 			if test.wantPublish {
-				if operationAfter.State != "published" || project.Config.TrackerIntake.Assignee != "" || len(project.Config.TrackerIntake.DependencyRoots) != 1 || project.Config.TrackerIntake.DependencyRoots[0] != (domain.TrackerDependencyRoot{Issue: 100, ReleaseAssignee: "alice"}) {
+				if operationAfter.State != "published" || project.Config.TrackerIntake.Assignee != "alice" || len(project.Config.TrackerIntake.DependencyRoots) != 1 || project.Config.TrackerIntake.DependencyRoots[0] != (domain.TrackerDependencyRoot{Issue: 100, ReleaseAssignee: "alice"}) {
 					t.Fatalf("published config/operation = %#v / %#v", project.Config.TrackerIntake, operationAfter)
+				}
+				if err := project.Config.Validate(); err != nil {
+					t.Fatalf("published project settings do not validate for later updates: %v", err)
 				}
 				if fenced, fenceErr := store.IsTrackerDependencyGraphIssueFenced(ctx, "demo", 100, ""); fenceErr != nil || fenced {
 					t.Fatalf("issue fence after publication = %v, %v", fenced, fenceErr)

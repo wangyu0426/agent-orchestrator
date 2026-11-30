@@ -271,6 +271,9 @@ func (s *Store) PublishTrackerDependencyGraphOperation(ctx context.Context, oper
 			if len(intake.DependencyRoots) >= domain.MaxTrackerDependencyRoots {
 				return fmt.Errorf("project already has the maximum of %d dependency roots", domain.MaxTrackerDependencyRoots)
 			}
+			if strings.TrimSpace(intake.Assignee) == "" {
+				intake.Assignee = effectiveIntake.Assignee
+			}
 			intake.DependencyRoots = append(intake.DependencyRoots, domain.TrackerDependencyRoot{Issue: rootIssue, ReleaseAssignee: operation.Plan.ReleaseAssignee})
 			validationConfig := project.Config
 			effectiveIntake.DependencyRoots = append(append([]domain.TrackerDependencyRoot(nil), effectiveIntake.DependencyRoots...), domain.TrackerDependencyRoot{Issue: rootIssue, ReleaseAssignee: operation.Plan.ReleaseAssignee})
