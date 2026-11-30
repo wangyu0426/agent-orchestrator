@@ -94,6 +94,29 @@ ao project get agent-orchestrator
 
 ---
 
+### ao project dependency-graph operation
+
+Inspect a durable dependency graph publication by its exact preview idempotency key. This also recovers the operation ID if the apply response was lost.
+
+**Syntax:**
+```
+ao project dependency-graph operation <id> --idempotency-key <key>
+```
+
+---
+
+### ao project dependency-graph recover
+
+Explicitly terminate one stranded publication. Inspect it first. Use `--confirm-no-writes` only after verifying that GitHub has no issue or edge writes from the operation. Use `--quarantine` for ambiguous or partial provider changes; affected issue IDs and unresolved create markers stay fenced. Neither action deletes GitHub issues or edges.
+
+**Syntax:**
+```
+ao project dependency-graph recover <id> --operation-id <id> --plan-hash <hash> \
+  --idempotency-key <key> --reason <text> (--confirm-no-writes | --quarantine)
+```
+
+---
+
 ### ao project rm
 
 Remove a registered project. Aliases: `rm`, `remove`, `delete`.

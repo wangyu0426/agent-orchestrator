@@ -285,6 +285,7 @@ var shippedMigrations = map[int64]string{
 	20261128184549967: "20261128184549967_session_runtime_tree_release.sql",
 	20261129144529174: "20261129144529174_tracker_dependency_graph_snapshots.sql",
 	20261130002839453: "20261130002839453_dependency_graph_operations.sql",
+	20261130121614160: "20261130121614160_dependency_graph_recovery_states.sql",
 	20261130175115864: "20261130175115864_tracker_intake_quota_deferral.sql",
 }
 

@@ -60,6 +60,21 @@ type dependencyGraphApplyOptions struct {
 	json             bool
 }
 
+type dependencyGraphOperationOptions struct {
+	idempotencyKey string
+	json           bool
+}
+
+type dependencyGraphRecoverOptions struct {
+	operationID     string
+	planHash        string
+	idempotencyKey  string
+	reason          string
+	confirmNoWrites bool
+	quarantine      bool
+	json            bool
+}
+
 type dependencyGraphPreviewResult struct {
 	ProjectID        string          `json:"projectId"`
 	Repository       string          `json:"repository"`
@@ -472,6 +487,8 @@ func newProjectDependencyGraphCommand(ctx *commandContext) *cobra.Command {
 	cmd.Flags().BoolVar(&opts.json, "json", false, "Output dependency graph as JSON")
 	cmd.AddCommand(newProjectDependencyGraphPreviewCommand(ctx))
 	cmd.AddCommand(newProjectDependencyGraphApplyCommand(ctx))
+	cmd.AddCommand(newProjectDependencyGraphOperationCommand(ctx))
+	cmd.AddCommand(newProjectDependencyGraphRecoverCommand(ctx))
 	return cmd
 }
 
@@ -583,6 +600,112 @@ func readDependencyGraphPlan(path string) (json.RawMessage, error) {
 		return nil, errors.New("plan file must be valid JSON no larger than 512 KiB")
 	}
 	return json.RawMessage(data), nil
+}
+
+func newProjectDependencyGraphOperationCommand(ctx *commandContext) *cobra.Command {
+	var opts dependencyGraphOperationOptions
+	cmd := &cobra.Command{
+		Use:   "operation <id>",
+		Short: "Inspect a durable dependency graph operation by its preview key",
+		Args: func(cmd *cobra.Command, args []string) error {
+			if err := cobra.ExactArgs(1)(cmd, args); err != nil {
+				return usageError{err}
+			}
+			if strings.TrimSpace(args[0]) == "" || strings.TrimSpace(opts.idempotencyKey) == "" {
+				return usageError{errors.New("usage: project dependency-graph operation <id> --idempotency-key <key>")}
+			}
+			return nil
+		},
+		RunE: func(cmd *cobra.Command, args []string) error {
+			id := strings.TrimSpace(args[0])
+			path := "projects/" + url.PathEscape(id) + "/dependency-graph/operations/by-key/" + url.PathEscape(strings.TrimSpace(opts.idempotencyKey))
+			var response json.RawMessage
+			if err := ctx.getJSON(cmd.Context(), path, &response); err != nil {
+				return err
+			}
+			return writeDependencyGraphOperationRecord(cmd, response, opts.json)
+		},
+	}
+	cmd.Flags().StringVar(&opts.idempotencyKey, "idempotency-key", "", "Exact idempotencyKey returned by preview")
+	cmd.Flags().BoolVar(&opts.json, "json", true, "Output the durable operation as JSON")
+	return cmd
+}
+
+func newProjectDependencyGraphRecoverCommand(ctx *commandContext) *cobra.Command {
+	var opts dependencyGraphRecoverOptions
+	cmd := &cobra.Command{
+		Use:   "recover <id>",
+		Short: "Cancel a confirmed no-write operation or quarantine its affected issues",
+		Args: func(cmd *cobra.Command, args []string) error {
+			if err := cobra.ExactArgs(1)(cmd, args); err != nil {
+				return usageError{err}
+			}
+			if strings.TrimSpace(args[0]) == "" || strings.TrimSpace(opts.operationID) == "" || strings.TrimSpace(opts.planHash) == "" || strings.TrimSpace(opts.idempotencyKey) == "" || strings.TrimSpace(opts.reason) == "" {
+				return usageError{errors.New("usage: project dependency-graph recover <id> --operation-id <id> --plan-hash <hash> --idempotency-key <key> --reason <text> (--confirm-no-writes | --quarantine)")}
+			}
+			if opts.confirmNoWrites == opts.quarantine {
+				return usageError{errors.New("choose exactly one of --confirm-no-writes or --quarantine")}
+			}
+			return nil
+		},
+		RunE: func(cmd *cobra.Command, args []string) error {
+			id := strings.TrimSpace(args[0])
+			action := "quarantine"
+			if opts.confirmNoWrites {
+				action = "confirm_no_writes"
+			}
+			body := struct {
+				Action           string `json:"action"`
+				ConfirmNoWrites  bool   `json:"confirmNoWrites,omitempty"`
+				ExpectedPlanHash string `json:"expectedPlanHash"`
+				IdempotencyKey   string `json:"idempotencyKey"`
+				Reason           string `json:"reason"`
+			}{action, opts.confirmNoWrites, strings.TrimSpace(opts.planHash), strings.TrimSpace(opts.idempotencyKey), strings.TrimSpace(opts.reason)}
+			path := "projects/" + url.PathEscape(id) + "/dependency-graph/operations/" + url.PathEscape(strings.TrimSpace(opts.operationID)) + "/recover"
+			var response json.RawMessage
+			if err := ctx.postJSON(cmd.Context(), path, body, &response); err != nil {
+				return err
+			}
+			return writeDependencyGraphOperationRecord(cmd, response, opts.json)
+		},
+	}
+	cmd.Flags().StringVar(&opts.operationID, "operation-id", "", "Exact operationId from apply or operation inspection")
+	cmd.Flags().StringVar(&opts.planHash, "plan-hash", "", "Exact planHash from the operation record")
+	cmd.Flags().StringVar(&opts.idempotencyKey, "idempotency-key", "", "Exact idempotencyKey from preview and the operation record")
+	cmd.Flags().StringVar(&opts.reason, "reason", "", "Required audit reason for this operator recovery")
+	cmd.Flags().BoolVar(&opts.confirmNoWrites, "confirm-no-writes", false, "Attest that no issue or edge was written to GitHub")
+	cmd.Flags().BoolVar(&opts.quarantine, "quarantine", false, "Keep affected issues and unresolved create markers fenced")
+	cmd.Flags().BoolVar(&opts.json, "json", true, "Output the durable recovery record as JSON")
+	return cmd
+}
+
+func writeDependencyGraphOperationRecord(cmd *cobra.Command, raw json.RawMessage, jsonOutput bool) error {
+	if jsonOutput {
+		return writeJSON(cmd.OutOrStdout(), raw)
+	}
+	var operation struct {
+		ID                      string          `json:"id"`
+		State                   string          `json:"state"`
+		Repository              string          `json:"repository"`
+		PlanHash                string          `json:"planHash"`
+		IdempotencyKey          string          `json:"idempotencyKey"`
+		IssueNumbers            map[string]int  `json:"issueNumbers"`
+		IssueCreateAttempted    map[string]bool `json:"issueCreateAttempted"`
+		EdgeMutationAttempted   []string        `json:"edgeMutationAttempted"`
+		QuarantinedIssueNumbers []int           `json:"quarantinedIssueNumbers"`
+		LastError               string          `json:"lastError,omitempty"`
+	}
+	if err := json.Unmarshal(raw, &operation); err != nil {
+		return fmt.Errorf("decode dependency graph operation: %w", err)
+	}
+	if _, err := fmt.Fprintf(cmd.OutOrStdout(), "Operation: %s\nState: %s\nRepository: %s\nPlan hash: %s\nIdempotency key: %s\nIssue numbers: %v\nCreate attempts: %v\nEdge attempts: %v\nQuarantined issues: %v\n", operation.ID, operation.State, operation.Repository, operation.PlanHash, operation.IdempotencyKey, operation.IssueNumbers, operation.IssueCreateAttempted, operation.EdgeMutationAttempted, operation.QuarantinedIssueNumbers); err != nil {
+		return err
+	}
+	if operation.LastError != "" {
+		_, err := fmt.Fprintf(cmd.OutOrStdout(), "Last error: %s\n", operation.LastError)
+		return err
+	}
+	return nil
 }
 
 func writeDependencyGraph(cmd *cobra.Command, response dependencyGraphResponse) error {

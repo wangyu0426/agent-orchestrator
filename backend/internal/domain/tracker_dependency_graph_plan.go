@@ -233,30 +233,70 @@ type TrackerDependencyGraphApplyRequest struct {
 	IdempotencyKey    string                            `json:"idempotencyKey" minLength:"16" maxLength:"128"`
 }
 
+// TrackerDependencyGraphRecoveryAction is the explicit operator decision used
+// to end a stranded publication without retrying provider writes.
+type TrackerDependencyGraphRecoveryAction string
+
+const (
+	// TrackerDependencyGraphRecoveryConfirmNoWrites records an operator's explicit attestation that the operation made no provider writes.
+	TrackerDependencyGraphRecoveryConfirmNoWrites TrackerDependencyGraphRecoveryAction = "confirm_no_writes"
+	// TrackerDependencyGraphRecoveryQuarantine fences every issue affected by an incomplete provider publication.
+	TrackerDependencyGraphRecoveryQuarantine TrackerDependencyGraphRecoveryAction = "quarantine"
+)
+
+// TrackerDependencyGraphRecoveryRequest binds an operator decision to the
+// exact durable operation. ConfirmNoWrites is required for the no-write path;
+// quarantine keeps every affected issue and unresolved create marker fenced.
+type TrackerDependencyGraphRecoveryRequest struct {
+	Action           TrackerDependencyGraphRecoveryAction `json:"action" enum:"confirm_no_writes,quarantine"`
+	ConfirmNoWrites  bool                                 `json:"confirmNoWrites,omitempty"`
+	ExpectedPlanHash string                               `json:"expectedPlanHash" minLength:"1" maxLength:"128"`
+	IdempotencyKey   string                               `json:"idempotencyKey" minLength:"16" maxLength:"128"`
+	Reason           string                               `json:"reason" minLength:"1" maxLength:"1000"`
+}
+
+// TrackerDependencyGraphRecoveryAudit is immutable operator evidence retained
+// with a terminal operation. It records the attempted writes and resulting
+// issue quarantine so recovery remains reviewable after restart.
+type TrackerDependencyGraphRecoveryAudit struct {
+	Action                    TrackerDependencyGraphRecoveryAction `json:"action" enum:"confirm_no_writes,quarantine"`
+	Operator                  string                               `json:"operator"`
+	Reason                    string                               `json:"reason"`
+	ConfirmedNoWrites         bool                                 `json:"confirmedNoWrites"`
+	AttemptedIssueCreateKeys  []string                             `json:"attemptedIssueCreateKeys"`
+	AttemptedEdgeMutationKeys []string                             `json:"attemptedEdgeMutationKeys"`
+	AffectedIssueNumbers      []int                                `json:"affectedIssueNumbers"`
+	UnresolvedCreateKeys      []string                             `json:"unresolvedCreateKeys"`
+	At                        time.Time                            `json:"at"`
+}
+
 // TrackerDependencyGraphOperation is the bounded durable recovery and audit
 // record for one approved apply. Plan stores no credentials; IssueNumbers
 // reconciles new-issue creation by stable node key.
 type TrackerDependencyGraphOperation struct {
-	ID                   string                                            `json:"id"`
-	ProjectID            ProjectID                                         `json:"projectId"`
-	Repository           string                                            `json:"repository"`
-	Identity             string                                            `json:"identity"`
-	PlanHash             string                                            `json:"planHash"`
-	IdempotencyKey       string                                            `json:"idempotencyKey"`
-	State                string                                            `json:"state" enum:"applying,needs_repair,published"`
-	Plan                 TrackerDependencyGraphPlanRequest                 `json:"plan"`
-	DefaultBranchSetting string                                            `json:"defaultBranchSetting"`
-	ExpectedBase         string                                            `json:"expectedBase"`
-	Preconditions        map[string]TrackerDependencyGraphNodePrecondition `json:"preconditions"`
-	BlockerGraph         map[int][]int                                     `json:"blockerGraph"`
-	IssueNumbers         map[string]int                                    `json:"issueNumbers"`
-	IssueCreateAttempted map[string]bool                                   `json:"issueCreateAttempted"`
-	VerifiedMutations    []string                                          `json:"verifiedMutations"`
-	GraphVerified        bool                                              `json:"graphVerified"`
-	LastError            string                                            `json:"lastError,omitempty"`
-	RepairRequired       bool                                              `json:"repairRequired"`
-	CreatedAt            time.Time                                         `json:"createdAt"`
-	UpdatedAt            time.Time                                         `json:"updatedAt"`
+	ID                      string                                            `json:"id"`
+	ProjectID               ProjectID                                         `json:"projectId"`
+	Repository              string                                            `json:"repository"`
+	Identity                string                                            `json:"identity"`
+	PlanHash                string                                            `json:"planHash"`
+	IdempotencyKey          string                                            `json:"idempotencyKey"`
+	State                   string                                            `json:"state" enum:"applying,needs_repair,published,cancelled,quarantined"`
+	Plan                    TrackerDependencyGraphPlanRequest                 `json:"plan"`
+	DefaultBranchSetting    string                                            `json:"defaultBranchSetting"`
+	ExpectedBase            string                                            `json:"expectedBase"`
+	Preconditions           map[string]TrackerDependencyGraphNodePrecondition `json:"preconditions"`
+	BlockerGraph            map[int][]int                                     `json:"blockerGraph"`
+	IssueNumbers            map[string]int                                    `json:"issueNumbers"`
+	IssueCreateAttempted    map[string]bool                                   `json:"issueCreateAttempted"`
+	EdgeMutationAttempted   []string                                          `json:"edgeMutationAttempted"`
+	VerifiedMutations       []string                                          `json:"verifiedMutations"`
+	QuarantinedIssueNumbers []int                                             `json:"quarantinedIssueNumbers,omitempty"`
+	Recovery                *TrackerDependencyGraphRecoveryAudit              `json:"recovery,omitempty"`
+	GraphVerified           bool                                              `json:"graphVerified"`
+	LastError               string                                            `json:"lastError,omitempty"`
+	RepairRequired          bool                                              `json:"repairRequired"`
+	CreatedAt               time.Time                                         `json:"createdAt"`
+	UpdatedAt               time.Time                                         `json:"updatedAt"`
 }
 
 // TrackerDependencyGraphOperationResult is returned by apply and its retry.
@@ -267,7 +307,7 @@ type TrackerDependencyGraphOperationResult struct {
 	Identity       string         `json:"identity"`
 	PlanHash       string         `json:"planHash"`
 	IdempotencyKey string         `json:"idempotencyKey"`
-	State          string         `json:"state" enum:"applying,needs_repair,published"`
+	State          string         `json:"state" enum:"applying,needs_repair,published,cancelled,quarantined"`
 	IssueNumbers   map[string]int `json:"issueNumbers"`
 	LastError      string         `json:"lastError,omitempty"`
 	RepairRequired bool           `json:"repairRequired"`

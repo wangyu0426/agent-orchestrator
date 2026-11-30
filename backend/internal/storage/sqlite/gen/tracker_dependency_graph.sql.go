@@ -120,14 +120,14 @@ func (q *Queries) InsertTrackerDependencyGraphOperation(ctx context.Context, arg
 	return err
 }
 
-const listActiveTrackerDependencyGraphOperations = `-- name: ListActiveTrackerDependencyGraphOperations :many
+const listFencedTrackerDependencyGraphOperations = `-- name: ListFencedTrackerDependencyGraphOperations :many
 SELECT operation_json
 FROM tracker_dependency_graph_operations
-WHERE project_id = ? AND state IN ('applying', 'needs_repair')
+WHERE project_id = ? AND state IN ('applying', 'needs_repair', 'quarantined')
 `
 
-func (q *Queries) ListActiveTrackerDependencyGraphOperations(ctx context.Context, projectID string) ([]string, error) {
-	rows, err := q.db.QueryContext(ctx, listActiveTrackerDependencyGraphOperations, projectID)
+func (q *Queries) ListFencedTrackerDependencyGraphOperations(ctx context.Context, projectID string) ([]string, error) {
+	rows, err := q.db.QueryContext(ctx, listFencedTrackerDependencyGraphOperations, projectID)
 	if err != nil {
 		return nil, err
 	}
@@ -166,6 +166,32 @@ type RecordTrackerDependencyGraphFailureParams struct {
 func (q *Queries) RecordTrackerDependencyGraphFailure(ctx context.Context, arg RecordTrackerDependencyGraphFailureParams) error {
 	_, err := q.db.ExecContext(ctx, recordTrackerDependencyGraphFailure, arg.ProjectID, arg.LastAttemptAt, arg.LastScanError)
 	return err
+}
+
+const terminateTrackerDependencyGraphOperation = `-- name: TerminateTrackerDependencyGraphOperation :execrows
+UPDATE tracker_dependency_graph_operations
+SET state = ?, operation_json = ?, updated_at = ?
+WHERE operation_id = ? AND state IN ('applying', 'needs_repair')
+`
+
+type TerminateTrackerDependencyGraphOperationParams struct {
+	State         string
+	OperationJson string
+	UpdatedAt     time.Time
+	OperationID   string
+}
+
+func (q *Queries) TerminateTrackerDependencyGraphOperation(ctx context.Context, arg TerminateTrackerDependencyGraphOperationParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, terminateTrackerDependencyGraphOperation,
+		arg.State,
+		arg.OperationJson,
+		arg.UpdatedAt,
+		arg.OperationID,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
 }
 
 const trimPublishedTrackerDependencyGraphOperations = `-- name: TrimPublishedTrackerDependencyGraphOperations :exec

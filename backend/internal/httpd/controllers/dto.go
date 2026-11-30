@@ -120,6 +120,17 @@ type ProjectIDParam struct {
 	ID string `path:"id" description:"Project identifier (registry key)."`
 }
 
+// DependencyGraphOperationIDParam identifies one durable graph publication.
+type DependencyGraphOperationIDParam struct {
+	OperationID string `path:"operationID" description:"Exact durable dependency graph operation ID."`
+}
+
+// DependencyGraphIdempotencyKeyParam recovers the operation ID when apply's
+// response was lost after the operation record was committed.
+type DependencyGraphIdempotencyKeyParam struct {
+	IdempotencyKey string `path:"idempotencyKey" description:"Exact idempotency key returned by dependency graph preview."`
+}
+
 // TaskPreparationTokenParam identifies an unclaimed speculative task workspace.
 type TaskPreparationTokenParam struct {
 	Token string `path:"token" description:"Opaque speculative task-worktree token."`

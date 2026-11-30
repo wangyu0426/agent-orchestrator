@@ -693,6 +693,59 @@ func TestProjectDependencyGraphApplyCanResumeWithoutApprovalToken(t *testing.T) 
 	}
 }
 
+func TestProjectDependencyGraphOperationRecoversByIdempotencyKey(t *testing.T) {
+	cfg := setConfigEnv(t)
+	srv, capture := projectServer(t, http.StatusOK, `{"id":"op-1","projectId":"demo","planHash":"hash","idempotencyKey":"dag-key-00000001","state":"applying"}`)
+	writeRunFileFor(t, cfg, srv)
+	out, errOut, err := executeCLI(t, Deps{ProcessAlive: func(int) bool { return true }}, "project", "dependency-graph", "operation", "demo", "--idempotency-key", "dag-key-00000001")
+	if err != nil {
+		t.Fatalf("operation command: %v\nstderr=%s", err, errOut)
+	}
+	if capture.method != http.MethodGet || capture.path != "/api/v1/projects/demo/dependency-graph/operations/by-key/dag-key-00000001" {
+		t.Fatalf("request = %s %s", capture.method, capture.path)
+	}
+	var response map[string]any
+	if err := json.Unmarshal([]byte(out), &response); err != nil || response["id"] != "op-1" {
+		t.Fatalf("operation output = %s err=%v", out, err)
+	}
+}
+
+func TestProjectDependencyGraphRecoverPostsExactIdentityAndQuarantineAction(t *testing.T) {
+	cfg := setConfigEnv(t)
+	srv, capture := projectServer(t, http.StatusOK, `{"id":"op-1","state":"quarantined"}`)
+	writeRunFileFor(t, cfg, srv)
+	_, errOut, err := executeCLI(t, Deps{ProcessAlive: func(int) bool { return true }}, "project", "dependency-graph", "recover", "demo",
+		"--operation-id", "op-1", "--plan-hash", "hash", "--idempotency-key", "dag-key-00000001", "--reason", "partial edge retained", "--quarantine")
+	if err != nil {
+		t.Fatalf("recover command: %v\nstderr=%s", err, errOut)
+	}
+	if capture.method != http.MethodPost || capture.path != "/api/v1/projects/demo/dependency-graph/operations/op-1/recover" {
+		t.Fatalf("request = %s %s", capture.method, capture.path)
+	}
+	var body struct {
+		Action           string `json:"action"`
+		ConfirmNoWrites  bool   `json:"confirmNoWrites"`
+		ExpectedPlanHash string `json:"expectedPlanHash"`
+		IdempotencyKey   string `json:"idempotencyKey"`
+		Reason           string `json:"reason"`
+	}
+	if err := json.Unmarshal(capture.body, &body); err != nil {
+		t.Fatal(err)
+	}
+	if body.Action != "quarantine" || body.ConfirmNoWrites || body.ExpectedPlanHash != "hash" || body.IdempotencyKey != "dag-key-00000001" || body.Reason != "partial edge retained" {
+		t.Fatalf("recovery request = %#v", body)
+	}
+}
+
+func TestProjectDependencyGraphRecoverRequiresExplicitChoiceAndIdentity(t *testing.T) {
+	setConfigEnv(t)
+	_, _, err := executeCLI(t, Deps{}, "project", "dependency-graph", "recover", "demo",
+		"--operation-id", "op-1", "--plan-hash", "hash", "--idempotency-key", "dag-key-00000001", "--reason", "checked")
+	if err == nil || ExitCode(err) != 2 {
+		t.Fatalf("recover without action error = %v, want usage error", err)
+	}
+}
+
 func TestProjectDependencyGraphPreviewRejectsMissingPlanFile(t *testing.T) {
 	setConfigEnv(t)
 	_, _, err := executeCLI(t, Deps{}, "project", "dependency-graph", "preview", "demo")

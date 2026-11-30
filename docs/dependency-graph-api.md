@@ -188,11 +188,12 @@ and concurrency rules.
 
 Apply is not a GitHub transaction. A response with `state: "applying"` means
 the operation is durably incomplete and can be retried with its original key.
-AO persists each issue-create attempt before calling GitHub. Until an attempted
-create is reconciled to an issue number, intake and resolver fences also match
-the unique AO marker in issue bodies. An issue created before a lost or
-ambiguous response therefore remains fenced even if an external rule assigns
-it; unrelated issues remain eligible for normal intake. The create is
+AO persists each issue-create attempt and each edge-mutation attempt before
+calling GitHub. Until an attempted create is reconciled to an issue number,
+intake and resolver fences also match the unique AO marker in issue bodies. An
+issue created before a lost or ambiguous response therefore remains fenced even
+if an external rule assigns it; unrelated issues remain eligible for normal
+intake. The create is
 reconciled by its unique AO marker; if GitHub cannot prove exactly one matching
 issue, AO returns
 `state: "needs_repair"` and leaves the operation fenced for operator repair.
@@ -203,6 +204,59 @@ idempotency key. This moves the operation back to `applying`; AO rechecks the
 stored preview preconditions and every intended edge, and keeps the operation
 fenced unless it can publish the verified graph. If the facts still conflict,
 the operation returns to `needs_repair`.
+
+### Operator recovery for a stranded operation
+
+An operator with repository write access can inspect a durable operation by its
+exact operation ID, or recover that ID by the preview idempotency key if the
+apply response was lost:
+
+```text
+GET /api/v1/projects/{id}/dependency-graph/operations/{operationID}
+GET /api/v1/projects/{id}/dependency-graph/operations/by-key/{idempotencyKey}
+```
+
+The operation record shows attempted issue creates, attempted edges, known
+issue numbers, the last error, and any prior recovery audit. A terminal
+operation is never resumed by another `apply` with its old key.
+
+`POST /api/v1/projects/{id}/dependency-graph/operations/{operationID}/recover`
+requires the operation's exact `expectedPlanHash` and `idempotencyKey`, plus a
+nonempty audit `reason`. Choose one explicit action:
+
+- `action: "confirm_no_writes"` requires `confirmNoWrites: true`. The operator
+  attests that GitHub has no issue or edge writes from this operation. This is
+  still required when AO had durably recorded a call attempt but crashed before
+  the call; a zero-result marker search is not proof that no issue was created.
+  AO records the attestation and changes the operation to `cancelled`, releasing
+  the project active-operation slot.
+- `action: "quarantine"` is for ambiguous or partial writes. AO searches for
+  attempted-create markers and durably quarantines every known attempted-create
+  issue and each endpoint of an attempted edge. Any unresolved create marker
+  remains a fence in case the issue becomes visible later. AO records the
+  operator, reason, attempted writes, affected issue numbers, and unresolved
+  create keys; it changes the operation to `quarantined` and releases the
+  project active-operation slot. Existing GitHub issues and edges are left as
+  they are.
+
+Only affected issue numbers and operation-specific create markers remain
+fenced after quarantine; unrelated intake can continue and the project can
+accept a new operation with a new preview key. Quarantine does not delete
+issues or edges and does not claim the partial graph was reconciled. The
+operation audit and quarantines remain durable. AO never chooses either action
+automatically.
+
+The CLI equivalents are:
+
+```bash
+ao project dependency-graph operation <project-id> --idempotency-key <key>
+ao project dependency-graph recover <project-id> --operation-id <operation-id> \
+  --plan-hash <hash> --idempotency-key <key> --reason "verified no provider writes" \
+  --confirm-no-writes
+ao project dependency-graph recover <project-id> --operation-id <operation-id> \
+  --plan-hash <hash> --idempotency-key <key> --reason "partial edge retained" \
+  --quarantine
+```
 
 ## Planner gateway contract
 

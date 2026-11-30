@@ -2131,6 +2131,57 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/projects/{id}/dependency-graph/operations/{operationID}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Read one durable dependency graph operation by exact operation ID */
+        get: operations["getProjectDependencyGraphOperation"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/projects/{id}/dependency-graph/operations/{operationID}/recover": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Explicitly cancel a no-write operation or quarantine partial dependency graph publication */
+        post: operations["recoverProjectDependencyGraphOperation"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/projects/{id}/dependency-graph/operations/by-key/{idempotencyKey}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Read a durable dependency graph operation by its preview idempotency key */
+        get: operations["getProjectDependencyGraphOperationByKey"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/projects/{id}/dependency-graph/preview": {
         parameters: {
             query?: never;
@@ -9489,6 +9540,55 @@ export interface components {
             body?: string;
             title: string;
         };
+        TrackerDependencyGraphNodePrecondition: {
+            assignees: string[];
+            blockedBy: number[];
+            bodySha256: string;
+            children: number[];
+            /** Format: int64 */
+            databaseId: number;
+            number: number;
+            parentIssue?: number;
+            state: string;
+            stateReason?: string;
+            title: string;
+        };
+        TrackerDependencyGraphOperation: {
+            blockerGraph: {
+                [key: string]: number[];
+            } | null;
+            /** Format: date-time */
+            createdAt: string;
+            defaultBranchSetting: string;
+            edgeMutationAttempted: string[];
+            expectedBase: string;
+            graphVerified: boolean;
+            id: string;
+            idempotencyKey: string;
+            identity: string;
+            issueCreateAttempted: {
+                [key: string]: boolean;
+            } | null;
+            issueNumbers: {
+                [key: string]: number;
+            } | null;
+            lastError?: string;
+            plan: components["schemas"]["TrackerDependencyGraphPlanRequest"];
+            planHash: string;
+            preconditions: {
+                [key: string]: components["schemas"]["TrackerDependencyGraphNodePrecondition"];
+            } | null;
+            projectId: string;
+            quarantinedIssueNumbers?: number[];
+            recovery?: components["schemas"]["TrackerDependencyGraphRecoveryAudit"];
+            repairRequired: boolean;
+            repository: string;
+            /** @enum {string} */
+            state: "applying" | "needs_repair" | "published" | "cancelled" | "quarantined";
+            /** Format: date-time */
+            updatedAt: string;
+            verifiedMutations: string[];
+        };
         TrackerDependencyGraphOperationResult: {
             idempotencyKey: string;
             identity: string;
@@ -9502,7 +9602,7 @@ export interface components {
             repairRequired: boolean;
             repository: string;
             /** @enum {string} */
-            state: "applying" | "needs_repair" | "published";
+            state: "applying" | "needs_repair" | "published" | "cancelled" | "quarantined";
             /** Format: date-time */
             updatedAt: string;
         };
@@ -9555,6 +9655,27 @@ export interface components {
             repository: string;
             rootIssue?: number;
             snapshotDigest: string;
+        };
+        TrackerDependencyGraphRecoveryAudit: {
+            /** @enum {string} */
+            action: "confirm_no_writes" | "quarantine";
+            affectedIssueNumbers: number[];
+            /** Format: date-time */
+            at: string;
+            attemptedEdgeMutationKeys: string[];
+            attemptedIssueCreateKeys: string[];
+            confirmedNoWrites: boolean;
+            operator: string;
+            reason: string;
+            unresolvedCreateKeys: string[];
+        };
+        TrackerDependencyGraphRecoveryRequest: {
+            /** @enum {string} */
+            action: "confirm_no_writes" | "quarantine";
+            confirmNoWrites?: boolean;
+            expectedPlanHash: string;
+            idempotencyKey: string;
+            reason: string;
         };
         TrackerDependencyGraphRoot: {
             issue: number;
@@ -17187,6 +17308,220 @@ export interface operations {
             };
             /** @description Not Implemented */
             501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+        };
+    };
+    getProjectDependencyGraphOperation: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Project identifier (registry key). */
+                id: string;
+                /** @description Exact durable dependency graph operation ID. */
+                operationID: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TrackerDependencyGraphOperation"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+        };
+    };
+    recoverProjectDependencyGraphOperation: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Project identifier (registry key). */
+                id: string;
+                /** @description Exact durable dependency graph operation ID. */
+                operationID: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TrackerDependencyGraphRecoveryRequest"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TrackerDependencyGraphOperation"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Not Implemented */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+        };
+    };
+    getProjectDependencyGraphOperationByKey: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Project identifier (registry key). */
+                id: string;
+                /** @description Exact idempotency key returned by dependency graph preview. */
+                idempotencyKey: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TrackerDependencyGraphOperation"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
                 headers: {
                     [name: string]: unknown;
                 };
