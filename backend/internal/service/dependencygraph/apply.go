@@ -440,11 +440,12 @@ func (p *Planner) verifyExpectedBase(ctx context.Context, repo domain.TrackerRep
 	if project.Config.WithDefaults().DefaultBranch != operation.DefaultBranchSetting {
 		return &repairError{message: "project default branch setting changed after preview; operator must preview and approve the graph again"}
 	}
-	intake := project.Config.TrackerIntake
-	if !intake.Enabled || intake.Disabled {
+	configuredIntake := project.Config.TrackerIntake
+	if !configuredIntake.Enabled || configuredIntake.Disabled {
 		return &repairError{message: "project tracker intake changed after preview; operator repair is required"}
 	}
-	effective := intake.WithDefaults()
+	effective, _ := project.Config.EffectiveTrackerIntake(p.defaults)
+	effective = effective.WithDefaults()
 	repository, resolveErr := domain.ResolveGitHubDependencyRepository(project.RepoOriginURL, effective)
 	if resolveErr != nil || !strings.EqualFold(repository, operation.Repository) {
 		return &repairError{message: "project GitHub repository changed after preview; operator must preview and approve the graph again"}

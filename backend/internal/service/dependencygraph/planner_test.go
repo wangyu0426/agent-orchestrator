@@ -583,6 +583,27 @@ func TestApplyResumesNeedsRepairAfterOperatorRepairsProviderFacts(t *testing.T) 
 	}
 }
 
+func TestApplyRevalidatesDaemonDefaultTrackerAssignee(t *testing.T) {
+	planner, store, writer, plan := graphPlannerFixture(t)
+	store.project.Config.TrackerIntake.Assignee = ""
+	planner, err := NewPlanner(store, writer, domain.ProjectDefaults{TrackerIntakeAssignee: "alice"}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	preview, err := planner.Preview(context.Background(), "demo", plan)
+	if err != nil {
+		t.Fatalf("Preview with inherited assignee: %v", err)
+	}
+
+	result, err := planner.Apply(context.Background(), "demo", approvedApply("demo", plan, preview))
+	if err != nil || result.State != "published" || result.RepairRequired {
+		t.Fatalf("Apply with inherited assignee = %#v, err=%v; want published", result, err)
+	}
+	if writer.createCalls != 2 || len(store.project.Config.TrackerIntake.DependencyRoots) != 1 {
+		t.Fatalf("effective intake publication = creates:%d roots:%#v", writer.createCalls, store.project.Config.TrackerIntake.DependencyRoots)
+	}
+}
+
 func TestApplyRejectsStaleApprovalBeforeAnyWrites(t *testing.T) {
 	planner, store, writer, plan := graphPlannerFixture(t)
 	preview, err := planner.Preview(context.Background(), "demo", plan)
