@@ -272,6 +272,7 @@ func TestGitHubBrokerGHPassesActionsLogAndArtifactReadsToGH(t *testing.T) {
 			}))
 			t.Cleanup(srv.Close)
 			writeRunFileFor(t, cfg, srv)
+			t.Setenv(githubbroker.EnvBrokerHost, "github.com")
 			t.Setenv("AO_SESSION_ID", "sess-42")
 			t.Setenv(githubbroker.EnvBrokerToken, "cap-secret-123")
 
