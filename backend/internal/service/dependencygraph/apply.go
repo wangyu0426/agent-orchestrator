@@ -563,12 +563,18 @@ func (p *Planner) verifyExpectedBase(ctx context.Context, repo domain.TrackerRep
 		}
 	}
 	plannedIssues := make([]int, 0, len(operation.IssueNumbers))
+	knownParents := make(map[int]int, len(operation.Preconditions))
+	for _, precondition := range operation.Preconditions {
+		if precondition.Number > 0 {
+			knownParents[precondition.Number] = precondition.ParentIssue
+		}
+	}
 	for _, number := range operation.IssueNumbers {
 		if number > 0 {
 			plannedIssues = append(plannedIssues, number)
 		}
 	}
-	overlaps, overlapErr := p.configuredRootOverlap(ctx, repo, plannedIssues, effective.DependencyRoots, nil)
+	overlaps, overlapErr := p.configuredRootOverlap(ctx, repo, plannedIssues, effective.DependencyRoots, nil, knownParents)
 	if errors.Is(overlapErr, errSubIssueScanLimit) || errors.Is(overlapErr, errInvalidSubIssueRef) {
 		return &repairError{message: "configured dependency root overlap could not be safely verified; operator repair is required"}
 	}

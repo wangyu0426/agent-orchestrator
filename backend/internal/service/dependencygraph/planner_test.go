@@ -177,6 +177,7 @@ type graphWriterFake struct {
 	assigneeValid        bool
 	ambiguousCreate      bool
 	rootTitleAfterCreate string
+	afterBlockedWrite    func()
 	defaultBranch        string
 }
 
@@ -373,6 +374,11 @@ func (w *graphWriterFake) AddBlockedBy(_ context.Context, _ domain.TrackerRepo, 
 	}
 	w.blockedBy[issue] = appendUniqueNumber(w.blockedBy[issue], blocker)
 	w.blockedWrites++
+	if w.afterBlockedWrite != nil {
+		afterWrite := w.afterBlockedWrite
+		w.afterBlockedWrite = nil
+		afterWrite()
+	}
 	return nil
 }
 func (w *graphWriterFake) references(numbers []int) []ports.GitHubIssueReference {
@@ -410,6 +416,20 @@ func graphPlannerFixture(t *testing.T) (*Planner, *plannerStoreFake, *graphWrite
 	return planner, store, writer, plan
 }
 
+func configuredRootAncestorPlan(writer *graphWriterFake) domain.TrackerDependencyGraphPlanRequest {
+	writer.issues[150] = ports.GitHubDependencyIssue{Number: 150, DatabaseID: 1500, Title: "Nested task", State: "open"}
+	writer.issues[200] = ports.GitHubDependencyIssue{Number: 200, DatabaseID: 2000, Title: "Plan root", State: "open"}
+	writer.parents[150] = 100
+	writer.children[100] = []int{150}
+	return domain.TrackerDependencyGraphPlanRequest{
+		RootKey: "root", ReleaseAssignee: "alice", CompletionPolicy: domain.TrackerNoPRCompletionClosedCompleted,
+		Nodes: []domain.TrackerDependencyGraphPlanNode{
+			{Key: "root", Issue: "#200"},
+			{Key: "task", Issue: "#150", PrerequisiteKeys: []string{"root"}},
+		},
+	}
+}
+
 func TestPreviewRejectsConfiguredRootNestedInExistingSubissueDescendants(t *testing.T) {
 	planner, store, writer, plan := graphPlannerFixture(t)
 	store.project.Config.TrackerIntake.DependencyRoots = []domain.TrackerDependencyRoot{{Issue: 150, ReleaseAssignee: "alice"}}
@@ -425,6 +445,47 @@ func TestPreviewRejectsConfiguredRootNestedInExistingSubissueDescendants(t *test
 	}
 	if writer.createCalls != 0 || writer.parentWrites != 0 || writer.blockedWrites != 0 || store.creates != 0 {
 		t.Fatalf("overlapping preview caused writes: creates=%d parents=%d blocked=%d operations=%d", writer.createCalls, writer.parentWrites, writer.blockedWrites, store.creates)
+	}
+}
+
+func TestPreviewRejectsPlannedIssueUnderConfiguredRootAncestor(t *testing.T) {
+	planner, store, writer, _ := graphPlannerFixture(t)
+	plan := configuredRootAncestorPlan(writer)
+	store.project.Config.TrackerIntake.DependencyRoots = []domain.TrackerDependencyRoot{{Issue: 100, ReleaseAssignee: "alice"}}
+
+	_, err := planner.Preview(context.Background(), "demo", plan)
+	var apiError *apierr.Error
+	if !errors.As(err, &apiError) || apiError.Code != "DEPENDENCY_GRAPH_INVALID" {
+		t.Fatalf("Preview error = %v, want configured-root ancestor rejection", err)
+	}
+	if writer.createCalls != 0 || writer.parentWrites != 0 || writer.blockedWrites != 0 || store.creates != 0 {
+		t.Fatalf("overlapping preview caused writes: creates=%d parents=%d blocked=%d operations=%d", writer.createCalls, writer.parentWrites, writer.blockedWrites, store.creates)
+	}
+}
+
+func TestApplyRejectsConfiguredRootAncestorAddedBeforePublication(t *testing.T) {
+	planner, store, writer, _ := graphPlannerFixture(t)
+	plan := configuredRootAncestorPlan(writer)
+	preview, err := planner.Preview(context.Background(), "demo", plan)
+	if err != nil {
+		t.Fatalf("Preview before configured ancestor is registered: %v", err)
+	}
+	writer.afterBlockedWrite = func() {
+		store.project.Config.TrackerIntake.DependencyRoots = []domain.TrackerDependencyRoot{{Issue: 100, ReleaseAssignee: "alice"}}
+	}
+
+	result, err := planner.Apply(context.Background(), "demo", approvedApply("demo", plan, preview))
+	if err != nil || result.State != "needs_repair" || !result.RepairRequired {
+		t.Fatalf("Apply after configured ancestor appears = %#v, err=%v; want fenced repair state", result, err)
+	}
+	if writer.createCalls != 0 || writer.parentWrites != 0 || writer.blockedWrites != 1 {
+		t.Fatalf("publication wrote unexpected graph facts: creates=%d parents=%d blocked=%d", writer.createCalls, writer.parentWrites, writer.blockedWrites)
+	}
+	if !store.active || len(store.project.Config.TrackerIntake.DependencyRoots) != 1 || store.project.Config.TrackerIntake.DependencyRoots[0].Issue != 100 {
+		t.Fatalf("operation was unfenced or overwrote configured roots: active=%t roots=%#v", store.active, store.project.Config.TrackerIntake.DependencyRoots)
+	}
+	if operation := store.operation[preview.IdempotencyKey]; operation.State != "needs_repair" || operation.GraphVerified {
+		t.Fatalf("operation incorrectly verified or published graph: %#v", operation)
 	}
 }
 

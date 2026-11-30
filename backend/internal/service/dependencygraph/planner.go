@@ -296,10 +296,12 @@ func (p *Planner) validatePlan(ctx context.Context, projectID domain.ProjectID, 
 		return invalid(err.Error())
 	}
 	knownChildren := make(map[int][]int, len(preconditions))
+	knownParents := make(map[int]int, len(preconditions))
 	for _, precondition := range preconditions {
 		knownChildren[precondition.Number] = append([]int(nil), precondition.Children...)
+		knownParents[precondition.Number] = precondition.ParentIssue
 	}
-	overlaps, overlapErr := p.configuredRootOverlap(ctx, repo, plannedIssues, intake.DependencyRoots, knownChildren)
+	overlaps, overlapErr := p.configuredRootOverlap(ctx, repo, plannedIssues, intake.DependencyRoots, knownChildren, knownParents)
 	if errors.Is(overlapErr, errSubIssueScanLimit) || errors.Is(overlapErr, errInvalidSubIssueRef) {
 		return invalid("could not safely verify overlap with configured project dependency roots: " + overlapErr.Error())
 	}
@@ -659,7 +661,7 @@ func validateSubIssueFanout(nodes map[string]domain.TrackerDependencyGraphPlanNo
 	return nil
 }
 
-func (p *Planner) configuredRootOverlap(ctx context.Context, repo domain.TrackerRepo, plannedIssues []int, roots []domain.TrackerDependencyRoot, knownChildren map[int][]int) (bool, error) {
+func (p *Planner) configuredRootOverlap(ctx context.Context, repo domain.TrackerRepo, plannedIssues []int, roots []domain.TrackerDependencyRoot, knownChildren map[int][]int, knownParents map[int]int) (bool, error) {
 	if len(roots) == 0 || len(plannedIssues) == 0 {
 		return false, nil
 	}
@@ -719,6 +721,56 @@ func (p *Planner) configuredRootOverlap(ctx context.Context, repo domain.Tracker
 			}
 			visited[child] = struct{}{}
 			queue = append(queue, child)
+		}
+	}
+
+	parentWalkDone := make(map[int]struct{})
+	for _, number := range plannedIssues {
+		issue := number
+		path := make(map[int]struct{})
+		chain := make([]int, 0)
+		for {
+			if _, overlaps := configured[issue]; overlaps {
+				return true, nil
+			}
+			if _, cycle := path[issue]; cycle {
+				return false, errInvalidSubIssueRef
+			}
+			if _, complete := parentWalkDone[issue]; complete {
+				break
+			}
+			path[issue] = struct{}{}
+			chain = append(chain, issue)
+
+			parent, cached := knownParents[issue]
+			if !cached {
+				reference, err := p.tracker.GetParentIssue(ctx, repo, issue)
+				if err != nil {
+					return false, err
+				}
+				if reference != nil {
+					if reference.Number <= 0 || !strings.EqualFold(reference.Repository, repo.Native) {
+						return false, errInvalidSubIssueRef
+					}
+					parent = reference.Number
+				}
+			}
+			if parent == 0 {
+				break
+			}
+			if _, overlaps := configured[parent]; overlaps {
+				return true, nil
+			}
+			if _, exists := visited[parent]; !exists {
+				if len(visited) >= domain.MaxTrackerDependencyPlanNodes {
+					return false, errSubIssueScanLimit
+				}
+				visited[parent] = struct{}{}
+			}
+			issue = parent
+		}
+		for _, issue := range chain {
+			parentWalkDone[issue] = struct{}{}
 		}
 	}
 	return false, nil
