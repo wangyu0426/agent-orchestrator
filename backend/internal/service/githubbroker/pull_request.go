@@ -63,7 +63,7 @@ func (b *Broker) CreatePullRequest(ctx context.Context, req PullRequestCreateReq
 	if b == nil {
 		return PullRequestCreateResponse{}, ErrDisabled
 	}
-	fullRepo, repoName, err := b.authorize(IssueRequest{
+	_, fullRepo, repoName, err := b.authorize(IssueRequest{
 		SessionID: req.SessionID, BrokerToken: req.BrokerToken, Host: req.Host, Repository: req.Repository,
 	})
 	if err != nil {

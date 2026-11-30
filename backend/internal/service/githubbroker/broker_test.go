@@ -141,7 +141,7 @@ func TestBroker_ScopedIssuanceExpiryRefreshAndConcurrency(t *testing.T) {
 	if len(lastRepos) != 1 || lastRepos[0] != "agent-orchestrator" {
 		t.Fatalf("expected single-repo scope [agent-orchestrator], got %v", lastRepos)
 	}
-	if lastPerms["contents"] != "write" || lastPerms["pull_requests"] != "read" || lastPerms["administration"] != "" {
+	if lastPerms["contents"] != "write" || lastPerms["pull_requests"] != "read" || lastPerms["actions"] != "read" || lastPerms["workflows"] != "" || lastPerms["administration"] != "" {
 		t.Fatalf("unexpected least-privilege permissions: %v", lastPerms)
 	}
 
@@ -163,6 +163,139 @@ func TestBroker_ScopedIssuanceExpiryRefreshAndConcurrency(t *testing.T) {
 	}
 	if got := calls.Load(); got != 2 {
 		t.Fatalf("expected 2 GitHub token exchanges after refresh, got %d", got)
+	}
+}
+
+func TestBroker_WorkflowWriteIsProjectScopedAndUsesDistinctCacheScope(t *testing.T) {
+	now := time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC)
+	var mu sync.Mutex
+	var requests []struct {
+		Repositories []string          `json:"repositories"`
+		Permissions  map[string]string `json:"permissions"`
+	}
+	provider, _ := newMockGitHubProvider(t, func() time.Time { return now }, func(w http.ResponseWriter, r *http.Request) {
+		var request struct {
+			Repositories []string          `json:"repositories"`
+			Permissions  map[string]string `json:"permissions"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+			t.Errorf("decode token request: %v", err)
+		}
+		mu.Lock()
+		requests = append(requests, request)
+		index := len(requests)
+		mu.Unlock()
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"token":        fmt.Sprintf("ghs_scope_token_%02d_abcdefghij", index),
+			"expires_at":   now.Add(time.Hour).Format(time.RFC3339),
+			"repositories": []map[string]string{{"full_name": "org/repo"}},
+		})
+	})
+	broker, err := New(Config{Provider: provider, AllowedRepos: []string{"org/repo", "org/other"}})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	workflowWrite := true
+	broker.SetWorkerWorkflowWriteResolver(func(_ context.Context, sessionID domain.SessionID, projectID domain.ProjectID, repository string) (bool, error) {
+		if repository != "org/repo" {
+			return false, fmt.Errorf("unexpected repository binding %q", repository)
+		}
+		if projectID == "project-enabled" && sessionID == "worker-enabled" {
+			return workflowWrite, nil
+		}
+		if projectID == "project-default" && sessionID == "worker-default" {
+			return false, nil
+		}
+		return false, fmt.Errorf("unexpected project/session binding")
+	})
+	enabledCapability, err := broker.RegisterSession("worker-enabled", "project-enabled", []string{"org/repo"})
+	if err != nil {
+		t.Fatalf("RegisterSession enabled: %v", err)
+	}
+	defaultCapability, err := broker.RegisterSession("worker-default", "project-default", []string{"org/repo"})
+	if err != nil {
+		t.Fatalf("RegisterSession default: %v", err)
+	}
+
+	issue := func(sessionID, capability string) IssueResponse {
+		t.Helper()
+		resp, issueErr := broker.IssueToken(context.Background(), IssueRequest{
+			SessionID: domain.SessionID(sessionID), BrokerToken: capability, Repository: "org/repo",
+		})
+		if issueErr != nil {
+			t.Fatalf("IssueToken(%s): %v", sessionID, issueErr)
+		}
+		return resp
+	}
+	wide := issue("worker-enabled", enabledCapability)
+	if got := requests[0].Permissions; got["actions"] != "read" || got["workflows"] != "write" || got["actions"] == "write" {
+		t.Fatalf("opted-in permissions = %v, want actions:read and workflows:write only", got)
+	}
+	if len(requests[0].Repositories) != 1 || requests[0].Repositories[0] != "repo" {
+		t.Fatalf("opted-in repository scope = %v, want [repo]", requests[0].Repositories)
+	}
+
+	// The same repository under a project with the opt-in off receives a distinct,
+	// narrower token rather than the already-cached workflow-write token.
+	narrow := issue("worker-default", defaultCapability)
+	if narrow.Token == wide.Token {
+		t.Fatalf("default project reused the broader cached token %q", narrow.Token)
+	}
+	if got := requests[1].Permissions; got["actions"] != "read" || got["workflows"] != "" || got["actions"] == "write" {
+		t.Fatalf("default permissions = %v, want actions:read without workflows or actions write", got)
+	}
+	if len(requests[1].Repositories) != 1 || requests[1].Repositories[0] != "repo" {
+		t.Fatalf("default repository scope = %v, want [repo]", requests[1].Repositories)
+	}
+
+	workflowWrite = false
+	transitioned := issue("worker-enabled", enabledCapability)
+	if transitioned.Token == wide.Token || transitioned.Token != narrow.Token {
+		t.Fatalf("workflow-write-off transition token = %q, want the existing narrow token %q", transitioned.Token, narrow.Token)
+	}
+	if len(requests) != 2 {
+		t.Fatalf("scope transition minted an unexpected token: %+v", requests)
+	}
+	if err := broker.InvalidateToken(context.Background(), IssueRequest{SessionID: "worker-enabled", BrokerToken: enabledCapability, Repository: "org/repo"}); err != nil {
+		t.Fatalf("InvalidateToken after workflow-write-off: %v", err)
+	}
+	issue("worker-enabled", enabledCapability)
+	if len(requests) != 3 || requests[2].Permissions["workflows"] != "" {
+		t.Fatalf("post-invalidation scope requests = %+v, want default-scope mint", requests)
+	}
+
+	if _, err := broker.IssueToken(context.Background(), IssueRequest{
+		SessionID: "worker-enabled", BrokerToken: enabledCapability, Repository: "org/other",
+	}); !errors.Is(err, ErrForbiddenRepo) {
+		t.Fatalf("cross-repository request error = %v, want ErrForbiddenRepo", err)
+	}
+}
+
+func TestBroker_WorkerWorkflowPermissionGrantErrorIsActionableAndRedacted(t *testing.T) {
+	now := time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC)
+	provider, _ := newMockGitHubProvider(t, func() time.Time { return now }, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte(`{"message":"Resource not accessible by integration; ghs_sensitive1234567890abcdef"}`))
+	})
+	broker, err := New(Config{Provider: provider, AllowedRepos: []string{"org/repo"}})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	broker.SetWorkerWorkflowWriteResolver(func(context.Context, domain.SessionID, domain.ProjectID, string) (bool, error) { return true, nil })
+	capability, err := broker.RegisterSession("worker", "project", []string{"org/repo"})
+	if err != nil {
+		t.Fatalf("RegisterSession: %v", err)
+	}
+	_, err = broker.IssueToken(context.Background(), IssueRequest{SessionID: "worker", BrokerToken: capability})
+	if !errors.Is(err, ErrPermissionGrantRequired) {
+		t.Fatalf("IssueToken error = %v, want ErrPermissionGrantRequired", err)
+	}
+	if !strings.Contains(err.Error(), "Actions: read") || !strings.Contains(err.Error(), "Workflows: write") || !strings.Contains(err.Error(), "installation has access to this repository") {
+		t.Fatalf("permission error lacks actionable approval guidance: %v", err)
+	}
+	if strings.Contains(err.Error(), "ghs_sensitive1234567890abcdef") {
+		t.Fatalf("permission error exposed a credential: %v", err)
 	}
 }
 

@@ -14,7 +14,10 @@ The worker credential broker extends [GitHub App Authentication for AO Daemon](g
   - `metadata: read`
   - `checks: read`
   - `statuses: read`
-  - Administrative, workflow, and organization permissions are excluded.
+  - `actions: read`
+  - `workflows: write` only when the registered project opts in with `workerWorkflowWrite: true`.
+  - `actions: write`, administrative, and organization permissions are excluded.
+- **Project-derived workflow scope**: The daemon resolves the authenticated session's registered project and repository from SQLite and the broker grant. It fails closed when the durable session, project, and repository bindings disagree or are ambiguous. Worker request fields, issue text, and mutable worktree configuration cannot request extra permissions.
 - **No static `GH_TOKEN` & no global `gh` mutation**:
   - Git operations use `ao github-broker git-credential` (`get` fetches/refreshes on demand, `store` is a no-op, `erase` invalidates the cached token).
   - Read-only and other supported `gh` operations run through a session-scoped `gh` shim (`ao github-broker gh`) that fetches a fresh token on demand, injects it into only that child `gh` process, and sets `GH_CONFIG_DIR` to an isolated temporary directory.
@@ -32,6 +35,12 @@ The worker broker is **opt-in** and requires `AO_GITHUB_APP_ENABLED=on`.
 | `AO_GITHUB_APP_INSTALLATION_OWNER` | Yes (when broker enabled) | GitHub org/account owner for the installation, used to bind `AO_GITHUB_APP_REPOSITORIES` to canonical `owner/repo` identities. |
 | `AO_GITHUB_APP_WORKER_ISOLATION` | No (default `strict`) | Isolation verification mode: `strict`, `external-sandbox`, or `unsafe-same-uid`. |
 | `AO_GITHUB_APP_HOST` | No (default `github.com`) | GitHub host served by the broker. |
+
+Every brokered worker token includes `actions:read` so workers can inspect workflow runs, jobs, logs, and artifacts. The Worker App installation must approve Actions read for its repositories before the daemon is upgraded to request this scope. A denied installation scope returns a redacted error directing the operator to approve the requested permissions and verify repository access; AO does not retry with a weaker or personal credential.
+
+`workerWorkflowWrite` is a project configuration field, not an environment variable or worker request option. It defaults to `false`; enabling it adds `workflows:write` only for sessions bound to that project and repository. The broker still requests a single-repository installation token. The PR-create token remains separate (`contents:read`, `pull_requests:write`, `metadata:read`), and Reviewer App permissions and identities are unchanged.
+
+Grant workflow-write only to trusted repositories with controlled workflow execution, appropriate runner isolation, scoped secrets, and review of workflow changes. A pull request can execute workflows before merge, particularly on self-hosted runners. Human merge approval remains required, but it does not isolate code that runs before merge. Actions logs and artifacts can contain sensitive data; keep tokens single-repository scoped and retain AO's credential redaction.
 
 All `AO_GITHUB_APP_*` variables are scrubbed from the daemon environment at startup via `config.ScrubGitHubAppEnv()`.
 
@@ -95,8 +104,15 @@ author.
 ### Rollout / Live Smoke Verification Checklist
 
 1. Obtain operator approval before running any live smoke; this change does not create live PRs or deploy.
-2. Configure distinct Reviewer and Worker Apps, `AO_GITHUB_APP_WORKER_APP_ENABLED=on`, `AO_GITHUB_APP_WORKER_BROKER_ENABLED=on`, and an appropriate `AO_GITHUB_APP_WORKER_ISOLATION` setting.
-3. In a disposable repository/branch, exercise **Codex** and **AGY** separately:
+2. Before deploying the new default token scope, approve the Worker App's **Actions: read** permission on its GitHub installation and verify it is approved for each repository AO should manage. Refreshing a token cannot change an installation's approved permissions.
+3. Configure distinct Reviewer and Worker Apps, `AO_GITHUB_APP_WORKER_APP_ENABLED=on`, `AO_GITHUB_APP_WORKER_BROKER_ENABLED=on`, and an appropriate `AO_GITHUB_APP_WORKER_ISOLATION` setting.
+4. In a disposable authorized repository and worker session, run the ordinary read-only Actions smoke through the brokered `gh` shim:
+   ```sh
+   gh run view <run-id> --log-failed --repo owner/repo
+   gh run download <run-id> --repo owner/repo
+   ```
+   Confirm both use the expected run in the authorized repository. Logs and artifacts may contain sensitive data; keep downloaded files private and remove them after review. This procedure is guidance only; it is not evidence of a live smoke.
+5. For workflow engineering, opt in only a trusted project with appropriate runner, secrets, and workflow execution controls. Confirm the Worker App installation has approved **Workflows: write** before attempting a workflow-file push. In a disposable branch, exercise **Codex** and **AGY** separately:
    - Push with the Worker App, then create through `gh pr create`; confirm the PR author is the Worker App bot, including after token refresh/expiry.
    - Try a wrong session, repository, or head branch and direct `gh api POST .../pulls`; confirm each fails without a personal-token fallback.
    - Submit the native review and confirm its actor is the Reviewer App.
@@ -110,7 +126,11 @@ author.
 3. Restart/relaunch any live worker sessions that were started while broker mode was enabled. Because daemon startup adopts surviving worker runtimes, those existing processes still carry the broker `PATH` shim and scrubbed personal credentials in their environment and will receive `503` from the disabled broker until relaunched.
 4. Verify newly launched workers resume using the configured legacy credential chain. A forward deployment that keeps broker mode enabled requires the distinct Worker App and its repository `Pull requests: write` permission; older persisted grants regain branch bindings from durable session/worktree state at daemon startup without rotating their session capability.
 
-Workers that already received an installation token from an older daemon may
-hold its previous permission set until that token expires (at most one hour).
-Restart workers after upgrading and allow any previously issued token to expire
-before treating the permission reduction as complete.
+Workers that already received an installation token may hold its previous
+permission set until that token expires (at most one hour). A project setting
+transition changes the scope requested on the next broker call and selects a
+different provider cache key, but cannot revoke a token already issued to a
+worker or held by GitHub. Restart workers after disabling workflow-write and
+allow any previously issued token to expire before treating the permission
+reduction as complete. The broker invalidates only the current effective scope;
+it does not claim to revoke previously issued installation tokens.

@@ -12,6 +12,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 
+	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/service/githubapp"
 	"github.com/aoagents/agent-orchestrator/backend/internal/service/githubbroker"
 )
@@ -20,9 +21,15 @@ type stubTokenMinter struct {
 	token     string
 	expiresAt time.Time
 	invalided int
+	mintErr   error
+	minted    []githubapp.ScopedTokenRequest
 }
 
 func (s *stubTokenMinter) MintScopedToken(_ context.Context, req githubapp.ScopedTokenRequest) (githubapp.ScopedToken, error) {
+	s.minted = append(s.minted, req)
+	if s.mintErr != nil {
+		return githubapp.ScopedToken{}, s.mintErr
+	}
 	return githubapp.ScopedToken{
 		Token:        s.token,
 		ExpiresAt:    s.expiresAt,
@@ -61,7 +68,7 @@ func TestMountGitHubBroker_LoopbackAuthAndFailClosed(t *testing.T) {
 	mountGitHubBroker(r, broker)
 
 	// Happy path on loopback.
-	body := bytes.NewBufferString(`{"session_id":"sess-1","host":"github.com","repository":"wangyu0426/agent-orchestrator"}`)
+	body := bytes.NewBufferString(`{"session_id":"sess-1","host":"github.com","repository":"wangyu0426/agent-orchestrator","permissions":{"workflows":"write","actions":"write"}}`)
 	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:4242/internal/github/broker/token", body)
 	req.Host = "127.0.0.1:4242"
 	req.Header.Set("Authorization", "Bearer "+sessToken)
@@ -79,6 +86,9 @@ func TestMountGitHubBroker_LoopbackAuthAndFailClosed(t *testing.T) {
 	}
 	if resp.Token != minter.token || resp.Username != githubbroker.GitUsername {
 		t.Fatalf("unexpected response: %+v", resp)
+	}
+	if got := minter.minted[0].Permissions; got["actions"] != "read" || got["workflows"] != "" || got["actions"] == "write" {
+		t.Fatalf("worker-supplied permission fields changed the minted scope: %v", got)
 	}
 
 	// Missing bearer token -> 401.
@@ -119,6 +129,39 @@ func TestMountGitHubBroker_LoopbackAuthAndFailClosed(t *testing.T) {
 	lanHandler.ServeHTTP(lanRec, lanReq)
 	if lanRec.Code != http.StatusNotFound {
 		t.Fatalf("expected 404 on LAN listener, got %d", lanRec.Code)
+	}
+}
+
+func TestMountGitHubBroker_PermissionGrantErrorIsActionableAndRedacted(t *testing.T) {
+	minter := &stubTokenMinter{mintErr: githubapp.ErrScopeDenied}
+	broker, err := githubbroker.New(githubbroker.Config{
+		Provider: minter, AllowedRepos: []string{"wangyu0426/agent-orchestrator"},
+	})
+	if err != nil {
+		t.Fatalf("githubbroker.New: %v", err)
+	}
+	broker.SetWorkerWorkflowWriteResolver(func(context.Context, domain.SessionID, domain.ProjectID, string) (bool, error) { return true, nil })
+	capability, err := broker.RegisterSession("sess-grant", "project-grant", []string{"wangyu0426/agent-orchestrator"})
+	if err != nil {
+		t.Fatalf("RegisterSession: %v", err)
+	}
+	r := chi.NewRouter()
+	mountGitHubBroker(r, broker)
+	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:4242/internal/github/broker/token", bytes.NewBufferString(`{"session_id":"sess-grant"}`))
+	req.Host = "127.0.0.1:4242"
+	req.Header.Set("Authorization", "Bearer "+capability)
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "GITHUB_BROKER_PERMISSION_GRANT_REQUIRED") {
+		t.Fatalf("permission rejection status=%d body=%q", rec.Code, rec.Body.String())
+	}
+	for _, want := range []string{"Actions: read", "Workflows: write", "installation has access to this repository"} {
+		if !strings.Contains(rec.Body.String(), want) {
+			t.Errorf("permission rejection body %q lacks %q", rec.Body.String(), want)
+		}
+	}
+	if strings.Contains(rec.Body.String(), "ghs_") {
+		t.Fatalf("permission rejection exposed a credential: %q", rec.Body.String())
 	}
 }
 

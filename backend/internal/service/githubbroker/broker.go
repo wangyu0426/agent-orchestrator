@@ -43,6 +43,9 @@ var (
 	ErrUnauthorized = errors.New("githubbroker: unauthorized session credential")
 	// ErrForbiddenRepo indicates the requested repository is not bound to the session or allowed by the App.
 	ErrForbiddenRepo = errors.New("githubbroker: repository not authorized for session")
+	// ErrPermissionGrantRequired indicates that the Worker App installation
+	// rejected a requested scope that its operator must approve.
+	ErrPermissionGrantRequired = errors.New("githubbroker: Worker App installation permission approval required")
 	// ErrInvalidRequest indicates a malformed broker request.
 	ErrInvalidRequest = errors.New("githubbroker: invalid request")
 	// ErrUnsupportedIsolation indicates the host/sandbox configuration does not isolate the private key from workers.
@@ -62,9 +65,9 @@ var (
 )
 
 // DefaultWorkerPermissions defines the least-privilege GitHub App permissions
-// minted for worker git push and generic gh/API operations. PR creation uses
-// a separate daemon-held token. Administrative, workflow, and organization
-// permissions are intentionally excluded.
+// minted for worker git push and generic gh/API operations. Project opt-in can
+// add workflows:write; PR creation uses a separate daemon-held token.
+// Administrative, Actions write, and organization permissions are excluded.
 var DefaultWorkerPermissions = map[string]string{
 	"contents":      "write",
 	"pull_requests": "read",
@@ -72,6 +75,7 @@ var DefaultWorkerPermissions = map[string]string{
 	"metadata":      "read",
 	"checks":        "read",
 	"statuses":      "read",
+	"actions":       "read",
 }
 
 // PullRequestCreatePermissions are held by the daemon during PR creation and
@@ -134,16 +138,17 @@ type sessionGrant struct {
 type Broker struct {
 	provider TokenMinter
 	// allowedRepos maps normalized lowercase "owner/repo" -> repo name (without owner).
-	allowedRepos   map[string]string
-	githubHost     string
-	permissions    map[string]string
-	grantsPath     string
-	apiBaseURL     string
-	httpClient     *http.Client
-	createPR       bool
-	logger         *slog.Logger
-	sessionActive  func(ctx context.Context, id domain.SessionID) (bool, error)
-	branchResolver func(ctx context.Context, id domain.SessionID) (map[string]RepositoryBranch, error)
+	allowedRepos          map[string]string
+	githubHost            string
+	permissions           map[string]string
+	grantsPath            string
+	apiBaseURL            string
+	httpClient            *http.Client
+	createPR              bool
+	logger                *slog.Logger
+	sessionActive         func(ctx context.Context, id domain.SessionID) (bool, error)
+	branchResolver        func(ctx context.Context, id domain.SessionID) (map[string]RepositoryBranch, error)
+	workflowWriteResolver func(ctx context.Context, sessionID domain.SessionID, projectID domain.ProjectID, repository string) (bool, error)
 
 	mu         sync.RWMutex
 	createPRMu sync.Mutex
@@ -302,6 +307,18 @@ func (b *Broker) SetSessionBranchResolver(fn func(ctx context.Context, id domain
 	}
 	b.mu.Lock()
 	b.branchResolver = fn
+	b.mu.Unlock()
+}
+
+// SetWorkerWorkflowWriteResolver installs the durable project/repository
+// policy lookup used to add the single optional workflows:write permission.
+// The resolver cannot supply arbitrary token permissions.
+func (b *Broker) SetWorkerWorkflowWriteResolver(fn func(ctx context.Context, sessionID domain.SessionID, projectID domain.ProjectID, repository string) (bool, error)) {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	b.workflowWriteResolver = fn
 	b.mu.Unlock()
 }
 
@@ -485,7 +502,7 @@ func (b *Broker) IssueToken(ctx context.Context, req IssueRequest) (IssueRespons
 	if b == nil {
 		return IssueResponse{}, ErrDisabled
 	}
-	fullRepo, repoName, err := b.authorize(req)
+	projectID, fullRepo, repoName, err := b.authorize(req)
 	if err != nil {
 		return IssueResponse{}, err
 	}
@@ -502,13 +519,20 @@ func (b *Broker) IssueToken(ctx context.Context, req IssueRequest) (IssueRespons
 			return IssueResponse{}, ErrUnauthorized
 		}
 	}
+	permissions, err := b.workerPermissions(ctx, req.SessionID, projectID, fullRepo)
+	if err != nil {
+		return IssueResponse{}, err
+	}
 
 	mintReq := githubapp.ScopedTokenRequest{
 		Repositories: []string{repoName},
-		Permissions:  cloneMap(b.permissions),
+		Permissions:  permissions,
 	}
 	scoped, err := b.provider.MintScopedToken(ctx, mintReq)
 	if err != nil {
+		if errors.Is(err, githubapp.ErrScopeDenied) {
+			return IssueResponse{}, workerPermissionGrantError(permissions)
+		}
 		return IssueResponse{}, fmt.Errorf("githubbroker: mint token: %w", errors.New(githubapp.Redact(err.Error())))
 	}
 	// Verify that the GitHub installation actually minted a token bound to the
@@ -530,70 +554,101 @@ func (b *Broker) IssueToken(ctx context.Context, req IssueRequest) (IssueRespons
 
 // InvalidateToken authenticates the caller and evicts the cached token for the
 // session's authorized repository scope so the next request mints a fresh one.
-func (b *Broker) InvalidateToken(_ context.Context, req IssueRequest) error {
+func (b *Broker) InvalidateToken(ctx context.Context, req IssueRequest) error {
 	if b == nil {
 		return ErrDisabled
 	}
-	_, repoName, err := b.authorize(req)
+	projectID, fullRepo, repoName, err := b.authorize(req)
+	if err != nil {
+		return err
+	}
+	permissions, err := b.workerPermissions(ctx, req.SessionID, projectID, fullRepo)
 	if err != nil {
 		return err
 	}
 	b.provider.InvalidateScopedToken(githubapp.ScopedTokenRequest{
 		Repositories: []string{repoName},
-		Permissions:  cloneMap(b.permissions),
+		Permissions:  permissions,
 	})
 	return nil
 }
 
-func (b *Broker) authorize(req IssueRequest) (fullRepo, repoName string, err error) {
+func (b *Broker) workerPermissions(ctx context.Context, sessionID domain.SessionID, projectID domain.ProjectID, repository string) (map[string]string, error) {
+	permissions := cloneMap(b.permissions)
+	b.mu.RLock()
+	resolver := b.workflowWriteResolver
+	b.mu.RUnlock()
+	if resolver == nil {
+		return permissions, nil
+	}
+	enabled, err := resolver(ctx, sessionID, projectID, repository)
+	if err != nil {
+		return nil, fmt.Errorf("githubbroker: resolve worker workflow permission: %w", err)
+	}
+	if enabled {
+		permissions["workflows"] = "write"
+	}
+	return permissions, nil
+}
+
+func workerPermissionGrantError(permissions map[string]string) error {
+	requested := []string{"Actions: read"}
+	if permissions["workflows"] == "write" {
+		requested = append(requested, "Workflows: write")
+	}
+	return fmt.Errorf("%w: github rejected the requested Worker App token scope; confirm the installation has access to this repository and has approved %s, then retry", ErrPermissionGrantRequired, strings.Join(requested, " and "))
+}
+
+func (b *Broker) authorize(req IssueRequest) (projectID domain.ProjectID, fullRepo, repoName string, err error) {
 	if strings.TrimSpace(string(req.SessionID)) == "" || strings.TrimSpace(req.BrokerToken) == "" {
-		return "", "", ErrUnauthorized
+		return "", "", "", ErrUnauthorized
 	}
 
 	host := strings.ToLower(strings.TrimSpace(req.Host))
 	if host != "" && host != b.githubHost {
-		return "", "", fmt.Errorf("%w: unsupported host %q", ErrInvalidRequest, host)
+		return "", "", "", fmt.Errorf("%w: unsupported host %q", ErrInvalidRequest, host)
 	}
 
 	b.mu.RLock()
 	grant, ok := b.grants[req.SessionID]
 	if !ok || grant.revoked || grant.verifier == "" {
 		b.mu.RUnlock()
-		return "", "", ErrUnauthorized
+		return "", "", "", ErrUnauthorized
 	}
 	expected := grant.verifier
+	projectID = grant.projectID
 	allowedRepos := grant.allowedRepos
 	canonicalFull := grant.canonicalFull
 	b.mu.RUnlock()
 
 	presented := tokenVerifier(req.SessionID, req.BrokerToken)
 	if !hmac.Equal([]byte(expected), []byte(presented)) {
-		return "", "", ErrUnauthorized
+		return "", "", "", ErrUnauthorized
 	}
 
 	rawRepo := strings.TrimSpace(req.Repository)
 	if rawRepo == "" {
 		if len(allowedRepos) == 1 {
 			for k, name := range allowedRepos {
-				return canonicalFull[k], name, nil
+				return projectID, canonicalFull[k], name, nil
 			}
 		}
-		return "", "", fmt.Errorf("%w: repository is required for multi-repository session", ErrInvalidRequest)
+		return "", "", "", fmt.Errorf("%w: repository is required for multi-repository session", ErrInvalidRequest)
 	}
 
 	parsedFull, _, err := parseOwnerRepo(rawRepo)
 	if err != nil {
-		return "", "", fmt.Errorf("%w: %w", ErrForbiddenRepo, err)
+		return "", "", "", fmt.Errorf("%w: %w", ErrForbiddenRepo, err)
 	}
 	key := strings.ToLower(parsedFull)
 	boundName, ok := allowedRepos[key]
 	if !ok {
-		return "", "", fmt.Errorf("%w: repository %q is not bound to session %s", ErrForbiddenRepo, parsedFull, req.SessionID)
+		return "", "", "", fmt.Errorf("%w: repository %q is not bound to session %s", ErrForbiddenRepo, parsedFull, req.SessionID)
 	}
 	if _, ok := b.allowedRepos[key]; !ok {
-		return "", "", fmt.Errorf("%w: repository %q is not in the GitHub App allowlist", ErrForbiddenRepo, parsedFull)
+		return "", "", "", fmt.Errorf("%w: repository %q is not in the GitHub App allowlist", ErrForbiddenRepo, parsedFull)
 	}
-	return canonicalFull[key], boundName, nil
+	return projectID, canonicalFull[key], boundName, nil
 }
 
 func tokenVerifier(sessionID domain.SessionID, token string) string {

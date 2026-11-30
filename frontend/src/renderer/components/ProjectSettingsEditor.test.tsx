@@ -12,7 +12,7 @@ const initialValues: ProjectSettingsDraft = {
 	workerMode: "", orchestratorMode: "", reviewerMode: "",
 	workerEffort: "", orchestratorEffort: "", reviewerEffort: "",
 	workerPermissions: "auto", orchestratorPermissions: "auto", reviewerPermissions: "",
-	autoReview: true, intakeEnabled: false, intakeRepo: "", intakeAssignee: "",
+	autoReview: true, workerWorkflowWrite: false, intakeEnabled: false, intakeRepo: "", intakeAssignee: "",
 };
 
 function setup(cloud: boolean, save = vi.fn().mockResolvedValue({})) {
@@ -20,7 +20,7 @@ function setup(cloud: boolean, save = vi.fn().mockResolvedValue({})) {
 	const client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
 	render(<QueryClientProvider client={client}><TooltipProvider>
 		<ProjectSettingsEditor initialValues={initialValues} section="general"
-			capabilities={{ workflow: true, sessionPrefix: !cloud, intake: !cloud, reviewer: true, requiredAgents: !cloud, requiredBranch: cloud, nameLimit: cloud ? 120 : 100, runtimeDefaults: cloud }}
+			capabilities={{ workflow: true, sessionPrefix: !cloud, intake: !cloud, reviewer: true, requiredAgents: !cloud, requiredBranch: cloud, nameLimit: cloud ? 120 : 100, runtimeDefaults: cloud, workerWorkflowWrite: !cloud }}
 			details={[]} modelScope={() => ""} renderAgent={() => null} save={save} onSaveState={onSaveState} />
 	</TooltipProvider></QueryClientProvider>);
 	return { save, onSaveState };
@@ -44,6 +44,19 @@ describe.each([false, true])("shared settings page, Cloud=%s", (cloud) => {
 		await edit("Default branch", "develop");
 		await waitFor(() => expect(save).toHaveBeenCalledTimes(2));
 		expect(save).toHaveBeenLastCalledWith(expect.objectContaining({ displayName: "Renamed project", defaultBranch: "develop" }));
+	});
+
+	it("exposes worker workflow writes only to local project settings", async () => {
+		const { save } = setup(cloud);
+		const toggle = screen.queryByRole("switch", { name: "Allow workers to edit GitHub Actions workflows" });
+		if (cloud) {
+			expect(toggle).not.toBeInTheDocument();
+			return;
+		}
+		if (!toggle) throw new Error("local workflow permission toggle is missing");
+		expect(toggle).not.toBeChecked();
+		await userEvent.click(toggle);
+		await waitFor(() => expect(save).toHaveBeenLastCalledWith(expect.objectContaining({ workerWorkflowWrite: true })));
 	});
 
 	it("validates a blank name and recovers after editing without a write", async () => {

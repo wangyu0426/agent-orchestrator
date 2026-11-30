@@ -42,6 +42,7 @@ ao project rm <project-id>
 | `canonicalRepoURL` | Trusted upstream for numeric PR claims. It does not change where Orchestrator checks out or pushes. |
 | `autoReview` | Default automatic-review setting copied to new worker sessions. |
 | `workersRequestReview` | When `true`, new workers request an Orchestrator review of their own PR once it is ready, and again after each fix. When unset, workers ask the user or orchestrator before starting one. |
+| `workerWorkflowWrite` | Opts this project into `workflows:write` for brokered worker tokens. Defaults to `false`; Actions log and artifact reads use the default `actions:read` permission. |
 | `defaultBranch` | Base branch for new Git worktrees. Defaults to `auto`. |
 | `sessionPrefix` | Prefix for generated session identifiers. |
 | `env` | Extra environment variables passed to agent runtimes. |
@@ -60,6 +61,20 @@ ao project rm <project-id>
 | `containerReap` | Project-wide opt-out from Orchestrator's session-container cleanup. |
 
 `symlinks`, `agentRulesFile`, and `orchestratorRulesFile` must stay inside the repository. Orchestrator rejects absolute paths and paths that traverse outside it. Scratch projects do not support Git-only fields such as `defaultBranch` or `symlinks`.
+
+### Worker GitHub Actions permissions
+
+When the GitHub App worker broker is enabled, every worker receives `actions:read` for its registered repository so it can inspect run and job logs and download artifacts. The Worker App installation must approve Actions read before deploying that default scope. `actions:write` is never granted.
+
+`workerWorkflowWrite` defaults to `false`. Enable it in Project Settings only for a trusted repository whose runners, secrets, and workflow execution are appropriately controlled. For example, include this field in the project's `config` object:
+
+```json
+{
+  "workerWorkflowWrite": true
+}
+```
+
+This opt-in adds only `workflows:write` to that project's broker token. A pull request can run workflows before merge, especially on self-hosted runners. Human merge approval does not isolate pre-merge workflow execution. The repository's GitHub App credential broker guide covers installation approval, rollout, smoke checks, and token-expiry limitations.
 
 ### Choose a base branch
 

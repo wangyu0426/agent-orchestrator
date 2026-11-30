@@ -260,9 +260,12 @@ type projectConfig struct {
 	TerminateOnPRMerge    *bool                `json:"terminateOnPrMerge,omitempty"`
 	// WorkersRequestReview must round-trip through set-config so a CLI edit
 	// of another field never silently turns it off.
-	WorkersRequestReview bool                     `json:"workersRequestReview,omitempty"`
-	PRCommentFeedback    *prCommentFeedbackConfig `json:"prCommentFeedback,omitempty"`
-	Reviewers            []reviewerConfig         `json:"reviewers,omitempty"`
+	WorkersRequestReview bool `json:"workersRequestReview,omitempty"`
+	// WorkerWorkflowWrite is managed in Project Settings, but must round-trip
+	// when set-config changes another field.
+	WorkerWorkflowWrite bool                     `json:"workerWorkflowWrite,omitempty"`
+	PRCommentFeedback   *prCommentFeedbackConfig `json:"prCommentFeedback,omitempty"`
+	Reviewers           []reviewerConfig         `json:"reviewers,omitempty"`
 }
 
 // setConfigRequest mirrors the daemon's SetConfigInput body for

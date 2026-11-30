@@ -91,6 +91,9 @@ type ProjectConfig struct {
 	// the feature but check with the user or orchestrator before using it.
 	// Read at spawn, when the worker prompt is built.
 	WorkersRequestReview bool `json:"workersRequestReview,omitempty"`
+	// WorkerWorkflowWrite opts this project into granting its workers the
+	// GitHub App workflows:write permission. This is off by default.
+	WorkerWorkflowWrite bool `json:"workerWorkflowWrite,omitempty"`
 
 	// PRCommentFeedback controls opt-in ingestion of explicit top-level PR
 	// conversation feedback commands (`/ao review-feedback`). Default is off.

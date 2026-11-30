@@ -53,6 +53,9 @@ var (
 	ErrInvalidConfig = errors.New("githubapp: invalid configuration")
 	// ErrAuthFailed indicates GitHub rejected the App JWT or installation credentials.
 	ErrAuthFailed = errors.New("githubapp: authentication failed")
+	// ErrScopeDenied indicates GitHub rejected a requested installation-token
+	// repository or permission scope with HTTP 403.
+	ErrScopeDenied = errors.New("githubapp: installation token scope denied")
 	// ErrTokenExchange indicates a non-auth failure exchanging the JWT for an installation token.
 	ErrTokenExchange = errors.New("githubapp: installation token exchange failed")
 )
@@ -565,7 +568,10 @@ func (p *Provider) exchangeToken(ctx context.Context, repos []string, perms map[
 
 	if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusOK {
 		msg := extractGitHubMessage(body)
-		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		if resp.StatusCode == http.StatusForbidden {
+			return "", time.Time{}, nil, fmt.Errorf("%w: %w: status %d: %s", ErrAuthFailed, ErrScopeDenied, resp.StatusCode, Redact(msg))
+		}
+		if resp.StatusCode == http.StatusUnauthorized {
 			return "", time.Time{}, nil, fmt.Errorf("%w: status %d: %s", ErrAuthFailed, resp.StatusCode, Redact(msg))
 		}
 		return "", time.Time{}, nil, fmt.Errorf("%w: status %d: %s", ErrTokenExchange, resp.StatusCode, Redact(msg))

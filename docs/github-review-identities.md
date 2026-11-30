@@ -10,7 +10,7 @@ account for independent reviews and final merge authorization.
 
 | Role | Effective actor | Credential boundary | Repository permissions |
 | --- | --- | --- | --- |
-| Worker | Worker App bot, such as `yu-ao-worker[bot]` | The daemon's repo-scoped broker mints a short-lived, single-repository token for worker Git operations. A daemon-only PR-create operation uses a separate scoped Worker App token and verifies the returned PR actor, repository, head, and base. The App key stays in the daemon. | Worker token: `contents:write`, `pull_requests:read`, `issues:write`, `metadata:read`, `checks:read`, `statuses:read`. PR-create token: `contents:read`, `pull_requests:write`, `metadata:read`. No `workflows` or administrative permission. |
+| Worker | Worker App bot, such as `yu-ao-worker[bot]` | The daemon's repo-scoped broker mints a short-lived, single-repository token for worker Git operations. Its permission scope comes from the authenticated session's durable project and registered repository. A daemon-only PR-create operation uses a separate scoped Worker App token and verifies the returned PR actor, repository, head, and base. The App key stays in the daemon. | Worker token default: `contents:write`, `pull_requests:read`, `issues:write`, `metadata:read`, `checks:read`, `statuses:read`, `actions:read`. `workflows:write` is added only when that project explicitly sets `workerWorkflowWrite: true`. Never grant `actions:write`, administration, or organization permissions. PR-create token: `contents:read`, `pull_requests:write`, `metadata:read`. |
 | Reviewer | Daemon App bot, such as `yu-ao-bot[bot]` | The reviewer submits structured AO results. The daemon mints its own short-lived token with `pull_requests:write` and `metadata:read`; no App token or private key enters the reviewer harness. | Pull request reviews and metadata for configured repositories. |
 | Operator | A human GitHub account | Normal interactive GitHub login, kept separate from both App identities. `AO_GITHUB_APP_OPERATOR_LOGIN` is attribution metadata only; it does not authenticate or authorize provider actions. | Repository permissions assigned to the human by its owner. Use a human reviewer for the final merge gate. |
 
@@ -18,6 +18,13 @@ GitHub's create-review endpoint requires repository `Pull requests: write`.
 The reviewer token is restricted to the one configured repository and those
 permissions. Workers create PRs through the daemon-owned `gh pr create`
 boundary; the generic worker token has no `pull_requests:write` permission.
+Workers can read Actions runs, jobs, logs, and artifacts through the generic
+token's `actions:read` grant. The Worker App installation must approve Actions
+read before deploying that default scope. Project configuration cannot grant
+other permissions: the broker adds only the fixed `workflows:write` permission
+after checking the session's durable project and repository bindings. A
+different project cannot inherit a broader token because token cache keys
+include the effective permission scope.
 GitHub documents the [review endpoint and permission](https://docs.github.com/en/rest/pulls/reviews#create-a-review-for-a-pull-request)
 and the [line and side fields for inline comments](https://docs.github.com/en/rest/pulls/comments#create-a-review-comment-for-a-pull-request).
 
@@ -105,10 +112,16 @@ GitHub documents that events from `GITHUB_TOKEN` have workflow-trigger
 exceptions, while a GitHub App installation token can trigger the corresponding
 events; see [workflow trigger behavior](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/trigger-a-workflow).
 Check workflows that filter on `github.actor`, `author_association`, or a
-particular human login. The worker App does not receive `workflows:write`; a
-worker change that edits workflow files may therefore require a separate human
-path. Keep `pull_request_target` workflows especially constrained because
-they run in the base-branch context.
+particular human login. By default the Worker App does not receive
+`workflows:write`; trusted projects can opt in with `workerWorkflowWrite: true`
+to push workflow-file changes. Pull request workflows can execute before merge,
+particularly on self-hosted runners. Limit this opt-in to trusted repositories
+with appropriately isolated runners, scoped secrets, and workflow execution
+controls. Keep `pull_request_target` workflows especially constrained because
+they run in the base-branch context. Human merge approval remains unchanged and
+does not substitute for pre-merge execution isolation. Actions logs and
+artifacts may contain sensitive data, so keep the worker token repository
+scoped and retain credential redaction.
 
 Native App reviews are visible in GitHub and can affect repository rules. A
 `REQUEST_CHANGES` review from a collaborator with sufficient repository access
@@ -130,15 +143,23 @@ make AO report success.
 ## Migration and rollback
 
 1. Create and install the Worker App with the broker permissions above. Give it
-   access only to the repositories AO should manage.
+   access only to the repositories AO should manage. Approve **Actions: read**
+   on the installation before deploying a daemon version that requests this
+   new default permission.
 2. Keep the existing daemon App installed with reviewer permissions. Verify the
    two Apps resolve to different GitHub bot logins.
 3. Set the Worker App variables and enable the broker. Start with a test
-   repository and confirm the PR author is the Worker App and a review is
+   repository and confirm an authorized worker can read failed run logs and
+   download artifacts; confirm the PR author is the Worker App and a review is
    submitted by the daemon App on the exact reviewed head.
 4. Verify the worker receives one changes-requested review, a subsequent review
    can approve the new head, Actions run under expected policy, and the final
    human review/merge gate remains in force.
+5. Enable `workerWorkflowWrite` only for a trusted project after approving
+   **Workflows: write** on the Worker App installation and verifying runner,
+   secret, and workflow execution controls. A workflow token already issued to
+   a worker cannot be revoked by a project setting change; allow up to one hour
+   for expiry when reducing the scope.
 
 Existing PRs are not rewritten or reassigned. If an existing PR is authored by
 the reviewer App actor, that actor cannot submit a formal review on it; AO keeps
