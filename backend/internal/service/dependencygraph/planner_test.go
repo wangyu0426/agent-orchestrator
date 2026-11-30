@@ -1003,7 +1003,7 @@ func TestRecoverPartialEdgePublicationQuarantinesOnlyEndpoints(t *testing.T) {
 		RootKey: "root", ReleaseAssignee: "alice", CompletionPolicy: domain.TrackerNoPRCompletionClosedCompleted,
 		Nodes: []domain.TrackerDependencyGraphPlanNode{
 			{Key: "root", NewIssue: &domain.TrackerDependencyGraphNewIssue{Title: "Root"}},
-			{Key: "task", NewIssue: &domain.TrackerDependencyGraphNewIssue{Title: "Task"}, PrerequisiteKeys: []string{"root"}},
+			{Key: "task", NewIssue: &domain.TrackerDependencyGraphNewIssue{Title: "Task"}, ParentKey: "root", PrerequisiteKeys: []string{"root"}},
 		},
 	}
 	preview, err := planner.Preview(context.Background(), "demo", plan)
@@ -1018,11 +1018,13 @@ func TestRecoverPartialEdgePublicationQuarantinesOnlyEndpoints(t *testing.T) {
 		t.Fatalf("partial-edge apply=%#v err=%v blockedWrites=%d", result, err, writer.blockedWrites)
 	}
 	before := append([]int(nil), writer.blockedBy[201]...)
+	beforeParent := writer.parents[201]
 	recovered, err := planner.Recover(context.Background(), "demo", result.OperationID, domain.TrackerDependencyGraphRecoveryRequest{
 		Action: domain.TrackerDependencyGraphRecoveryQuarantine, ExpectedPlanHash: preview.PlanHash,
 		IdempotencyKey: preview.IdempotencyKey, Reason: "partial blocked-by edge is retained and both endpoints quarantined",
 	})
-	if err != nil || recovered.State != "quarantined" || len(recovered.Recovery.AttemptedEdgeMutationKeys) != 1 || recovered.Recovery.AttemptedEdgeMutationKeys[0] != "blocked_by:task:root" {
+	if err != nil || recovered.State != "quarantined" || len(recovered.Recovery.AttemptedEdgeMutationKeys) != 2 ||
+		recovered.Recovery.AttemptedEdgeMutationKeys[0] != "blocked_by:task:root" || recovered.Recovery.AttemptedEdgeMutationKeys[1] != "parent:task:root" {
 		t.Fatalf("partial-edge recovery=%#v err=%v", recovered, err)
 	}
 	if len(recovered.QuarantinedIssueNumbers) != 2 || !containsNumber(recovered.QuarantinedIssueNumbers, 200) || !containsNumber(recovered.QuarantinedIssueNumbers, 201) {
@@ -1030,6 +1032,9 @@ func TestRecoverPartialEdgePublicationQuarantinesOnlyEndpoints(t *testing.T) {
 	}
 	if len(writer.blockedBy[201]) != len(before) || len(before) != 1 || writer.blockedBy[201][0] != before[0] {
 		t.Fatalf("recovery removed or changed provider edge: before=%v after=%v", before, writer.blockedBy[201])
+	}
+	if beforeParent != 200 || writer.parents[201] != beforeParent {
+		t.Fatalf("recovery removed or changed provider parent edge: before=%d after=%d", beforeParent, writer.parents[201])
 	}
 	if store.active {
 		t.Fatal("quarantined operation retained the project active-operation slot")
