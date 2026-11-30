@@ -158,7 +158,7 @@ func (p *Planner) resumeOperation(ctx context.Context, operation domain.TrackerD
 	if err := p.saveOperation(ctx, &operation); err != nil {
 		return domain.TrackerDependencyGraphOperationResult{}, err
 	}
-	if err := p.store.PublishTrackerDependencyGraphOperation(ctx, operation.ID, p.clock().UTC()); err != nil {
+	if err := p.store.PublishTrackerDependencyGraphOperation(ctx, operation.ID, p.clock().UTC(), p.defaults); err != nil {
 		if verifyErr := p.verifyExpectedBase(ctx, repo, operation); verifyErr != nil {
 			var repair *repairError
 			if errors.As(verifyErr, &repair) {

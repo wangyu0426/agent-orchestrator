@@ -113,7 +113,7 @@ func (s *plannerStoreFake) UpdateTrackerDependencyGraphOperation(_ context.Conte
 	return nil
 }
 
-func (s *plannerStoreFake) PublishTrackerDependencyGraphOperation(_ context.Context, operationID string, now time.Time) error {
+func (s *plannerStoreFake) PublishTrackerDependencyGraphOperation(_ context.Context, operationID string, now time.Time, _ domain.ProjectDefaults) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for key, operation := range s.operation {

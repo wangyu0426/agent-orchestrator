@@ -39,7 +39,7 @@ type PlannerStore interface {
 	CreateTrackerDependencyGraphOperation(context.Context, domain.TrackerDependencyGraphOperation) error
 	GetTrackerDependencyGraphOperationByKey(context.Context, string, string) (domain.TrackerDependencyGraphOperation, bool, error)
 	UpdateTrackerDependencyGraphOperation(context.Context, domain.TrackerDependencyGraphOperation) error
-	PublishTrackerDependencyGraphOperation(context.Context, string, time.Time) error
+	PublishTrackerDependencyGraphOperation(context.Context, string, time.Time, domain.ProjectDefaults) error
 }
 
 // Planner validates a declarative DAG and safely materializes it through the

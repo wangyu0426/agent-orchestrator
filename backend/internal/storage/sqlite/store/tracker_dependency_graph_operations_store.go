@@ -187,7 +187,7 @@ func (s *Store) activeDependencyGraphOperations(ctx context.Context, projectID s
 // changes the operation to published. The resolver can observe either the old
 // config with an active fence, or the fully verified graph and a completed
 // operation, never a partially published graph.
-func (s *Store) PublishTrackerDependencyGraphOperation(ctx context.Context, operationID string, now time.Time) error {
+func (s *Store) PublishTrackerDependencyGraphOperation(ctx context.Context, operationID string, now time.Time, defaults domain.ProjectDefaults) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 	return s.inTx(ctx, "publish tracker dependency graph operation", func(q *gen.Queries) error {
@@ -231,7 +231,8 @@ func (s *Store) PublishTrackerDependencyGraphOperation(ctx context.Context, oper
 			return err
 		}
 		project := projectRowFromGen(stored)
-		if err := validateDependencyGraphPublicationConfig(project, operation); err != nil {
+		effectiveIntake, err := validateDependencyGraphPublicationConfig(project, operation, defaults)
+		if err != nil {
 			return err
 		}
 		intake := project.Config.TrackerIntake
@@ -251,10 +252,13 @@ func (s *Store) PublishTrackerDependencyGraphOperation(ctx context.Context, oper
 				return fmt.Errorf("project already has the maximum of %d dependency roots", domain.MaxTrackerDependencyRoots)
 			}
 			intake.DependencyRoots = append(intake.DependencyRoots, domain.TrackerDependencyRoot{Issue: rootIssue, ReleaseAssignee: operation.Plan.ReleaseAssignee})
-			project.Config.TrackerIntake = intake
-			if err := project.Config.Validate(); err != nil {
+			validationConfig := project.Config
+			effectiveIntake.DependencyRoots = append(append([]domain.TrackerDependencyRoot(nil), effectiveIntake.DependencyRoots...), domain.TrackerDependencyRoot{Issue: rootIssue, ReleaseAssignee: operation.Plan.ReleaseAssignee})
+			validationConfig.TrackerIntake = effectiveIntake
+			if err := validationConfig.Validate(); err != nil {
 				return fmt.Errorf("updated project dependency roots are invalid: %w", err)
 			}
+			project.Config.TrackerIntake = intake
 			encodedConfig, err := marshalProjectConfig(project.Config)
 			if err != nil {
 				return err
@@ -288,25 +292,27 @@ func (s *Store) PublishTrackerDependencyGraphOperation(ctx context.Context, oper
 	})
 }
 
-func validateDependencyGraphPublicationConfig(project domain.ProjectRecord, operation domain.TrackerDependencyGraphOperation) error {
+func validateDependencyGraphPublicationConfig(project domain.ProjectRecord, operation domain.TrackerDependencyGraphOperation, defaults domain.ProjectDefaults) (domain.TrackerIntakeConfig, error) {
 	if project.Config.WithDefaults().DefaultBranch != operation.DefaultBranchSetting {
-		return errors.New("project default branch setting changed before publication")
+		return domain.TrackerIntakeConfig{}, errors.New("project default branch setting changed before publication")
 	}
-	intake := project.Config.TrackerIntake
-	if !intake.Enabled || intake.Disabled {
-		return errors.New("project tracker intake changed before publication")
+	configured := project.Config.TrackerIntake
+	if !configured.Enabled || configured.Disabled {
+		return domain.TrackerIntakeConfig{}, errors.New("project tracker intake changed before publication")
 	}
-	if intake.Assignee == "" || !strings.EqualFold(intake.Assignee, "*") && !strings.EqualFold(intake.Assignee, operation.Plan.ReleaseAssignee) {
-		return errors.New("project intake assignee changed before publication")
+	intake, _ := project.Config.EffectiveTrackerIntake(defaults)
+	intake = intake.WithDefaults()
+	if strings.TrimSpace(intake.Assignee) == "" || !strings.EqualFold(intake.Assignee, "*") && !strings.EqualFold(intake.Assignee, operation.Plan.ReleaseAssignee) {
+		return domain.TrackerIntakeConfig{}, errors.New("project intake assignee changed before publication")
 	}
 	repository, err := domain.ResolveGitHubDependencyRepository(project.RepoOriginURL, intake)
 	if err != nil || !strings.EqualFold(repository, operation.Repository) {
-		return errors.New("project repository changed before publication")
+		return domain.TrackerIntakeConfig{}, errors.New("project repository changed before publication")
 	}
-	if intake.WithDefaults().NoPRCompletionPolicy != operation.Plan.CompletionPolicy {
-		return errors.New("project completion policy changed before publication")
+	if intake.NoPRCompletionPolicy != operation.Plan.CompletionPolicy {
+		return domain.TrackerIntakeConfig{}, errors.New("project completion policy changed before publication")
 	}
-	return nil
+	return intake, nil
 }
 
 func encodeDependencyGraphOperation(operation domain.TrackerDependencyGraphOperation) (string, error) {
