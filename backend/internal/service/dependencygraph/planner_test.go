@@ -48,6 +48,10 @@ func (s *plannerStoreFake) GetProject(_ context.Context, _ string) (domain.Proje
 	return s.project, s.projectOK, nil
 }
 
+func (*plannerStoreFake) AcquireTrackerDependencyGraphIssueGate(context.Context, string, int, string) (func(), bool, error) {
+	return func() {}, true, nil
+}
+
 func (s *plannerStoreFake) ListProjects(context.Context) ([]domain.ProjectRecord, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

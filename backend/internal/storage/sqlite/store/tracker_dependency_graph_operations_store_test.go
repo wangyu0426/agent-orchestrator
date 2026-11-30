@@ -51,6 +51,64 @@ func TestIssueReleaseGateAndOperationCreationSerialize(t *testing.T) {
 	}
 }
 
+func TestIssueGateAndDependencyGraphPublicationSerialize(t *testing.T) {
+	store := sqlitetest.MustOpen(t)
+	ctx := context.Background()
+	project := domain.ProjectRecord{
+		ID: "demo", Path: "/tmp/demo", RepoOriginURL: "https://github.com/acme/demo.git",
+		RegisteredAt: time.Now().UTC(), Config: domain.ProjectConfig{
+			DefaultBranch: "auto",
+			TrackerIntake: domain.TrackerIntakeConfig{
+				Enabled: true, Provider: domain.TrackerProviderGitHub, Repo: "acme/demo", Assignee: "*",
+				NoPRCompletionPolicy: domain.TrackerNoPRCompletionClosedCompleted,
+			},
+		},
+	}
+	if err := store.UpsertProject(ctx, project); err != nil {
+		t.Fatalf("seed project: %v", err)
+	}
+	now := time.Now().UTC()
+	operation := domain.TrackerDependencyGraphOperation{
+		ID: "operation-publication-gate", ProjectID: "demo", Repository: "acme/demo", Identity: "alice", PlanHash: "publication-gate-hash",
+		IdempotencyKey: "dag-publication-gate-001", State: "applying", GraphVerified: true,
+		DefaultBranchSetting: "auto", ExpectedBase: "main",
+		Plan: domain.TrackerDependencyGraphPlanRequest{
+			RootKey: "root", ReleaseAssignee: "alice", CompletionPolicy: domain.TrackerNoPRCompletionClosedCompleted,
+			Nodes: []domain.TrackerDependencyGraphPlanNode{{Key: "root", Issue: "acme/demo#100"}},
+		},
+		IssueNumbers: map[string]int{"root": 100}, Preconditions: map[string]domain.TrackerDependencyGraphNodePrecondition{"root": {Number: 100}},
+		IssueCreateAttempted: map[string]bool{}, CreatedAt: now, UpdatedAt: now,
+	}
+	if err := store.CreateTrackerDependencyGraphOperation(ctx, operation); err != nil {
+		t.Fatalf("create operation: %v", err)
+	}
+	release, allowed, err := store.AcquireTrackerDependencyGraphIssueGate(ctx, "demo", 101, "ordinary issue")
+	if err != nil || !allowed {
+		t.Fatalf("acquire gate for unrelated issue = allowed:%v err:%v", allowed, err)
+	}
+	started := make(chan struct{})
+	published := make(chan error, 1)
+	go func() {
+		close(started)
+		published <- store.PublishTrackerDependencyGraphOperation(ctx, operation.ID, now.Add(time.Second), domain.ProjectDefaults{})
+	}()
+	<-started
+	select {
+	case err := <-published:
+		t.Fatalf("publication crossed an active intake gate: %v", err)
+	case <-time.After(30 * time.Millisecond):
+	}
+	release()
+	select {
+	case err := <-published:
+		if err != nil {
+			t.Fatalf("publish after gate release: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("dependency graph publication did not resume after gate release")
+	}
+}
+
 func TestTrackerDependencyGraphOperationFencesUntilAtomicRootPublication(t *testing.T) {
 	store := sqlitetest.MustOpen(t)
 	ctx := context.Background()

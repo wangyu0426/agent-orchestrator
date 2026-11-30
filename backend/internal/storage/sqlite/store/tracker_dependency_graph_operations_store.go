@@ -193,10 +193,21 @@ func (s *Store) activeDependencyGraphOperations(ctx context.Context, projectID s
 }
 
 // PublishTrackerDependencyGraphOperation atomically adds the project root and
-// changes the operation to published. The resolver can observe either the old
-// config with an active fence, or the fully verified graph and a completed
-// operation, never a partially published graph.
+// changes the operation to published. It takes the exclusive project gate so
+// intake and resolver actions holding a read lease finish before config changes;
+// new actions then read the fully published graph before acting.
 func (s *Store) PublishTrackerDependencyGraphOperation(ctx context.Context, operationID string, now time.Time, defaults domain.ProjectDefaults) error {
+	storedOperation, err := s.qr.GetTrackerDependencyGraphOperationByID(ctx, operationID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return errors.New("tracker dependency graph operation disappeared")
+	}
+	if err != nil {
+		return fmt.Errorf("read tracker dependency graph operation before publication: %w", err)
+	}
+	gate := s.dependencyGraphGate(storedOperation.ProjectID)
+	gate.Lock()
+	defer gate.Unlock()
+
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 	return s.inTx(ctx, "publish tracker dependency graph operation", func(q *gen.Queries) error {

@@ -87,6 +87,48 @@ func (s *fencedIntakeStore) AcquireTrackerDependencyGraphIssueGate(_ context.Con
 	return func() {}, !strings.Contains(issueBody, s.marker), nil
 }
 
+type intakePublicationRaceStore struct {
+	*fakeStore
+	onGate    func()
+	gateCalls int
+}
+
+func (s *intakePublicationRaceStore) AcquireTrackerDependencyGraphIssueGate(context.Context, string, int, string) (func(), bool, error) {
+	s.gateCalls++
+	if s.onGate != nil {
+		onGate := s.onGate
+		s.onGate = nil
+		onGate()
+	}
+	return func() {}, true, nil
+}
+
+func TestPollDefersStaleSnapshotAfterDependencyRootPublication(t *testing.T) {
+	store := &intakePublicationRaceStore{fakeStore: &fakeStore{projects: []domain.ProjectRecord{{
+		ID: "demo", RepoOriginURL: "https://github.com/acme/demo.git",
+		Config: domain.ProjectConfig{TrackerIntake: domain.TrackerIntakeConfig{Enabled: true, Assignee: "alice"}},
+	}}}}
+	store.onGate = func() {
+		project := store.projects[0]
+		project.Config.TrackerIntake.DependencyRoots = []domain.TrackerDependencyRoot{{Issue: 100, ReleaseAssignee: "alice"}}
+		store.projects[0] = project
+	}
+	tracker := &fakeTracker{issues: []domain.Issue{
+		{ID: domain.TrackerID{Provider: domain.TrackerProviderGitHub, Native: "acme/demo#100"}, Title: "Plan root", State: domain.IssueOpen, Assignees: []string{"alice"}},
+		{ID: domain.TrackerID{Provider: domain.TrackerProviderGitHub, Native: "acme/demo#101"}, Title: "Blocked task", State: domain.IssueOpen, Assignees: []string{"alice"}},
+	}}
+	spawner := &fakeSpawner{}
+	if err := New(singleResolver(tracker), store, spawner, Config{Logger: discardLogger()}).Poll(context.Background()); err != nil {
+		t.Fatalf("Poll: %v", err)
+	}
+	if len(spawner.calls) != 0 {
+		t.Fatalf("stale poll spawned after graph publication: %+v", spawner.calls)
+	}
+	if store.gateCalls != 2 {
+		t.Fatalf("publication gates acquired = %d, want one for each listed issue", store.gateCalls)
+	}
+}
+
 func TestPollFencesAmbiguousCreatedIssueByMarkerAndKeepsOtherIntake(t *testing.T) {
 	marker := domain.TrackerDependencyGraphIssueCreationMarker("active-operation", "new-task")
 	store := &fencedIntakeStore{marker: marker, fakeStore: &fakeStore{projects: []domain.ProjectRecord{{
@@ -531,6 +573,19 @@ func (f *fakeStore) ListProjects(context.Context) ([]domain.ProjectRecord, error
 
 func (f *fakeStore) ListAllSessions(context.Context) ([]domain.SessionRecord, error) {
 	return append([]domain.SessionRecord(nil), f.sessions...), f.sessionsErr
+}
+
+func (f *fakeStore) GetProject(_ context.Context, projectID string) (domain.ProjectRecord, bool, error) {
+	for _, project := range f.projects {
+		if project.ID == projectID {
+			return project, true, nil
+		}
+	}
+	return domain.ProjectRecord{}, false, nil
+}
+
+func (*fakeStore) AcquireTrackerDependencyGraphIssueGate(context.Context, string, int, string) (func(), bool, error) {
+	return func() {}, true, nil
 }
 
 type fakeTracker struct {

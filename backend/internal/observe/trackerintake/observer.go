@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/url"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -38,10 +39,12 @@ const (
 	intakePromptFooter           = "\nImplement the requested change in this repository, run the relevant checks, and open or update a pull request when ready."
 )
 
-// Store is the durable read surface the observer needs.
+// Store provides project state and publication synchronization for intake.
 type Store interface {
 	ListProjects(ctx context.Context) ([]domain.ProjectRecord, error)
 	ListAllSessions(ctx context.Context) ([]domain.SessionRecord, error)
+	GetProject(ctx context.Context, projectID string) (domain.ProjectRecord, bool, error)
+	AcquireTrackerDependencyGraphIssueGate(context.Context, string, int, string) (func(), bool, error)
 }
 
 // Spawner is the session creation surface used by intake.
@@ -298,22 +301,45 @@ func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord
 		}
 		var releaseGraphGate func()
 		if repo.Provider == domain.TrackerProviderGitHub {
-			if gate, ok := o.store.(interface {
-				AcquireTrackerDependencyGraphIssueGate(context.Context, string, int, string) (func(), bool, error)
-			}); ok {
-				number, valid := issueNumberForRepo(issue.ID.Native, repo.Native)
-				if valid {
-					release, allowed, gateErr := gate.AcquireTrackerDependencyGraphIssueGate(ctx, project.ID, number, issue.Body)
-					if gateErr != nil {
-						o.logger.Error("tracker intake: dependency graph publication gate unavailable", "project", project.ID, "issue", issueID, "err", gateErr)
-						return true
-					}
-					if !allowed {
-						o.logger.Info("tracker intake: issue fenced before spawn", "project", project.ID, "issue", issueID)
-						continue
-					}
-					releaseGraphGate = release
-				}
+			number, valid := issueNumberForRepo(issue.ID.Native, repo.Native)
+			if !valid {
+				o.logger.Error("tracker intake: dependency graph gate issue identity is malformed", "project", project.ID, "issue", issueID)
+				spawnFailed = true
+				continue
+			}
+			release, allowed, gateErr := o.store.AcquireTrackerDependencyGraphIssueGate(ctx, project.ID, number, issue.Body)
+			if gateErr != nil {
+				o.logger.Error("tracker intake: dependency graph publication gate unavailable", "project", project.ID, "issue", issueID, "err", gateErr)
+				return true
+			}
+			if !allowed {
+				o.logger.Info("tracker intake: issue fenced before spawn", "project", project.ID, "issue", issueID)
+				continue
+			}
+			releaseGraphGate = release
+
+			// The initial project list is a poll snapshot. A dependency graph may
+			// have been published while this issue was being listed or admitted;
+			// refresh the intake policy under the same gate held through Spawn so
+			// an old no-roots config cannot start a newly configured root or child.
+			currentProject, found, readErr := o.store.GetProject(ctx, project.ID)
+			if readErr != nil {
+				releaseGraphGate()
+				o.logger.Error("tracker intake: refresh project config before spawn failed", "project", project.ID, "issue", issueID, "err", readErr)
+				return true
+			}
+			if !found || !currentProject.ArchivedAt.IsZero() {
+				releaseGraphGate()
+				continue
+			}
+			currentEffective, _ := currentProject.Config.EffectiveTrackerIntake(o.projectDefaults)
+			currentCfg := currentEffective.WithDefaults()
+			currentRepo, currentRepoOK := trackerRepo(currentProject, currentCfg)
+			if !currentCfg.Enabled || currentCfg.Validate() != nil || !currentRepoOK || currentRepo != repo ||
+				!sameIntakeSnapshot(project, currentProject, cfg, currentCfg) {
+				releaseGraphGate()
+				o.logger.Info("tracker intake: project config changed before spawn; deferring issue", "project", project.ID, "issue", issueID)
+				continue
 			}
 		}
 		_, _, _, spawnErr := o.spawner.Spawn(ctx, ports.SpawnConfig{
@@ -363,6 +389,12 @@ func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord
 		seen[issueID] = true
 	}
 	return spawnFailed
+}
+
+func sameIntakeSnapshot(snapshot, current domain.ProjectRecord, snapshotIntake, currentIntake domain.TrackerIntakeConfig) bool {
+	return snapshot.Config.DefaultBranch == current.Config.DefaultBranch &&
+		snapshot.RepoOriginURL == current.RepoOriginURL &&
+		reflect.DeepEqual(snapshotIntake, currentIntake)
 }
 
 func issueNumberForRepo(native, repo string) (int, bool) {
