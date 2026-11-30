@@ -173,6 +173,7 @@ type graphWriterFake struct {
 	createCalls          int
 	parentWrites         int
 	blockedWrites        int
+	loginChecks          int
 	writeAccess          bool
 	assigneeValid        bool
 	assigneeValidations  int
@@ -190,7 +191,12 @@ func newGraphWriterFake() *graphWriterFake {
 	}
 }
 
-func (w *graphWriterFake) AuthenticatedLogin(context.Context) (string, error) { return "alice", nil }
+func (w *graphWriterFake) AuthenticatedLogin(context.Context) (string, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.loginChecks++
+	return "alice", nil
+}
 func (w *graphWriterFake) HasRepositoryWriteAccess(context.Context, domain.TrackerRepo, string) (bool, error) {
 	return w.writeAccess, nil
 }
@@ -874,6 +880,23 @@ func TestPreviewValidatesReleaseAssigneeBeforeProviderCall(t *testing.T) {
 				t.Fatalf("invalid login reached provider validation %d times", writer.assigneeValidations)
 			}
 		})
+	}
+}
+
+func TestApplyValidatesReleaseAssigneeBeforeProviderCall(t *testing.T) {
+	planner, _, writer, plan := graphPlannerFixture(t)
+	plan.ReleaseAssignee = strings.Repeat("a", 40)
+	request := domain.TrackerDependencyGraphApplyRequest{
+		Plan: plan, ApprovedProjectID: "demo", IdempotencyKey: "apply-assignee-login-0001",
+	}
+
+	_, err := planner.Apply(context.Background(), "demo", request)
+	var apiError *apierr.Error
+	if !errors.As(err, &apiError) || apiError.Code != "DEPENDENCY_GRAPH_INVALID" {
+		t.Fatalf("Apply error = %v, want local dependency graph validation error", err)
+	}
+	if writer.loginChecks != 0 || writer.assigneeValidations != 0 {
+		t.Fatalf("invalid login reached provider calls: identity=%d assignee=%d", writer.loginChecks, writer.assigneeValidations)
 	}
 }
 

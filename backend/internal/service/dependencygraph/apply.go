@@ -30,6 +30,9 @@ func (p *Planner) Apply(ctx context.Context, projectID domain.ProjectID, request
 	if !idempotencyKeyPattern.MatchString(request.IdempotencyKey) || len(request.IdempotencyKey) > maxGraphIdempotencyKey {
 		return domain.TrackerDependencyGraphOperationResult{}, apierr.Invalid("DEPENDENCY_GRAPH_IDEMPOTENCY_KEY", "idempotencyKey must contain 16-128 safe characters", nil)
 	}
+	if err := request.Plan.ValidateShape(); err != nil {
+		return domain.TrackerDependencyGraphOperationResult{}, apierr.Invalid("DEPENDENCY_GRAPH_INVALID", err.Error(), nil)
+	}
 	lock := p.projectLock(projectID)
 	lock.Lock()
 	defer lock.Unlock()
