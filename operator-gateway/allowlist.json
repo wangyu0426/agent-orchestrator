@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "exact": {
+    "GET": [
+      "/healthz",
+      "/readyz",
+      "/api/v1/identity",
+      "/api/v1/projects",
+      "/api/v1/sessions",
+      "/api/v1/orchestrators"
+    ]
+  },
+  "patterns": [
+    {
+      "method": "GET",
+      "path": "(?:/api/v1/sessions/[a-zA-Z0-9_-]+/(pr|reviews)|/api/v1/projects/[a-zA-Z0-9_-]+/dependency-graph)"
+    }
+  ]
+}

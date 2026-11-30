@@ -55,6 +55,11 @@ test('packages/shared reaches the frontend and mobile, with all vitest files', (
   assert.equal(pick.vitest, 'all');
 });
 
+test('operator gateway changes run the route contract and gateway HTTP lane', () => {
+  assert.deepEqual(pickLanes(pr(['operator-gateway/gateway.py'])).lanes, ['operator-gateway']);
+  assert.deepEqual(pickLanes(pr(['operator-gateway/allowlist.json'])).lanes, ['operator-gateway']);
+});
+
 test('the renderer typechecks against cloud-client types', () => {
   assert.deepEqual(pickLanes(pr(['packages/cloud-client/src/types.ts'])).lanes, ['frontend', 'boundary', 'cloud']);
   assert.deepEqual(pickLanes(pr(['contracts/cloud/openapi.yaml'])).lanes, ['cloud']);

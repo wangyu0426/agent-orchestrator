@@ -62,6 +62,30 @@ jobs:
     if: contains(fromJSON(needs.changes.outputs.lanes), 'mobile')
     uses: ./.github/workflows/mobile.yml
 
+  operator-gateway:
+    needs: changes
+    if: contains(fromJSON(needs.changes.outputs.lanes), 'operator-gateway')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+
+      - name: Test gateway route contract and HTTP behavior
+        env:
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: python -m unittest discover -s operator-gateway/tests -v
+
+      - name: Build and verify versioned gateway package
+        run: |
+          output="$(mktemp -d)"
+          python operator-gateway/package.py "$output"
+          version="$(cat operator-gateway/VERSION)"
+          (cd "$output" && sha256sum -c "ao-operator-gateway-$version.tar.gz.sha256")
+
   config:
     needs: changes
     if: contains(fromJSON(needs.changes.outputs.lanes), 'config')
@@ -79,7 +103,7 @@ jobs:
 
   ci-ok:
     if: always()
-    needs: [changes, go, cli-e2e, frontend, mobile, config]
+    needs: [changes, go, cli-e2e, frontend, mobile, operator-gateway, config]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

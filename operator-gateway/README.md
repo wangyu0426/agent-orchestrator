@@ -1,0 +1,191 @@
+# AO read-only operator gateway
+
+This is the repository-managed source for the small Python gateway used by the
+operator-facing Muse integration. It stays a separate process and preserves
+the deployed path:
+
+```text
+Muse client → operator-managed Tailscale HTTPS :8443
+            → gateway on 127.0.0.1:3311
+            → AO daemon on 127.0.0.1:3301
+```
+
+The gateway does not configure Tailscale, change its HTTPS exposure or
+authentication, manage the AO daemon, or expose daemon write routes. The
+operator owns production installation and the tailnet. The daemon owns API
+semantics and project/session state. Muse is a client of the gateway; it does
+not decide which AO routes the gateway forwards.
+
+## Imported behavior and reviewed difference
+
+The baseline was the operator-provided deployed source and runtime inspection
+in [issue #89, comment 7270689317](https://github.com/wangyu0426/agent-orchestrator/issues/89#issuecomment-7270689317).
+The inspected deployment had no persistent authored unit or deployment
+scripts. `ao-operator-gateway.service` and the versioned deployment manager in
+this directory are new repository-managed work; they are not presented as
+migrated files.
+
+The gateway preserves the deployed route set exactly:
+
+| Method | Approved path |
+| --- | --- |
+| `GET` | `/healthz` |
+| `GET` | `/readyz` |
+| `GET` | `/api/v1/identity` |
+| `GET` | `/api/v1/projects` |
+| `GET` | `/api/v1/sessions` |
+| `GET` | `/api/v1/orchestrators` |
+| `GET` | `/api/v1/sessions/{id}/pr` where `{id}` matches `[a-zA-Z0-9_-]+` |
+| `GET` | `/api/v1/sessions/{id}/reviews` where `{id}` matches `[a-zA-Z0-9_-]+` |
+| `GET` | `/api/v1/projects/{id}/dependency-graph` where `{id}` matches `[a-zA-Z0-9_-]+` |
+
+The six literal routes and the original full-match regex are in
+[`allowlist.json`](allowlist.json). Every other GET path returns 403. Methods
+without a handler keep `BaseHTTPRequestHandler` behavior (501) and are never
+forwarded. Query strings, encoded segments, dot segments, repeated separators,
+and unapproved suffixes do not match.
+
+Forwarding preserves the deployed behavior: requests go to
+`127.0.0.1:3301` with a 10-second timeout; responses larger than 8 MiB become
+502; upstream status and body are preserved; response headers are limited to
+JSON content type, `Cache-Control: no-store`, and content length; socket errors
+become 502. A graph response with stale or unavailable snapshot data remains a
+successful upstream response. An unknown project remains the daemon's 404 API
+error.
+
+One explicit hardening difference is intentional. Python's
+`BaseHTTPRequestHandler` normalizes a request target beginning with `//` to a
+single leading slash before calling `do_GET`. The deployed source therefore
+could forward an ambiguous `//api/...` target as an allowlisted `/api/...`
+path. This version compares the original request target with the parsed path
+and returns 403 if normalization changed it. The regression is covered by the
+gateway HTTP test. No other routes or write methods were added.
+
+The authored persistent unit uses `Restart=on-failure`; the observed transient
+unit used `Restart=no`. Restarting this gateway affects only gateway requests;
+the AO daemon and running agents remain separate processes. The unit binds no
+network socket itself, and the Python server still binds only loopback.
+
+## Tests and route approval
+
+Run the standalone contract and HTTP end-to-end tests with Python's standard
+library:
+
+```bash
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s operator-gateway/tests -v
+```
+
+Tests use local fixtures and a local fake upstream. They do not query the live
+daemon, GitHub, Muse, or Tailscale. The project-ID smoke fixtures include
+`agent-orchestrator`, `path-of-reasoning`, and lowercase `webpob`; fixture
+payloads are synthetic, and tests do not encode live roots or snapshot
+freshness.
+
+To approve a new operator-facing endpoint, reviewers must:
+
+1. Add only the exact method/path to `allowlist.json`; never derive permissions
+   from the daemon's route registry or add a broad prefix/wildcard.
+2. Update the expected route contract in `tests/test_policy.py`, so CI records
+   the deliberate policy change and fails if an approved route is missing.
+3. Add a positive forwarding case and negative method/path cases in
+   `tests/test_gateway_e2e.py`, including encoded and ambiguous forms where
+   relevant. Assert upstream status/body pass-through for API errors.
+4. Explain the route's read-only purpose and any behavior difference here,
+   bump `VERSION`, and obtain independent review of the manifest and tests.
+5. After an operator-controlled deployment, run the external HTTPS smoke below.
+
+The CI lane runs the allowlist contract and the gateway-level HTTP tests. It
+does not require a live yuworker host or block a code change on future manual
+acceptance.
+
+## Versioned package and deployment
+
+`VERSION` is the gateway component version, independent of the daemon's runtime
+version. Bump it when the gateway, route policy, service unit, package format,
+or install behavior changes. Build a deterministic archive and SHA-256 sidecar
+from the reviewed source commit:
+
+```bash
+out="$(mktemp -d)"
+python3 operator-gateway/package.py "$out"
+version="$(cat operator-gateway/VERSION)"
+(cd "$out" && sha256sum -c "ao-operator-gateway-$version.tar.gz.sha256")
+```
+
+The repository does not publish production releases. The authorized AO release
+conductor may carry the archive and checksum from the selected source commit;
+the operator installs only that reviewed versioned artifact.
+
+Install or upgrade on the Linux operator host:
+
+```bash
+python3 operator-gateway/deploy.py install /path/to/ao-operator-gateway-VERSION.tar.gz
+```
+
+Before switching `current` or restarting the service, the deployment manager
+checks the sidecar digest, exact archive contents, version, Python syntax,
+allowlist structure and regexes, `systemd-analyze verify`, and availability of
+the user systemd manager. It stages an immutable release under
+`~/.local/lib/ao-operator-gateway/releases/VERSION`, atomically updates the
+`current` symlink, then enables/restarts the user service. It checks that the
+service is active and listening on loopback `:3311`. If activation fails, it
+restores the prior symlink and unit and reactivates the prior managed release.
+It keeps older release directories for rollback.
+
+Rollback to an installed version:
+
+```bash
+python3 operator-gateway/deploy.py rollback VERSION
+```
+
+### One-time migration from the observed transient service
+
+The currently inspected service was created by `systemd-run` and has no
+persistent unit file. The installer intentionally refuses to take over while
+that transient service is active. Before stopping it:
+
+1. Build and verify the selected archive and checksum.
+2. Save the current `ExecStart` value and retain the old gateway script as the
+   one-time recovery copy. Do not put its absolute path in this repository.
+3. Stop only `ao-operator-gateway.service`; do not stop or restart the AO
+   daemon. Keep the existing Tailscale Serve configuration unchanged.
+4. Run the versioned installer. It installs the persistent user unit and starts
+   the reviewed release on the same loopback port.
+5. Run the external HTTPS smoke below. If the first managed version fails,
+   stop the new unit and use the saved legacy command/source to recreate the
+   transient service on port 3311. Once a managed release is healthy, use the
+   versioned rollback command for later upgrades.
+
+This migration may briefly interrupt gateway requests while port 3311 changes
+owners. It does not stop agents or change the Tailscale endpoint, port,
+authentication, or routing.
+
+## Operator-controlled HTTPS smoke
+
+After deployment, set the existing Tailscale HTTPS origin (including port
+8443) locally; do not commit it or place credentials in shell history:
+
+```bash
+export GATEWAY_HTTPS_URL='https://<your-tailnet-host>:8443'
+for project in agent-orchestrator path-of-reasoning webpob; do
+  curl --fail-with-body --silent --show-error \
+    "$GATEWAY_HTTPS_URL/api/v1/projects/$project/dependency-graph" |
+    python3 -c 'import json,sys; graph=json.load(sys.stdin); required={"projectId","freshness","complete","configuredRoots","issues","edges"}; assert required <= graph.keys(); assert graph["projectId"] == sys.argv[1]; assert sys.argv[1] != "webpob" or graph["configuredRoots"] == []; print(graph["projectId"], "freshness=", graph["freshness"], "configuredRoots=", graph["configuredRoots"])' "$project"
+done
+```
+
+When `webpob` is unconfigured, its live response should have
+`configuredRoots: []`; the command asserts this for the unconfigured case.
+Record live roots and freshness as observations only; they are intentionally
+not CI expectations. Also verify a denied route and
+write method through the existing HTTPS endpoint:
+
+```bash
+curl --silent --show-error -o /dev/null -w '%{http_code}\n' \
+  "$GATEWAY_HTTPS_URL/api/v1/projects/webpob/config"   # expect 403
+curl --silent --show-error -o /dev/null -w '%{http_code}\n' \
+  -X POST "$GATEWAY_HTTPS_URL/api/v1/projects/webpob/dependency-graph"  # expect 501
+```
+
+Do not use these commands to alter Tailscale configuration. Production
+deployment and live acceptance remain operator-controlled.

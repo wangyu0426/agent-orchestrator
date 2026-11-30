@@ -1,0 +1,7 @@
+{
+  "error": {
+    "type": "not_found",
+    "code": "PROJECT_NOT_FOUND",
+    "message": "Unknown project"
+  }
+}
