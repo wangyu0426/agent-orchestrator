@@ -155,6 +155,9 @@ func (p *Planner) validatePlan(ctx context.Context, projectID domain.ProjectID, 
 		return invalid("completionPolicy must match the project's existing completion policy")
 	}
 	request.CompletionPolicy = policy
+	if len(intake.DependencyRoots) >= domain.MaxTrackerDependencyRoots {
+		return invalid(fmt.Sprintf("project already has the maximum of %d dependency roots", domain.MaxTrackerDependencyRoots))
+	}
 	for _, root := range intake.DependencyRoots {
 		for _, node := range request.Nodes {
 			if node.Issue == "" {

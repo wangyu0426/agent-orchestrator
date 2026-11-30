@@ -477,6 +477,24 @@ func TestPreviewRejectsPlannedIssueUnderConfiguredRootAncestor(t *testing.T) {
 	}
 }
 
+func TestPreviewRejectsNewRootWhenProjectRootLimitIsReached(t *testing.T) {
+	planner, store, writer, plan := graphPlannerFixture(t)
+	roots := make([]domain.TrackerDependencyRoot, domain.MaxTrackerDependencyRoots)
+	for index := range roots {
+		roots[index] = domain.TrackerDependencyRoot{Issue: 1000 + index, ReleaseAssignee: "alice"}
+	}
+	store.project.Config.TrackerIntake.DependencyRoots = roots
+
+	_, err := planner.Preview(context.Background(), "demo", plan)
+	var apiError *apierr.Error
+	if !errors.As(err, &apiError) || apiError.Code != "DEPENDENCY_GRAPH_INVALID" {
+		t.Fatalf("Preview error = %v, want root-capacity rejection", err)
+	}
+	if writer.loginChecks != 0 || writer.assigneeValidations != 0 || writer.createCalls != 0 || store.creates != 0 {
+		t.Fatalf("root-capacity rejection reached provider or durable operation: login=%d assignees=%d creates=%d operations=%d", writer.loginChecks, writer.assigneeValidations, writer.createCalls, store.creates)
+	}
+}
+
 func TestApplyRejectsConfiguredRootAncestorAddedBeforePublication(t *testing.T) {
 	planner, store, writer, _ := graphPlannerFixture(t)
 	plan := configuredRootAncestorPlan(writer)
