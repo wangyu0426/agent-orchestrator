@@ -3,9 +3,11 @@ package trackerintake
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -13,6 +15,7 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/apierr"
 	"github.com/aoagents/agent-orchestrator/backend/internal/observe/dependencyresolver"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
+	"github.com/aoagents/agent-orchestrator/backend/internal/workerquota"
 )
 
 func TestPollSpawnsWorkerForEligibleIssue(t *testing.T) {
@@ -564,6 +567,7 @@ func singleResolver(tracker ports.Tracker) TrackerResolver {
 type fakeStore struct {
 	projects    []domain.ProjectRecord
 	sessions    []domain.SessionRecord
+	deferrals   map[string]domain.TrackerIntakeQuotaDeferral
 	sessionsErr error
 }
 
@@ -582,6 +586,42 @@ func (f *fakeStore) GetProject(_ context.Context, projectID string) (domain.Proj
 		}
 	}
 	return domain.ProjectRecord{}, false, nil
+}
+
+func trackerDeferralKey(projectID string, issueID domain.IssueID) string {
+	return projectID + "\x00" + string(issueID)
+}
+
+func (f *fakeStore) ListTrackerIntakeQuotaDeferrals(_ context.Context, projectID string) ([]domain.TrackerIntakeQuotaDeferral, error) {
+	var result []domain.TrackerIntakeQuotaDeferral
+	for _, deferral := range f.deferrals {
+		if string(deferral.ProjectID) == projectID {
+			result = append(result, deferral)
+		}
+	}
+	return result, nil
+}
+
+func (f *fakeStore) UpsertTrackerIntakeQuotaDeferral(_ context.Context, deferral domain.TrackerIntakeQuotaDeferral) error {
+	if f.deferrals == nil {
+		f.deferrals = make(map[string]domain.TrackerIntakeQuotaDeferral)
+	}
+	f.deferrals[trackerDeferralKey(string(deferral.ProjectID), deferral.IssueID)] = deferral
+	return nil
+}
+
+func (f *fakeStore) DeleteTrackerIntakeQuotaDeferral(_ context.Context, projectID string, issueID domain.IssueID) error {
+	delete(f.deferrals, trackerDeferralKey(projectID, issueID))
+	return nil
+}
+
+func (f *fakeStore) DeleteTrackerIntakeQuotaDeferralsForProject(_ context.Context, projectID string) error {
+	for key, deferral := range f.deferrals {
+		if string(deferral.ProjectID) == projectID {
+			delete(f.deferrals, key)
+		}
+	}
+	return nil
 }
 
 func (*fakeStore) AcquireTrackerDependencyGraphIssueGate(context.Context, string, int, string) (func(), bool, error) {
@@ -919,6 +959,80 @@ type quotaIntakeSpawner struct {
 	release  chan struct{}
 }
 
+type quotaBatchSpawner struct {
+	store     *fakeStore
+	clock     func() time.Time
+	targets   []workerquota.Target
+	windows   map[workerquota.Target][]workerquota.Window
+	calls     map[domain.IssueID]int
+	active    int
+	maxActive int
+}
+
+func (s *quotaBatchSpawner) Spawn(_ context.Context, cfg ports.SpawnConfig) (domain.Session, int, int, error) {
+	if s.calls == nil {
+		s.calls = make(map[domain.IssueID]int)
+	}
+	s.calls[cfg.IssueID]++
+	now := s.clock()
+	target, ready := workerquota.Select(s.targets, s.windows, now)
+	if !ready {
+		retryAt, _ := workerquota.NextResetAt(s.targets, s.windows, now)
+		var observedAt time.Time
+		for _, targetWindows := range s.windows {
+			for _, window := range targetWindows {
+				if window.ObservedAt.After(observedAt) {
+					observedAt = window.ObservedAt
+				}
+			}
+		}
+		deferred := &workerquota.DeferredError{
+			Role: workerquota.RoleWorker, RetryAt: retryAt, Reason: "all configured worker routes are quota-exhausted",
+			RouteConstraints: append([]workerquota.Target(nil), s.targets...), Windows: s.windows, ObservedAt: observedAt,
+		}
+		apiErr := apierr.Unavailable("WORKER_QUOTA_DEFERRED", deferred.Error())
+		apiErr.Cause = deferred
+		return domain.Session{}, 0, 0, apiErr
+	}
+	if s.maxActive > 0 && s.active >= s.maxActive {
+		return domain.Session{}, 0, 0, apierr.TooManyRequests("SESSION_LIMIT", "session concurrency limit reached")
+	}
+	record := domain.SessionRecord{
+		ID: domain.SessionID(fmt.Sprintf("demo-%d", len(s.store.sessions)+1)), ProjectID: cfg.ProjectID,
+		IssueID: cfg.IssueID, Kind: cfg.Kind, Harness: target.Harness,
+		Metadata: domain.SessionMetadata{Model: target.Model, Effort: target.Effort},
+	}
+	s.store.sessions = append(s.store.sessions, record)
+	s.active++
+	return domain.Session{SessionRecord: record}, len(cfg.Prompt), 0, nil
+}
+
+func quotaWindowsAt(now time.Time, fiveHourExhausted, weeklyExhausted bool, fiveHourReset, weeklyReset time.Time) map[workerquota.Target][]workerquota.Window {
+	target := workerquota.Target{Harness: domain.HarnessCodex, Model: "luna-max", Effort: "high"}
+	return map[workerquota.Target][]workerquota.Window{target: {
+		{ObservedAt: now, ValidUntil: fiveHourReset, ResetAt: fiveHourReset, Exhausted: fiveHourExhausted},
+		{ObservedAt: now, ValidUntil: weeklyReset, ResetAt: weeklyReset, Exhausted: weeklyExhausted},
+	}}
+}
+
+func quotaIssue(number int) domain.Issue {
+	return domain.Issue{
+		ID:    domain.TrackerID{Provider: domain.TrackerProviderGitHub, Native: fmt.Sprintf("acme/demo#%d", number)},
+		State: domain.IssueOpen, Assignees: []string{"alice"},
+	}
+}
+
+func quotaIntakeProject() domain.ProjectRecord {
+	return domain.ProjectRecord{
+		ID: "demo", RepoOriginURL: "https://github.com/acme/demo.git",
+		Config: domain.ProjectConfig{TrackerIntake: domain.TrackerIntakeConfig{Enabled: true, Assignee: "alice"}},
+	}
+}
+
+func quotaIntakeConfig(now *time.Time) Config {
+	return Config{Logger: discardLogger(), Clock: func() time.Time { return *now }, QuotaDeferralRecheckInterval: time.Minute}
+}
+
 func (s *quotaIntakeSpawner) Spawn(_ context.Context, cfg ports.SpawnConfig) (domain.Session, int, int, error) {
 	s.attempts++
 	if s.blocked {
@@ -943,7 +1057,7 @@ func TestWorkerQuotaIntakeDefersAndSpawnsOnceAfterRecovery(t *testing.T) {
 		State: domain.IssueOpen, Assignees: []string{"alice"}, Labels: []string{"agent-ready"},
 	}}}
 	spawner := &quotaIntakeSpawner{store: store, blocked: true, started: make(chan struct{}), release: make(chan struct{})}
-	cfg := Config{Logger: discardLogger(), Clock: func() time.Time { return now }, FailureBackoff: time.Minute}
+	cfg := Config{Logger: discardLogger(), Clock: func() time.Time { return now }, QuotaDeferralRecheckInterval: time.Minute}
 	observer := New(singleResolver(tracker), store, spawner, cfg)
 	for range 2 {
 		if err := observer.Poll(ctx); err != nil {
@@ -960,7 +1074,7 @@ func TestWorkerQuotaIntakeDefersAndSpawnsOnceAfterRecovery(t *testing.T) {
 	select {
 	case <-spawner.started:
 	case <-time.After(3 * time.Second):
-		t.Fatal("intake did not retry after backoff")
+		t.Fatal("intake did not retry after its quota recheck deadline")
 	}
 	err := observer.Poll(ctx)
 	close(spawner.release)
@@ -975,6 +1089,307 @@ func TestWorkerQuotaIntakeDefersAndSpawnsOnceAfterRecovery(t *testing.T) {
 	}
 	if spawner.attempts != 2 || len(store.sessions) != 1 {
 		t.Fatalf("recovery attempts = %d, sessions = %d", spawner.attempts, len(store.sessions))
+	}
+}
+
+func TestTrackerIntakeDeferralSurvivesRestartAndReleasesBatchAfterFreshManualReset(t *testing.T) {
+	now := time.Date(2026, 11, 30, 18, 0, 0, 0, time.UTC)
+	fiveHourReset, weeklyReset := now.Add(5*time.Hour), now.Add(6*24*time.Hour)
+	store := &fakeStore{projects: []domain.ProjectRecord{quotaIntakeProject()}}
+	tracker := &fakeTracker{issues: []domain.Issue{quotaIssue(1), quotaIssue(2), quotaIssue(3)}}
+	target := workerquota.Target{Harness: domain.HarnessCodex, Model: "luna-max", Effort: "high"}
+	spawner := &quotaBatchSpawner{
+		store: store, clock: func() time.Time { return now }, targets: []workerquota.Target{target},
+		windows: quotaWindowsAt(now, true, false, fiveHourReset, weeklyReset),
+	}
+	var logs strings.Builder
+	cfg := quotaIntakeConfig(&now)
+	cfg.Logger = slog.New(slog.NewTextHandler(&logs, nil))
+	observer := New(singleResolver(tracker), store, spawner, cfg)
+	if err := observer.Poll(t.Context()); err != nil {
+		t.Fatalf("initial Poll: %v", err)
+	}
+	if len(store.deferrals) != 3 || len(store.sessions) != 0 {
+		t.Fatalf("after exhaustion: deferrals=%d sessions=%d, want 3 and 0", len(store.deferrals), len(store.sessions))
+	}
+	for _, issue := range tracker.issues {
+		id := CanonicalIssueID(issue.ID)
+		deferral, ok := store.deferrals[trackerDeferralKey("demo", id)]
+		if !ok || len(deferral.RouteConstraints) != 1 || deferral.RouteConstraints[0] != target || len(deferral.QuotaWindows) != 2 {
+			t.Fatalf("deferral for %s = %+v, want ordered route and both quota windows", id, deferral)
+		}
+		if !deferral.NextCheckAt.Equal(now.Add(time.Minute)) || !deferral.ResetHintAt.Equal(fiveHourReset) || !deferral.LastQuotaObservationAt.Equal(now) {
+			t.Fatalf("deferral timing for %s = %+v, want bounded check, reset hint, and last observation", id, deferral)
+		}
+	}
+	if err := observer.Poll(t.Context()); err != nil {
+		t.Fatalf("repeated Poll while waiting: %v", err)
+	}
+	if len(spawner.calls) != 3 {
+		t.Fatalf("calls before deadline = %+v, want one admission attempt per issue", spawner.calls)
+	}
+
+	// The 5-hour window recovers, but the weekly pool is still exhausted. A
+	// bounded fresh observation must keep every task pending.
+	now = now.Add(time.Minute)
+	spawner.windows = quotaWindowsAt(now, false, true, fiveHourReset, weeklyReset)
+	restarted := New(singleResolver(tracker), store, spawner, cfg)
+	var wg sync.WaitGroup
+	errs := make(chan error, 2)
+	for range 2 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			errs <- restarted.Poll(t.Context())
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("simultaneous recovery Poll: %v", err)
+		}
+	}
+	if len(store.sessions) != 0 || len(store.deferrals) != 3 {
+		t.Fatalf("while weekly quota remains exhausted: sessions=%d deferrals=%d, want 0 and 3", len(store.sessions), len(store.deferrals))
+	}
+	for _, issue := range tracker.issues {
+		id := CanonicalIssueID(issue.ID)
+		if spawner.calls[id] != 2 {
+			t.Fatalf("spawn attempts for %s = %d, want two quota-window evaluations", id, spawner.calls[id])
+		}
+		deferral := store.deferrals[trackerDeferralKey("demo", id)]
+		if !deferral.ResetHintAt.Equal(weeklyReset) || !deferral.LastQuotaObservationAt.Equal(now) {
+			t.Fatalf("weekly deferral for %s = %+v, want fresh weekly evidence", id, deferral)
+		}
+	}
+
+	// A manual reset arrives before the weekly forecast. Only the next fresh
+	// observation releases the batch through normal route admission.
+	now = now.Add(time.Minute)
+	spawner.windows = quotaWindowsAt(now, false, false, fiveHourReset, weeklyReset)
+	restarted = New(singleResolver(tracker), store, spawner, cfg)
+	var recoveryWG sync.WaitGroup
+	recoveryErrors := make(chan error, 2)
+	for range 2 {
+		recoveryWG.Add(1)
+		go func() {
+			defer recoveryWG.Done()
+			recoveryErrors <- restarted.Poll(t.Context())
+		}()
+	}
+	recoveryWG.Wait()
+	close(recoveryErrors)
+	for err := range recoveryErrors {
+		if err != nil {
+			t.Fatalf("simultaneous recovered Poll: %v", err)
+		}
+	}
+	if len(store.sessions) != 3 || len(store.deferrals) != 0 {
+		t.Fatalf("after weekly recovery: sessions=%d deferrals=%d, want 3 and 0", len(store.sessions), len(store.deferrals))
+	}
+	for _, issue := range tracker.issues {
+		id := CanonicalIssueID(issue.ID)
+		if spawner.calls[id] != 3 {
+			t.Fatalf("spawn attempts for %s = %d, want two quota deferrals and one dispatch", id, spawner.calls[id])
+		}
+	}
+	for _, session := range store.sessions {
+		if session.Harness != target.Harness || session.Metadata.Model != target.Model || session.Metadata.Effort != target.Effort {
+			t.Fatalf("session route = %s/%s/%s, want configured route %s/%s/%s", session.Harness, session.Metadata.Model, session.Metadata.Effort, target.Harness, target.Model, target.Effort)
+		}
+	}
+	if err := New(singleResolver(tracker), store, spawner, cfg).Poll(t.Context()); err != nil {
+		t.Fatalf("post-recovery Poll: %v", err)
+	}
+	totalCalls := 0
+	for _, calls := range spawner.calls {
+		totalCalls += calls
+	}
+	if len(store.sessions) != 3 || totalCalls != 9 {
+		t.Fatalf("post-recovery duplicate: sessions=%d calls=%d, want 3 and 9", len(store.sessions), totalCalls)
+	}
+	for _, field := range []string{"issue deferred for quota", "next_check_at=", "reset_hint_at=", "last_quota_observation_at=", "route_constraints=", "issue dispatched", "harness=codex", "model=luna-max"} {
+		if !strings.Contains(logs.String(), field) {
+			t.Fatalf("intake logs missing %q: %s", field, logs.String())
+		}
+	}
+}
+
+func TestTrackerIntakeWaitsWhenWeeklyQuotaRemainsExhausted(t *testing.T) {
+	now := time.Date(2026, 11, 30, 18, 0, 0, 0, time.UTC)
+	fiveHourReset, weeklyReset := now.Add(time.Hour), now.Add(6*24*time.Hour)
+	store := &fakeStore{projects: []domain.ProjectRecord{quotaIntakeProject()}}
+	tracker := &fakeTracker{issues: []domain.Issue{quotaIssue(4)}}
+	target := workerquota.Target{Harness: domain.HarnessCodex, Model: "luna-max", Effort: "high"}
+	spawner := &quotaBatchSpawner{
+		store: store, clock: func() time.Time { return now }, targets: []workerquota.Target{target},
+		windows: quotaWindowsAt(now, true, false, fiveHourReset, weeklyReset),
+	}
+	observer := New(singleResolver(tracker), store, spawner, quotaIntakeConfig(&now))
+	for attempt := 0; attempt < 2; attempt++ {
+		if err := observer.Poll(t.Context()); err != nil {
+			t.Fatalf("Poll %d: %v", attempt+1, err)
+		}
+		if attempt == 0 {
+			now = now.Add(time.Minute)
+			spawner.windows = quotaWindowsAt(now, false, true, fiveHourReset, weeklyReset)
+		}
+	}
+	if len(store.sessions) != 0 || len(store.deferrals) != 1 || spawner.calls["github:acme/demo#4"] != 2 {
+		t.Fatalf("while weekly exhausted: sessions=%d deferrals=%d calls=%+v", len(store.sessions), len(store.deferrals), spawner.calls)
+	}
+	deferral := store.deferrals[trackerDeferralKey("demo", "github:acme/demo#4")]
+	if !deferral.ResetHintAt.Equal(weeklyReset) || !deferral.NextCheckAt.Equal(now.Add(time.Minute)) {
+		t.Fatalf("weekly deferral = %+v, want weekly reset hint and bounded recheck", deferral)
+	}
+
+	now = now.Add(time.Minute)
+	spawner.windows = quotaWindowsAt(now, false, false, fiveHourReset, weeklyReset)
+	if err := observer.Poll(t.Context()); err != nil {
+		t.Fatalf("Poll after weekly recovery: %v", err)
+	}
+	if len(store.sessions) != 1 || len(store.deferrals) != 0 || spawner.calls["github:acme/demo#4"] != 3 {
+		t.Fatalf("after weekly recovery: sessions=%d deferrals=%d calls=%+v", len(store.sessions), len(store.deferrals), spawner.calls)
+	}
+}
+
+func TestTrackerIntakeClearsQuotaDeferralWhenIssueIsUnassigned(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(*domain.Issue)
+	}{
+		{name: "unassigned", change: func(issue *domain.Issue) { issue.Assignees = nil }},
+		{name: "cancelled", change: func(issue *domain.Issue) { issue.State = domain.IssueCancelled }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			now := time.Date(2026, 11, 30, 18, 0, 0, 0, time.UTC)
+			reset := now.Add(time.Hour)
+			store := &fakeStore{projects: []domain.ProjectRecord{quotaIntakeProject()}}
+			tracker := &fakeTracker{issues: []domain.Issue{quotaIssue(5)}}
+			target := workerquota.Target{Harness: domain.HarnessCodex, Model: "luna-max", Effort: "high"}
+			spawner := &quotaBatchSpawner{
+				store: store, clock: func() time.Time { return now }, targets: []workerquota.Target{target},
+				windows: quotaWindowsAt(now, true, false, reset, reset.Add(6*24*time.Hour)),
+			}
+			observer := New(singleResolver(tracker), store, spawner, quotaIntakeConfig(&now))
+			if err := observer.Poll(t.Context()); err != nil {
+				t.Fatalf("initial Poll: %v", err)
+			}
+			tc.change(&tracker.issues[0])
+			now = now.Add(time.Minute)
+			if err := observer.Poll(t.Context()); err != nil {
+				t.Fatalf("Poll after %s: %v", tc.name, err)
+			}
+			if len(store.deferrals) != 0 || len(store.sessions) != 0 || spawner.calls["github:acme/demo#5"] != 1 {
+				t.Fatalf("after %s: deferrals=%d sessions=%d calls=%+v", tc.name, len(store.deferrals), len(store.sessions), spawner.calls)
+			}
+		})
+	}
+}
+
+func TestTrackerIntakeRechecksDependenciesBeforeReleasingQuotaDeferral(t *testing.T) {
+	now := time.Date(2026, 11, 30, 18, 0, 0, 0, time.UTC)
+	reset := now.Add(time.Hour)
+	project := quotaIntakeProject()
+	project.Config.DefaultBranch = "main"
+	project.Config.TrackerIntake.DependencyRoots = []domain.TrackerDependencyRoot{{Issue: 100, ReleaseAssignee: "alice"}}
+	store := &fakeStore{projects: []domain.ProjectRecord{project}}
+	tracker := &dependencyAdmissionTracker{
+		fakeTracker: &fakeTracker{issues: []domain.Issue{quotaIssue(100), quotaIssue(101)}},
+		observations: map[int]ports.GitHubDependencyObservation{
+			101: {Issue: ports.GitHubDependencyIssue{Number: 101, State: "open", Assignees: []string{"alice"}}, BlockedBy: []ports.GitHubIssueReference{{Repository: "acme/demo", Number: 99}}},
+			99: {
+				Issue:      ports.GitHubDependencyIssue{Number: 99, State: "closed", StateReason: "completed"},
+				Completion: ports.GitHubCompletionEvidence{Completed: true, PRNumber: 1001, MergeCommitSHA: strings.Repeat("a", 40)},
+			},
+		},
+	}
+	target := workerquota.Target{Harness: domain.HarnessCodex, Model: "luna-max", Effort: "high"}
+	spawner := &quotaBatchSpawner{
+		store: store, clock: func() time.Time { return now }, targets: []workerquota.Target{target},
+		windows: quotaWindowsAt(now, true, false, reset, reset.Add(6*24*time.Hour)),
+	}
+	observer := New(singleResolver(tracker), store, spawner, quotaIntakeConfig(&now))
+	if err := observer.Poll(t.Context()); err != nil {
+		t.Fatalf("initial Poll: %v", err)
+	}
+	if len(store.deferrals) != 1 {
+		t.Fatalf("initial deferrals = %d, want child issue only", len(store.deferrals))
+	}
+
+	// The blocker reopens before quota recovers. The existing dependency gate
+	// removes quota-pending status and withholds dispatch.
+	now = now.Add(time.Minute)
+	blocker := tracker.observations[99]
+	blocker.Issue.State = "open"
+	blocker.Issue.StateReason = "reopened"
+	blocker.Completion = ports.GitHubCompletionEvidence{}
+	tracker.observations[99] = blocker
+	if err := observer.Poll(t.Context()); err != nil {
+		t.Fatalf("Poll after dependency change: %v", err)
+	}
+	if len(store.deferrals) != 0 || len(store.sessions) != 0 || spawner.calls["github:acme/demo#101"] != 1 {
+		t.Fatalf("after dependency block: deferrals=%d sessions=%d calls=%+v", len(store.deferrals), len(store.sessions), spawner.calls)
+	}
+
+	// Once the blocker completes, the still-authorized issue is considered again
+	// and dispatches through the same admission path when quota is fresh.
+	blocker.Issue.State = "closed"
+	blocker.Issue.StateReason = "completed"
+	blocker.Completion = ports.GitHubCompletionEvidence{Completed: true, PRNumber: 1001, MergeCommitSHA: strings.Repeat("b", 40)}
+	tracker.observations[99] = blocker
+	spawner.windows = quotaWindowsAt(now, false, false, reset, reset.Add(6*24*time.Hour))
+	if err := observer.Poll(t.Context()); err != nil {
+		t.Fatalf("Poll after dependency and quota recovery: %v", err)
+	}
+	if len(store.sessions) != 1 || store.sessions[0].IssueID != "github:acme/demo#101" || spawner.calls["github:acme/demo#101"] != 2 {
+		t.Fatalf("after readiness recovery: sessions=%+v calls=%+v", store.sessions, spawner.calls)
+	}
+}
+
+func TestTrackerIntakeKeepsBatchPendingAcrossConcurrencyLimit(t *testing.T) {
+	now := time.Date(2026, 11, 30, 18, 0, 0, 0, time.UTC)
+	reset := now.Add(time.Hour)
+	store := &fakeStore{projects: []domain.ProjectRecord{quotaIntakeProject()}}
+	tracker := &fakeTracker{issues: []domain.Issue{quotaIssue(6), quotaIssue(7)}}
+	target := workerquota.Target{Harness: domain.HarnessCodex, Model: "luna-max", Effort: "high"}
+	spawner := &quotaBatchSpawner{
+		store: store, clock: func() time.Time { return now }, targets: []workerquota.Target{target},
+		windows: quotaWindowsAt(now, true, false, reset, reset.Add(6*24*time.Hour)), maxActive: 1,
+	}
+	observer := New(singleResolver(tracker), store, spawner, Config{
+		Clock: func() time.Time { return now }, QuotaDeferralRecheckInterval: time.Minute, FailureBackoff: 5 * time.Minute,
+		Logger: discardLogger(),
+	})
+	if err := observer.Poll(t.Context()); err != nil {
+		t.Fatalf("initial Poll: %v", err)
+	}
+	if len(store.deferrals) != 2 {
+		t.Fatalf("initial deferrals = %d, want 2", len(store.deferrals))
+	}
+
+	now = now.Add(time.Minute)
+	spawner.windows = quotaWindowsAt(now, false, false, reset, reset.Add(6*24*time.Hour))
+	if err := observer.Poll(t.Context()); err != nil {
+		t.Fatalf("Poll at quota recovery: %v", err)
+	}
+	if len(store.sessions) != 1 || len(store.deferrals) != 0 {
+		t.Fatalf("at concurrency limit: sessions=%d deferrals=%d, want one session and no stale quota deferrals", len(store.sessions), len(store.deferrals))
+	}
+	if spawner.calls["github:acme/demo#6"] != 2 || spawner.calls["github:acme/demo#7"] != 2 {
+		t.Fatalf("attempts at concurrency limit = %+v, want each task tried once for quota and once for admission", spawner.calls)
+	}
+
+	// The regular bounded intake retry preserves the still-assigned task until
+	// a session slot is available; the first task remains deduplicated.
+	spawner.active = 0
+	now = now.Add(5 * time.Minute)
+	if err := observer.Poll(t.Context()); err != nil {
+		t.Fatalf("Poll after concurrency frees: %v", err)
+	}
+	if len(store.sessions) != 2 || spawner.calls["github:acme/demo#6"] != 2 || spawner.calls["github:acme/demo#7"] != 3 {
+		t.Fatalf("after concurrency frees: sessions=%d attempts=%+v", len(store.sessions), spawner.calls)
 	}
 }
 

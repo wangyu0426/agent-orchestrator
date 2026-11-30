@@ -48,6 +48,22 @@ func (s *plannerStoreFake) GetProject(_ context.Context, _ string) (domain.Proje
 	return s.project, s.projectOK, nil
 }
 
+func (*plannerStoreFake) ListTrackerIntakeQuotaDeferrals(context.Context, string) ([]domain.TrackerIntakeQuotaDeferral, error) {
+	return nil, nil
+}
+
+func (*plannerStoreFake) UpsertTrackerIntakeQuotaDeferral(context.Context, domain.TrackerIntakeQuotaDeferral) error {
+	return nil
+}
+
+func (*plannerStoreFake) DeleteTrackerIntakeQuotaDeferral(context.Context, string, domain.IssueID) error {
+	return nil
+}
+
+func (*plannerStoreFake) DeleteTrackerIntakeQuotaDeferralsForProject(context.Context, string) error {
+	return nil
+}
+
 func (*plannerStoreFake) AcquireTrackerDependencyGraphIssueGate(context.Context, string, int, string) (func(), bool, error) {
 	return func() {}, true, nil
 }

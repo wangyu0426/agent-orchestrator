@@ -103,6 +103,7 @@ func (m *Manager) selectWorkerQuota(ctx context.Context, cfg *ports.SpawnConfig,
 	var selectedPreflightErr error
 	var remaining []workerquota.Target
 	var blocked bool
+	var unready bool
 	var firstPauseErr error
 	var firstSandboxErr error
 	compatibleTargets := make([]workerquota.Target, 0, len(targets))
@@ -125,6 +126,7 @@ func (m *Manager) selectWorkerQuota(ctx context.Context, cfg *ports.SpawnConfig,
 			readiness = m.quotaTargetReady(ctx, route, project.Config, *cfg)
 		}
 		if !readiness.ready {
+			unready = true
 			if readiness.sandboxErr != nil && firstSandboxErr == nil {
 				firstSandboxErr = readiness.sandboxErr
 			}
@@ -161,9 +163,16 @@ func (m *Manager) selectWorkerQuota(ctx context.Context, cfg *ports.SpawnConfig,
 		if firstPauseErr != nil {
 			return quotaSelection{}, firstPauseErr
 		}
-		if blocked {
+		if blocked && !unready {
 			retryAt, _ := workerquota.NextResetAt(compatibleTargets, windows, m.clock())
-			return quotaSelection{}, &workerquota.DeferredError{Role: role, RetryAt: retryAt}
+			return quotaSelection{}, &workerquota.DeferredError{
+				Role:             role,
+				RetryAt:          retryAt,
+				Reason:           "all otherwise-compatible worker routes are quota-exhausted",
+				RouteConstraints: append([]workerquota.Target(nil), targets...),
+				Windows:          windows,
+				ObservedAt:       latestQuotaObservation(windows),
+			}
 		}
 		if firstSandboxErr != nil {
 			return quotaSelection{}, fmt.Errorf("%w: %w", workerquota.ErrNoReadyRoute, firstSandboxErr)
@@ -205,6 +214,18 @@ func (m *Manager) selectWorkerQuota(ctx context.Context, cfg *ports.SpawnConfig,
 		chatPreflighted:  selectedPreflighted,
 		chatPreflightErr: selectedPreflightErr,
 	}, nil
+}
+
+func latestQuotaObservation(windows map[workerquota.Target][]workerquota.Window) time.Time {
+	var latest time.Time
+	for _, targetWindows := range windows {
+		for _, window := range targetWindows {
+			if window.ObservedAt.After(latest) {
+				latest = window.ObservedAt
+			}
+		}
+	}
+	return latest
 }
 
 func (m *Manager) roleQuotaWindows(ctx context.Context, policy *workerquota.Policy, targets []workerquota.Target, defaults map[domain.AgentHarness]string) map[workerquota.Target][]workerquota.Window {

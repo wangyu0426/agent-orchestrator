@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/url"
 	"strings"
+	"time"
 )
 
 // TrackerProvider identifies an issue-tracker provider implementation.
@@ -156,6 +157,31 @@ type TrackerIntakeConfig struct {
 	// reconciliation. Each root is a discovery scope and names the human account
 	// to add when a descendant is ready. Roots never imply dependency edges.
 	DependencyRoots []TrackerDependencyRoot `json:"dependencyRoots,omitempty"`
+}
+
+// TrackerIntakeQuotaDeferral is durable retry state for one authorized tracker
+// issue whose automatic worker routes were confirmed quota-exhausted. ResetHintAt
+// is an admission recheck hint; it does not establish that quota recovered.
+type TrackerIntakeQuotaDeferral struct {
+	ProjectID              ProjectID                  `json:"projectId"`
+	IssueID                IssueID                    `json:"issueId"`
+	RouteConstraints       []WorkerQuotaTarget        `json:"routeConstraints"`
+	QuotaWindows           []TrackerIntakeQuotaWindow `json:"quotaWindows,omitempty"`
+	Reason                 string                     `json:"reason"`
+	ResetHintAt            time.Time                  `json:"resetHintAt,omitempty"`
+	NextCheckAt            time.Time                  `json:"nextCheckAt"`
+	LastQuotaObservationAt time.Time                  `json:"lastQuotaObservationAt,omitempty"`
+	UpdatedAt              time.Time                  `json:"updatedAt"`
+}
+
+// TrackerIntakeQuotaWindow is the safe, normalized quota evidence retained for
+// a pending issue. It contains no provider credentials or raw payloads.
+type TrackerIntakeQuotaWindow struct {
+	Target     WorkerQuotaTarget `json:"target"`
+	ObservedAt time.Time         `json:"observedAt,omitempty"`
+	ValidUntil time.Time         `json:"validUntil,omitempty"`
+	ResetAt    time.Time         `json:"resetAt,omitempty"`
+	Exhausted  bool              `json:"exhausted"`
 }
 
 // TrackerNoPRCompletionPolicy controls whether completed issues without an

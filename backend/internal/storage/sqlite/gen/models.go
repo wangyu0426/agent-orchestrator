@@ -1050,6 +1050,18 @@ type TrackerDependencyGraphOperation struct {
 	UpdatedAt      time.Time
 }
 
+type TrackerIntakeQuotaDeferral struct {
+	ProjectID            string
+	IssueID              string
+	RouteConstraintsJson string
+	QuotaWindowsJson     string
+	Reason               string
+	ResetHintAt          int64
+	NextCheckAt          int64
+	LastQuotaObservedAt  int64
+	UpdatedAt            int64
+}
+
 type UsageBinding struct {
 	ID             int64
 	SessionID      domain.SessionID

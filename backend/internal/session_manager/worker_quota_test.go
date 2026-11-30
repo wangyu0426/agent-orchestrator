@@ -79,10 +79,46 @@ func TestWorkerQuotaSpawnPreservesExplicitOverrides(t *testing.T) {
 	source.blocked[domain.HarnessAgy] = true
 	if _, _, remaining, err := apply(automatic); remaining != nil || !errors.Is(err, workerquota.ErrDeferred) {
 		t.Fatalf("all exhausted = %v, %v", remaining, err)
+	} else {
+		var deferred *workerquota.DeferredError
+		if !errors.As(err, &deferred) || deferred.Role != workerquota.RoleWorker || len(deferred.RouteConstraints) != 3 ||
+			!deferred.RetryAt.Equal(now.Add(time.Hour)) || !deferred.ObservedAt.Equal(now) {
+			t.Fatalf("deferred admission evidence = %+v, want role, routes, observation and reset hint", deferred)
+		}
 	}
 	delete(source.blocked, domain.HarnessCodex)
 	if cfg, _, remaining, err := apply(automatic); err != nil || !slices.Equal(remaining, []workerquota.Target{agy, codexFallback}) || cfg.Harness != "" {
 		t.Fatalf("primary not restored: %+v, %v, %v", cfg, remaining, err)
+	}
+}
+
+func TestWorkerQuotaDoesNotDeferForExhaustionWhenFallbackIsUnready(t *testing.T) {
+	now := time.Now()
+	source := &testQuotaSource{now: now, blocked: map[domain.AgentHarness]bool{domain.HarnessCodex: true}}
+	readiness := quotaTestReadiness{byHarness: map[domain.AgentHarness]domain.AgentReadinessSnapshot{
+		domain.HarnessAgy: {
+			ID:             string(domain.HarnessAgy),
+			Installation:   domain.AgentInstallationObservation{State: domain.AgentInstallationInstalled},
+			Authentication: domain.AgentAuthenticationObservation{State: domain.AgentAuthenticationUnauthorized, Freshness: domain.AgentReadinessFresh},
+		},
+	}}
+	manager := &Manager{
+		workerQuota: &workerquota.Policy{
+			Fallbacks: []workerquota.Target{{Harness: domain.HarnessAgy, Model: "gemini-pro"}},
+			Source:    source,
+		},
+		clock: func() time.Time { return now }, logger: slog.New(slog.DiscardHandler),
+		agents: fakeAgents{}, agentReadiness: readiness,
+		chat: &taskNamingLauncher{err: ports.ErrChatAuthRequired}, defaults: fixedSessionModeDefaults(domain.SessionModeChat),
+	}
+	cfg := ports.SpawnConfig{Kind: domain.KindWorker, ProjectID: "project", CreatedBy: domain.SessionCreatedByAutomation}
+	project := domain.ProjectRecord{ID: "project", Config: domain.ProjectConfig{Worker: domain.RoleOverride{Harness: domain.HarnessCodex}}}
+	_, err := manager.selectWorkerQuotaTarget(t.Context(), &cfg, &project)
+	if !errors.Is(err, workerquota.ErrNoReadyRoute) {
+		t.Fatalf("mixed exhausted and unauthorized routes = %v, want ErrNoReadyRoute", err)
+	}
+	if errors.Is(err, workerquota.ErrDeferred) {
+		t.Fatalf("unauthorized fallback was misclassified as quota deferral: %v", err)
 	}
 }
 

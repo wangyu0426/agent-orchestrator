@@ -64,3 +64,36 @@ DELETE FROM reviewer_quota_deferral
 WHERE session_id = sqlc.arg(session_id)
   AND pr_url = sqlc.arg(pr_url)
   AND target_sha = sqlc.arg(target_sha);
+
+-- name: UpsertTrackerIntakeQuotaDeferral :exec
+INSERT INTO tracker_intake_quota_deferrals (
+    project_id, issue_id, route_constraints_json, quota_windows_json,
+    reason, reset_hint_at, next_check_at, last_quota_observed_at, updated_at
+) VALUES (
+    sqlc.arg(project_id), sqlc.arg(issue_id), sqlc.arg(route_constraints_json),
+    sqlc.arg(quota_windows_json), sqlc.arg(reason), sqlc.arg(reset_hint_at),
+    sqlc.arg(next_check_at), sqlc.arg(last_quota_observed_at), sqlc.arg(updated_at)
+)
+ON CONFLICT(project_id, issue_id) DO UPDATE SET
+    route_constraints_json = excluded.route_constraints_json,
+    quota_windows_json = excluded.quota_windows_json,
+    reason = excluded.reason,
+    reset_hint_at = excluded.reset_hint_at,
+    next_check_at = excluded.next_check_at,
+    last_quota_observed_at = excluded.last_quota_observed_at,
+    updated_at = excluded.updated_at;
+
+-- name: ListTrackerIntakeQuotaDeferrals :many
+SELECT project_id, issue_id, route_constraints_json, quota_windows_json,
+       reason, reset_hint_at, next_check_at, last_quota_observed_at, updated_at
+FROM tracker_intake_quota_deferrals
+WHERE project_id = sqlc.arg(project_id)
+ORDER BY next_check_at, issue_id;
+
+-- name: DeleteTrackerIntakeQuotaDeferral :exec
+DELETE FROM tracker_intake_quota_deferrals
+WHERE project_id = sqlc.arg(project_id) AND issue_id = sqlc.arg(issue_id);
+
+-- name: DeleteTrackerIntakeQuotaDeferralsForProject :exec
+DELETE FROM tracker_intake_quota_deferrals
+WHERE project_id = sqlc.arg(project_id);

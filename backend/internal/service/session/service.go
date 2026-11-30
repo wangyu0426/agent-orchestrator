@@ -2242,7 +2242,30 @@ func toSpawnAPIError(err error) error {
 	case errors.Is(err, workerquota.ErrNoReadyRoute):
 		return apierr.Unavailable("WORKER_QUOTA_NO_READY_ROUTE", err.Error())
 	case errors.Is(err, workerquota.ErrDeferred):
-		return apierr.Unavailable("WORKER_QUOTA_DEFERRED", err.Error())
+		apiErr := apierr.Unavailable("WORKER_QUOTA_DEFERRED", err.Error())
+		var deferred *workerquota.DeferredError
+		if errors.As(err, &deferred) {
+			windows := make([]map[string]any, 0)
+			for _, target := range deferred.RouteConstraints {
+				for _, window := range deferred.Windows[target] {
+					windows = append(windows, map[string]any{
+						"target": target, "observedAt": window.ObservedAt,
+						"validUntil": window.ValidUntil, "resetAt": window.ResetAt,
+						"exhausted": window.Exhausted,
+					})
+				}
+			}
+			apiErr.Details = map[string]any{
+				"role":                   deferred.Role,
+				"reason":                 deferred.Reason,
+				"routeConstraints":       deferred.RouteConstraints,
+				"quotaWindows":           windows,
+				"lastQuotaObservationAt": deferred.ObservedAt,
+				"resetHintAt":            deferred.RetryAt,
+			}
+			apiErr.Cause = err
+		}
+		return apiErr
 
 	case errors.Is(err, sessionmanager.ErrClientRequestConflict):
 		return apierr.Conflict("CLIENT_REQUEST_CONFLICT", "clientRequestId belongs to a different task", nil)

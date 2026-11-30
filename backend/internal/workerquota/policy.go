@@ -30,9 +30,12 @@ var ErrNoReadyRoute = errors.New("no configured worker quota route is ready to l
 // DeferredError wraps ErrDeferred with role attribution and an optional
 // reset-aware retry deadline computed from the exhausted quota windows.
 type DeferredError struct {
-	Role    Role
-	RetryAt time.Time
-	Reason  string
+	Role             Role
+	RetryAt          time.Time
+	Reason           string
+	RouteConstraints []Target
+	Windows          map[Target][]Window
+	ObservedAt       time.Time
 }
 
 func (e *DeferredError) Error() string {

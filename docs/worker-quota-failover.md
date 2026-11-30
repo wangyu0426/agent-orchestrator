@@ -171,9 +171,10 @@ schema are tied to the Quotum hub release.
 
 - **New workers.** The first eligible route is selected at spawn. On exhaustion
   AO returns `WORKER_QUOTA_DEFERRED` before creating a session or worktree.
-  Tracker intake retries on its existing five-minute backoff. Scheduled runs
-  retain their original occurrence and retry after one minute. A recovered
-  primary takes precedence on the next spawn. A healthy fallback keeps running.
+  Tracker intake retains the assigned issue and retries through its periodic
+  reconciliation. Scheduled runs retain their original occurrence and retry
+  after one minute. A recovered primary takes precedence on the next spawn. A
+  healthy fallback keeps running.
 - **Chat workers.** AO recognizes Codex's native `usageLimitExceeded` failure.
   For a settled turn it can use an eligible cross-provider Chat driver, including
   AGY on installations with its Chat driver available and a compatible approval
@@ -196,6 +197,39 @@ schema are tied to the Quotum hub release.
   session or use its provider switch controls. No separate worktree is created.
   Pending Chat input, queued work, and user-armed usage-limit auto-resume take
   precedence over automatic switching.
+
+### Tracker intake deferrals
+
+#14/#21 already routed automatic tracker intake through the worker quota policy:
+an all-routes-exhausted result happened before session or worktree creation, and
+the still-open assigned issue appeared in later tracker polls without another
+assignment event. Before this change, the retry deadline lived only in an
+in-memory project backoff, one blocked issue stopped the rest of that project
+scan, and intake retained no task-specific quota evidence.
+
+Intake now stores one SQLite deferral per `(project, canonical issue ID)` with
+the ordered effective route constraints, normalized quota windows, pending
+reason, last observation time, reset hint and next check. The reset is only a
+wake-up hint: each due retry passes through the existing spawn admission and
+quota policy again, so any still-fresh exhausted 5-hour, weekly or shared pool
+continues to block dispatch. Missing or stale evidence keeps the existing
+unknown-quota behavior and is never logged as a confirmed recovery. The next
+check is bounded to five minutes, or sooner when an observed reset is nearer;
+this also lets a fresh manual-reset observation release work ahead of forecast.
+
+Each poll rechecks issue assignment/open state and dependency admission before
+retrying. Deferrals clear when an issue is cancelled, unassigned, already has a
+session, becomes dependency-blocked, or successfully dispatches. A quota-blocked
+issue does not stop other ready issues in the batch. Pending logs include the
+reason, next check, reset hint, last quota observation and route constraints;
+the actual selected harness/model/effort is logged on dispatch and remains
+visible through the existing session read model. Authentication, transport,
+route-readiness and concurrency failures are not persisted as quota exhaustion.
+
+This uses the existing tracker intake poll loop and admission path; it does not
+add a second scheduler or a new public pending-task endpoint. Intake still needs
+the daemon gate and project tracker-intake policy enabled. Live Codex/AGY reset
+behavior remains unverified; CI uses fake quota and tracker fixtures.
 
 ## Diagnosing and recovering paused launches
 

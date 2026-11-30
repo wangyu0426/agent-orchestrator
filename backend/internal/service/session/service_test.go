@@ -4129,6 +4129,42 @@ func TestToSpawnAPIErrorIsIdempotentForMappedErrors(t *testing.T) {
 	}
 }
 
+func TestToSpawnAPIErrorRetainsQuotaDeferralDiagnostics(t *testing.T) {
+	now := time.Date(2026, 11, 30, 18, 0, 0, 0, time.UTC)
+	resetAt := now.Add(time.Hour)
+	target := workerquota.Target{Harness: domain.HarnessCodex, Model: "luna-max", Effort: "high"}
+	deferred := &workerquota.DeferredError{
+		Role: workerquota.RoleWorker, RetryAt: resetAt, ObservedAt: now,
+		Reason:           "all otherwise-compatible worker routes are quota-exhausted",
+		RouteConstraints: []workerquota.Target{target},
+		Windows: map[workerquota.Target][]workerquota.Window{
+			target: {{ObservedAt: now, ValidUntil: resetAt, ResetAt: resetAt, Exhausted: true}},
+		},
+	}
+	mapped := toSpawnAPIError(fmt.Errorf("spawn project-1: %w", deferred))
+	var apiError *apierr.Error
+	if !errors.As(mapped, &apiError) || apiError.Code != "WORKER_QUOTA_DEFERRED" {
+		t.Fatalf("mapped error = %v, want WORKER_QUOTA_DEFERRED", mapped)
+	}
+	if apiError.Details["role"] != workerquota.RoleWorker || apiError.Details["reason"] != deferred.Reason ||
+		!apiError.Details["lastQuotaObservationAt"].(time.Time).Equal(now) || !apiError.Details["resetHintAt"].(time.Time).Equal(resetAt) {
+		t.Fatalf("quota details = %#v, want role/reason/observation/reset", apiError.Details)
+	}
+	if _, ok := apiError.Details["routeConstraints"].([]workerquota.Target); !ok {
+		t.Fatalf("routeConstraints type = %T, want []WorkerQuotaTarget", apiError.Details["routeConstraints"])
+	}
+	if _, ok := apiError.Details["quotaWindows"].([]map[string]any); !ok {
+		t.Fatalf("quotaWindows type = %T, want JSON-safe window list", apiError.Details["quotaWindows"])
+	}
+	if _, err := json.Marshal(apiError.Details); err != nil {
+		t.Fatalf("marshal quota diagnostics: %v", err)
+	}
+	var cause *workerquota.DeferredError
+	if !errors.As(mapped, &cause) || cause != deferred {
+		t.Fatalf("mapped cause = %v, want original quota deferral", cause)
+	}
+}
+
 func TestToAPIErrorDefaultsUnownedErrorsToHTTP(t *testing.T) {
 	mapped := toAPIError(errors.New("pre-admission storage unavailable"))
 	if got := ownership.OwnerOf(mapped); got != ownership.OwnerHTTP {
