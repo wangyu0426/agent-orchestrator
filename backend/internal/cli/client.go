@@ -177,6 +177,13 @@ func (c *commandContext) daemonMatchesRunFile(ctx context.Context, info *runfile
 	return body.Service == daemonmeta.ServiceName && body.PID == info.PID
 }
 
+// sameRunFileTarget reports whether two run-file reads still describe the
+// same daemon instance. StartedAt distinguishes a restarted daemon even when
+// the OS reuses its PID and the listener reuses its port.
+func sameRunFileTarget(a, b *runfile.Info) bool {
+	return a != nil && b != nil && a.PID == b.PID && a.Port == b.Port && a.StartedAt.Equal(b.StartedAt)
+}
+
 // getJSON sends GET /api/v1/<path> to the running daemon and decodes a 2xx
 // response into out. A missing daemon or non-2xx API envelope is rendered the
 // same way as mutating calls.
@@ -264,7 +271,20 @@ func (c *commandContext) doJSONPathWithHeadersAndTimeout(
 		return err
 	}
 	if !c.deps.ProcessAlive(info.PID) && !c.daemonMatchesRunFile(ctx, info, &client) {
-		return daemonUnavailableError{message: fmt.Sprintf("Orchestrator daemon is not running (stale run-file at %s) — start it with `ao start`", cfg.RunFilePath), cause: errDaemonNotRunning}
+		// A daemon may have atomically replaced running.json after this request
+		// read the stale entry. Re-read once and accept a new target only when
+		// its loopback health response identifies the AO service and exact PID.
+		// Always probe the refreshed target: a live PID alone may have been
+		// reused by an unrelated process.
+		refreshed, readErr := runfile.Read(cfg.RunFilePath)
+		if readErr != nil {
+			return readErr
+		}
+		if !sameRunFileTarget(info, refreshed) && c.daemonMatchesRunFile(ctx, refreshed, &client) {
+			info = refreshed
+		} else {
+			return daemonUnavailableError{message: fmt.Sprintf("Orchestrator daemon is not running (stale run-file at %s) — start it with `ao start`", cfg.RunFilePath), cause: errDaemonNotRunning}
+		}
 	}
 
 	var reader io.Reader = http.NoBody

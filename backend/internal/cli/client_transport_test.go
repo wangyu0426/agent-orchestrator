@@ -327,6 +327,172 @@ func TestTransportHealthFallbackForSandboxInvisibleDaemonPID(t *testing.T) {
 	}
 }
 
+func TestTransportRecoversFromRunFileRefreshAfterStaleHealthProbe(t *testing.T) {
+	cfg := setConfigEnv(t)
+	const oldPID = 254414
+	const currentPID = 254415
+	var currentAPIRequests atomic.Int32
+	current := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/healthz" {
+			_, _ = io.WriteString(w, `{"service":"agent-orchestrator-daemon","pid":254415}`)
+			return
+		}
+		if r.URL.Path == "/api/v1/projects/demo" {
+			currentAPIRequests.Add(1)
+			_, _ = io.WriteString(w, `{"status":"ok"}`)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	t.Cleanup(current.Close)
+
+	var oldAPIRequests atomic.Int32
+	old := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/healthz" {
+			if err := runfile.Write(cfg.runFile, runfile.Info{
+				PID: currentPID, Port: serverPort(t, current.URL), StartedAt: time.Unix(200, 0).UTC(),
+			}); err != nil {
+				t.Errorf("refresh run file: %v", err)
+			}
+			_, _ = io.WriteString(w, `{"service":"some-other-service","pid":254414}`)
+			return
+		}
+		if r.URL.Path == "/api/v1/projects/demo" {
+			oldAPIRequests.Add(1)
+		}
+		http.NotFound(w, r)
+	}))
+	t.Cleanup(old.Close)
+	if err := runfile.Write(cfg.runFile, runfile.Info{
+		PID: oldPID, Port: serverPort(t, old.URL), StartedAt: time.Unix(100, 0).UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	c := &commandContext{deps: Deps{
+		HTTPClient:   &http.Client{Timeout: 2 * time.Second},
+		ProcessAlive: func(int) bool { return false },
+	}}
+	var out map[string]any
+	if err := c.getJSON(context.Background(), "projects/demo", &out); err != nil {
+		t.Fatalf("getJSON after run-file refresh: %v", err)
+	}
+	if out["status"] != "ok" || currentAPIRequests.Load() != 1 || oldAPIRequests.Load() != 0 {
+		t.Fatalf("status=%v currentAPI=%d oldAPI=%d; want request routed only to refreshed daemon", out["status"], currentAPIRequests.Load(), oldAPIRequests.Load())
+	}
+}
+
+func TestTransportRecoversWhenRefreshedDaemonReusesPIDAndPort(t *testing.T) {
+	cfg := setConfigEnv(t)
+	const daemonPID = 254414
+	const daemonPort = 3301
+	var healthRequests, apiRequests atomic.Int32
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Host != "127.0.0.1:3301" {
+			t.Errorf("proxy received unexpected target %q", r.URL.Host)
+			http.Error(w, "wrong host", http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/healthz":
+			if healthRequests.Add(1) == 1 {
+				if err := runfile.Write(cfg.runFile, runfile.Info{
+					PID: daemonPID, Port: daemonPort, StartedAt: time.Unix(200, 0).UTC(),
+				}); err != nil {
+					t.Errorf("refresh run file: %v", err)
+				}
+				_, _ = io.WriteString(w, `{"service":"previous-daemon-instance","pid":254414}`)
+				return
+			}
+			_, _ = io.WriteString(w, `{"service":"agent-orchestrator-daemon","pid":254414}`)
+		case "/api/v1/projects/demo":
+			apiRequests.Add(1)
+			_, _ = io.WriteString(w, `{"status":"ok"}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(proxy.Close)
+	t.Setenv("AO_CLI_PROXY_LOOPBACK", "1")
+	t.Setenv("HTTP_PROXY", "")
+	t.Setenv("NO_PROXY", "*")
+	t.Setenv("no_proxy", "*")
+	t.Setenv("http_proxy", proxy.URL)
+	if err := runfile.Write(cfg.runFile, runfile.Info{
+		PID: daemonPID, Port: daemonPort, StartedAt: time.Unix(100, 0).UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	c := &commandContext{deps: Deps{
+		HTTPClient:   &http.Client{Timeout: 2 * time.Second},
+		ProcessAlive: func(int) bool { return false },
+	}}
+	var out map[string]any
+	if err := c.getJSON(context.Background(), "projects/demo", &out); err != nil {
+		t.Fatalf("getJSON after daemon restart: %v", err)
+	}
+	if out["status"] != "ok" || healthRequests.Load() != 2 || apiRequests.Load() != 1 {
+		t.Fatalf("status=%v health=%d api=%d; want two ownership probes and one API request", out["status"], healthRequests.Load(), apiRequests.Load())
+	}
+}
+
+func TestTransportDoesNotTrustRefreshedRunFilePIDWithoutHealthOwnership(t *testing.T) {
+	cfg := setConfigEnv(t)
+	const oldPID = 254414
+	const refreshedPID = 254415
+	var apiRequests atomic.Int32
+	refreshed := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/healthz" {
+			_, _ = io.WriteString(w, `{"service":"agent-orchestrator-daemon","pid":254416}`)
+			return
+		}
+		if r.URL.Path == "/api/v1/projects/demo" {
+			apiRequests.Add(1)
+			_, _ = io.WriteString(w, `{"status":"ok"}`)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	t.Cleanup(refreshed.Close)
+
+	old := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/healthz" {
+			if err := runfile.Write(cfg.runFile, runfile.Info{
+				PID: refreshedPID, Port: serverPort(t, refreshed.URL), StartedAt: time.Unix(200, 0).UTC(),
+			}); err != nil {
+				t.Errorf("refresh run file: %v", err)
+			}
+			_, _ = io.WriteString(w, `{"service":"some-other-service","pid":254414}`)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	t.Cleanup(old.Close)
+	if err := runfile.Write(cfg.runFile, runfile.Info{
+		PID: oldPID, Port: serverPort(t, old.URL), StartedAt: time.Unix(100, 0).UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	c := &commandContext{deps: Deps{
+		HTTPClient: &http.Client{Timeout: 2 * time.Second},
+		// The refreshed PID appears live, as it could after PID reuse. Its
+		// mismatched health identity must still prevent routing to it.
+		ProcessAlive: func(pid int) bool { return pid == refreshedPID },
+	}}
+	var out map[string]any
+	err := c.getJSON(context.Background(), "projects/demo", &out)
+	if err == nil || !strings.Contains(err.Error(), "stale run-file") || apiRequests.Load() != 0 {
+		t.Fatalf("getJSON = %v apiRequests=%d; want stale rejection before API call", err, apiRequests.Load())
+	}
+}
+
 func TestTransportHealthFallbackDoesNotProbeWhenPIDVisible(t *testing.T) {
 	cfg := setConfigEnv(t)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
