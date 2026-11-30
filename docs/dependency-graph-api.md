@@ -79,10 +79,12 @@ from sessions. Do not treat `READY` as a unique next-release choice; multiple
 issues may be ready and AO's existing resolver/intake policy remains
 authoritative.
 
-If a gateway has a GET route allowlist, allow exactly
-`GET /api/v1/projects/{id}/dependency-graph` (or the matching concrete path if
-the gateway stores literal routes). Do not widen the gateway to all project
-routes. The request follows the daemon's existing access rules: the primary
+The repository-managed read-only operator gateway includes exactly
+`GET /api/v1/projects/{id}/dependency-graph` as one bounded GET path pattern.
+It does not widen access to other project routes. See
+[`operator-gateway/README.md`](../operator-gateway/README.md) for the complete
+method/path contract, route approval process, deployment boundary, and smoke
+commands. The request follows the daemon's existing access rules: the primary
 loopback API remains local, and the opt-in LAN API remains bearer-authenticated.
 
 The CLI offers the same read as `ao project dependency-graph <id>`;

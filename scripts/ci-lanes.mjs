@@ -12,6 +12,7 @@ export const LANES = {
   cloud: [/^packages\/cloud-client\//, /^contracts\/cloud\//],
   'product-ui': [/^packages\/product-ui\//],
   mobile: [/^packages\/(mobile|shared)\//],
+  'operator-gateway': [/^operator-gateway\//],
   'mac-native': [/^frontend\/native\//, /^frontend\/scripts\/build-(mac|update|wake|dictation)/, /^frontend\/assets\/(icon\.icns$|dmg\/)/],
   config: [/^\.github\//, /^scripts\//],
 };

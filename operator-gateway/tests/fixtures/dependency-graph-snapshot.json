@@ -1,0 +1,13 @@
+{
+  "projectId": "fixture-project",
+  "freshness": "stale",
+  "complete": true,
+  "staleReason": "snapshot_expired",
+  "configuredRoots": [{"issue": 123, "releaseAssignee": "fixture"}],
+  "snapshotRoots": [{"issue": 123, "releaseAssignee": "fixture"}],
+  "snapshotId": "synthetic-snapshot",
+  "observedAt": "2026-01-01T00:00:00Z",
+  "lastAttemptAt": "2026-01-01T00:00:00Z",
+  "issues": [],
+  "edges": []
+}
