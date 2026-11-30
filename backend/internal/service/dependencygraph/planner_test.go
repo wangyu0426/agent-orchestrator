@@ -736,6 +736,70 @@ func TestPreviewFailsClosedWhenCurrentBlockedByGraphExceedsBound(t *testing.T) {
 	}
 }
 
+func TestPreviewEnforcesGitHubSubIssueFanoutLimit(t *testing.T) {
+	tests := []struct {
+		name                 string
+		existingChildren     int
+		plannedChildren      int
+		includeExistingChild bool
+		newParent            bool
+		wantPreviewRejection bool
+	}{
+		{name: "existing children plus planned addition reaches limit", existingChildren: 99, plannedChildren: 1},
+		{name: "existing children plus planned addition exceeds limit", existingChildren: 100, plannedChildren: 1, wantPreviewRejection: true},
+		{name: "already linked planned child is not counted twice", existingChildren: 100, plannedChildren: 1, includeExistingChild: true},
+		{name: "new parent planned fanout exceeds limit", plannedChildren: domain.MaxTrackerDependencySubIssuesPerParent + 1, newParent: true, wantPreviewRejection: true},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			planner, store, writer, _ := graphPlannerFixture(t)
+			plan := domain.TrackerDependencyGraphPlanRequest{
+				RootKey: "root", ReleaseAssignee: "alice", CompletionPolicy: domain.TrackerNoPRCompletionClosedCompleted,
+			}
+			if test.newParent {
+				plan.Nodes = append(plan.Nodes, domain.TrackerDependencyGraphPlanNode{
+					Key: "root", NewIssue: &domain.TrackerDependencyGraphNewIssue{Title: "Root task"},
+				})
+			} else {
+				plan.Nodes = append(plan.Nodes, domain.TrackerDependencyGraphPlanNode{Key: "root", Issue: "#100"})
+				for i := 0; i < test.existingChildren; i++ {
+					writer.children[100] = append(writer.children[100], 300+i)
+				}
+			}
+			for i := 0; i < test.plannedChildren; i++ {
+				child := domain.TrackerDependencyGraphPlanNode{
+					Key:       "child-" + strconv.Itoa(i),
+					ParentKey: "root",
+				}
+				if test.includeExistingChild {
+					childNumber := writer.children[100][0]
+					writer.issues[childNumber] = ports.GitHubDependencyIssue{Number: childNumber, DatabaseID: int64(childNumber * 10), Title: "Existing child", State: "open"}
+					writer.parents[childNumber] = 100
+					child.Issue = "#" + strconv.Itoa(childNumber)
+				} else {
+					child.NewIssue = &domain.TrackerDependencyGraphNewIssue{Title: "Planned child " + strconv.Itoa(i)}
+				}
+				plan.Nodes = append(plan.Nodes, child)
+			}
+
+			_, err := planner.Preview(context.Background(), "demo", plan)
+			if test.wantPreviewRejection {
+				var apiError *apierr.Error
+				if !errors.As(err, &apiError) || apiError.Code != "DEPENDENCY_GRAPH_INVALID" {
+					t.Fatalf("Preview error = %v, want fanout rejection", err)
+				}
+				if store.creates != 0 || writer.createCalls != 0 || writer.parentWrites != 0 {
+					t.Fatal("over-limit preview created an operation or mutated GitHub")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Preview at or under the GitHub limit failed: %v", err)
+			}
+		})
+	}
+}
+
 func TestApplyRejectsApprovalBoundToAnotherProject(t *testing.T) {
 	planner, _, _, plan := graphPlannerFixture(t)
 	preview, err := planner.Preview(context.Background(), "demo", plan)

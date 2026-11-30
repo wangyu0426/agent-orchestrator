@@ -104,7 +104,9 @@ to reject cycles, bounded to 200 issues and 1,000 edges. It also walks existing
 descendants to reject overlap with configured dependency roots, bounded to 200
 issues. Preview and apply fail closed if either graph cannot be verified within
 its bound. Other limits are 200 nodes, 1,000 explicit edges, 512 KiB per plan,
-and 64 KiB per new issue body.
+and 64 KiB per new issue body. Preview also rejects any planned parent whose
+existing children plus new parent edges would exceed GitHub's limit of 100
+sub-issues.
 
 Each node has a stable `key` and exactly one of `issue` or `newIssue`. Existing
 references may use `#123`, `owner/repo#123`, or a GitHub issue URL; they must

@@ -14,6 +14,9 @@ const (
 	// MaxTrackerDependencyPlanEdges bounds explicit parent and prerequisite
 	// relationships in one plan.
 	MaxTrackerDependencyPlanEdges = 1000
+	// MaxTrackerDependencySubIssuesPerParent matches GitHub's native issue
+	// relationship limit.
+	MaxTrackerDependencySubIssuesPerParent = 100
 	// MaxTrackerDependencyPlanBytes bounds persisted plans and request bodies.
 	MaxTrackerDependencyPlanBytes = 512 << 10
 	// MaxTrackerDependencyIssueBodyBytes bounds a new issue's caller-provided body.

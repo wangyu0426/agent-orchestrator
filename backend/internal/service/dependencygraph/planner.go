@@ -287,6 +287,9 @@ func (p *Planner) validatePlan(ctx context.Context, projectID domain.ProjectID, 
 	if err := validatePlannedRelationships(request, nodeByKey, refs, preconditions); err != nil {
 		return invalid(err.Error())
 	}
+	if err := validateSubIssueFanout(nodeByKey, refs, preconditions); err != nil {
+		return invalid(err.Error())
+	}
 	knownChildren := make(map[int][]int, len(preconditions))
 	for _, precondition := range preconditions {
 		knownChildren[precondition.Number] = append([]int(nil), precondition.Children...)
@@ -605,6 +608,34 @@ func validatePlannedRelationships(request domain.TrackerDependencyGraphPlanReque
 	}
 	if pre, exists := facts[request.RootKey]; exists && pre.ParentIssue != 0 {
 		return fmt.Errorf("root issue already has a native parent; it cannot be moved to a project root")
+	}
+	return nil
+}
+
+func validateSubIssueFanout(nodes map[string]domain.TrackerDependencyGraphPlanNode, refs map[string]int, facts map[string]domain.TrackerDependencyGraphNodePrecondition) error {
+	plannedAdditions := make(map[string]int)
+	for _, node := range nodes {
+		if node.ParentKey == "" {
+			continue
+		}
+		childNumber := refs[node.Key]
+		if parentFacts, exists := facts[node.ParentKey]; exists && childNumber > 0 && containsNumber(parentFacts.Children, childNumber) {
+			continue
+		}
+		plannedAdditions[node.ParentKey]++
+	}
+
+	parents := make([]string, 0, len(plannedAdditions))
+	for parent := range plannedAdditions {
+		parents = append(parents, parent)
+	}
+	sort.Strings(parents)
+	for _, parent := range parents {
+		currentChildren := len(facts[parent].Children)
+		total := currentChildren + plannedAdditions[parent]
+		if total > domain.MaxTrackerDependencySubIssuesPerParent {
+			return fmt.Errorf("parent node %q would have %d sub-issues; GitHub allows at most %d", parent, total, domain.MaxTrackerDependencySubIssuesPerParent)
+		}
 	}
 	return nil
 }
