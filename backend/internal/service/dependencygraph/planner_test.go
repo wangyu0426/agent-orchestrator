@@ -584,7 +584,7 @@ func TestApplyResumesNeedsRepairAfterOperatorRepairsProviderFacts(t *testing.T) 
 }
 
 func TestApplyRevalidatesDaemonDefaultTrackerAssignee(t *testing.T) {
-	planner, store, writer, plan := graphPlannerFixture(t)
+	_, store, writer, plan := graphPlannerFixture(t)
 	store.project.Config.TrackerIntake.Assignee = ""
 	planner, err := NewPlanner(store, writer, domain.ProjectDefaults{TrackerIntakeAssignee: "alice"}, "")
 	if err != nil {
