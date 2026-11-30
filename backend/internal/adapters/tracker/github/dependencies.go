@@ -30,6 +30,7 @@ var (
 )
 
 type ghDependencyIssue struct {
+	ID          int64            `json:"id"`
 	Number      int              `json:"number"`
 	Title       string           `json:"title"`
 	Body        string           `json:"body"`
@@ -516,7 +517,7 @@ func dependencyIssueFromGH(raw ghDependencyIssue) ports.GitHubDependencyIssue {
 			assignees = append(assignees, login)
 		}
 	}
-	return ports.GitHubDependencyIssue{Number: raw.Number, Title: raw.Title, Body: raw.Body, State: raw.State, StateReason: raw.StateReason, Assignees: assignees, IsPullRequest: raw.PullRequest != nil}
+	return ports.GitHubDependencyIssue{Number: raw.Number, DatabaseID: raw.ID, Title: raw.Title, Body: raw.Body, State: raw.State, StateReason: raw.StateReason, Assignees: assignees, IsPullRequest: raw.PullRequest != nil}
 }
 
 func trackerRepoParts(repo domain.TrackerRepo) (string, string, error) {

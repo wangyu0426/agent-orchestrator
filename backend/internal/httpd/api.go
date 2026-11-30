@@ -29,40 +29,41 @@ import (
 // APIDeps bundles every service the API layer's controllers depend on.
 type APIDeps struct {
 	// SessionForks serves the experimental fork routes. Nil refuses them.
-	SessionForks       controllers.SessionForkService
-	UsageFlush         func(context.Context)
-	Awake              controllers.AwakeService
-	Agents             controllers.AgentCatalog
-	CodexAccounts      controllers.CodexAccountService
-	AgentAccounts      controllers.AgentAccountService
-	Projects           projectsvc.Manager
-	DependencyGraphs   controllers.DependencyGraphService
-	Sessions           controllers.SessionService
-	ArtifactVersions   controllers.ArtifactVersionService
-	Automations        controllers.AutomationService
-	DesktopWorkspaces  controllers.DesktopWorkspaceService
-	Activity           controllers.ActivityRecorder
-	PRRefresh          controllers.PRRefresher
-	NativeSessions     ports.AgentNativeSessionResolver
-	UsageHooks         controllers.UsageHookRecorder
-	UsageSummary       controllers.UsageSummaryService
-	UsageReport        controllers.UsageReportService
-	UsageLimitHistory  controllers.UsageLimitHistoryService
-	UsageLimitSetting  controllers.UsageLimitHistorySetting
-	UsagePrices        controllers.UsagePriceService
-	SessionMemory      controllers.SessionMemoryService
-	SessionSteps       controllers.SessionStepsReader
-	PRs                prsvc.ActionManager
-	Reviews            reviewsvc.Manager
-	Notifications      controllers.NotificationService
-	Reports            controllers.ReportService
-	NotificationStream controllers.NotificationStream
-	Push               controllers.PushRegistry
-	Import             controllers.ImportService
-	SessionImport      controllers.SessionImportService
-	Directories        controllers.DirectoryBrowserService
-	ShellTerminals     controllers.ShellTerminalService
-	Cues               controllers.CueService
+	SessionForks         controllers.SessionForkService
+	UsageFlush           func(context.Context)
+	Awake                controllers.AwakeService
+	Agents               controllers.AgentCatalog
+	CodexAccounts        controllers.CodexAccountService
+	AgentAccounts        controllers.AgentAccountService
+	Projects             projectsvc.Manager
+	DependencyGraphs     controllers.DependencyGraphService
+	DependencyGraphPlans controllers.DependencyGraphPlannerService
+	Sessions             controllers.SessionService
+	ArtifactVersions     controllers.ArtifactVersionService
+	Automations          controllers.AutomationService
+	DesktopWorkspaces    controllers.DesktopWorkspaceService
+	Activity             controllers.ActivityRecorder
+	PRRefresh            controllers.PRRefresher
+	NativeSessions       ports.AgentNativeSessionResolver
+	UsageHooks           controllers.UsageHookRecorder
+	UsageSummary         controllers.UsageSummaryService
+	UsageReport          controllers.UsageReportService
+	UsageLimitHistory    controllers.UsageLimitHistoryService
+	UsageLimitSetting    controllers.UsageLimitHistorySetting
+	UsagePrices          controllers.UsagePriceService
+	SessionMemory        controllers.SessionMemoryService
+	SessionSteps         controllers.SessionStepsReader
+	PRs                  prsvc.ActionManager
+	Reviews              reviewsvc.Manager
+	Notifications        controllers.NotificationService
+	Reports              controllers.ReportService
+	NotificationStream   controllers.NotificationStream
+	Push                 controllers.PushRegistry
+	Import               controllers.ImportService
+	SessionImport        controllers.SessionImportService
+	Directories          controllers.DirectoryBrowserService
+	ShellTerminals       controllers.ShellTerminalService
+	Cues                 controllers.CueService
 	// Conversations is nil until a Chat driver is wired; the controller then
 	// answers 501 rather than panicking, matching the other optional surfaces.
 	Conversations controllers.ConversationService
@@ -216,8 +217,9 @@ func newAPIWithLogger(cfg config.Config, deps APIDeps, log *slog.Logger) *API {
 		codexAccounts: &controllers.CodexAccountsController{Svc: deps.CodexAccounts},
 		agentAccounts: newAgentAccountsController(deps),
 		projects: &controllers.ProjectsController{
-			Mgr:              deps.Projects,
-			DependencyGraphs: deps.DependencyGraphs,
+			Mgr:                  deps.Projects,
+			DependencyGraphs:     deps.DependencyGraphs,
+			DependencyGraphPlans: deps.DependencyGraphPlans,
 		},
 		sessionForks: &controllers.SessionForksController{Svc: deps.SessionForks},
 		sessions: &controllers.SessionsController{

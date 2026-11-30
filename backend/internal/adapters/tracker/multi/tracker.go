@@ -98,6 +98,90 @@ func (m *Tracker) githubDependencies() (ports.GitHubDependencyTracker, error) {
 	return dependencies, nil
 }
 
+func (m *Tracker) githubGraphWriter() (ports.GitHubDependencyGraphWriter, error) {
+	t, err := m.resolve(string(domain.TrackerProviderGitHub))
+	if err != nil {
+		return nil, err
+	}
+	writer, ok := t.(ports.GitHubDependencyGraphWriter)
+	if !ok {
+		return nil, errors.New("tracker multi: GitHub tracker does not support dependency graph publication")
+	}
+	return writer, nil
+}
+
+// AuthenticatedLogin delegates the GitHub graph planner identity lookup.
+func (m *Tracker) AuthenticatedLogin(ctx context.Context) (string, error) {
+	writer, err := m.githubGraphWriter()
+	if err != nil {
+		return "", err
+	}
+	return writer.AuthenticatedLogin(ctx)
+}
+
+// HasRepositoryWriteAccess delegates the GitHub repository permission check.
+func (m *Tracker) HasRepositoryWriteAccess(ctx context.Context, repo domain.TrackerRepo, login string) (bool, error) {
+	writer, err := m.githubGraphWriter()
+	if err != nil {
+		return false, err
+	}
+	return writer.HasRepositoryWriteAccess(ctx, repo, login)
+}
+
+// CreateDependencyIssue delegates safe unassigned issue creation to GitHub.
+func (m *Tracker) CreateDependencyIssue(ctx context.Context, repo domain.TrackerRepo, title, body string) (ports.GitHubDependencyIssue, error) {
+	writer, err := m.githubGraphWriter()
+	if err != nil {
+		return ports.GitHubDependencyIssue{}, err
+	}
+	return writer.CreateDependencyIssue(ctx, repo, title, body)
+}
+
+// FindDependencyIssuesByMarker reconciles an ambiguous GitHub issue create.
+func (m *Tracker) FindDependencyIssuesByMarker(ctx context.Context, repo domain.TrackerRepo, marker string) ([]ports.GitHubDependencyIssue, error) {
+	writer, err := m.githubGraphWriter()
+	if err != nil {
+		return nil, err
+	}
+	return writer.FindDependencyIssuesByMarker(ctx, repo, marker)
+}
+
+// GetParentIssue delegates native GitHub sub-issue parent reads.
+func (m *Tracker) GetParentIssue(ctx context.Context, repo domain.TrackerRepo, issue int) (*ports.GitHubIssueReference, error) {
+	writer, err := m.githubGraphWriter()
+	if err != nil {
+		return nil, err
+	}
+	return writer.GetParentIssue(ctx, repo, issue)
+}
+
+// ListNativeBlockedBy delegates native GitHub prerequisite reads.
+func (m *Tracker) ListNativeBlockedBy(ctx context.Context, repo domain.TrackerRepo, issue int) ([]ports.GitHubIssueReference, error) {
+	writer, err := m.githubGraphWriter()
+	if err != nil {
+		return nil, err
+	}
+	return writer.ListNativeBlockedBy(ctx, repo, issue)
+}
+
+// AddSubIssue delegates a non-replacing native GitHub parent edge.
+func (m *Tracker) AddSubIssue(ctx context.Context, repo domain.TrackerRepo, parentIssue int, subIssueDatabaseID int64) error {
+	writer, err := m.githubGraphWriter()
+	if err != nil {
+		return err
+	}
+	return writer.AddSubIssue(ctx, repo, parentIssue, subIssueDatabaseID)
+}
+
+// AddBlockedBy delegates an additive native GitHub prerequisite edge.
+func (m *Tracker) AddBlockedBy(ctx context.Context, repo domain.TrackerRepo, issue int, blockerDatabaseID int64) error {
+	writer, err := m.githubGraphWriter()
+	if err != nil {
+		return err
+	}
+	return writer.AddBlockedBy(ctx, repo, issue, blockerDatabaseID)
+}
+
 // ListSubIssues delegates native GitHub child listing when the GitHub tracker is configured.
 func (m *Tracker) ListSubIssues(ctx context.Context, repo domain.TrackerRepo, parentIssue int) ([]ports.GitHubIssueReference, error) {
 	dependencies, err := m.githubDependencies()
@@ -155,3 +239,4 @@ func (m *Tracker) AddAssignee(ctx context.Context, repo domain.TrackerRepo, issu
 // Statically assert Tracker satisfies the port.
 var _ ports.Tracker = (*Tracker)(nil)
 var _ ports.GitHubDependencyTracker = (*Tracker)(nil)
+var _ ports.GitHubDependencyGraphWriter = (*Tracker)(nil)

@@ -29,6 +29,126 @@ func (q *Queries) GetTrackerDependencyGraphObservation(ctx context.Context, proj
 	return i, err
 }
 
+const getTrackerDependencyGraphOperationByID = `-- name: GetTrackerDependencyGraphOperationByID :one
+SELECT operation_id, project_id, repository, identity, plan_hash,
+       idempotency_key, state, operation_json, created_at, updated_at
+FROM tracker_dependency_graph_operations
+WHERE operation_id = ?
+`
+
+func (q *Queries) GetTrackerDependencyGraphOperationByID(ctx context.Context, operationID string) (TrackerDependencyGraphOperation, error) {
+	row := q.db.QueryRowContext(ctx, getTrackerDependencyGraphOperationByID, operationID)
+	var i TrackerDependencyGraphOperation
+	err := row.Scan(
+		&i.OperationID,
+		&i.ProjectID,
+		&i.Repository,
+		&i.Identity,
+		&i.PlanHash,
+		&i.IdempotencyKey,
+		&i.State,
+		&i.OperationJson,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
+const getTrackerDependencyGraphOperationByKey = `-- name: GetTrackerDependencyGraphOperationByKey :one
+SELECT operation_id, project_id, repository, identity, plan_hash,
+       idempotency_key, state, operation_json, created_at, updated_at
+FROM tracker_dependency_graph_operations
+WHERE project_id = ? AND idempotency_key = ?
+`
+
+type GetTrackerDependencyGraphOperationByKeyParams struct {
+	ProjectID      string
+	IdempotencyKey string
+}
+
+func (q *Queries) GetTrackerDependencyGraphOperationByKey(ctx context.Context, arg GetTrackerDependencyGraphOperationByKeyParams) (TrackerDependencyGraphOperation, error) {
+	row := q.db.QueryRowContext(ctx, getTrackerDependencyGraphOperationByKey, arg.ProjectID, arg.IdempotencyKey)
+	var i TrackerDependencyGraphOperation
+	err := row.Scan(
+		&i.OperationID,
+		&i.ProjectID,
+		&i.Repository,
+		&i.Identity,
+		&i.PlanHash,
+		&i.IdempotencyKey,
+		&i.State,
+		&i.OperationJson,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
+const insertTrackerDependencyGraphOperation = `-- name: InsertTrackerDependencyGraphOperation :exec
+INSERT INTO tracker_dependency_graph_operations (
+    operation_id, project_id, repository, identity, plan_hash,
+    idempotency_key, state, operation_json, created_at, updated_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+`
+
+type InsertTrackerDependencyGraphOperationParams struct {
+	OperationID    string
+	ProjectID      string
+	Repository     string
+	Identity       string
+	PlanHash       string
+	IdempotencyKey string
+	State          string
+	OperationJson  string
+	CreatedAt      time.Time
+	UpdatedAt      time.Time
+}
+
+func (q *Queries) InsertTrackerDependencyGraphOperation(ctx context.Context, arg InsertTrackerDependencyGraphOperationParams) error {
+	_, err := q.db.ExecContext(ctx, insertTrackerDependencyGraphOperation,
+		arg.OperationID,
+		arg.ProjectID,
+		arg.Repository,
+		arg.Identity,
+		arg.PlanHash,
+		arg.IdempotencyKey,
+		arg.State,
+		arg.OperationJson,
+		arg.CreatedAt,
+		arg.UpdatedAt,
+	)
+	return err
+}
+
+const listActiveTrackerDependencyGraphOperations = `-- name: ListActiveTrackerDependencyGraphOperations :many
+SELECT operation_json
+FROM tracker_dependency_graph_operations
+WHERE project_id = ? AND state IN ('applying', 'needs_repair')
+`
+
+func (q *Queries) ListActiveTrackerDependencyGraphOperations(ctx context.Context, projectID string) ([]string, error) {
+	rows, err := q.db.QueryContext(ctx, listActiveTrackerDependencyGraphOperations, projectID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []string{}
+	for rows.Next() {
+		var operation_json string
+		if err := rows.Scan(&operation_json); err != nil {
+			return nil, err
+		}
+		items = append(items, operation_json)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const recordTrackerDependencyGraphFailure = `-- name: RecordTrackerDependencyGraphFailure :exec
 INSERT INTO tracker_dependency_graph_observations (project_id, snapshot_json, last_attempt_at, last_scan_error)
 VALUES (?, '', ?, ?)
@@ -46,6 +166,54 @@ type RecordTrackerDependencyGraphFailureParams struct {
 func (q *Queries) RecordTrackerDependencyGraphFailure(ctx context.Context, arg RecordTrackerDependencyGraphFailureParams) error {
 	_, err := q.db.ExecContext(ctx, recordTrackerDependencyGraphFailure, arg.ProjectID, arg.LastAttemptAt, arg.LastScanError)
 	return err
+}
+
+const trimPublishedTrackerDependencyGraphOperations = `-- name: TrimPublishedTrackerDependencyGraphOperations :exec
+DELETE FROM tracker_dependency_graph_operations AS operations
+WHERE operations.project_id = ? AND operations.state = 'published'
+  AND operations.operation_id NOT IN (
+      SELECT retained.operation_id
+      FROM tracker_dependency_graph_operations AS retained
+      WHERE retained.project_id = ? AND retained.state = 'published'
+      ORDER BY retained.updated_at DESC
+      LIMIT 19
+  )
+`
+
+type TrimPublishedTrackerDependencyGraphOperationsParams struct {
+	ProjectID   string
+	ProjectID_2 string
+}
+
+func (q *Queries) TrimPublishedTrackerDependencyGraphOperations(ctx context.Context, arg TrimPublishedTrackerDependencyGraphOperationsParams) error {
+	_, err := q.db.ExecContext(ctx, trimPublishedTrackerDependencyGraphOperations, arg.ProjectID, arg.ProjectID_2)
+	return err
+}
+
+const updateTrackerDependencyGraphOperation = `-- name: UpdateTrackerDependencyGraphOperation :execrows
+UPDATE tracker_dependency_graph_operations
+SET state = ?, operation_json = ?, updated_at = ?
+WHERE operation_id = ? AND state IN ('applying', 'needs_repair')
+`
+
+type UpdateTrackerDependencyGraphOperationParams struct {
+	State         string
+	OperationJson string
+	UpdatedAt     time.Time
+	OperationID   string
+}
+
+func (q *Queries) UpdateTrackerDependencyGraphOperation(ctx context.Context, arg UpdateTrackerDependencyGraphOperationParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, updateTrackerDependencyGraphOperation,
+		arg.State,
+		arg.OperationJson,
+		arg.UpdatedAt,
+		arg.OperationID,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
 }
 
 const upsertTrackerDependencyGraphSnapshot = `-- name: UpsertTrackerDependencyGraphSnapshot :exec

@@ -284,6 +284,7 @@ var shippedMigrations = map[int64]string{
 	20261128164625943: "20261128164625943_session_chat_controller_release.sql",
 	20261128184549967: "20261128184549967_session_runtime_tree_release.sql",
 	20261129144529174: "20261129144529174_tracker_dependency_graph_snapshots.sql",
+	20261130002839453: "20261130002839453_dependency_graph_operations.sql",
 }
 
 // burnedVersion reports version numbers that must never be (re)used: they

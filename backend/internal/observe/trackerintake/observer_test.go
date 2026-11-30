@@ -66,6 +66,34 @@ func TestPollSpawnsWorkerForEligibleIssue(t *testing.T) {
 	}
 }
 
+type fencedIntakeStore struct {
+	*fakeStore
+	gateCalls int
+}
+
+func (s *fencedIntakeStore) AcquireTrackerDependencyGraphIssueGate(context.Context, string, int) (func(), bool, error) {
+	s.gateCalls++
+	return func() {}, false, nil
+}
+
+func TestPollSkipsSpawnWhenPublicationGateFencesIssue(t *testing.T) {
+	store := &fencedIntakeStore{fakeStore: &fakeStore{projects: []domain.ProjectRecord{{
+		ID: "demo", RepoOriginURL: "https://github.com/acme/demo.git",
+		Config: domain.ProjectConfig{TrackerIntake: domain.TrackerIntakeConfig{Enabled: true, Assignee: "alice"}},
+	}}}}
+	tracker := &fakeTracker{issues: []domain.Issue{{
+		ID:    domain.TrackerID{Provider: domain.TrackerProviderGitHub, Native: "acme/demo#12"},
+		Title: "Ready task", State: domain.IssueOpen, Assignees: []string{"alice"},
+	}}}
+	spawner := &fakeSpawner{}
+	if err := New(singleResolver(tracker), store, spawner, Config{Logger: discardLogger()}).Poll(context.Background()); err != nil {
+		t.Fatalf("Poll: %v", err)
+	}
+	if store.gateCalls != 1 || len(spawner.calls) != 0 {
+		t.Fatalf("gate calls=%d spawn calls=%d, want fenced issue skipped", store.gateCalls, len(spawner.calls))
+	}
+}
+
 func TestPollDependencyGateRejectsManualAssignmentUntilBlockerCompletes(t *testing.T) {
 	const mergedSHA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 	store := &fakeStore{projects: []domain.ProjectRecord{{

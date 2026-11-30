@@ -208,6 +208,82 @@ func (t *lazyTracker) dependencyAdapter() (ports.GitHubDependencyTracker, error)
 	return dependencies, nil
 }
 
+func (t *lazyTracker) dependencyGraphWriter() (ports.GitHubDependencyGraphWriter, error) {
+	tracker, err := t.resolve()
+	if err != nil {
+		return nil, err
+	}
+	writer, ok := tracker.(ports.GitHubDependencyGraphWriter)
+	if !ok {
+		return nil, errors.New("tracker: GitHub dependency graph publication capability is unavailable")
+	}
+	return writer, nil
+}
+
+func (t *lazyTracker) AuthenticatedLogin(ctx context.Context) (string, error) {
+	writer, err := t.dependencyGraphWriter()
+	if err != nil {
+		return "", err
+	}
+	return writer.AuthenticatedLogin(ctx)
+}
+
+func (t *lazyTracker) HasRepositoryWriteAccess(ctx context.Context, repo domain.TrackerRepo, login string) (bool, error) {
+	writer, err := t.dependencyGraphWriter()
+	if err != nil {
+		return false, err
+	}
+	return writer.HasRepositoryWriteAccess(ctx, repo, login)
+}
+
+func (t *lazyTracker) CreateDependencyIssue(ctx context.Context, repo domain.TrackerRepo, title, body string) (ports.GitHubDependencyIssue, error) {
+	writer, err := t.dependencyGraphWriter()
+	if err != nil {
+		return ports.GitHubDependencyIssue{}, err
+	}
+	return writer.CreateDependencyIssue(ctx, repo, title, body)
+}
+
+func (t *lazyTracker) FindDependencyIssuesByMarker(ctx context.Context, repo domain.TrackerRepo, marker string) ([]ports.GitHubDependencyIssue, error) {
+	writer, err := t.dependencyGraphWriter()
+	if err != nil {
+		return nil, err
+	}
+	return writer.FindDependencyIssuesByMarker(ctx, repo, marker)
+}
+
+func (t *lazyTracker) GetParentIssue(ctx context.Context, repo domain.TrackerRepo, issue int) (*ports.GitHubIssueReference, error) {
+	writer, err := t.dependencyGraphWriter()
+	if err != nil {
+		return nil, err
+	}
+	return writer.GetParentIssue(ctx, repo, issue)
+}
+
+func (t *lazyTracker) ListNativeBlockedBy(ctx context.Context, repo domain.TrackerRepo, issue int) ([]ports.GitHubIssueReference, error) {
+	writer, err := t.dependencyGraphWriter()
+	if err != nil {
+		return nil, err
+	}
+	return writer.ListNativeBlockedBy(ctx, repo, issue)
+}
+
+func (t *lazyTracker) AddSubIssue(ctx context.Context, repo domain.TrackerRepo, parentIssue int, subIssueDatabaseID int64) error {
+	writer, err := t.dependencyGraphWriter()
+	if err != nil {
+		return err
+	}
+	return writer.AddSubIssue(ctx, repo, parentIssue, subIssueDatabaseID)
+}
+
+func (t *lazyTracker) AddBlockedBy(ctx context.Context, repo domain.TrackerRepo, issue int, blockerDatabaseID int64) error {
+	writer, err := t.dependencyGraphWriter()
+	if err != nil {
+		return err
+	}
+	return writer.AddBlockedBy(ctx, repo, issue, blockerDatabaseID)
+}
+
 func (t *lazyTracker) ListSubIssues(ctx context.Context, repo domain.TrackerRepo, parentIssue int) ([]ports.GitHubIssueReference, error) {
 	dependencies, err := t.dependencyAdapter()
 	if err != nil {
@@ -275,6 +351,7 @@ func (t *lazyTracker) resolve() (ports.Tracker, error) {
 
 var _ ports.Tracker = (*lazyTracker)(nil)
 var _ ports.GitHubDependencyTracker = (*lazyTracker)(nil)
+var _ ports.GitHubDependencyGraphWriter = (*lazyTracker)(nil)
 
 func logTrackerDisabled(logger *slog.Logger, provider string, err error) {
 	if errors.Is(err, trackergithub.ErrNoToken) || errors.Is(err, trackergitlab.ErrNoToken) {

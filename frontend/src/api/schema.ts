@@ -2114,6 +2114,40 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/projects/{id}/dependency-graph/apply": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Apply an explicitly approved and identity-bound GitHub dependency graph plan */
+        post: operations["applyProjectDependencyGraph"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/projects/{id}/dependency-graph/preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Validate and preview additive GitHub dependency graph publication without writes */
+        post: operations["previewProjectDependencyGraph"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/projects/{id}/permissions": {
         parameters: {
             query?: never;
@@ -9410,6 +9444,14 @@ export interface components {
             /** @description Installed shells, one per real binary. */
             shells: components["schemas"]["TerminalShellResponse"][];
         };
+        TrackerDependencyGraphApplyRequest: {
+            approvalToken: string;
+            approvedIdentity: string;
+            approvedPlanHash: string;
+            approvedProjectId: string;
+            idempotencyKey: string;
+            plan: components["schemas"]["TrackerDependencyGraphPlanRequest"];
+        };
         TrackerDependencyGraphCompletion: {
             completed: boolean;
             error?: string;
@@ -9442,6 +9484,76 @@ export interface components {
             sessionIdsTruncated: boolean;
             stateReason?: string;
             title?: string;
+        };
+        TrackerDependencyGraphNewIssue: {
+            body?: string;
+            title: string;
+        };
+        TrackerDependencyGraphOperationResult: {
+            idempotencyKey: string;
+            identity: string;
+            issueNumbers: {
+                [key: string]: number;
+            } | null;
+            lastError?: string;
+            operationId: string;
+            planHash: string;
+            projectId: string;
+            repairRequired: boolean;
+            repository: string;
+            /** @enum {string} */
+            state: "applying" | "needs_repair" | "published";
+            /** Format: date-time */
+            updatedAt: string;
+        };
+        TrackerDependencyGraphPlanNode: {
+            issue?: string;
+            key: string;
+            newIssue?: components["schemas"]["TrackerDependencyGraphNewIssue"];
+            parentKey?: string;
+            prerequisiteKeys?: string[];
+        };
+        TrackerDependencyGraphPlanPreviewNode: {
+            assignees: string[];
+            existingBlockedBy: number[];
+            existingParent?: number;
+            issueNumber?: number;
+            key: string;
+            plannedBlockedBy: string[];
+            plannedParentKey?: string;
+            state: string;
+            title: string;
+            willCreate: boolean;
+        };
+        TrackerDependencyGraphPlanRequest: {
+            /** @enum {string} */
+            completionPolicy?: "closed_completed" | "never";
+            nodes: components["schemas"]["TrackerDependencyGraphPlanNode"][];
+            releaseAssignee: string;
+            rootKey: string;
+            targetRepository?: string;
+        };
+        TrackerDependencyGraphPlannedMutation: {
+            /** @enum {string} */
+            kind: "create_issue" | "add_parent" | "add_blocked_by" | "register_root";
+            nodeKey: string;
+            relatedNodeKey?: string;
+        };
+        TrackerDependencyGraphPreview: {
+            approvalToken: string;
+            completionPolicy: string;
+            expectedBase: string;
+            /** Format: date-time */
+            expiresAt: string;
+            idempotencyKey: string;
+            identity: string;
+            mutations: components["schemas"]["TrackerDependencyGraphPlannedMutation"][];
+            nodes: components["schemas"]["TrackerDependencyGraphPlanPreviewNode"][];
+            planHash: string;
+            projectId: string;
+            repository: string;
+            rootIssue?: number;
+            snapshotDigest: string;
         };
         TrackerDependencyGraphRoot: {
             issue: number;
@@ -16984,6 +17096,195 @@ export interface operations {
             };
             /** @description Internal Server Error */
             500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+        };
+    };
+    applyProjectDependencyGraph: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Project identifier (registry key). */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TrackerDependencyGraphApplyRequest"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TrackerDependencyGraphOperationResult"];
+                };
+            };
+            /** @description Accepted */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TrackerDependencyGraphOperationResult"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Not Implemented */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+        };
+    };
+    previewProjectDependencyGraph: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Project identifier (registry key). */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TrackerDependencyGraphPlanRequest"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TrackerDependencyGraphPreview"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Not Implemented */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };

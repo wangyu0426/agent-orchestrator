@@ -245,6 +245,24 @@ func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord
 		if issueID == "" || seen[issueID] {
 			continue
 		}
+		if repo.Provider == domain.TrackerProviderGitHub {
+			if fence, ok := o.store.(interface {
+				IsTrackerDependencyGraphIssueFenced(context.Context, string, int) (bool, error)
+			}); ok {
+				number, valid := issueNumberForRepo(issue.ID.Native, repo.Native)
+				if valid {
+					fenced, err := fence.IsTrackerDependencyGraphIssueFenced(ctx, project.ID, number)
+					if err != nil {
+						o.logger.Error("tracker intake: dependency graph publication fence unavailable", "project", project.ID, "issue", issueID, "err", err)
+						return true
+					}
+					if fenced {
+						o.logger.Info("tracker intake: issue fenced during dependency graph publication", "project", project.ID, "issue", issueID)
+						continue
+					}
+				}
+			}
+		}
 		var requiredBaseCommits []string
 		if len(cfg.DependencyRoots) > 0 {
 			number, ok := issueNumberForRepo(issue.ID.Native, repo.Native)
@@ -278,7 +296,27 @@ func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord
 			}
 			requiredBaseCommits = admission.RequiredMergeCommits
 		}
-		if _, _, _, err := o.spawner.Spawn(ctx, ports.SpawnConfig{
+		var releaseGraphGate func()
+		if repo.Provider == domain.TrackerProviderGitHub {
+			if gate, ok := o.store.(interface {
+				AcquireTrackerDependencyGraphIssueGate(context.Context, string, int) (func(), bool, error)
+			}); ok {
+				number, valid := issueNumberForRepo(issue.ID.Native, repo.Native)
+				if valid {
+					release, allowed, gateErr := gate.AcquireTrackerDependencyGraphIssueGate(ctx, project.ID, number)
+					if gateErr != nil {
+						o.logger.Error("tracker intake: dependency graph publication gate unavailable", "project", project.ID, "issue", issueID, "err", gateErr)
+						return true
+					}
+					if !allowed {
+						o.logger.Info("tracker intake: issue fenced before spawn", "project", project.ID, "issue", issueID)
+						continue
+					}
+					releaseGraphGate = release
+				}
+			}
+		}
+		_, _, _, spawnErr := o.spawner.Spawn(ctx, ports.SpawnConfig{
 			ProjectID:                 domain.ProjectID(project.ID),
 			IssueID:                   issueID,
 			Kind:                      domain.KindWorker,
@@ -287,7 +325,11 @@ func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord
 			RequireFreshDefaultBranch: len(cfg.DependencyRoots) > 0,
 			RequiredBaseBranch:        expectedBase,
 			RequiredBaseCommits:       requiredBaseCommits,
-		}); err != nil {
+		})
+		if releaseGraphGate != nil {
+			releaseGraphGate()
+		}
+		if err := spawnErr; err != nil {
 			var apiErr *apierr.Error
 			if errors.As(err, &apiErr) && apiErr.Code == "WORKER_QUOTA_DEFERRED" {
 				o.logger.Info("tracker intake deferred until worker quota recovers", "project", project.ID, "issue", issueID)
