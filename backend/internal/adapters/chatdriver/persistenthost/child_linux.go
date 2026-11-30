@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"os/exec"
 	"runtime"
@@ -22,6 +23,8 @@ import (
 )
 
 const providerStopGrace = 2 * time.Second
+
+const adoptedChildReapInterval = 100 * time.Millisecond
 
 // A detached chat host owns exactly one provider tree. Linux subreaper state is
 // process-wide, so reject overlapping providers in one process instead of
@@ -71,11 +74,16 @@ func startProviderProcess(cmd *exec.Cmd) (func() error, error) {
 		providerSubreaperMu.Unlock()
 		return nil, err
 	}
+	reaper := startAdoptedProviderZombieReaper(os.Getpid(), cmd.Process.Pid, baseline)
 
 	var cleanupOnce sync.Once
 	var cleanupErr error
 	return func() error {
 		cleanupOnce.Do(func() {
+			// Keep Waitid(P_PIDFD) runtime reaping separate from teardown's
+			// signaling and Wait4 loop. Waiting for the goroutine here prevents two
+			// owners from consuming the same adopted child's status.
+			reaper.stopAndWait()
 			groupErr := aoprocess.TerminateGroup(cmd.Process.Pid, providerStopGrace)
 			descendantsErr := terminateAdoptedProviderProcesses(os.Getpid(), cmd.Process.Pid, baseline, providerStopGrace)
 			if groupErr != nil && descendantsErr == nil {
@@ -98,6 +106,153 @@ func startProviderProcess(cmd *exec.Cmd) (func() error, error) {
 		})
 		return cleanupErr
 	}, nil
+}
+
+// adoptedProviderZombieReaper only collects exited children that were adopted
+// after the provider started. It never signals live descendants; shutdown
+// remains the only path that terminates the provider tree.
+type adoptedProviderZombieReaper struct {
+	hostPID     int
+	providerPID int
+	baseline    map[linuxProcessKey]struct{}
+	stop        chan struct{}
+	done        chan struct{}
+	stopOnce    sync.Once
+	warnOnce    sync.Once
+}
+
+func startAdoptedProviderZombieReaper(hostPID, providerPID int, baseline map[linuxProcessKey]struct{}) *adoptedProviderZombieReaper {
+	r := &adoptedProviderZombieReaper{
+		hostPID: hostPID, providerPID: providerPID, baseline: baseline,
+		stop: make(chan struct{}), done: make(chan struct{}),
+	}
+	go r.run()
+	return r
+}
+
+func (r *adoptedProviderZombieReaper) run() {
+	ticker := time.NewTicker(adoptedChildReapInterval)
+	defer ticker.Stop()
+	defer close(r.done)
+	for {
+		select {
+		case <-r.stop:
+			return
+		case <-ticker.C:
+			if err := reapExitedAdoptedProviderChildren(r.hostPID, r.providerPID, r.baseline); err != nil {
+				r.warnOnce.Do(func() {
+					slog.Warn("could not reap exited adopted Linux chat-provider children; will retry", "error", err)
+				})
+			}
+		}
+	}
+}
+
+func (r *adoptedProviderZombieReaper) stopAndWait() {
+	r.stopOnce.Do(func() { close(r.stop) })
+	<-r.done
+}
+
+func reapExitedAdoptedProviderChildren(hostPID, providerPID int, baseline map[linuxProcessKey]struct{}) error {
+	pids, err := directChildPIDs(hostPID)
+	if err != nil {
+		return fmt.Errorf("enumerate Linux chat-host children: %w", err)
+	}
+	var firstFailure error
+	recordFailure := func(err error) {
+		if firstFailure == nil {
+			firstFailure = err
+		}
+	}
+	for _, pid := range pids {
+		if pid == providerPID {
+			// exec.Cmd.Wait owns the provider leader's wait status.
+			continue
+		}
+		ppid, processGroup, state, startTime, statErr := linuxProcessSnapshot(pid)
+		if errors.Is(statErr, os.ErrNotExist) {
+			continue
+		}
+		if statErr != nil {
+			recordFailure(fmt.Errorf("inspect adopted Linux chat child %d: %w", pid, statErr))
+			continue
+		}
+		if ppid != hostPID || processGroup != providerPID || state != 'Z' {
+			// The provider has its own process group. Requiring that group keeps
+			// runtime Waitid calls away from unrelated host children whose status is
+			// owned by their exec.Cmd.Wait callers. Escaped provider descendants
+			// remain covered by the existing teardown scan.
+			continue
+		}
+		key := linuxProcessKey{pid: pid, startTime: startTime}
+		if _, existedBeforeProvider := baseline[key]; existedBeforeProvider {
+			continue
+		}
+
+		// Pin the exact process before waiting. waitid(P_PIDFD) cannot consume
+		// the status of a new process if this numeric PID is reused.
+		pidfd, openErr := unix.PidfdOpen(pid, 0)
+		if errors.Is(openErr, unix.ESRCH) {
+			continue
+		}
+		if openErr != nil {
+			recordFailure(fmt.Errorf("open pidfd for adopted Linux chat child %d: %w", pid, openErr))
+			continue
+		}
+		checkPPID, checkProcessGroup, checkState, checkStart, checkErr := linuxProcessSnapshot(pid)
+		if errors.Is(checkErr, os.ErrNotExist) {
+			_ = unix.Close(pidfd)
+			continue
+		}
+		if checkErr != nil {
+			_ = unix.Close(pidfd)
+			recordFailure(fmt.Errorf("recheck adopted Linux chat child %d: %w", pid, checkErr))
+			continue
+		}
+		if checkPPID != hostPID || checkProcessGroup != providerPID || checkState != 'Z' || checkStart != startTime {
+			_ = unix.Close(pidfd)
+			continue
+		}
+		if _, existedBeforeProvider := baseline[linuxProcessKey{pid: pid, startTime: checkStart}]; existedBeforeProvider {
+			_ = unix.Close(pidfd)
+			continue
+		}
+
+		var info unix.Siginfo
+		for {
+			err = unix.Waitid(unix.P_PIDFD, pidfd, &info, unix.WEXITED|unix.WNOHANG, nil)
+			if !errors.Is(err, unix.EINTR) {
+				break
+			}
+		}
+		if errors.Is(err, unix.ECHILD) {
+			// Another registered waiter may have completed between inspection and
+			// this call. Treat it as done only if the pinned process is gone.
+			signalErr := signalAdoptedProviderChild(pidfd, 0)
+			_ = unix.Close(pidfd)
+			if errors.Is(signalErr, unix.ESRCH) {
+				continue
+			}
+			recordFailure(fmt.Errorf("adopted Linux chat child %d has no wait status", pid))
+			continue
+		}
+		if err == nil {
+			signalErr := signalAdoptedProviderChild(pidfd, 0)
+			_ = unix.Close(pidfd)
+			if errors.Is(signalErr, unix.ESRCH) {
+				continue
+			}
+			if signalErr != nil {
+				recordFailure(fmt.Errorf("verify adopted Linux chat child %d after wait: %w", pid, signalErr))
+			} else {
+				recordFailure(fmt.Errorf("adopted Linux chat child %d remains after wait", pid))
+			}
+			continue
+		}
+		_ = unix.Close(pidfd)
+		recordFailure(fmt.Errorf("wait for adopted Linux chat child %d: %w", pid, err))
+	}
+	return firstFailure
 }
 
 func getChildSubreaper() (int, error) {
@@ -315,26 +470,40 @@ func directChildPIDs(pid int) ([]int, error) {
 }
 
 func linuxProcessStat(pid int) (ppid int, startTime string, err error) {
+	ppid, _, _, startTime, err = linuxProcessSnapshot(pid)
+	return ppid, startTime, err
+}
+
+func linuxProcessState(pid int) (byte, error) {
+	_, _, state, _, err := linuxProcessSnapshot(pid)
+	return state, err
+}
+
+func linuxProcessSnapshot(pid int) (ppid, processGroup int, state byte, startTime string, err error) {
 	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
 	if err != nil {
-		return 0, "", err
+		return 0, 0, 0, "", err
 	}
 	end := strings.LastIndexByte(string(data), ')')
 	if end < 0 {
-		return 0, "", errors.New("malformed Linux process stat record")
+		return 0, 0, 0, "", errors.New("malformed Linux process stat record")
 	}
 	fields := strings.Fields(string(data[end+1:]))
 	if len(fields) <= 19 || len(fields[0]) != 1 {
-		return 0, "", errors.New("malformed Linux process stat fields")
+		return 0, 0, 0, "", errors.New("malformed Linux process stat fields")
 	}
 	parentPID, err := strconv.Atoi(fields[1])
 	if err != nil || parentPID < 0 {
-		return 0, "", fmt.Errorf("parse Linux process parent PID %q", fields[1])
+		return 0, 0, 0, "", fmt.Errorf("parse Linux process parent PID %q", fields[1])
+	}
+	processGroupID, err := strconv.Atoi(fields[2])
+	if err != nil || processGroupID < 0 {
+		return 0, 0, 0, "", fmt.Errorf("parse Linux process group ID %q", fields[2])
 	}
 	if _, err := strconv.ParseUint(fields[19], 10, 64); err != nil {
-		return 0, "", fmt.Errorf("parse Linux process start time %q: %w", fields[19], err)
+		return 0, 0, 0, "", fmt.Errorf("parse Linux process start time %q: %w", fields[19], err)
 	}
-	return parentPID, fields[19], nil
+	return parentPID, processGroupID, fields[0][0], fields[19], nil
 }
 
 func killProviderProcess(_ context.Context, cmd *exec.Cmd) error {
