@@ -689,36 +689,16 @@ func (p *Planner) verifyExpectedBase(ctx context.Context, repo domain.TrackerRep
 		}
 	}
 	plannedIssues := make([]int, 0, len(operation.IssueNumbers))
-	knownParents := make(map[int]int, len(operation.Preconditions))
-	for _, precondition := range operation.Preconditions {
-		if precondition.Number > 0 {
-			knownParents[precondition.Number] = precondition.ParentIssue
-		}
-	}
 	for _, number := range operation.IssueNumbers {
 		if number > 0 {
 			plannedIssues = append(plannedIssues, number)
 		}
 	}
-	overlaps, overlapErr := p.configuredRootOverlap(ctx, repo, plannedIssues, effective.DependencyRoots, nil, knownParents)
-	if errors.Is(overlapErr, errSubIssueScanLimit) || errors.Is(overlapErr, errInvalidSubIssueRef) {
-		return &repairError{message: "configured dependency root overlap could not be safely verified; operator repair is required"}
-	}
-	if overlapErr != nil {
-		return overlapErr
-	}
-	if overlaps {
-		return &repairError{message: "a configured dependency root is nested under the planned graph; operator repair is required"}
-	}
-	if len(effective.DependencyRoots) >= domain.MaxTrackerDependencyRoots {
-		rootIssue := operation.IssueNumbers[operation.Plan.RootKey]
-		alreadyRegistered := false
-		for _, root := range effective.DependencyRoots {
-			alreadyRegistered = alreadyRegistered || root.Issue == rootIssue
+	if boundsErr := p.validateProjectedResolverBounds(ctx, repo, effective.DependencyRoots, operation.ExpectedBase, operation.Plan, operation.IssueNumbers, operation.BlockerGraph, plannedIssues); boundsErr != nil {
+		if errors.Is(boundsErr, errResolverBounds) {
+			return &repairError{message: boundsErr.Error() + "; operator repair is required"}
 		}
-		if !alreadyRegistered {
-			return &repairError{message: "project already has the maximum number of dependency roots; operator repair is required"}
-		}
+		return boundsErr
 	}
 	return nil
 }

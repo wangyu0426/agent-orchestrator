@@ -25,11 +25,6 @@ const (
 	DefaultScanTimeout = 4 * time.Minute
 	// DefaultFailureBackoff bounds retries after an incomplete scan or failed assignment.
 	DefaultFailureBackoff         = time.Minute
-	maxIssuesPerRoot              = 500
-	maxIssuesPerProject           = 1000
-	maxDependencyEdgesPerRoot     = 5000
-	maxDependencyEdgesPerProject  = 10000
-	maxDepth                      = 8
 	configuredRootDiscoveryReason = "configured root issues are discovery scopes and are not released"
 )
 
@@ -245,17 +240,17 @@ func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord
 			return fmt.Errorf("root #%d observation failed: %w", root.Issue, err)
 		}
 		projectIssueCount += len(snapshot.graph) + 1
-		if projectIssueCount > maxIssuesPerProject {
+		if projectIssueCount > domain.MaxTrackerDependencyIssuesPerProject {
 			o.backoffUntil[key] = now.Add(o.failureBackoff)
-			return fmt.Errorf("configured roots exceed maximum of %d observed issues per project", maxIssuesPerProject)
+			return fmt.Errorf("configured roots exceed maximum of %d observed issues per project", domain.MaxTrackerDependencyIssuesPerProject)
 		}
 		projectEdgeCount += len(snapshot.children)
 		for _, observation := range snapshot.graph {
 			projectEdgeCount += len(observation.BlockedBy)
 		}
-		if projectEdgeCount > maxDependencyEdgesPerProject {
+		if projectEdgeCount > domain.MaxTrackerDependencyEdgesPerProject {
 			o.backoffUntil[key] = now.Add(o.failureBackoff)
-			return fmt.Errorf("configured roots exceed maximum of %d dependency edges per project", maxDependencyEdgesPerProject)
+			return fmt.Errorf("configured roots exceed maximum of %d dependency edges per project", domain.MaxTrackerDependencyEdgesPerProject)
 		}
 		snapshots = append(snapshots, snapshot)
 	}
@@ -264,7 +259,7 @@ func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord
 	for _, root := range cfg.DependencyRoots {
 		rootIDs[root.Issue] = true
 	}
-	owners := make(map[int][]rootSnapshot, maxIssuesPerRoot)
+	owners := make(map[int][]rootSnapshot, domain.MaxTrackerDependencyIssuesPerRoot)
 	for _, snapshot := range snapshots {
 		for issue := range snapshot.children {
 			owners[issue] = append(owners[issue], snapshot)
@@ -387,8 +382,8 @@ func buildRootSnapshot(ctx context.Context, dependencies ports.GitHubDependencyT
 				return rootSnapshot{}, fmt.Errorf("sub-issue tree contains its own root #%d", root)
 			}
 			depth := parent.depth + 1
-			if depth > maxDepth {
-				return rootSnapshot{}, fmt.Errorf("sub-issue tree exceeds maximum depth %d", maxDepth)
+			if depth > domain.MaxTrackerDependencyDepth {
+				return rootSnapshot{}, fmt.Errorf("sub-issue tree exceeds maximum depth %d", domain.MaxTrackerDependencyDepth)
 			}
 			if priorParent, exists := parentByChild[ref.Number]; exists && priorParent != parent.issue {
 				return rootSnapshot{}, fmt.Errorf("issue #%d appears under multiple parents #%d and #%d", ref.Number, priorParent, parent.issue)
@@ -398,8 +393,8 @@ func buildRootSnapshot(ctx context.Context, dependencies ports.GitHubDependencyT
 			}
 			children[ref.Number] = true
 			parentByChild[ref.Number] = parent.issue
-			if len(children)+1 > maxIssuesPerRoot {
-				return rootSnapshot{}, fmt.Errorf("sub-issue tree exceeds maximum of %d issues", maxIssuesPerRoot)
+			if len(children)+1 > domain.MaxTrackerDependencyIssuesPerRoot {
+				return rootSnapshot{}, fmt.Errorf("sub-issue tree exceeds maximum of %d issues", domain.MaxTrackerDependencyIssuesPerRoot)
 			}
 			queue = append(queue, treeParent{issue: ref.Number, depth: depth})
 		}
@@ -438,8 +433,8 @@ func loadGraph(ctx context.Context, dependencies ports.GitHubDependencyTracker, 
 		if _, exists := graph[issue]; exists {
 			continue
 		}
-		if len(graph) >= maxIssuesPerRoot {
-			return nil, fmt.Errorf("dependency graph exceeds maximum of %d issues", maxIssuesPerRoot)
+		if len(graph) >= domain.MaxTrackerDependencyIssuesPerRoot {
+			return nil, fmt.Errorf("dependency graph exceeds maximum of %d issues", domain.MaxTrackerDependencyIssuesPerRoot)
 		}
 		observation, err := dependencies.ObserveDependencyIssue(ctx, repo, issue, expectedBase)
 		if err != nil {
@@ -449,8 +444,8 @@ func loadGraph(ctx context.Context, dependencies ports.GitHubDependencyTracker, 
 			return nil, fmt.Errorf("issue #%d returned incomplete identity or is a pull request", issue)
 		}
 		edgeCount += len(observation.BlockedBy)
-		if edgeCount > maxDependencyEdgesPerRoot {
-			return nil, fmt.Errorf("dependency graph exceeds maximum of %d blocker edges", maxDependencyEdgesPerRoot)
+		if edgeCount > domain.MaxTrackerDependencyEdgesPerRoot {
+			return nil, fmt.Errorf("dependency graph exceeds maximum of %d blocker edges", domain.MaxTrackerDependencyEdgesPerRoot)
 		}
 		graph[issue] = observation
 		for _, blocker := range observation.BlockedBy {
