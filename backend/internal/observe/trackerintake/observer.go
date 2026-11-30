@@ -22,6 +22,7 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/observe/sentryobs"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 	"github.com/aoagents/agent-orchestrator/backend/internal/telemetrymeta"
+	"github.com/aoagents/agent-orchestrator/backend/internal/workerquota"
 )
 
 const (
@@ -31,6 +32,9 @@ const (
 	// DefaultFailureBackoff suppresses repeated polls for a project after an
 	// intake failure. The observer retries automatically after this window.
 	DefaultFailureBackoff = 5 * time.Minute
+	// DefaultQuotaDeferralRecheckInterval bounds how long a quota-deferred issue
+	// waits before admission is re-evaluated against current quota evidence.
+	DefaultQuotaDeferralRecheckInterval = 5 * time.Minute
 	// maxIntakePromptLen mirrors the session HTTP prompt limit. Intake uses the
 	// session service directly, so it must enforce the same boundary itself.
 	maxIntakePromptLen = 16 << 10
@@ -44,6 +48,10 @@ type Store interface {
 	ListProjects(ctx context.Context) ([]domain.ProjectRecord, error)
 	ListAllSessions(ctx context.Context) ([]domain.SessionRecord, error)
 	GetProject(ctx context.Context, projectID string) (domain.ProjectRecord, bool, error)
+	ListTrackerIntakeQuotaDeferrals(ctx context.Context, projectID string) ([]domain.TrackerIntakeQuotaDeferral, error)
+	UpsertTrackerIntakeQuotaDeferral(ctx context.Context, deferral domain.TrackerIntakeQuotaDeferral) error
+	DeleteTrackerIntakeQuotaDeferral(ctx context.Context, projectID string, issueID domain.IssueID) error
+	DeleteTrackerIntakeQuotaDeferralsForProject(ctx context.Context, projectID string) error
 	AcquireTrackerDependencyGraphIssueGate(context.Context, string, int, string) (func(), bool, error)
 }
 
@@ -80,35 +88,44 @@ func (s SingleTrackerResolver) Resolve(provider domain.TrackerProvider) (ports.T
 
 // Config holds optional observer knobs. Zero values use production defaults.
 type Config struct {
-	Tick            time.Duration
-	FailureBackoff  time.Duration
-	Clock           func() time.Time
-	Logger          *slog.Logger
-	ProjectDefaults domain.ProjectDefaults
+	Tick                         time.Duration
+	FailureBackoff               time.Duration
+	QuotaDeferralRecheckInterval time.Duration
+	Clock                        func() time.Time
+	Logger                       *slog.Logger
+	ProjectDefaults              domain.ProjectDefaults
 }
 
 // Observer polls configured projects and starts sessions for eligible issues.
 type Observer struct {
-	pollMu          sync.Mutex
-	resolver        TrackerResolver
-	store           Store
-	spawner         Spawner
-	tick            time.Duration
-	projectDefaults domain.ProjectDefaults
-	failureBackoff  time.Duration
-	clock           func() time.Time
-	logger          *slog.Logger
-	backoffUntil    map[string]time.Time
+	pollMu                       sync.Mutex
+	resolver                     TrackerResolver
+	store                        Store
+	spawner                      Spawner
+	tick                         time.Duration
+	projectDefaults              domain.ProjectDefaults
+	failureBackoff               time.Duration
+	quotaDeferralRecheckInterval time.Duration
+	clock                        func() time.Time
+	logger                       *slog.Logger
+	backoffUntil                 map[string]time.Time
 }
 
 // New constructs an Observer with safe defaults.
 func New(resolver TrackerResolver, store Store, spawner Spawner, cfg Config) *Observer {
-	o := &Observer{resolver: resolver, store: store, spawner: spawner, tick: cfg.Tick, failureBackoff: cfg.FailureBackoff, clock: cfg.Clock, logger: cfg.Logger, projectDefaults: cfg.ProjectDefaults, backoffUntil: map[string]time.Time{}}
+	o := &Observer{
+		resolver: resolver, store: store, spawner: spawner, tick: cfg.Tick,
+		failureBackoff: cfg.FailureBackoff, quotaDeferralRecheckInterval: cfg.QuotaDeferralRecheckInterval,
+		clock: cfg.Clock, logger: cfg.Logger, projectDefaults: cfg.ProjectDefaults, backoffUntil: map[string]time.Time{},
+	}
 	if o.tick <= 0 {
 		o.tick = DefaultTickInterval
 	}
 	if o.failureBackoff <= 0 {
 		o.failureBackoff = DefaultFailureBackoff
+	}
+	if o.quotaDeferralRecheckInterval <= 0 {
+		o.quotaDeferralRecheckInterval = DefaultQuotaDeferralRecheckInterval
 	}
 	if o.clock == nil {
 		o.clock = time.Now
@@ -147,8 +164,14 @@ func (o *Observer) Poll(ctx context.Context) error {
 	}
 	enabledProjects := make([]domain.ProjectRecord, 0, len(projects))
 	for _, project := range projects {
-		if eff, _ := project.Config.EffectiveTrackerIntake(o.projectDefaults); eff.Enabled {
-			enabledProjects = append(enabledProjects, project)
+		if project.ArchivedAt.IsZero() {
+			if eff, _ := project.Config.EffectiveTrackerIntake(o.projectDefaults); eff.Enabled {
+				enabledProjects = append(enabledProjects, project)
+				continue
+			}
+		}
+		if err := o.store.DeleteTrackerIntakeQuotaDeferralsForProject(ctx, project.ID); err != nil {
+			return fmt.Errorf("clear disabled tracker intake quota deferrals for project %s: %w", project.ID, err)
 		}
 	}
 	if len(enabledProjects) == 0 {
@@ -168,7 +191,7 @@ func (o *Observer) Poll(ctx context.Context) error {
 			o.logger.Debug("tracker intake: project in failure backoff", "project", project.ID, "until", until)
 			continue
 		}
-		if failed := o.pollProject(ctx, project, seen, activeDependencies); failed {
+		if failed := o.pollProject(ctx, project, seen, activeDependencies, now); failed {
 			o.backoffUntil[project.ID] = now.Add(o.failureBackoff)
 		} else {
 			delete(o.backoffUntil, project.ID)
@@ -179,7 +202,7 @@ func (o *Observer) Poll(ctx context.Context) error {
 
 // pollProject returns failed=true for conditions that should be retried after a
 // backoff window rather than logged on every poll.
-func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord, seen map[domain.IssueID]bool, activeDependencies map[string]bool) (failed bool) {
+func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord, seen map[domain.IssueID]bool, activeDependencies map[string]bool, now time.Time) (failed bool) {
 	eff, _ := project.Config.EffectiveTrackerIntake(o.projectDefaults)
 	cfg := eff.WithDefaults()
 	if !cfg.Enabled {
@@ -233,19 +256,36 @@ func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord
 		o.logger.Error("tracker intake: list issues failed", "project", project.ID, "repo", repo.Native, "err", err)
 		return true
 	}
+	persistedDeferrals, err := o.store.ListTrackerIntakeQuotaDeferrals(ctx, project.ID)
+	if err != nil {
+		o.logger.Error("tracker intake: list quota deferrals failed", "project", project.ID, "err", err)
+		return true
+	}
+	deferrals := make(map[domain.IssueID]domain.TrackerIntakeQuotaDeferral, len(persistedDeferrals))
+	for _, deferral := range persistedDeferrals {
+		deferrals[deferral.IssueID] = deferral
+	}
+	authorized := make(map[domain.IssueID]bool, len(issues))
+	processed := make(map[domain.IssueID]bool, len(issues))
 	var spawnFailed bool
 	for _, issue := range issues {
 		if ctx.Err() != nil {
 			return true
 		}
-		if issue.State != domain.IssueOpen {
-			continue
-		}
-		if !issueMatchesConfig(issue, cfg) {
+		if issue.State != domain.IssueOpen || !issueMatchesConfig(issue, cfg) {
 			continue
 		}
 		issueID := CanonicalIssueID(issue.ID)
-		if issueID == "" || seen[issueID] {
+		if issueID == "" {
+			continue
+		}
+		authorized[issueID] = true
+		if processed[issueID] {
+			continue
+		}
+		processed[issueID] = true
+		if seen[issueID] {
+			o.clearQuotaDeferral(ctx, project.ID, issueID, deferrals, "session already exists")
 			continue
 		}
 		if repo.Provider == domain.TrackerProviderGitHub {
@@ -276,6 +316,7 @@ func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord
 			}
 			if rootIssues[number] {
 				o.logger.Info("tracker intake: configured root is discovery-only", "project", project.ID, "issue", issueID)
+				o.clearQuotaDeferral(ctx, project.ID, issueID, deferrals, "configured dependency root")
 				continue
 			}
 			admission, err := dependencyresolver.CheckAdmissionWithPolicy(ctx, dependencyTracker, repo, number, expectedBase, activeDependencies, cfg.NoPRCompletionPolicy)
@@ -295,9 +336,18 @@ func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord
 				} else {
 					o.logger.Info("tracker intake: issue not ready under dependency gate", attrs...)
 				}
+				o.clearQuotaDeferral(ctx, project.ID, issueID, deferrals, "dependency admission changed")
 				continue
 			}
 			requiredBaseCommits = admission.RequiredMergeCommits
+		}
+		if deferral, deferred := deferrals[issueID]; deferred && now.Before(deferral.NextCheckAt) {
+			o.logger.Debug("tracker intake: issue waiting for quota recheck",
+				"project", project.ID, "issue", issueID, "reason", deferral.Reason,
+				"next_check_at", deferral.NextCheckAt, "reset_hint_at", deferral.ResetHintAt,
+				"last_quota_observation_at", deferral.LastQuotaObservationAt,
+				"route_constraints", deferral.RouteConstraints)
+			continue
 		}
 		var releaseGraphGate func()
 		if repo.Provider == domain.TrackerProviderGitHub {
@@ -339,10 +389,11 @@ func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord
 				!sameIntakeSnapshot(project, currentProject, cfg, currentCfg) {
 				releaseGraphGate()
 				o.logger.Info("tracker intake: project config changed before spawn; deferring issue", "project", project.ID, "issue", issueID)
+				o.clearQuotaDeferral(ctx, project.ID, issueID, deferrals, "effective intake config changed")
 				continue
 			}
 		}
-		_, _, _, spawnErr := o.spawner.Spawn(ctx, ports.SpawnConfig{
+		session, _, _, spawnErr := o.spawner.Spawn(ctx, ports.SpawnConfig{
 			ProjectID:                 domain.ProjectID(project.ID),
 			IssueID:                   issueID,
 			Kind:                      domain.KindWorker,
@@ -358,8 +409,22 @@ func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord
 		if err := spawnErr; err != nil {
 			var apiErr *apierr.Error
 			if errors.As(err, &apiErr) && apiErr.Code == "WORKER_QUOTA_DEFERRED" {
-				o.logger.Info("tracker intake deferred until worker quota recovers", "project", project.ID, "issue", issueID)
-				return true
+				deferral := quotaDeferralFromError(project.ID, issueID, err, apiErr, now, o.quotaDeferralRecheckInterval)
+				if saveErr := o.store.UpsertTrackerIntakeQuotaDeferral(ctx, deferral); saveErr != nil {
+					o.logger.Error("tracker intake: persist quota deferral failed", "project", project.ID, "issue", issueID, "err", saveErr)
+					spawnFailed = true
+					continue
+				}
+				deferrals[issueID] = deferral
+				o.logger.Info("tracker intake: issue deferred for quota",
+					"project", project.ID, "issue", issueID, "reason", deferral.Reason,
+					"next_check_at", deferral.NextCheckAt, "reset_hint_at", deferral.ResetHintAt,
+					"last_quota_observation_at", deferral.LastQuotaObservationAt,
+					"route_constraints", deferral.RouteConstraints)
+				continue
+			}
+			if _, deferred := deferrals[issueID]; deferred {
+				o.clearQuotaDeferral(ctx, project.ID, issueID, deferrals, "admission no longer confirms quota exhaustion")
 			}
 			logAttrs := []any{"project", project.ID, "issue", issueID}
 			if apiErr != nil {
@@ -387,8 +452,58 @@ func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord
 			continue
 		}
 		seen[issueID] = true
+		o.clearQuotaDeferral(ctx, project.ID, issueID, deferrals, "session dispatched")
+		o.logger.Info("tracker intake: issue dispatched",
+			"project", project.ID, "issue", issueID, "session", session.ID,
+			"harness", session.Harness, "model", session.Metadata.Model, "effort", session.Metadata.Effort)
+	}
+	for issueID := range deferrals {
+		if !authorized[issueID] || seen[issueID] {
+			o.clearQuotaDeferral(ctx, project.ID, issueID, deferrals, "issue is no longer authorized and open")
+		}
 	}
 	return spawnFailed
+}
+
+func quotaDeferralFromError(projectID string, issueID domain.IssueID, err error, apiErr *apierr.Error, now time.Time, interval time.Duration) domain.TrackerIntakeQuotaDeferral {
+	deferred := domain.TrackerIntakeQuotaDeferral{
+		ProjectID: domain.ProjectID(projectID), IssueID: issueID,
+		Reason: apiErr.Message, UpdatedAt: now,
+	}
+	var quotaErr *workerquota.DeferredError
+	if errors.As(err, &quotaErr) {
+		deferred.Reason = quotaErr.Reason
+		deferred.RouteConstraints = append([]workerquota.Target(nil), quotaErr.RouteConstraints...)
+		deferred.ResetHintAt = quotaErr.RetryAt
+		deferred.LastQuotaObservationAt = quotaErr.ObservedAt
+		for _, target := range deferred.RouteConstraints {
+			for _, window := range quotaErr.Windows[target] {
+				deferred.QuotaWindows = append(deferred.QuotaWindows, domain.TrackerIntakeQuotaWindow{
+					Target: target, ObservedAt: window.ObservedAt, ValidUntil: window.ValidUntil,
+					ResetAt: window.ResetAt, Exhausted: window.Exhausted,
+				})
+			}
+		}
+	}
+	if deferred.Reason == "" {
+		deferred.Reason = "all configured worker routes are quota-exhausted"
+	}
+	deferred.NextCheckAt = now.Add(interval)
+	if deferred.ResetHintAt.After(now) && deferred.ResetHintAt.Before(deferred.NextCheckAt) {
+		deferred.NextCheckAt = deferred.ResetHintAt
+	}
+	return deferred
+}
+
+func (o *Observer) clearQuotaDeferral(ctx context.Context, projectID string, issueID domain.IssueID, deferrals map[domain.IssueID]domain.TrackerIntakeQuotaDeferral, reason string) {
+	if _, found := deferrals[issueID]; !found {
+		return
+	}
+	if err := o.store.DeleteTrackerIntakeQuotaDeferral(ctx, projectID, issueID); err != nil {
+		o.logger.Warn("tracker intake: clear quota deferral failed", "project", projectID, "issue", issueID, "reason", reason, "err", err)
+		return
+	}
+	delete(deferrals, issueID)
 }
 
 func sameIntakeSnapshot(snapshot, current domain.ProjectRecord, snapshotIntake, currentIntake domain.TrackerIntakeConfig) bool {

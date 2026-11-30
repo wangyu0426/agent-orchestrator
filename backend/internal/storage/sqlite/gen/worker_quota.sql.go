@@ -77,6 +77,31 @@ func (q *Queries) DeleteReviewerQuotaDeferral(ctx context.Context, arg DeleteRev
 	return err
 }
 
+const deleteTrackerIntakeQuotaDeferral = `-- name: DeleteTrackerIntakeQuotaDeferral :exec
+DELETE FROM tracker_intake_quota_deferrals
+WHERE project_id = ?1 AND issue_id = ?2
+`
+
+type DeleteTrackerIntakeQuotaDeferralParams struct {
+	ProjectID string
+	IssueID   string
+}
+
+func (q *Queries) DeleteTrackerIntakeQuotaDeferral(ctx context.Context, arg DeleteTrackerIntakeQuotaDeferralParams) error {
+	_, err := q.db.ExecContext(ctx, deleteTrackerIntakeQuotaDeferral, arg.ProjectID, arg.IssueID)
+	return err
+}
+
+const deleteTrackerIntakeQuotaDeferralsForProject = `-- name: DeleteTrackerIntakeQuotaDeferralsForProject :exec
+DELETE FROM tracker_intake_quota_deferrals
+WHERE project_id = ?1
+`
+
+func (q *Queries) DeleteTrackerIntakeQuotaDeferralsForProject(ctx context.Context, projectID string) error {
+	_, err := q.db.ExecContext(ctx, deleteTrackerIntakeQuotaDeferralsForProject, projectID)
+	return err
+}
+
 const getReviewerQuotaDeferral = `-- name: GetReviewerQuotaDeferral :one
 SELECT retry_at, reason
 FROM reviewer_quota_deferral
@@ -155,6 +180,47 @@ func (q *Queries) ListReviewerQuotaFailures(ctx context.Context) ([]ListReviewer
 	for rows.Next() {
 		var i ListReviewerQuotaFailuresRow
 		if err := rows.Scan(&i.FailureHarness, &i.FailureAt, &i.ResetAt); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listTrackerIntakeQuotaDeferrals = `-- name: ListTrackerIntakeQuotaDeferrals :many
+SELECT project_id, issue_id, route_constraints_json, quota_windows_json,
+       reason, reset_hint_at, next_check_at, last_quota_observed_at, updated_at
+FROM tracker_intake_quota_deferrals
+WHERE project_id = ?1
+ORDER BY next_check_at, issue_id
+`
+
+func (q *Queries) ListTrackerIntakeQuotaDeferrals(ctx context.Context, projectID string) ([]TrackerIntakeQuotaDeferral, error) {
+	rows, err := q.db.QueryContext(ctx, listTrackerIntakeQuotaDeferrals, projectID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []TrackerIntakeQuotaDeferral{}
+	for rows.Next() {
+		var i TrackerIntakeQuotaDeferral
+		if err := rows.Scan(
+			&i.ProjectID,
+			&i.IssueID,
+			&i.RouteConstraintsJson,
+			&i.QuotaWindowsJson,
+			&i.Reason,
+			&i.ResetHintAt,
+			&i.NextCheckAt,
+			&i.LastQuotaObservedAt,
+			&i.UpdatedAt,
+		); err != nil {
 			return nil, err
 		}
 		items = append(items, i)
@@ -320,6 +386,52 @@ func (q *Queries) UpsertReviewerQuotaDeferral(ctx context.Context, arg UpsertRev
 		arg.TargetSha,
 		arg.RetryAt,
 		arg.Reason,
+		arg.UpdatedAt,
+	)
+	return err
+}
+
+const upsertTrackerIntakeQuotaDeferral = `-- name: UpsertTrackerIntakeQuotaDeferral :exec
+INSERT INTO tracker_intake_quota_deferrals (
+    project_id, issue_id, route_constraints_json, quota_windows_json,
+    reason, reset_hint_at, next_check_at, last_quota_observed_at, updated_at
+) VALUES (
+    ?1, ?2, ?3,
+    ?4, ?5, ?6,
+    ?7, ?8, ?9
+)
+ON CONFLICT(project_id, issue_id) DO UPDATE SET
+    route_constraints_json = excluded.route_constraints_json,
+    quota_windows_json = excluded.quota_windows_json,
+    reason = excluded.reason,
+    reset_hint_at = excluded.reset_hint_at,
+    next_check_at = excluded.next_check_at,
+    last_quota_observed_at = excluded.last_quota_observed_at,
+    updated_at = excluded.updated_at
+`
+
+type UpsertTrackerIntakeQuotaDeferralParams struct {
+	ProjectID            string
+	IssueID              string
+	RouteConstraintsJson string
+	QuotaWindowsJson     string
+	Reason               string
+	ResetHintAt          int64
+	NextCheckAt          int64
+	LastQuotaObservedAt  int64
+	UpdatedAt            int64
+}
+
+func (q *Queries) UpsertTrackerIntakeQuotaDeferral(ctx context.Context, arg UpsertTrackerIntakeQuotaDeferralParams) error {
+	_, err := q.db.ExecContext(ctx, upsertTrackerIntakeQuotaDeferral,
+		arg.ProjectID,
+		arg.IssueID,
+		arg.RouteConstraintsJson,
+		arg.QuotaWindowsJson,
+		arg.Reason,
+		arg.ResetHintAt,
+		arg.NextCheckAt,
+		arg.LastQuotaObservedAt,
 		arg.UpdatedAt,
 	)
 	return err

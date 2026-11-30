@@ -72,6 +72,18 @@ func (f *fakeIntakeStore) GetProject(_ context.Context, projectID string) (domai
 	}
 	return domain.ProjectRecord{}, false, nil
 }
+func (*fakeIntakeStore) ListTrackerIntakeQuotaDeferrals(context.Context, string) ([]domain.TrackerIntakeQuotaDeferral, error) {
+	return nil, nil
+}
+func (*fakeIntakeStore) UpsertTrackerIntakeQuotaDeferral(context.Context, domain.TrackerIntakeQuotaDeferral) error {
+	return nil
+}
+func (*fakeIntakeStore) DeleteTrackerIntakeQuotaDeferral(context.Context, string, domain.IssueID) error {
+	return nil
+}
+func (*fakeIntakeStore) DeleteTrackerIntakeQuotaDeferralsForProject(context.Context, string) error {
+	return nil
+}
 func (*fakeIntakeStore) AcquireTrackerDependencyGraphIssueGate(context.Context, string, int, string) (func(), bool, error) {
 	return func() {}, true, nil
 }
