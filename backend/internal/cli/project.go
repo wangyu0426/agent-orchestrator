@@ -523,8 +523,8 @@ func newProjectDependencyGraphApplyCommand(ctx *commandContext) *cobra.Command {
 			if err := cobra.ExactArgs(1)(cmd, args); err != nil {
 				return usageError{err}
 			}
-			if strings.TrimSpace(args[0]) == "" || strings.TrimSpace(opts.planFile) == "" || strings.TrimSpace(opts.approvedIdentity) == "" || strings.TrimSpace(opts.approvedPlanHash) == "" || strings.TrimSpace(opts.approvalToken) == "" || strings.TrimSpace(opts.idempotencyKey) == "" {
-				return usageError{errors.New("usage: project dependency-graph apply <id> --plan-file <path> --approved-identity <login> --approved-plan-hash <hash> --approval-token <token> --idempotency-key <key>")}
+			if strings.TrimSpace(args[0]) == "" || strings.TrimSpace(opts.planFile) == "" || strings.TrimSpace(opts.approvedIdentity) == "" || strings.TrimSpace(opts.approvedPlanHash) == "" || strings.TrimSpace(opts.idempotencyKey) == "" {
+				return usageError{errors.New("usage: project dependency-graph apply <id> --plan-file <path> --approved-identity <login> --approved-plan-hash <hash> [--approval-token <token>] --idempotency-key <key>")}
 			}
 			return nil
 		},
@@ -568,7 +568,7 @@ func newProjectDependencyGraphApplyCommand(ctx *commandContext) *cobra.Command {
 	cmd.Flags().StringVar(&opts.planFile, "plan-file", "", "Path to the same declarative DAG JSON file used for preview")
 	cmd.Flags().StringVar(&opts.approvedIdentity, "approved-identity", "", "GitHub identity that approved the preview")
 	cmd.Flags().StringVar(&opts.approvedPlanHash, "approved-plan-hash", "", "Exact planHash returned by preview")
-	cmd.Flags().StringVar(&opts.approvalToken, "approval-token", "", "Short-lived approvalToken returned by preview")
+	cmd.Flags().StringVar(&opts.approvalToken, "approval-token", "", "Short-lived approvalToken returned by preview (required for a new operation; omit when resuming)")
 	cmd.Flags().StringVar(&opts.idempotencyKey, "idempotency-key", "", "Exact idempotencyKey returned by preview, reused for every retry")
 	cmd.Flags().BoolVar(&opts.json, "json", true, "Output operation result as JSON")
 	return cmd

@@ -100,14 +100,16 @@ type InitializeRepositoryResult struct {
 }
 
 // UpdateSettingsInput is the body shape for PUT /api/v1/projects/{id}. It
-// atomically replaces the user-facing display name and per-project config.
+// atomically updates the display name and per-project config, preserving
+// existing dependency roots when the submitted config omits them.
 type UpdateSettingsInput struct {
 	DisplayName string               `json:"displayName" minLength:"1" maxLength:"100"`
 	Config      domain.ProjectConfig `json:"config"`
 }
 
 // SetConfigInput is the body shape for PUT /api/v1/projects/{id}/config. Config
-// replaces the project's stored config wholesale; a zero-value config clears it.
+// replaces the project's stored config, while existing dependency roots are
+// preserved when omitted. An explicit empty dependencyRoots array clears them.
 type SetConfigInput struct {
 	Config domain.ProjectConfig `json:"config"`
 }

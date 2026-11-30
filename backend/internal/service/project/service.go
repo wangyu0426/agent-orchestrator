@@ -856,8 +856,9 @@ func remoteHost(remote string) string {
 	return strings.ToLower(r)
 }
 
-// UpdateSettings atomically replaces the project's stored display name and
-// config. Both values are validated before a single database update.
+// UpdateSettings atomically updates the project's stored display name and
+// config. Both values are validated before a single database update, and
+// existing dependency roots are preserved when the submitted config omits them.
 func (m *Service) UpdateSettings(ctx context.Context, id domain.ProjectID, in UpdateSettingsInput) (Project, error) {
 	if err := validateProjectID(id); err != nil {
 		return Project{}, err
@@ -866,15 +867,16 @@ func (m *Service) UpdateSettings(ctx context.Context, id domain.ProjectID, in Up
 	if inDisplayName == "" {
 		return Project{}, apierr.Invalid("DISPLAY_NAME_REQUIRED", "Display name is required", nil)
 	}
-	if err := in.Config.Validate(); err != nil {
-		return Project{}, apierr.Invalid("INVALID_PROJECT_CONFIG", err.Error(), nil)
-	}
 	row, ok, err := m.store.GetProject(ctx, string(id))
 	if err != nil {
 		return Project{}, apierr.Internal("PROJECT_LOAD_FAILED", "Failed to load project")
 	}
 	if !ok || !row.ArchivedAt.IsZero() {
 		return Project{}, apierr.NotFound("PROJECT_NOT_FOUND", "Unknown project")
+	}
+	in.Config = preserveProjectDependencyRoots(row.Config, in.Config)
+	if err := in.Config.Validate(); err != nil {
+		return Project{}, apierr.Invalid("INVALID_PROJECT_CONFIG", err.Error(), nil)
 	}
 	if utf8.RuneCountInString(inDisplayName) > maxDisplayNameLen && inDisplayName != strings.TrimSpace(projectDisplayName(row)) {
 		return Project{}, apierr.Invalid("DISPLAY_NAME_TOO_LONG", fmt.Sprintf("Display name must be %d characters or fewer", maxDisplayNameLen), nil)
@@ -899,14 +901,12 @@ func (m *Service) UpdateSettings(ctx context.Context, id domain.ProjectID, in Up
 	return m.projectFromRow(ctx, row), nil
 }
 
-// SetConfig replaces the project's stored config. The typed config is validated
-// here so a bad value is rejected when set rather than surfacing at spawn.
+// SetConfig replaces the project's stored config. Existing dependency roots
+// are preserved when omitted; the typed config is validated here so bad values
+// are rejected when set rather than surfacing at spawn.
 func (m *Service) SetConfig(ctx context.Context, id domain.ProjectID, in SetConfigInput) (Project, error) {
 	if err := validateProjectID(id); err != nil {
 		return Project{}, err
-	}
-	if err := in.Config.Validate(); err != nil {
-		return Project{}, apierr.Invalid("INVALID_PROJECT_CONFIG", err.Error(), nil)
 	}
 	row, ok, err := m.store.GetProject(ctx, string(id))
 	if err != nil {
@@ -914,6 +914,10 @@ func (m *Service) SetConfig(ctx context.Context, id domain.ProjectID, in SetConf
 	}
 	if !ok || !row.ArchivedAt.IsZero() {
 		return Project{}, apierr.NotFound("PROJECT_NOT_FOUND", "Unknown project")
+	}
+	in.Config = preserveProjectDependencyRoots(row.Config, in.Config)
+	if err := in.Config.Validate(); err != nil {
+		return Project{}, apierr.Invalid("INVALID_PROJECT_CONFIG", err.Error(), nil)
 	}
 	if row.Kind.WithDefault() == domain.ProjectKindScratch {
 		if err := validateScratchProjectConfig(in.Config); err != nil {
@@ -932,6 +936,37 @@ func (m *Service) SetConfig(ctx context.Context, id domain.ProjectID, in SetConf
 	}
 	row.Config = in.Config
 	return m.projectFromRow(ctx, row), nil
+}
+
+// preserveProjectDependencyRoots keeps roots registered by graph publication
+// when a stale settings form omits them. Existing roots are server-owned and
+// add-only in settings updates; an explicit empty slice is the deliberate
+// request to clear all roots.
+func preserveProjectDependencyRoots(current, requested domain.ProjectConfig) domain.ProjectConfig {
+	currentRoots := current.TrackerIntake.DependencyRoots
+	requestedRoots := requested.TrackerIntake.DependencyRoots
+	if len(currentRoots) == 0 || requestedRoots != nil && len(requestedRoots) == 0 {
+		return requested
+	}
+
+	merged := make([]domain.TrackerDependencyRoot, 0, len(currentRoots)+len(requestedRoots))
+	seen := make(map[int]struct{}, len(currentRoots)+len(requestedRoots))
+	for _, root := range currentRoots {
+		if _, ok := seen[root.Issue]; ok {
+			continue
+		}
+		merged = append(merged, root)
+		seen[root.Issue] = struct{}{}
+	}
+	for _, root := range requestedRoots {
+		if _, ok := seen[root.Issue]; ok {
+			continue
+		}
+		merged = append(merged, root)
+		seen[root.Issue] = struct{}{}
+	}
+	requested.TrackerIntake.DependencyRoots = merged
+	return requested
 }
 
 func validateScratchProjectConfig(cfg domain.ProjectConfig) error {

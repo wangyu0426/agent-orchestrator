@@ -238,7 +238,9 @@ Example apply body:
 
 The CLI equivalents are `ao project dependency-graph preview <id> --plan-file
 plan.json` and `ao project dependency-graph apply <id> --plan-file plan.json
---approved-identity <login> --approved-plan-hash <hash> --approval-token
-<token> --idempotency-key <key returned by preview>`. Preview and apply print
-JSON by default so a planner can retain the approval fields without parsing
-human-formatted output.
+--approved-identity <login> --approved-plan-hash <hash> [--approval-token
+<token>] --idempotency-key <key returned by preview>`. On a retry after the
+operation is durable, the CLI may omit `--approval-token`; the same plan,
+identity, plan hash, and idempotency key remain required. Preview and apply
+print JSON by default so a planner can retain the approval fields without
+parsing human-formatted output.

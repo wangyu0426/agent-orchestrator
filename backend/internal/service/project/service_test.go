@@ -1085,6 +1085,106 @@ func TestManager_ProjectSettingsRejectConcurrentDependencyRootPublication(t *tes
 	}
 }
 
+func TestManager_ProjectSettingsPreservePublishedRootsFromStaleConfig(t *testing.T) {
+	for _, test := range []struct {
+		name  string
+		write func(context.Context, project.Manager, domain.ProjectConfig) error
+	}{
+		{
+			name: "UpdateSettings",
+			write: func(ctx context.Context, manager project.Manager, config domain.ProjectConfig) error {
+				_, err := manager.UpdateSettings(ctx, "demo", project.UpdateSettingsInput{DisplayName: "Demo", Config: config})
+				return err
+			},
+		},
+		{
+			name: "SetConfig",
+			write: func(ctx context.Context, manager project.Manager, config domain.ProjectConfig) error {
+				_, err := manager.SetConfig(ctx, "demo", project.SetConfigInput{Config: config})
+				return err
+			},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ctx := context.Background()
+			store, err := sqlitetest.Open(t.TempDir())
+			if err != nil {
+				t.Fatalf("open store: %v", err)
+			}
+			t.Cleanup(func() { _ = store.Close() })
+			staleConfig := domain.ProjectConfig{
+				DefaultBranch: "auto",
+				TrackerIntake: domain.TrackerIntakeConfig{
+					Enabled: true, Provider: domain.TrackerProviderGitHub, Repo: "acme/demo", Assignee: "*",
+					NoPRCompletionPolicy: domain.TrackerNoPRCompletionClosedCompleted,
+				},
+			}
+			if err := store.UpsertProject(ctx, domain.ProjectRecord{
+				ID: "demo", Path: "/tmp/demo", RepoOriginURL: "https://github.com/acme/demo.git",
+				DisplayName: "Demo", RegisteredAt: time.Now().UTC(), Config: staleConfig,
+			}); err != nil {
+				t.Fatalf("seed project: %v", err)
+			}
+
+			publishedConfig := staleConfig
+			publishedConfig.TrackerIntake.DependencyRoots = []domain.TrackerDependencyRoot{{Issue: 100, ReleaseAssignee: "alice"}}
+			if _, err := store.UpdateProjectSettings(ctx, "demo", "Demo", publishedConfig); err != nil {
+				t.Fatalf("publish dependency root: %v", err)
+			}
+
+			manager := project.New(store)
+			if err := test.write(ctx, manager, staleConfig); err != nil {
+				t.Fatalf("save config loaded before publication: %v", err)
+			}
+			stored, found, err := store.GetProject(ctx, "demo")
+			if err != nil || !found {
+				t.Fatalf("read project after stale settings save: found=%v err=%v", found, err)
+			}
+			if len(stored.Config.TrackerIntake.DependencyRoots) != 1 || stored.Config.TrackerIntake.DependencyRoots[0] != (domain.TrackerDependencyRoot{Issue: 100, ReleaseAssignee: "alice"}) {
+				t.Fatalf("published root was lost: %#v", stored.Config.TrackerIntake.DependencyRoots)
+			}
+		})
+	}
+}
+
+func TestManager_SetConfigCanAddAndExplicitlyClearDependencyRoots(t *testing.T) {
+	ctx := context.Background()
+	store, err := sqlitetest.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	config := domain.ProjectConfig{
+		DefaultBranch: "auto",
+		TrackerIntake: domain.TrackerIntakeConfig{
+			Enabled: true, Provider: domain.TrackerProviderGitHub, Repo: "acme/demo", Assignee: "*",
+			NoPRCompletionPolicy: domain.TrackerNoPRCompletionClosedCompleted,
+		},
+	}
+	if err := store.UpsertProject(ctx, domain.ProjectRecord{
+		ID: "demo", Path: "/tmp/demo", RepoOriginURL: "https://github.com/acme/demo.git",
+		DisplayName: "Demo", RegisteredAt: time.Now().UTC(), Config: config,
+	}); err != nil {
+		t.Fatalf("seed project: %v", err)
+	}
+	manager := project.New(store)
+	config.TrackerIntake.DependencyRoots = []domain.TrackerDependencyRoot{{Issue: 100, ReleaseAssignee: "alice"}}
+	if _, err := manager.SetConfig(ctx, "demo", project.SetConfigInput{Config: config}); err != nil {
+		t.Fatalf("add dependency root through project config: %v", err)
+	}
+	config.TrackerIntake.DependencyRoots = []domain.TrackerDependencyRoot{}
+	if _, err := manager.SetConfig(ctx, "demo", project.SetConfigInput{Config: config}); err != nil {
+		t.Fatalf("clear dependency roots: %v", err)
+	}
+	stored, found, err := store.GetProject(ctx, "demo")
+	if err != nil || !found {
+		t.Fatalf("read project after clearing roots: found=%v err=%v", found, err)
+	}
+	if len(stored.Config.TrackerIntake.DependencyRoots) != 0 {
+		t.Fatalf("dependency roots after explicit clear = %#v", stored.Config.TrackerIntake.DependencyRoots)
+	}
+}
+
 func TestManager_Add_DisplayNameValidationAndTruncation(t *testing.T) {
 	ctx := context.Background()
 	m := newManager(t)
