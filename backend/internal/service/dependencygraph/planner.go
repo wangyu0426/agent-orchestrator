@@ -25,6 +25,7 @@ import (
 const (
 	previewApprovalLifetime = 5 * time.Minute
 	maxGraphIdempotencyKey  = 128
+	graphOperationIDBytes   = 16
 )
 
 var (
@@ -106,6 +107,9 @@ func (p *Planner) validatePlan(ctx context.Context, projectID domain.ProjectID, 
 		return validatedPlan{}, apierr.Invalid("DEPENDENCY_GRAPH_INVALID", message, nil)
 	}
 	if err := request.ValidateShape(); err != nil {
+		return invalid(err.Error())
+	}
+	if err := validateIssueCreationBodies(request, strings.Repeat("0", graphOperationIDBytes*2)); err != nil {
 		return invalid(err.Error())
 	}
 	encodedRequest, _ := json.Marshal(request)
@@ -351,6 +355,20 @@ func (p *Planner) validatePlan(ctx context.Context, projectID domain.ProjectID, 
 		preview.RootIssue = number
 	}
 	return validatedPlan{preview: preview, plan: request, preconditions: preconditions, issueNumbers: refs, defaultBranch: defaultBranchSetting}, nil
+}
+
+func validateIssueCreationBodies(request domain.TrackerDependencyGraphPlanRequest, operationID string) error {
+	for _, node := range request.Nodes {
+		if node.NewIssue == nil {
+			continue
+		}
+		marker := domain.TrackerDependencyGraphIssueCreationMarker(operationID, node.Key)
+		body := dependencyGraphIssueBody(node.NewIssue.Body, marker)
+		if len(body) > domain.MaxTrackerDependencyIssueBodyBytes {
+			return fmt.Errorf("node %q newIssue.body plus its recovery marker exceeds %d bytes", node.Key, domain.MaxTrackerDependencyIssueBodyBytes)
+		}
+	}
+	return nil
 }
 
 func parseIssueNumber(ref, repository string) (int, error) {

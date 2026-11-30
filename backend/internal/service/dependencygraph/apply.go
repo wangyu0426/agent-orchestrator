@@ -73,6 +73,9 @@ func (p *Planner) Apply(ctx context.Context, projectID domain.ProjectID, request
 	if err != nil {
 		return domain.TrackerDependencyGraphOperationResult{}, apierr.InternalCause("DEPENDENCY_GRAPH_OPERATION_ID", "Could not create dependency graph operation", err)
 	}
+	if err := validateIssueCreationBodies(validated.plan, opID); err != nil {
+		return domain.TrackerDependencyGraphOperationResult{}, apierr.Invalid("DEPENDENCY_GRAPH_INVALID", err.Error(), nil)
+	}
 	now := p.clock().UTC()
 	issueNumbers := make(map[string]int, len(validated.issueNumbers))
 	for key, number := range validated.issueNumbers {
@@ -199,11 +202,7 @@ func (p *Planner) createPlannedIssues(ctx context.Context, repo domain.TrackerRe
 		if err := p.saveOperation(ctx, operation); err != nil {
 			return err
 		}
-		body := node.NewIssue.Body
-		if body != "" {
-			body += "\n\n"
-		}
-		body += marker
+		body := dependencyGraphIssueBody(node.NewIssue.Body, marker)
 		created, err := p.tracker.CreateDependencyIssue(ctx, repo, node.NewIssue.Title, body)
 		if err != nil {
 			matches, searchErr := p.tracker.FindDependencyIssuesByMarker(ctx, repo, marker)
@@ -623,11 +622,18 @@ func validateCreatedIssue(issue ports.GitHubDependencyIssue, node domain.Tracker
 }
 
 func randomOperationID() (string, error) {
-	var rawID [16]byte
+	var rawID [graphOperationIDBytes]byte
 	if _, err := rand.Read(rawID[:]); err != nil {
 		return "", err
 	}
 	return hex.EncodeToString(rawID[:]), nil
+}
+
+func dependencyGraphIssueBody(body, marker string) string {
+	if body != "" {
+		body += "\n\n"
+	}
+	return body + marker
 }
 
 func (p *Planner) recordVerifiedMutation(operation *domain.TrackerDependencyGraphOperation, key string) {

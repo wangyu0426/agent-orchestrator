@@ -800,6 +800,47 @@ func TestPreviewEnforcesGitHubSubIssueFanoutLimit(t *testing.T) {
 	}
 }
 
+func TestPreviewReservesSpaceForIssueCreationMarker(t *testing.T) {
+	marker := domain.TrackerDependencyGraphIssueCreationMarker(strings.Repeat("0", graphOperationIDBytes*2), "a")
+	maxCallerBody := domain.MaxTrackerDependencyIssueBodyBytes - len(marker) - 2
+	tests := []struct {
+		name          string
+		bodyBytes     int
+		wantRejection bool
+	}{
+		{name: "final marked body reaches limit", bodyBytes: maxCallerBody},
+		{name: "one byte beyond final limit", bodyBytes: maxCallerBody + 1, wantRejection: true},
+		{name: "raw caller body limit leaves no marker room", bodyBytes: domain.MaxTrackerDependencyIssueBodyBytes, wantRejection: true},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			planner, store, writer, plan := graphPlannerFixture(t)
+			plan.Nodes[1].NewIssue.Body = strings.Repeat("x", test.bodyBytes)
+			preview, err := planner.Preview(context.Background(), "demo", plan)
+			if test.wantRejection {
+				var apiError *apierr.Error
+				if !errors.As(err, &apiError) || apiError.Code != "DEPENDENCY_GRAPH_INVALID" {
+					t.Fatalf("Preview error = %v, want marker-inclusive body rejection", err)
+				}
+				if store.creates != 0 || writer.createCalls != 0 || writer.parentWrites != 0 {
+					t.Fatal("oversized marked body created an operation or mutated GitHub")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Preview at the marker-inclusive body limit: %v", err)
+			}
+			result, err := planner.Apply(context.Background(), "demo", approvedApply("demo", plan, preview))
+			if err != nil || result.State != "published" {
+				t.Fatalf("Apply at the marker-inclusive body limit = %#v, err=%v", result, err)
+			}
+			if got := len(writer.issues[200].Body); got != domain.MaxTrackerDependencyIssueBodyBytes {
+				t.Fatalf("created marked body length = %d, want %d", got, domain.MaxTrackerDependencyIssueBodyBytes)
+			}
+		})
+	}
+}
+
 func TestApplyRejectsApprovalBoundToAnotherProject(t *testing.T) {
 	planner, _, _, plan := graphPlannerFixture(t)
 	preview, err := planner.Preview(context.Background(), "demo", plan)
