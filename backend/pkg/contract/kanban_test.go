@@ -969,6 +969,40 @@ func TestDeriveKanbanPresentationSinglePR(t *testing.T) {
 	}
 }
 
+func TestCompletedAOReviewWaitsForHumanAcceptanceAndWorkerActivity(t *testing.T) {
+	pr := contract.KanbanPRFacts{
+		URL:          "pr/222",
+		CI:           contract.CIPassing,
+		Review:       contract.ReviewApproved,
+		Mergeability: contract.MergeUnstable,
+		ReviewRun:    contract.KanbanReviewRunFacts{Present: true, Outcome: true},
+	}
+	tests := []struct {
+		name     string
+		activity contract.ActivityState
+		want     contract.DisplayStatus
+	}{
+		{name: "idle worker awaits a person", activity: contract.ActivityIdle, want: contract.DisplayAwaitingReview},
+		{name: "active worker still reports implementation", activity: contract.ActivityActive, want: contract.DisplayWorking},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := contract.DeriveKanbanPresentation(
+				contract.KanbanSessionFacts{
+					SessionFacts: contract.SessionFacts{Activity: tc.activity},
+					AutoReview:   true,
+				},
+				[]contract.KanbanPRFacts{pr},
+				time.Time{},
+				0,
+			)
+			if got.Column != contract.KanbanNeedsReview || got.DisplayStatus != tc.want {
+				t.Fatalf("presentation = %+v, want needs_review/%s", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestDeriveKanbanPresentationTerminatedArchives(t *testing.T) {
 	t.Parallel()
 	got := contract.DeriveKanbanPresentation(

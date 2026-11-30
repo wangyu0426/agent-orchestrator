@@ -101,6 +101,55 @@ func TestSessionListDerivesKanbanColumn(t *testing.T) {
 	}
 }
 
+func TestSessionKanbanSeparatesAOReviewWorkerAndHumanAcceptance(t *testing.T) {
+	store := newFakeStore()
+	store.sessions["mer-1"] = domain.SessionRecord{
+		ID: "mer-1", ProjectID: "mer", AutoReviewEnabled: true,
+		Activity: domain.Activity{State: domain.ActivityIdle},
+	}
+	store.pr["mer-1"] = domain.PRFacts{
+		URL: "pr1", HeadSHA: "head1", CI: domain.CIPassing,
+		Review: domain.ReviewApproved, Mergeability: domain.MergeUnstable,
+	}
+	store.reviewRuns["mer-1"] = []domain.CurrentHeadReviewRun{{
+		PRURL: "pr1", Status: domain.ReviewRunComplete, Verdict: domain.VerdictApproved,
+	}}
+	svc := &Service{store: store}
+
+	idle, err := svc.Get(context.Background(), "mer-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if idle.KanbanColumn != domain.KanbanNeedsReview || idle.DisplayStatus != contract.DisplayAwaitingReview {
+		t.Fatalf("completed AO review without human approval = %s/%s, want needs_review/Awaiting review", idle.KanbanColumn, idle.DisplayStatus)
+	}
+
+	rec := store.sessions["mer-1"]
+	rec.Activity.State = domain.ActivityActive
+	store.sessions["mer-1"] = rec
+	active, err := svc.Get(context.Background(), "mer-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if active.KanbanColumn != domain.KanbanNeedsReview || active.DisplayStatus != contract.DisplayWorking {
+		t.Fatalf("active worker with completed AO review = %s/%s, want needs_review/Working", active.KanbanColumn, active.DisplayStatus)
+	}
+
+	pr := store.pr["mer-1"]
+	pr.ExternalApproved = true
+	store.pr["mer-1"] = pr
+	rec = store.sessions["mer-1"]
+	rec.Activity.State = domain.ActivityIdle
+	store.sessions["mer-1"] = rec
+	accepted, err := svc.Get(context.Background(), "mer-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if accepted.KanbanColumn != domain.KanbanReady || accepted.DisplayStatus != contract.DisplayApproved {
+		t.Fatalf("human-accepted but provider-unstable PR = %s/%s, want ready/Approved without claiming Mergeable", accepted.KanbanColumn, accepted.DisplayStatus)
+	}
+}
+
 // A review pass recorded against an older commit is filtered out in SQL, so the
 // service must not treat it as current-head validation work.
 func TestSessionKanbanIgnoresPassesForAnEarlierHead(t *testing.T) {

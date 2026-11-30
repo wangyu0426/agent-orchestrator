@@ -2581,6 +2581,63 @@ func TestPoll_StaleOpenPRForcedRefreshAfterMaxAge(t *testing.T) {
 	}
 }
 
+// A policy change in the reducer must be picked up by the existing observer
+// without clearing its ETags or restarting the daemon. With an unchanged repo
+// listing, the max-age refresh is the fallback when commit checks are also
+// unchanged.
+func TestPoll_StaleOpenPRRefreshesAfterUnchangedGuards(t *testing.T) {
+	store := testStoreWithSession()
+	local := knownPR(1)
+	local.CI = domain.CIUnknown
+	local.CIHash = "old-ci-summary"
+	store.prs["p-1"] = []domain.PullRequest{local}
+
+	updated := testObs(1)
+	updated.CI.Summary = string(domain.CIPassing)
+	updated.CI.HeadSHA = local.HeadSHA
+	updated.CI.Checks = []ports.SCMCheckObservation{
+		{Name: "offline-contract-tests", Status: string(domain.PRCheckCancelled), Conclusion: "cancelled", ProviderID: "10"},
+		{Name: "offline-contract-tests", Status: string(domain.PRCheckPassed), Conclusion: "success", ProviderID: "20"},
+		{Name: "real-pob", Status: string(domain.PRCheckPassed), Conclusion: "success", ProviderID: "30"},
+	}
+	updated.PR.ProviderMergeable = "MERGEABLE"
+	updated.PR.ProviderMergeStateStatus = "UNSTABLE"
+	updated.Mergeability.State = string(domain.MergeUnstable)
+
+	repoKey := prKey(testRepo, 0)
+	checksKey := commitKey(testRepo, local.HeadSHA)
+	provider := &fakeProvider{
+		repoGuards:  map[string]ports.SCMGuardResult{repoKey: {ETag: "repo1", NotModified: true}},
+		checkGuards: map[string]ports.SCMGuardResult{checksKey: {ETag: "checks1", NotModified: true}},
+		observations: map[string]ports.SCMObservation{
+			prKey(testRepo, 1): updated,
+		},
+	}
+	now := time.Unix(1100, 0).UTC()
+	obs := newTestObserver(store, provider, &fakeLifecycle{}, now)
+	obs.Cache.RepoPRListETag[repoKey] = "repo1"
+	obs.Cache.CommitChecksETag[checksKey] = "checks1"
+	obs.Cache.LastSyncCursor[repoKey] = now.Add(-time.Hour)
+	obs.Cache.LastPRFetchAt[prKey(testRepo, 1)] = now.Add(-(DefaultPRMaxAge + time.Minute))
+
+	if err := obs.Poll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(provider.fetchBatches) != 1 || len(provider.fetchBatches[0]) != 1 {
+		t.Fatalf("stale PR was not refreshed with unchanged guards: batches=%#v", provider.fetchBatches)
+	}
+	updatedCI := false
+	for _, write := range store.writes {
+		if write.pr.Number == 1 && write.pr.CI == domain.CIPassing && write.pr.Mergeability == domain.MergeUnstable {
+			updatedCI = true
+			break
+		}
+	}
+	if !updatedCI {
+		t.Fatalf("updated CI and provider UNSTABLE mergeability were not persisted: writes=%#v", store.writes)
+	}
+}
+
 // TestDiscoverSubjects_NonGitPathDoesNotBackfill confirms the backfill is
 // best-effort: a non-git project path leaves RepoOriginURL empty without
 // erroring or persisting a stub, so the project is simply skipped.
@@ -3990,6 +4047,7 @@ func TestPoll_RequestedReviewRefreshFetchesThreadsOnce(t *testing.T) {
 	obs := newTestObserver(store, provider, lc, time.Unix(200, 0).UTC())
 	obs.Cache.RepoPRListETag[prKey(testRepo, 0)] = "repo"
 	obs.Cache.LastSyncCursor[prKey(testRepo, 0)] = time.Unix(190, 0).UTC()
+	obs.Cache.LastPRFetchAt[prKey(testRepo, 1)] = time.Unix(199, 0).UTC()
 
 	if err := obs.Poll(context.Background()); err != nil {
 		t.Fatal(err)

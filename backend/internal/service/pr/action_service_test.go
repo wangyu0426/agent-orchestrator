@@ -273,6 +273,15 @@ func TestActionServiceMerge_FailsClosedForStaleHeadOrReadiness(t *testing.T) {
 	if !errors.Is(err, ErrPRPreconditions) || scm.mergeCalls != 0 {
 		t.Fatalf("pending CI error = %v, calls = %d", err, scm.mergeCalls)
 	}
+
+	pr, scm = mergeableActionFixture()
+	scm.observation.CI.Summary = string(domain.CIPassing)
+	scm.observation.Mergeability = ports.SCMMergeabilityObservation{State: string(domain.MergeUnstable)}
+	svc = NewActionService(ActionDeps{Store: &fakeActionStore{pr: pr, ok: true}, Reader: scm, Merger: scm})
+	_, err = svc.Merge(context.Background(), MergeRequest{PRID: "42", PRURL: pr.URL, ExpectedHeadSHA: pr.HeadSHA})
+	if !errors.Is(err, ErrPRPreconditions) || scm.mergeCalls != 0 {
+		t.Fatalf("passing CI with provider unstable mergeability error = %v, calls = %d; want merge blocked", err, scm.mergeCalls)
+	}
 }
 
 // fakeHeadChecks answers what a provider knows about a head's checks.

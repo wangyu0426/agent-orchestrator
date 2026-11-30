@@ -1253,30 +1253,49 @@ func TestSCMThreadFromGraphQLMarksThreadBotOnlyWhenAllCommentsAreBots(t *testing
 }
 
 func TestSCMObservationUsesRollupStateWhenContextsPaginated(t *testing.T) {
-	fx := basePRFixture()
-	var pr map[string]any
-	fx.prData(func(m map[string]any) {
-		pr = m
-		commits := m["commits"].(map[string]any)["nodes"].([]any)[0].(map[string]any)
-		commit := commits["commit"].(map[string]any)
-		roll := commit["statusCheckRollup"].(map[string]any)
-		roll["state"] = "FAILURE"
-		ctxs := roll["contexts"].(map[string]any)
-		ctxs["nodes"] = []any{
-			map[string]any{"__typename": "CheckRun", "name": "visible-pass", "status": "COMPLETED", "conclusion": "SUCCESS"},
-		}
-		ctxs["pageInfo"] = map[string]any{"hasNextPage": true}
-	})
-	obs := scmObservationFromGraphQL(ports.SCMPRRef{Repo: ports.SCMRepo{Provider: "github", Host: "github.com", Owner: "octocat", Name: "hello", Repo: "octocat/hello"}, Number: 42}, pr)
-	if obs.CI.Summary != string(domain.CIFailing) {
-		t.Fatalf("observer CI summary = %q, want failing from aggregate rollup state", obs.CI.Summary)
+	for _, tc := range []struct {
+		name       string
+		conclusion string
+		want       domain.CIState
+	}{
+		{name: "unseen contexts keep the summary unknown", conclusion: "SUCCESS", want: domain.CIUnknown},
+		{name: "visible failure remains authoritative", conclusion: "FAILURE", want: domain.CIFailing},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := basePRFixture()
+			var pr map[string]any
+			fx.prData(func(m map[string]any) {
+				pr = m
+				commits := m["commits"].(map[string]any)["nodes"].([]any)[0].(map[string]any)
+				commit := commits["commit"].(map[string]any)
+				roll := commit["statusCheckRollup"].(map[string]any)
+				roll["state"] = "FAILURE"
+				ctxs := roll["contexts"].(map[string]any)
+				ctxs["nodes"] = []any{
+					map[string]any{"__typename": "CheckRun", "name": "visible", "status": "COMPLETED", "conclusion": tc.conclusion},
+				}
+				ctxs["pageInfo"] = map[string]any{"hasNextPage": true}
+			})
+			obs := scmObservationFromGraphQL(ports.SCMPRRef{Repo: ports.SCMRepo{Provider: "github", Host: "github.com", Owner: "octocat", Name: "hello", Repo: "octocat/hello"}, Number: 42}, pr)
+			if obs.CI.Summary != string(tc.want) {
+				t.Fatalf("observer CI summary = %q, want %q", obs.CI.Summary, tc.want)
+			}
+		})
 	}
 }
 
 func actionsCheckRun(workflow, name, conclusion string, id float64) map[string]any {
+	return actionsCheckRunEvent(workflow, name, "pull_request", conclusion, id)
+}
+
+func actionsCheckRunEvent(workflow, name, event, conclusion string, id float64) map[string]any {
+	return actionsCheckRunEventWithWorkflowID("workflow:"+workflow, workflow, name, event, conclusion, id)
+}
+
+func actionsCheckRunEventWithWorkflowID(workflowID, workflow, name, event, conclusion string, id float64) map[string]any {
 	n := map[string]any{"__typename": "CheckRun", "name": name, "status": "COMPLETED", "conclusion": conclusion, "databaseId": id}
 	if workflow != "" {
-		n["checkSuite"] = map[string]any{"workflowRun": map[string]any{"event": "pull_request", "workflow": map[string]any{"name": workflow}}}
+		n["checkSuite"] = map[string]any{"workflowRun": map[string]any{"event": event, "workflow": map[string]any{"id": workflowID, "name": workflow}}}
 	}
 	return n
 }
@@ -1348,6 +1367,222 @@ func TestCISummaryIgnoresSupersededCheckRuns(t *testing.T) {
 			}
 			if tc.wantCI == domain.CIPassing && obs.CI.FailedFingerprint != "" {
 				t.Fatalf("failed fingerprint = %q, want empty so no CI-failure nudge fires", obs.CI.FailedFingerprint)
+			}
+		})
+	}
+}
+
+// PR #222 had a cancelled push check and successful pull_request checks on
+// the same head. The push run is superseded only by the newer matching job
+// from the same workflow; independent workflows remain separate checks. The
+// issue links workflow-run IDs 46333416633, 46333444615, and 46333444599;
+// this GraphQL fixture uses synthetic CheckRun databaseIds to preserve their
+// ordering because it selects check-run IDs, not workflow-run IDs.
+func TestCISummaryCancelledPushSupersededByPullRequestRun(t *testing.T) {
+	const head = "1fa5b61fc749f9e7b6c3163d3752ea1bccb75a2e"
+	checks := []any{
+		actionsCheckRunEvent("Unit tests", "offline-contract-tests", "push", "CANCELLED", 10),
+		actionsCheckRunEvent("Unit tests", "offline-contract-tests", "pull_request", "SUCCESS", 20),
+		actionsCheckRunEvent("Pinned PoB integration", "real-pob", "pull_request", "SUCCESS", 30),
+		actionsCheckRunEvent("Cloudflare Pages", "preview", "pull_request", "SUCCESS", 40),
+	}
+	var pr map[string]any
+	basePRFixture().prData(func(m map[string]any) {
+		pr = m
+		m["headRefOid"] = head
+		m["mergeable"] = "MERGEABLE"
+		m["mergeStateStatus"] = "UNSTABLE"
+		m["reviewDecision"] = "APPROVED"
+		commit := m["commits"].(map[string]any)["nodes"].([]any)[0].(map[string]any)["commit"].(map[string]any)
+		commit["oid"] = head
+		roll := commit["statusCheckRollup"].(map[string]any)
+		roll["state"] = "FAILURE"
+		roll["contexts"] = map[string]any{"nodes": checks, "pageInfo": map[string]any{"hasNextPage": false}}
+	})
+
+	obs := scmObservationFromGraphQL(ports.SCMPRRef{
+		Repo:   ports.SCMRepo{Provider: "github", Host: "github.com", Owner: "octocat", Name: "hello", Repo: "octocat/hello"},
+		Number: 222,
+	}, pr)
+	if obs.CI.Summary != string(domain.CIPassing) {
+		t.Fatalf("observer CI summary = %q, want passing for the matching pull_request replacement", obs.CI.Summary)
+	}
+	if obs.CI.HeadSHA != head {
+		t.Fatalf("CI head = %q, want observed head %q", obs.CI.HeadSHA, head)
+	}
+	if len(obs.CI.Checks) != len(checks) {
+		t.Fatalf("provider checks = %#v, want all %d event/workflow facts preserved", obs.CI.Checks, len(checks))
+	}
+	if obs.CI.Checks[0].Status != string(domain.PRCheckCancelled) || len(obs.CI.FailedChecks) != 0 {
+		t.Fatalf("raw check facts = %#v, failed=%#v; want cancelled push fact retained and no effective failure", obs.CI.Checks, obs.CI.FailedChecks)
+	}
+	if obs.Mergeability.State != string(domain.MergeUnstable) {
+		t.Fatalf("mergeability = %q, want provider UNSTABLE preserved", obs.Mergeability.State)
+	}
+	if obs.Review.Decision != string(domain.ReviewApproved) {
+		t.Fatalf("provider review decision = %q, want approved independently of CI", obs.Review.Decision)
+	}
+}
+
+func TestCISummaryCancelledPushReplacementRequiresMatchingNewerKnownRun(t *testing.T) {
+	inProgress := func(workflow, name, event string, id float64) map[string]any {
+		n := actionsCheckRunEvent(workflow, name, event, "", id)
+		n["status"] = "IN_PROGRESS"
+		return n
+	}
+	cases := []struct {
+		name    string
+		nodes   []any
+		hasNext bool
+		rollup  string
+		want    domain.CIState
+	}{
+		{
+			name:  "no replacement remains unknown",
+			nodes: []any{actionsCheckRunEvent("Unit tests", "offline-contract-tests", "push", "CANCELLED", 10)},
+			want:  domain.CIUnknown,
+		},
+		{
+			name: "another workflow does not replace the cancelled push check",
+			nodes: []any{
+				actionsCheckRunEvent("Unit tests", "offline-contract-tests", "push", "CANCELLED", 10),
+				actionsCheckRunEvent("Frontend", "offline-contract-tests", "pull_request", "SUCCESS", 11),
+			},
+			want: domain.CIUnknown,
+		},
+		{
+			name: "a distinct workflow with the same display name does not replace it",
+			nodes: []any{
+				actionsCheckRunEventWithWorkflowID("workflow-one", "Unit tests", "offline-contract-tests", "push", "CANCELLED", 10),
+				actionsCheckRunEventWithWorkflowID("workflow-two", "Unit tests", "offline-contract-tests", "pull_request", "SUCCESS", 11),
+			},
+			want: domain.CIUnknown,
+		},
+		{
+			name: "missing workflow identity does not establish a replacement",
+			nodes: []any{
+				actionsCheckRunEventWithWorkflowID("", "Unit tests", "offline-contract-tests", "push", "CANCELLED", 10),
+				actionsCheckRunEventWithWorkflowID("", "Unit tests", "offline-contract-tests", "pull_request", "SUCCESS", 11),
+			},
+			want: domain.CIUnknown,
+		},
+		{
+			name: "another job in the same workflow does not replace it",
+			nodes: []any{
+				actionsCheckRunEvent("Unit tests", "offline-contract-tests", "push", "CANCELLED", 10),
+				actionsCheckRunEvent("Unit tests", "integration", "pull_request", "SUCCESS", 11),
+			},
+			want: domain.CIUnknown,
+		},
+		{
+			name: "older PR run does not replace a newer push cancellation",
+			nodes: []any{
+				actionsCheckRunEvent("Unit tests", "offline-contract-tests", "push", "CANCELLED", 11),
+				actionsCheckRunEvent("Unit tests", "offline-contract-tests", "pull_request", "SUCCESS", 10),
+			},
+			want: domain.CIUnknown,
+		},
+		{
+			name: "cancelled PR run is not a valid replacement",
+			nodes: []any{
+				actionsCheckRunEvent("Unit tests", "offline-contract-tests", "push", "CANCELLED", 10),
+				actionsCheckRunEvent("Unit tests", "offline-contract-tests", "pull_request", "CANCELLED", 11),
+			},
+			want: domain.CIUnknown,
+		},
+		{
+			name: "unknown PR run is not a valid replacement",
+			nodes: []any{
+				actionsCheckRunEvent("Unit tests", "offline-contract-tests", "push", "CANCELLED", 10),
+				actionsCheckRunEvent("Unit tests", "offline-contract-tests", "pull_request", "", 11),
+			},
+			want: domain.CIUnknown,
+		},
+		{
+			name: "real push failure is not superseded by PR success",
+			nodes: []any{
+				actionsCheckRunEvent("Unit tests", "offline-contract-tests", "push", "FAILURE", 10),
+				actionsCheckRunEvent("Unit tests", "offline-contract-tests", "pull_request", "SUCCESS", 11),
+			},
+			want: domain.CIFailing,
+		},
+		{
+			name: "matching PR failure still fails CI",
+			nodes: []any{
+				actionsCheckRunEvent("Unit tests", "offline-contract-tests", "push", "CANCELLED", 10),
+				actionsCheckRunEvent("Unit tests", "offline-contract-tests", "pull_request", "FAILURE", 11),
+			},
+			want: domain.CIFailing,
+		},
+		{
+			name: "matching PR run in progress remains pending",
+			nodes: []any{
+				actionsCheckRunEvent("Unit tests", "offline-contract-tests", "push", "CANCELLED", 10),
+				inProgress("Unit tests", "offline-contract-tests", "pull_request", 11),
+				actionsCheckRunEvent("Pinned PoB integration", "real-pob", "pull_request", "SUCCESS", 12),
+			},
+			want: domain.CIPending,
+		},
+		{
+			name: "another workflow failure remains required evidence",
+			nodes: []any{
+				actionsCheckRunEvent("Unit tests", "offline-contract-tests", "push", "CANCELLED", 10),
+				actionsCheckRunEvent("Unit tests", "offline-contract-tests", "pull_request", "SUCCESS", 11),
+				actionsCheckRunEvent("Pinned PoB integration", "real-pob", "pull_request", "FAILURE", 12),
+			},
+			want: domain.CIFailing,
+		},
+		{
+			name: "another job in the same workflow remains required evidence",
+			nodes: []any{
+				actionsCheckRunEvent("Unit tests", "offline-contract-tests", "push", "CANCELLED", 10),
+				actionsCheckRunEvent("Unit tests", "offline-contract-tests", "pull_request", "SUCCESS", 11),
+				actionsCheckRunEvent("Unit tests", "required-e2e", "pull_request", "FAILURE", 12),
+			},
+			want: domain.CIFailing,
+		},
+		{
+			name: "unknown independent context prevents a passing summary",
+			nodes: []any{
+				actionsCheckRunEvent("Unit tests", "offline-contract-tests", "push", "CANCELLED", 10),
+				actionsCheckRunEvent("Unit tests", "offline-contract-tests", "pull_request", "SUCCESS", 11),
+				map[string]any{"__typename": "CheckRun", "name": "unknown-context", "status": "COMPLETED"},
+			},
+			want: domain.CIUnknown,
+		},
+		{
+			name: "matching runs remain unknown with an incomplete page",
+			nodes: []any{
+				actionsCheckRunEvent("Unit tests", "offline-contract-tests", "push", "CANCELLED", 10),
+				actionsCheckRunEvent("Unit tests", "offline-contract-tests", "pull_request", "SUCCESS", 11),
+			},
+			hasNext: true,
+			want:    domain.CIUnknown,
+		},
+		{
+			name:    "empty incomplete page ignores optimistic rollup state",
+			nodes:   []any{},
+			hasNext: true,
+			rollup:  "SUCCESS",
+			want:    domain.CIUnknown,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var pr map[string]any
+			basePRFixture().prData(func(m map[string]any) {
+				pr = m
+				commit := m["commits"].(map[string]any)["nodes"].([]any)[0].(map[string]any)["commit"].(map[string]any)
+				roll := commit["statusCheckRollup"].(map[string]any)
+				rollup := tc.rollup
+				if rollup == "" {
+					rollup = "FAILURE"
+				}
+				roll["state"] = rollup
+				roll["contexts"] = map[string]any{"nodes": tc.nodes, "pageInfo": map[string]any{"hasNextPage": tc.hasNext}}
+			})
+			if got := ciSummaryFromGraphQL(pr); got != tc.want {
+				t.Fatalf("ciSummaryFromGraphQL = %q, want %q", got, tc.want)
 			}
 		})
 	}
@@ -1632,7 +1867,7 @@ func TestFetchPullRequestsToleratesWorkflowRunAccessErrors(t *testing.T) {
 	basePRFixture().prData(func(m map[string]any) { pr = m })
 	fake.on(http.MethodPost, "/graphql", func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
-		if !strings.Contains(string(body), "checkSuite{ conclusion id workflowRun{ event workflow{ name } } }") {
+		if !strings.Contains(string(body), "checkSuite{ conclusion id workflowRun{ event workflow{ id name } } }") {
 			t.Fatalf("batch query should request each check run's suite conclusion and workflow, body=%s", body)
 		}
 		w.Header().Set("Content-Type", "application/json")

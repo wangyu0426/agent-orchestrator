@@ -253,9 +253,11 @@ func (p *Provider) fetchRESTPull(ctx context.Context, owner, repo string, number
 const graphQLCheckContextLimit = 100
 
 // checkRunFields is the CheckRun selection every rollup query uses. The
-// workflow name and event identify which runs are reruns of the same check
-// (see latestCheckRuns). Suite IDs keep cancellation evidence within one run.
-const checkRunFields = `name status conclusion detailsUrl url databaseId checkSuite{ conclusion id workflowRun{ event workflow{ name } } }`
+// workflow ID and event identify reruns of the same check (see
+// latestCheckRuns); the event also lets CI aggregation recognize a newer PR
+// run that supersedes a cancelled push run from the same workflow and job.
+// Suite IDs keep cancellation evidence within one run.
+const checkRunFields = `name status conclusion detailsUrl url databaseId checkSuite{ conclusion id workflowRun{ event workflow{ id name } } }`
 
 // prObservationQuery is the GraphQL query (derived from PR #28, credited
 // to @whoisasx) that pulls everything we need in one round trip:
@@ -407,14 +409,16 @@ func cancellationGateLog(log string) bool {
 // If ANY visible context concluded failure-class we return CIFailing.
 // Otherwise any pending context wins over passing. A cancelled check is
 // not a failure: it usually means a replacement run is on its way, which
-// the pending case reports. With nothing running, a cancelled check (say,
-// one stopped by hand) settles as CIUnknown even beside passing checks:
-// it proved nothing, so AO must not report the PR as passing. An empty
-// rollup is CIUnknown. When the rollup is paginated (pageInfo.hasNextPage=true)
-// the verdict is conservative: a known failure is still safe — failures
-// don't get un-failed by more pages — but passing/pending/unknown
-// verdicts could hide a failing context on the next page, so we degrade
-// them all to CIUnknown rather than risk reporting a broken PR as ready.
+// the pending case reports. A cancelled push run is superseded only when a
+// newer pull_request run has the same workflow and job on this commit; other
+// workflows and unmatched cancellations remain independent evidence. With
+// nothing running, an unmatched cancellation settles as CIUnknown even beside
+// passing checks: it proved nothing, so AO must not report the PR as passing.
+// An empty rollup is CIUnknown. When the rollup is paginated
+// (pageInfo.hasNextPage=true), a known visible failure is still safe — failures
+// don't get un-failed by more pages — but passing/pending/unknown verdicts
+// could hide an unresolved context on the next page, so they degrade to
+// CIUnknown rather than risk reporting a broken PR as ready.
 func ciSummaryFromGraphQL(pr map[string]any) domain.CIState {
 	roll := statusRollup(pr)
 	if roll == nil {
@@ -423,15 +427,27 @@ func ciSummaryFromGraphQL(pr map[string]any) domain.CIState {
 	contexts, _ := roll["contexts"].(map[string]any)
 	rawNodes := latestCheckRuns(nodes(contexts["nodes"]))
 	if len(rawNodes) == 0 {
+		if pageInfoHasMore(contexts) {
+			return domain.CIUnknown
+		}
 		// GitHub returns a top-level "state" on the rollup even when the
 		// nodes list is empty (e.g. SUCCESS / FAILURE / PENDING). Honor it
-		// rather than returning CIUnknown for an otherwise-decided PR.
+		// rather than returning CIUnknown for an otherwise-decided PR, but
+		// only when the empty list is complete.
 		return mapRollupState(str(roll["state"]))
 	}
-	pending, passing, cancelled := false, false, false
 	for _, n := range rawNodes {
-		st := checkStatusFromGraphQL(n)
-		switch st {
+		if checkStatusFromGraphQL(n) == domain.PRCheckFailed {
+			return domain.CIFailing
+		}
+	}
+	if pageInfoHasMore(contexts) {
+		return domain.CIUnknown
+	}
+	rawNodes = supersededCancelledPushChecks(rawNodes)
+	pending, passing, cancelled, unknown := false, false, false, false
+	for _, n := range rawNodes {
+		switch checkStatusFromGraphQL(n) {
 		case domain.PRCheckFailed:
 			return domain.CIFailing
 		case domain.PRCheckCancelled:
@@ -440,15 +456,14 @@ func ciSummaryFromGraphQL(pr map[string]any) domain.CIState {
 			pending = true
 		case domain.PRCheckPassed:
 			passing = true
+		case domain.PRCheckUnknown:
+			unknown = true
 		}
-	}
-	if pageInfoHasMore(contexts) {
-		return domain.CIUnknown
 	}
 	switch {
 	case pending:
 		return domain.CIPending
-	case cancelled:
+	case cancelled || unknown:
 		return domain.CIUnknown
 	case passing:
 		return domain.CIPassing
@@ -690,17 +705,78 @@ func latestCheckRuns(in []map[string]any) []map[string]any {
 	return out
 }
 
-func checkRunKey(n map[string]any) string {
+// supersededCancelledPushChecks removes a cancelled push check from the
+// effective CI summary only when a later pull_request check from the same
+// workflow and job exists on the same observed commit. GitHub's status rollup
+// is scoped to that commit; event, workflow, job, and run ID together provide
+// the narrow replacement relation. The raw provider check projection still
+// uses latestCheckRuns and retains both event facts for display/diagnostics.
+func supersededCancelledPushChecks(in []map[string]any) []map[string]any {
+	replacements := make(map[string]float64)
+	for _, n := range in {
+		if checkRunEvent(n) != "pull_request" {
+			continue
+		}
+		key := checkRunWorkflowJobKey(n)
+		id := num(n["databaseId"])
+		if key == "" || id <= 0 {
+			continue
+		}
+		// A cancelled or unknown PR run does not prove that the replacement
+		// completed or is still progressing, so it cannot retire the push
+		// cancellation. Known failures, successes, skips, and pending runs
+		// remain authoritative and are handled by the normal CI reduction.
+		switch checkStatusFromGraphQL(n) {
+		case domain.PRCheckCancelled, domain.PRCheckUnknown:
+			continue
+		}
+		replacements[key] = max(replacements[key], id)
+	}
+
+	out := make([]map[string]any, 0, len(in))
+	for _, n := range in {
+		key := checkRunWorkflowJobKey(n)
+		id := num(n["databaseId"])
+		if checkRunEvent(n) == "push" && checkStatusFromGraphQL(n) == domain.PRCheckCancelled && key != "" {
+			if replacementID := replacements[key]; id > 0 && replacementID > id {
+				continue
+			}
+		}
+		out = append(out, n)
+	}
+	return out
+}
+
+func checkRunEvent(n map[string]any) string {
 	if str(n["__typename"]) != "CheckRun" {
 		return ""
 	}
 	suite, _ := n["checkSuite"].(map[string]any)
 	run, _ := suite["workflowRun"].(map[string]any)
-	workflow, _ := run["workflow"].(map[string]any)
-	if workflow == nil {
+	return strings.ToLower(strings.TrimSpace(str(run["event"])))
+}
+
+func checkRunWorkflowJobKey(n map[string]any) string {
+	if str(n["__typename"]) != "CheckRun" || str(n["name"]) == "" {
 		return ""
 	}
-	return strings.Join([]string{str(workflow["name"]), str(run["event"]), str(n["name"])}, "\x00")
+	suite, _ := n["checkSuite"].(map[string]any)
+	run, _ := suite["workflowRun"].(map[string]any)
+	workflow, _ := run["workflow"].(map[string]any)
+	if workflow == nil || str(workflow["id"]) == "" {
+		return ""
+	}
+	return str(workflow["id"]) + "\x00" + str(n["name"])
+}
+
+func checkRunKey(n map[string]any) string {
+	key := checkRunWorkflowJobKey(n)
+	if key == "" {
+		return ""
+	}
+	suite, _ := n["checkSuite"].(map[string]any)
+	run, _ := suite["workflowRun"].(map[string]any)
+	return key + "\x00" + str(run["event"])
 }
 
 // statusRollup extracts the commits[0].commit.statusCheckRollup blob
