@@ -325,11 +325,14 @@ func (p *Planner) addPlannedEdges(ctx context.Context, repo domain.TrackerRepo, 
 }
 
 func (p *Planner) verifyCurrentFacts(ctx context.Context, repo domain.TrackerRepo, operation domain.TrackerDependencyGraphOperation, requirePlannedEdges bool) error {
+	starts := make([]int, 0, len(operation.IssueNumbers))
+	knownBlockers := make(map[int][]int, len(operation.IssueNumbers))
 	for _, node := range operation.Plan.Nodes {
 		number := operation.IssueNumbers[node.Key]
 		if number == 0 {
 			continue
 		}
+		starts = append(starts, number)
 		issue, err := p.tracker.GetDependencyIssue(ctx, repo, number)
 		if err != nil {
 			return err
@@ -375,6 +378,7 @@ func (p *Planner) verifyCurrentFacts(ctx context.Context, repo domain.TrackerRep
 		if len(actualBlocked) != len(blocked) {
 			return &repairError{message: "a planned issue has a foreign native prerequisite; operator repair is required"}
 		}
+		knownBlockers[number] = actualBlocked
 		baselineBlocked := append([]int(nil), operation.Preconditions[node.Key].BlockedBy...)
 		wantBlocked := append([]int(nil), baselineBlocked...)
 		plannedBlocked := make([]int, 0, len(node.PrerequisiteKeys))
@@ -416,6 +420,26 @@ func (p *Planner) verifyCurrentFacts(ctx context.Context, repo domain.TrackerRep
 		} else if !containsAllNumbers(actualChildren, baselineChildren) || !containsOnlyNumbers(actualChildren, appendUniqueNumbers(baselineChildren, plannedChildren)) {
 			return &repairError{message: "native sub-issues differ from the approved additive plan; operator repair is required"}
 		}
+	}
+	currentBlockers, blockerErr := p.currentBlockedByGraph(ctx, repo, starts, knownBlockers)
+	if errors.Is(blockerErr, errBlockerGraphScanLimit) || errors.Is(blockerErr, errInvalidBlockerGraphRef) {
+		return &repairError{message: "current GitHub prerequisite paths could not be safely verified; operator repair is required"}
+	}
+	if blockerErr != nil {
+		return blockerErr
+	}
+	nodes := make(map[string]domain.TrackerDependencyGraphPlanNode, len(operation.Plan.Nodes))
+	for _, node := range operation.Plan.Nodes {
+		nodes[node.Key] = node
+	}
+	refs := make(map[string]int, len(operation.IssueNumbers))
+	for key, number := range operation.IssueNumbers {
+		if number > 0 {
+			refs[key] = number
+		}
+	}
+	if err := validateCurrentAndPlannedCycles(nodes, refs, operation.Preconditions, currentBlockers); err != nil {
+		return &repairError{message: "current GitHub prerequisite paths and the approved plan contain a cycle; operator repair is required"}
 	}
 	return nil
 }

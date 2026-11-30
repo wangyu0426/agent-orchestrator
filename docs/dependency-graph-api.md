@@ -99,10 +99,12 @@ repository, every existing issue belongs to that repository and is an open
 issue, the release assignee is valid, the plan is connected to one root and
 acyclic, and planned parent changes do not replace an existing parent. The
 preview also reads the current native parent, sub-issue, and `blocked_by`
-relationships. It walks existing descendants to reject overlap with configured
-dependency roots, bounded to 200 issues; if the subtree cannot be verified
-within that bound, preview and apply fail closed. Limits are 200 nodes, 1,000
-explicit edges, 512 KiB per plan, and 64 KiB per new issue body.
+relationships. It follows existing `blocked_by` paths through unplanned issues
+to reject cycles, bounded to 200 issues and 1,000 edges. It also walks existing
+descendants to reject overlap with configured dependency roots, bounded to 200
+issues. Preview and apply fail closed if either graph cannot be verified within
+its bound. Other limits are 200 nodes, 1,000 explicit edges, 512 KiB per plan,
+and 64 KiB per new issue body.
 
 Each node has a stable `key` and exactly one of `issue` or `newIssue`. Existing
 references may use `#123`, `owner/repo#123`, or a GitHub issue URL; they must

@@ -28,8 +28,10 @@ const (
 )
 
 var (
-	errSubIssueScanLimit  = errors.New("sub-issue overlap scan exceeded its limit")
-	errInvalidSubIssueRef = errors.New("GitHub returned an invalid or foreign sub-issue reference")
+	errSubIssueScanLimit      = errors.New("sub-issue overlap scan exceeded its limit")
+	errInvalidSubIssueRef     = errors.New("GitHub returned an invalid or foreign sub-issue reference")
+	errBlockerGraphScanLimit  = errors.New("blocked-by graph scan exceeded its limit")
+	errInvalidBlockerGraphRef = errors.New("GitHub returned an invalid or foreign blocked-by reference")
 )
 
 // PlannerStore is the durable boundary used for operation recovery and the
@@ -262,7 +264,24 @@ func (p *Planner) validatePlan(ctx context.Context, projectID domain.ProjectID, 
 	if err != nil || len(preconditionBytes) > domain.MaxTrackerDependencyPlanBytes {
 		return invalid("current GitHub graph facts exceed the bounded plan snapshot size")
 	}
-	if err := validateCurrentAndPlannedCycles(request, nodeByKey, refs, preconditions, repository); err != nil {
+	plannedIssues := make([]int, 0, len(refs))
+	knownBlockers := make(map[int][]int, len(preconditions))
+	for _, precondition := range preconditions {
+		plannedIssues = append(plannedIssues, precondition.Number)
+		knownBlockers[precondition.Number] = append([]int(nil), precondition.BlockedBy...)
+	}
+	currentBlockers, blockerErr := p.currentBlockedByGraph(ctx, repo, plannedIssues, knownBlockers)
+	if errors.Is(blockerErr, errBlockerGraphScanLimit) || errors.Is(blockerErr, errInvalidBlockerGraphRef) {
+		return invalid("could not safely verify current GitHub prerequisite paths: " + blockerErr.Error())
+	}
+	if blockerErr != nil {
+		return validatedPlan{}, apierr.Unavailable("DEPENDENCY_GRAPH_EDGE_READ", "Could not verify current GitHub prerequisite paths")
+	}
+	blockerBytes, err := json.Marshal(currentBlockers)
+	if err != nil || len(preconditionBytes)+len(blockerBytes) > domain.MaxTrackerDependencyPlanBytes {
+		return invalid("current GitHub prerequisite paths exceed the bounded plan snapshot size")
+	}
+	if err := validateCurrentAndPlannedCycles(nodeByKey, refs, preconditions, currentBlockers); err != nil {
 		return invalid(err.Error())
 	}
 	if err := validatePlannedRelationships(request, nodeByKey, refs, preconditions); err != nil {
@@ -271,10 +290,6 @@ func (p *Planner) validatePlan(ctx context.Context, projectID domain.ProjectID, 
 	knownChildren := make(map[int][]int, len(preconditions))
 	for _, precondition := range preconditions {
 		knownChildren[precondition.Number] = append([]int(nil), precondition.Children...)
-	}
-	plannedIssues := make([]int, 0, len(refs))
-	for _, number := range refs {
-		plannedIssues = append(plannedIssues, number)
 	}
 	overlaps, overlapErr := p.configuredRootOverlap(ctx, repo, plannedIssues, intake.DependencyRoots, knownChildren)
 	if errors.Is(overlapErr, errSubIssueScanLimit) || errors.Is(overlapErr, errInvalidSubIssueRef) {
@@ -311,17 +326,19 @@ func (p *Planner) validatePlan(ctx context.Context, projectID domain.ProjectID, 
 		ExpectedBase string
 		Plan         domain.TrackerDependencyGraphPlanRequest
 		Facts        map[string]domain.TrackerDependencyGraphNodePrecondition
+		Blockers     map[int][]int
 		Roots        []domain.TrackerDependencyRoot
-	}{projectID, repository, identity, policy, expectedBase, request, preconditions, sortedDependencyRoots(intake.DependencyRoots)}
+	}{projectID, repository, identity, policy, expectedBase, request, preconditions, currentBlockers, sortedDependencyRoots(intake.DependencyRoots)}
 	canonical, err := json.Marshal(digestInput)
 	if err != nil {
 		return validatedPlan{}, apierr.InternalCause("DEPENDENCY_GRAPH_HASH", "Could not hash dependency graph plan", err)
 	}
 	planHash := digestString(string(canonical))
 	snapshotBytes, _ := json.Marshal(struct {
-		Facts map[string]domain.TrackerDependencyGraphNodePrecondition
-		Roots []domain.TrackerDependencyRoot
-	}{preconditions, sortedDependencyRoots(intake.DependencyRoots)})
+		Facts    map[string]domain.TrackerDependencyGraphNodePrecondition
+		Blockers map[int][]int
+		Roots    []domain.TrackerDependencyRoot
+	}{preconditions, currentBlockers, sortedDependencyRoots(intake.DependencyRoots)})
 	preview := domain.TrackerDependencyGraphPreview{
 		ProjectID: projectID, Repository: repository, Identity: identity, CompletionPolicy: policy,
 		ExpectedBase: expectedBase, PlanHash: planHash, SnapshotDigest: digestString(string(snapshotBytes)),
@@ -419,59 +436,146 @@ func validatePlanCycles(request domain.TrackerDependencyGraphPlanRequest, nodes 
 	return nil
 }
 
-func validateCurrentAndPlannedCycles(request domain.TrackerDependencyGraphPlanRequest, nodes map[string]domain.TrackerDependencyGraphPlanNode, refs map[string]int, facts map[string]domain.TrackerDependencyGraphNodePrecondition, repository string) error {
-	keyByIssue := make(map[int]string, len(refs))
-	for key, number := range refs {
-		keyByIssue[number] = key
-	}
-	adj := make(map[string][]string, len(nodes))
-	for key, node := range nodes {
-		if node.ParentKey != "" {
-			adj[node.ParentKey] = append(adj[node.ParentKey], key)
+func (p *Planner) currentBlockedByGraph(ctx context.Context, repo domain.TrackerRepo, starts []int, known map[int][]int) (map[int][]int, error) {
+	visited := make(map[int]struct{}, len(starts))
+	queue := make([]int, 0, len(starts))
+	for _, number := range starts {
+		if number <= 0 {
+			return nil, errInvalidBlockerGraphRef
 		}
-		for _, prerequisite := range node.PrerequisiteKeys {
-			adj[prerequisite] = append(adj[prerequisite], key)
-		}
-		pre, exists := facts[key]
-		if !exists {
+		if _, exists := visited[number]; exists {
 			continue
 		}
-		if pre.ParentIssue > 0 {
-			if parentKey, ok := keyByIssue[pre.ParentIssue]; ok {
-				adj[parentKey] = append(adj[parentKey], key)
+		visited[number] = struct{}{}
+		queue = append(queue, number)
+	}
+	if len(visited) > domain.MaxTrackerDependencyPlanNodes {
+		return nil, errBlockerGraphScanLimit
+	}
+
+	graph := make(map[int][]int, len(visited))
+	edgeCount := 0
+	for index := 0; index < len(queue); index++ {
+		issue := queue[index]
+		blockers, cached := known[issue]
+		if !cached {
+			references, err := p.tracker.ListNativeBlockedBy(ctx, repo, issue)
+			if err != nil {
+				return nil, err
+			}
+			blockers = make([]int, 0, len(references))
+			for _, reference := range references {
+				if reference.Number <= 0 || !strings.EqualFold(reference.Repository, repo.Native) {
+					return nil, errInvalidBlockerGraphRef
+				}
+				blockers = append(blockers, reference.Number)
 			}
 		}
-		for _, blocker := range pre.BlockedBy {
-			if blockerKey, ok := keyByIssue[blocker]; ok {
-				adj[blockerKey] = append(adj[blockerKey], key)
+
+		unique := make([]int, 0, len(blockers))
+		seenBlockers := make(map[int]struct{}, len(blockers))
+		for _, blocker := range blockers {
+			if blocker <= 0 {
+				return nil, errInvalidBlockerGraphRef
 			}
+			if _, exists := seenBlockers[blocker]; exists {
+				continue
+			}
+			seenBlockers[blocker] = struct{}{}
+			unique = append(unique, blocker)
+			edgeCount++
+			if edgeCount > domain.MaxTrackerDependencyPlanEdges {
+				return nil, errBlockerGraphScanLimit
+			}
+			if _, exists := visited[blocker]; exists {
+				continue
+			}
+			if len(visited) >= domain.MaxTrackerDependencyPlanNodes {
+				return nil, errBlockerGraphScanLimit
+			}
+			visited[blocker] = struct{}{}
+			queue = append(queue, blocker)
+		}
+		sort.Ints(unique)
+		graph[issue] = unique
+	}
+	return graph, nil
+}
+
+func validateCurrentAndPlannedCycles(nodes map[string]domain.TrackerDependencyGraphPlanNode, refs map[string]int, facts map[string]domain.TrackerDependencyGraphNodePrecondition, currentBlockers map[int][]int) error {
+	keys := make([]string, 0, len(nodes))
+	for key := range nodes {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+
+	graphNode := make(map[string]int, len(nodes))
+	nextSynthetic := -1
+	for _, key := range keys {
+		if number := refs[key]; number > 0 {
+			graphNode[key] = number
+			continue
+		}
+		graphNode[key] = nextSynthetic
+		nextSynthetic--
+	}
+	adj := make(map[int][]int, len(nodes)+len(currentBlockers))
+	for _, key := range keys {
+		node := nodes[key]
+		if node.ParentKey != "" {
+			adj[graphNode[node.ParentKey]] = append(adj[graphNode[node.ParentKey]], graphNode[key])
+		}
+		for _, prerequisite := range node.PrerequisiteKeys {
+			adj[graphNode[prerequisite]] = append(adj[graphNode[prerequisite]], graphNode[key])
+		}
+		if pre, exists := facts[key]; exists && pre.ParentIssue > 0 {
+			adj[pre.ParentIssue] = append(adj[pre.ParentIssue], graphNode[key])
 		}
 	}
-	state := make(map[string]uint8, len(nodes))
-	var visit func(string) error
-	visit = func(key string) error {
-		if state[key] == 1 {
+	for issue, blockers := range currentBlockers {
+		for _, blocker := range blockers {
+			adj[blocker] = append(adj[blocker], issue)
+		}
+	}
+
+	vertices := make(map[int]struct{}, len(nodes)+len(currentBlockers))
+	for _, issue := range graphNode {
+		vertices[issue] = struct{}{}
+	}
+	for issue, next := range adj {
+		vertices[issue] = struct{}{}
+		for _, neighbor := range next {
+			vertices[neighbor] = struct{}{}
+		}
+	}
+	ordered := make([]int, 0, len(vertices))
+	for issue := range vertices {
+		ordered = append(ordered, issue)
+	}
+	sort.Ints(ordered)
+	state := make(map[int]uint8, len(ordered))
+	var visit func(int) error
+	visit = func(issue int) error {
+		if state[issue] == 1 {
 			return fmt.Errorf("current GitHub relationships combined with the plan contain a cycle")
 		}
-		if state[key] == 2 {
+		if state[issue] == 2 {
 			return nil
 		}
-		state[key] = 1
-		for _, next := range adj[key] {
+		state[issue] = 1
+		for _, next := range adj[issue] {
 			if err := visit(next); err != nil {
 				return err
 			}
 		}
-		state[key] = 2
+		state[issue] = 2
 		return nil
 	}
-	for key := range nodes {
-		if err := visit(key); err != nil {
+	for _, issue := range ordered {
+		if err := visit(issue); err != nil {
 			return err
 		}
 	}
-	_ = request
-	_ = repository
 	return nil
 }
 

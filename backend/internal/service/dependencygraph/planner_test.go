@@ -687,6 +687,55 @@ func TestPreviewRejectsForeignReferencesCyclesAndInvalidAssignee(t *testing.T) {
 	}
 }
 
+func TestPreviewRejectsCycleThroughUnplannedBlockedByIssues(t *testing.T) {
+	planner, _, writer, _ := graphPlannerFixture(t)
+	writer.issues[101] = ports.GitHubDependencyIssue{Number: 101, DatabaseID: 1010, Title: "Task B", State: "open"}
+	writer.issues[120] = ports.GitHubDependencyIssue{Number: 120, DatabaseID: 1200, Title: "Intermediate blocker", State: "open"}
+	writer.blockedBy[120] = []int{100}
+	writer.blockedBy[101] = []int{120}
+	plan := domain.TrackerDependencyGraphPlanRequest{
+		RootKey: "a", ReleaseAssignee: "alice", CompletionPolicy: domain.TrackerNoPRCompletionClosedCompleted,
+		Nodes: []domain.TrackerDependencyGraphPlanNode{
+			{Key: "a", Issue: "#100", PrerequisiteKeys: []string{"b"}},
+			{Key: "b", Issue: "#101"},
+		},
+	}
+
+	_, err := planner.Preview(context.Background(), "demo", plan)
+	var apiError *apierr.Error
+	if !errors.As(err, &apiError) || apiError.Code != "DEPENDENCY_GRAPH_INVALID" {
+		t.Fatalf("Preview error = %v, want indirect current-cycle rejection", err)
+	}
+	if writer.createCalls != 0 || writer.parentWrites != 0 || writer.blockedWrites != 0 {
+		t.Fatal("preview of cyclic graph caused GitHub writes")
+	}
+}
+
+func TestPreviewFailsClosedWhenCurrentBlockedByGraphExceedsBound(t *testing.T) {
+	planner, store, writer, _ := graphPlannerFixture(t)
+	writer.issues[101] = ports.GitHubDependencyIssue{Number: 101, DatabaseID: 1010, Title: "Task B", State: "open"}
+	for number := 1000; number < 1200; number++ {
+		writer.blockedBy[number] = []int{number + 1}
+	}
+	writer.blockedBy[101] = []int{1000}
+	plan := domain.TrackerDependencyGraphPlanRequest{
+		RootKey: "a", ReleaseAssignee: "alice", CompletionPolicy: domain.TrackerNoPRCompletionClosedCompleted,
+		Nodes: []domain.TrackerDependencyGraphPlanNode{
+			{Key: "a", Issue: "#100", PrerequisiteKeys: []string{"b"}},
+			{Key: "b", Issue: "#101"},
+		},
+	}
+
+	_, err := planner.Preview(context.Background(), "demo", plan)
+	var apiError *apierr.Error
+	if !errors.As(err, &apiError) || apiError.Code != "DEPENDENCY_GRAPH_INVALID" {
+		t.Fatalf("Preview error = %v, want bounded graph rejection", err)
+	}
+	if writer.createCalls != 0 || writer.parentWrites != 0 || writer.blockedWrites != 0 || store.creates != 0 {
+		t.Fatal("preview of oversized current graph caused writes")
+	}
+}
+
 func TestApplyRejectsApprovalBoundToAnotherProject(t *testing.T) {
 	planner, _, _, plan := graphPlannerFixture(t)
 	preview, err := planner.Preview(context.Background(), "demo", plan)
