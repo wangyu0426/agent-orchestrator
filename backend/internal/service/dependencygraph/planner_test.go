@@ -627,6 +627,9 @@ func (s *graphIntakeSpawner) Spawn(_ context.Context, config ports.SpawnConfig) 
 
 func TestPublishedPlanReleasesAThenBOnlyAfterPrerequisiteCompletion(t *testing.T) {
 	planner, store, writer, plan := graphPlannerFixture(t)
+	plan.Nodes[0] = domain.TrackerDependencyGraphPlanNode{
+		Key: "root", NewIssue: &domain.TrackerDependencyGraphNewIssue{Title: "Root"},
+	}
 	preview, err := planner.Preview(context.Background(), "demo", plan)
 	if err != nil {
 		t.Fatalf("planner preview: %v", err)
@@ -922,6 +925,27 @@ func TestPreviewRejectsForeignReferencesCyclesAndInvalidAssignee(t *testing.T) {
 				t.Fatal("invalid preview caused provider writes")
 			}
 		})
+	}
+}
+
+func TestPreviewRejectsNewPrerequisiteOutsideRootSubtree(t *testing.T) {
+	planner, store, writer, _ := graphPlannerFixture(t)
+	plan := domain.TrackerDependencyGraphPlanRequest{
+		RootKey: "r", ReleaseAssignee: "alice", CompletionPolicy: domain.TrackerNoPRCompletionClosedCompleted,
+		Nodes: []domain.TrackerDependencyGraphPlanNode{
+			{Key: "r", NewIssue: &domain.TrackerDependencyGraphNewIssue{Title: "Root"}},
+			{Key: "b", NewIssue: &domain.TrackerDependencyGraphNewIssue{Title: "Child B"}, ParentKey: "r", PrerequisiteKeys: []string{"a"}},
+			{Key: "a", NewIssue: &domain.TrackerDependencyGraphNewIssue{Title: "Prerequisite A"}},
+		},
+	}
+
+	_, err := planner.Preview(context.Background(), "demo", plan)
+	var apiError *apierr.Error
+	if !errors.As(err, &apiError) || apiError.Code != "DEPENDENCY_GRAPH_INVALID" || !strings.Contains(apiError.Message, "projected parent edges") {
+		t.Fatalf("Preview error = %v, want new prerequisite-only task rejected for release reachability", err)
+	}
+	if writer.loginChecks != 0 || writer.assigneeValidations != 0 || writer.createCalls != 0 || writer.parentWrites != 0 || writer.blockedWrites != 0 || store.creates != 0 {
+		t.Fatalf("unreachable preview reached provider or durable writes: login=%d assignees=%d issues=%d parents=%d blockers=%d operations=%d", writer.loginChecks, writer.assigneeValidations, writer.createCalls, writer.parentWrites, writer.blockedWrites, store.creates)
 	}
 }
 
