@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/processidentity"
+	"golang.org/x/sys/unix"
 )
 
 func TestDarwinProviderTreeReleasesAfterProviderExit(t *testing.T) {
@@ -34,6 +35,21 @@ func TestDarwinProviderTreeReleasesAfterProviderExit(t *testing.T) {
 		t.Fatalf("close provider tree: %v", err)
 	}
 	<-waitDone // TerminateGroup is expected to end the fixture with a signal.
+}
+
+func TestDarwinProviderKeventRetriesInterruptedCall(t *testing.T) {
+	calls := 0
+	output := make([]unix.Kevent_t, 1)
+	count, err := retryDarwinProviderKeventOnInterrupt(func(_ int, _ []unix.Kevent_t, _ []unix.Kevent_t, _ *unix.Timespec) (int, error) {
+		calls++
+		if calls == 1 {
+			return 0, syscall.EINTR
+		}
+		return 0, nil
+	}, 3, nil, output, &unix.Timespec{})
+	if err != nil || count != 0 || calls != 2 {
+		t.Fatalf("interrupted kevent = (%d, %v) after %d calls; want retry and no error", count, err, calls)
+	}
 }
 
 func TestDarwinProviderStartGatePreservesArgv(t *testing.T) {

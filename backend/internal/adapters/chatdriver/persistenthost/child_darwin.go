@@ -350,7 +350,7 @@ func registerDarwinProcessForks(fd int, pid int) error {
 	}
 	registered := make([]unix.Kevent_t, 1)
 	noWait := unix.Timespec{}
-	n, err := unix.Kevent(fd, []unix.Kevent_t{change}, registered, &noWait)
+	n, err := retryDarwinProviderKeventOnInterrupt(unix.Kevent, fd, []unix.Kevent_t{change}, registered, &noWait)
 	if err != nil {
 		return err
 	}
@@ -358,6 +358,18 @@ func registerDarwinProcessForks(fd int, pid int) error {
 		return syscall.Errno(registered[0].Data)
 	}
 	return nil
+}
+
+func retryDarwinProviderKeventOnInterrupt(call func(int, []unix.Kevent_t, []unix.Kevent_t, *unix.Timespec) (int, error), fd int, changes, events []unix.Kevent_t, timeout *unix.Timespec) (int, error) {
+	for {
+		n, err := call(fd, changes, events, timeout)
+		if !errors.Is(err, syscall.EINTR) {
+			return n, err
+		}
+		if n > 0 {
+			return n, nil
+		}
+	}
 }
 
 func (tree *darwinProviderTree) watchDescendantForks(pid int, identity processidentity.Identity) error {
@@ -438,7 +450,7 @@ func (tree *darwinProviderTree) drainForkEvents() ([]darwinForkEvent, error) {
 	events := make([]unix.Kevent_t, 8)
 	noWait := unix.Timespec{}
 	for {
-		n, err := unix.Kevent(tree.forkQueue, nil, events, &noWait)
+		n, err := retryDarwinProviderKeventOnInterrupt(unix.Kevent, tree.forkQueue, nil, events, &noWait)
 		if err != nil {
 			return forkEvents, fmt.Errorf("read Darwin provider fork notifications: %w", err)
 		}
