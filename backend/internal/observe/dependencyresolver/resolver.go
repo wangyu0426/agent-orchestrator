@@ -221,6 +221,21 @@ func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord
 	projectEdgeCount := 0
 	for _, root := range cfg.DependencyRoots {
 		key := rootKey(project.ID, root.Issue)
+		if fence, ok := o.store.(interface {
+			IsTrackerDependencyGraphRootFenced(context.Context, string, int) (bool, error)
+		}); ok {
+			fenced, err := fence.IsTrackerDependencyGraphRootFenced(ctx, project.ID, root.Issue)
+			if err != nil {
+				return fmt.Errorf("root #%d publication fence unavailable: %w", root.Issue, err)
+			}
+			if fenced {
+				o.logger.Info("tracker dependency resolver: root fenced during graph publication", "project", project.ID, "root", root.Issue)
+				// A project snapshot is complete only when every configured root
+				// was observed. Leave the last-good graph in place while this
+				// root's publication is incomplete.
+				return nil
+			}
+		}
 		if until, ok := o.backoffUntil[key]; ok && now.Before(until) {
 			return fmt.Errorf("root #%d is in failure backoff until %s", root.Issue, until)
 		}
@@ -304,8 +319,20 @@ func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord
 			if result.State != StateReady {
 				continue
 			}
+			if fence, ok := o.store.(interface {
+				IsTrackerDependencyGraphIssueFenced(context.Context, string, int, string) (bool, error)
+			}); ok {
+				fenced, err := fence.IsTrackerDependencyGraphIssueFenced(scanCtx, project.ID, issue, snapshot.graph[issue].Issue.Body)
+				if err != nil {
+					return fmt.Errorf("issue #%d publication fence unavailable: %w", issue, err)
+				}
+				if fenced {
+					o.logger.Info("tracker dependency resolver: issue fenced during graph publication", "project", project.ID, "issue", issue)
+					continue
+				}
+			}
 			rootCfg := rootConfig(cfg.DependencyRoots, snapshot.root)
-			if err := o.release(scanCtx, project, repo, dependencyTracker, expectedBase, issue, rootCfg.ReleaseAssignee, cfg.NoPRCompletionPolicy, active, snapshotID); err != nil {
+			if err := o.release(scanCtx, project, repo, dependencyTracker, expectedBase, issue, snapshot.graph[issue].Issue.Body, rootCfg.ReleaseAssignee, cfg.NoPRCompletionPolicy, active, snapshotID); err != nil {
 				o.backoffUntil[rootKey(project.ID, snapshot.root)] = now.Add(o.failureBackoff)
 				failedRoots[snapshot.root] = true
 				o.logger.Error("tracker dependency resolver: release assignment failed", "project", project.ID, "root", snapshot.root, "issue", issue, "assignee", rootCfg.ReleaseAssignee, "err", err)
@@ -596,7 +623,20 @@ func CheckAdmissionWithPolicy(ctx context.Context, dependencies ports.GitHubDepe
 	return classify(issue, repo.Native, noPRPolicy, graph, active, map[int]bool{}, map[int]Result{}), nil
 }
 
-func (o *Observer) release(ctx context.Context, project domain.ProjectRecord, repo domain.TrackerRepo, dependencies ports.GitHubDependencyTracker, expectedBase string, issue int, login string, noPRPolicy domain.TrackerNoPRCompletionPolicy, active map[string]bool, snapshot string) error {
+func (o *Observer) release(ctx context.Context, project domain.ProjectRecord, repo domain.TrackerRepo, dependencies ports.GitHubDependencyTracker, expectedBase string, issue int, issueBody, login string, noPRPolicy domain.TrackerNoPRCompletionPolicy, active map[string]bool, snapshot string) error {
+	if gate, ok := o.store.(interface {
+		AcquireTrackerDependencyGraphIssueGate(context.Context, string, int, string) (func(), bool, error)
+	}); ok {
+		release, allowed, err := gate.AcquireTrackerDependencyGraphIssueGate(ctx, project.ID, issue, issueBody)
+		if err != nil {
+			return fmt.Errorf("acquire issue #%d publication gate: %w", issue, err)
+		}
+		if !allowed {
+			o.logger.Info("tracker dependency resolver: issue fenced before release", "project", project.ID, "issue", issue)
+			return nil
+		}
+		defer release()
+	}
 	graph, err := loadGraph(ctx, dependencies, repo, []int{issue}, expectedBase)
 	if err != nil {
 		return fmt.Errorf("recheck current dependency graph: %w", err)

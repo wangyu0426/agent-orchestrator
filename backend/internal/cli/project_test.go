@@ -5,6 +5,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
@@ -598,6 +600,104 @@ func TestProjectDependencyGraph_MissingArg(t *testing.T) {
 	}
 	if got := ExitCode(err); got != 2 {
 		t.Fatalf("exit code = %d, want 2", got)
+	}
+}
+
+func TestProjectDependencyGraphPreviewPostsPlanWithoutTransformingIt(t *testing.T) {
+	cfg := setConfigEnv(t)
+	response := `{"projectId":"demo","repository":"acme/demo","identity":"alice","completionPolicy":"closed_completed","expectedBase":"main","planHash":"abc123","approvalToken":"signed-token","expiresAt":"2026-11-30T00:05:00Z","snapshotDigest":"facts","nodes":[],"mutations":[]}`
+	srv, capture := projectServer(t, http.StatusOK, response)
+	writeRunFileFor(t, cfg, srv)
+	planPath := filepath.Join(t.TempDir(), "plan.json")
+	plan := `{"rootKey":"root","releaseAssignee":"alice","nodes":[{"key":"root","issue":"#100"}]}`
+	if err := os.WriteFile(planPath, []byte(plan), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out, errOut, err := executeCLI(t, Deps{ProcessAlive: func(int) bool { return true }}, "project", "dependency-graph", "preview", "demo", "--plan-file", planPath)
+	if err != nil {
+		t.Fatalf("preview command: %v\nstderr=%s", err, errOut)
+	}
+	if capture.method != http.MethodPost || capture.path != "/api/v1/projects/demo/dependency-graph/preview" {
+		t.Fatalf("request = %s %s", capture.method, capture.path)
+	}
+	var body map[string]any
+	if err := json.Unmarshal(capture.body, &body); err != nil {
+		t.Fatal(err)
+	}
+	if body["rootKey"] != "root" || body["releaseAssignee"] != "alice" || !strings.Contains(out, "signed-token") || !strings.Contains(out, "abc123") {
+		t.Fatalf("preview request/response = %s / %s", capture.body, out)
+	}
+}
+
+func TestProjectDependencyGraphApplyRequiresApprovalAndPostsBoundFields(t *testing.T) {
+	cfg := setConfigEnv(t)
+	srv, capture := projectServer(t, http.StatusAccepted, `{"operationId":"op1","projectId":"demo","repository":"acme/demo","identity":"alice","planHash":"abc123","idempotencyKey":"dag-key-00000001","state":"applying","issueNumbers":{},"lastError":"waiting","repairRequired":false,"updatedAt":"2026-11-30T00:00:00Z"}`)
+	writeRunFileFor(t, cfg, srv)
+	planPath := filepath.Join(t.TempDir(), "plan.json")
+	if err := os.WriteFile(planPath, []byte(`{"rootKey":"root","releaseAssignee":"alice","nodes":[{"key":"root","issue":"#100"}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out, errOut, err := executeCLI(t, Deps{ProcessAlive: func(int) bool { return true }}, "project", "dependency-graph", "apply", "demo",
+		"--plan-file", planPath, "--approved-identity", "alice", "--approved-plan-hash", "abc123",
+		"--approval-token", "signed-token", "--idempotency-key", "dag-key-00000001", "--json=false")
+	if err != nil {
+		t.Fatalf("apply command: %v\nstderr=%s", err, errOut)
+	}
+	if capture.method != http.MethodPost || capture.path != "/api/v1/projects/demo/dependency-graph/apply" {
+		t.Fatalf("request = %s %s", capture.method, capture.path)
+	}
+	var body struct {
+		Plan              map[string]any `json:"plan"`
+		ApprovedProjectID string         `json:"approvedProjectId"`
+		ApprovedIdentity  string         `json:"approvedIdentity"`
+		ApprovedPlanHash  string         `json:"approvedPlanHash"`
+		ApprovalToken     string         `json:"approvalToken"`
+		IdempotencyKey    string         `json:"idempotencyKey"`
+	}
+	if err := json.Unmarshal(capture.body, &body); err != nil {
+		t.Fatal(err)
+	}
+	if body.ApprovedProjectID != "demo" || body.ApprovedIdentity != "alice" || body.ApprovedPlanHash != "abc123" || body.ApprovalToken != "signed-token" || body.IdempotencyKey != "dag-key-00000001" || body.Plan["rootKey"] != "root" {
+		t.Fatalf("apply request fields = %#v", body)
+	}
+	if !strings.Contains(out, "State: applying") || !strings.Contains(out, "waiting") {
+		t.Fatalf("apply output = %s", out)
+	}
+}
+
+func TestProjectDependencyGraphApplyCanResumeWithoutApprovalToken(t *testing.T) {
+	cfg := setConfigEnv(t)
+	srv, capture := projectServer(t, http.StatusAccepted, `{"operationId":"op1","projectId":"demo","repository":"acme/demo","identity":"alice","planHash":"abc123","idempotencyKey":"dag-key-00000001","state":"applying","issueNumbers":{},"lastError":"waiting","repairRequired":false,"updatedAt":"2026-11-30T00:00:00Z"}`)
+	writeRunFileFor(t, cfg, srv)
+	planPath := filepath.Join(t.TempDir(), "plan.json")
+	if err := os.WriteFile(planPath, []byte(`{"rootKey":"root","releaseAssignee":"alice","nodes":[{"key":"root","issue":"#100"}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, errOut, err := executeCLI(t, Deps{ProcessAlive: func(int) bool { return true }}, "project", "dependency-graph", "apply", "demo",
+		"--plan-file", planPath, "--approved-identity", "alice", "--approved-plan-hash", "abc123",
+		"--idempotency-key", "dag-key-00000001")
+	if err != nil {
+		t.Fatalf("apply retry without approval token: %v\nstderr=%s", err, errOut)
+	}
+	if capture.method != http.MethodPost || capture.path != "/api/v1/projects/demo/dependency-graph/apply" {
+		t.Fatalf("request = %s %s", capture.method, capture.path)
+	}
+	var body struct {
+		ApprovalToken string `json:"approvalToken"`
+	}
+	if err := json.Unmarshal(capture.body, &body); err != nil {
+		t.Fatal(err)
+	}
+	if body.ApprovalToken != "" {
+		t.Fatalf("approvalToken = %q, want omitted/empty on retry", body.ApprovalToken)
+	}
+}
+
+func TestProjectDependencyGraphPreviewRejectsMissingPlanFile(t *testing.T) {
+	setConfigEnv(t)
+	_, _, err := executeCLI(t, Deps{}, "project", "dependency-graph", "preview", "demo")
+	if err == nil || ExitCode(err) != 2 {
+		t.Fatalf("preview without plan file error = %v, want usage error", err)
 	}
 }
 

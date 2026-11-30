@@ -53,6 +53,34 @@ func TestPollReleasesIndependentSiblingsThenChildAfterAllBlockersComplete(t *tes
 	}
 }
 
+type fencedReleaseResolverStore struct {
+	*resolverFakeStore
+	fencedIssue int
+	gateCalls   int
+}
+
+func (s *fencedReleaseResolverStore) AcquireTrackerDependencyGraphIssueGate(_ context.Context, _ string, issue int, _ string) (func(), bool, error) {
+	s.gateCalls++
+	return func() {}, issue != s.fencedIssue, nil
+}
+
+func TestResolverSkipsReleaseWhenPublicationGateFencesReadyIssue(t *testing.T) {
+	tracker := newResolverFakeTracker()
+	tracker.children[100] = []ports.GitHubIssueReference{ref(101)}
+	tracker.observations[101] = openObservation(101)
+	store := &fencedReleaseResolverStore{
+		resolverFakeStore: &resolverFakeStore{projects: []domain.ProjectRecord{dependencyProject()}},
+		fencedIssue:       101,
+	}
+	observer := New(resolverFake{tracker: tracker}, store, Config{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	if err := observer.Poll(context.Background()); err != nil {
+		t.Fatalf("Poll: %v", err)
+	}
+	if store.gateCalls != 1 || len(tracker.addAttempts) != 0 || len(tracker.assignments) != 0 {
+		t.Fatalf("release gate calls=%d add attempts=%v assignments=%v", store.gateCalls, tracker.addAttempts, tracker.assignments)
+	}
+}
+
 func TestPollPersistsCompleteGraphFromResolverClassificationAndRetainsItOnFailure(t *testing.T) {
 	const mergeSHA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 	tracker := newResolverFakeTracker()

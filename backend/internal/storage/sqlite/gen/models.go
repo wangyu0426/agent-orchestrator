@@ -1037,6 +1037,19 @@ type TrackerDependencyGraphObservation struct {
 	LastScanError string
 }
 
+type TrackerDependencyGraphOperation struct {
+	OperationID    string
+	ProjectID      string
+	Repository     string
+	Identity       string
+	PlanHash       string
+	IdempotencyKey string
+	State          string
+	OperationJson  string
+	CreatedAt      time.Time
+	UpdatedAt      time.Time
+}
+
 type UsageBinding struct {
 	ID             int64
 	SessionID      domain.SessionID

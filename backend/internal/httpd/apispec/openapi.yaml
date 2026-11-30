@@ -5328,6 +5328,152 @@ paths:
         project
       tags:
       - projects
+  /api/v1/projects/{id}/dependency-graph/apply:
+    post:
+      operationId: applyProjectDependencyGraph
+      parameters:
+      - description: Project identifier (registry key).
+        in: path
+        name: id
+        required: true
+        schema:
+          description: Project identifier (registry key).
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TrackerDependencyGraphApplyRequest'
+        required: true
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TrackerDependencyGraphOperationResult'
+          description: OK
+        "202":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TrackerDependencyGraphOperationResult'
+          description: Accepted
+        "400":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Bad Request
+        "403":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Forbidden
+        "404":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Found
+        "409":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Conflict
+        "500":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Internal Server Error
+        "501":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Implemented
+        "503":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Service Unavailable
+      summary: Apply an explicitly approved and identity-bound GitHub dependency graph
+        plan
+      tags:
+      - projects
+  /api/v1/projects/{id}/dependency-graph/preview:
+    post:
+      operationId: previewProjectDependencyGraph
+      parameters:
+      - description: Project identifier (registry key).
+        in: path
+        name: id
+        required: true
+        schema:
+          description: Project identifier (registry key).
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TrackerDependencyGraphPlanRequest'
+        required: true
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TrackerDependencyGraphPreview'
+          description: OK
+        "400":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Bad Request
+        "403":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Forbidden
+        "404":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Found
+        "409":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Conflict
+        "500":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Internal Server Error
+        "501":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Implemented
+        "503":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Service Unavailable
+      summary: Validate and preview additive GitHub dependency graph publication without
+        writes
+      tags:
+      - projects
   /api/v1/projects/{id}/permissions:
     delete:
       operationId: forgetProjectPermissions
@@ -26504,6 +26650,30 @@ components:
       - default
       - shells
       type: object
+    TrackerDependencyGraphApplyRequest:
+      properties:
+        approvalToken:
+          type: string
+        approvedIdentity:
+          type: string
+        approvedPlanHash:
+          type: string
+        approvedProjectId:
+          type: string
+        idempotencyKey:
+          maxLength: 128
+          minLength: 16
+          type: string
+        plan:
+          $ref: '#/components/schemas/TrackerDependencyGraphPlanRequest'
+      required:
+      - plan
+      - approvedProjectId
+      - approvedIdentity
+      - approvedPlanHash
+      - approvalToken
+      - idempotencyKey
+      type: object
     TrackerDependencyGraphCompletion:
       properties:
         completed:
@@ -26606,6 +26776,220 @@ components:
       - completion
       - sessionIds
       - sessionIdsTruncated
+      type: object
+    TrackerDependencyGraphNewIssue:
+      properties:
+        body:
+          maxLength: 65536
+          type: string
+        title:
+          maxLength: 200
+          minLength: 1
+          type: string
+      required:
+      - title
+      type: object
+    TrackerDependencyGraphOperationResult:
+      properties:
+        idempotencyKey:
+          type: string
+        identity:
+          type: string
+        issueNumbers:
+          additionalProperties:
+            type: integer
+          type:
+          - object
+          - "null"
+        lastError:
+          type: string
+        operationId:
+          type: string
+        planHash:
+          type: string
+        projectId:
+          type: string
+        repairRequired:
+          type: boolean
+        repository:
+          type: string
+        state:
+          enum:
+          - applying
+          - needs_repair
+          - published
+          type: string
+        updatedAt:
+          format: date-time
+          type: string
+      required:
+      - operationId
+      - projectId
+      - repository
+      - identity
+      - planHash
+      - idempotencyKey
+      - state
+      - issueNumbers
+      - repairRequired
+      - updatedAt
+      type: object
+    TrackerDependencyGraphPlanNode:
+      properties:
+        issue:
+          maxLength: 512
+          type: string
+        key:
+          maxLength: 64
+          minLength: 1
+          type: string
+        newIssue:
+          $ref: '#/components/schemas/TrackerDependencyGraphNewIssue'
+        parentKey:
+          maxLength: 64
+          type: string
+        prerequisiteKeys:
+          items:
+            type: string
+          maxItems: 200
+          type: array
+      required:
+      - key
+      type: object
+    TrackerDependencyGraphPlanPreviewNode:
+      properties:
+        assignees:
+          items:
+            type: string
+          type: array
+        existingBlockedBy:
+          items:
+            type: integer
+          type: array
+        existingParent:
+          minimum: 1
+          type: integer
+        issueNumber:
+          minimum: 1
+          type: integer
+        key:
+          type: string
+        plannedBlockedBy:
+          items:
+            type: string
+          type: array
+        plannedParentKey:
+          type: string
+        state:
+          type: string
+        title:
+          type: string
+        willCreate:
+          type: boolean
+      required:
+      - key
+      - title
+      - state
+      - assignees
+      - existingBlockedBy
+      - plannedBlockedBy
+      - willCreate
+      type: object
+    TrackerDependencyGraphPlanRequest:
+      properties:
+        completionPolicy:
+          enum:
+          - closed_completed
+          - never
+          type: string
+        nodes:
+          items:
+            $ref: '#/components/schemas/TrackerDependencyGraphPlanNode'
+          maxItems: 200
+          minItems: 1
+          type: array
+        releaseAssignee:
+          maxLength: 39
+          minLength: 1
+          type: string
+        rootKey:
+          maxLength: 64
+          minLength: 1
+          type: string
+        targetRepository:
+          maxLength: 255
+          type: string
+      required:
+      - rootKey
+      - releaseAssignee
+      - nodes
+      type: object
+    TrackerDependencyGraphPlannedMutation:
+      properties:
+        kind:
+          enum:
+          - create_issue
+          - add_parent
+          - add_blocked_by
+          - register_root
+          type: string
+        nodeKey:
+          type: string
+        relatedNodeKey:
+          type: string
+      required:
+      - kind
+      - nodeKey
+      type: object
+    TrackerDependencyGraphPreview:
+      properties:
+        approvalToken:
+          type: string
+        completionPolicy:
+          type: string
+        expectedBase:
+          type: string
+        expiresAt:
+          format: date-time
+          type: string
+        idempotencyKey:
+          maxLength: 128
+          minLength: 16
+          type: string
+        identity:
+          type: string
+        mutations:
+          items:
+            $ref: '#/components/schemas/TrackerDependencyGraphPlannedMutation'
+          type: array
+        nodes:
+          items:
+            $ref: '#/components/schemas/TrackerDependencyGraphPlanPreviewNode'
+          type: array
+        planHash:
+          type: string
+        projectId:
+          type: string
+        repository:
+          type: string
+        rootIssue:
+          minimum: 1
+          type: integer
+        snapshotDigest:
+          type: string
+      required:
+      - projectId
+      - repository
+      - identity
+      - completionPolicy
+      - expectedBase
+      - planHash
+      - idempotencyKey
+      - approvalToken
+      - expiresAt
+      - snapshotDigest
+      - nodes
+      - mutations
       type: object
     TrackerDependencyGraphRoot:
       properties:

@@ -1,0 +1,364 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite/gen"
+)
+
+const maxTrackerDependencyGraphOperationBytes = 1 << 20
+
+type dependencyGraphGateRegistry struct {
+	mu    sync.Mutex
+	gates map[string]*sync.RWMutex
+}
+
+// CreateTrackerDependencyGraphOperation stores the approved plan before its
+// first provider write. The table's partial unique index fences concurrent
+// publications for one project; only the latest 20 published records remain.
+func (s *Store) CreateTrackerDependencyGraphOperation(ctx context.Context, operation domain.TrackerDependencyGraphOperation) error {
+	if operation.ID == "" || operation.ProjectID == "" || operation.IdempotencyKey == "" || operation.PlanHash == "" || operation.Identity == "" || operation.State != "applying" {
+		return errors.New("tracker dependency graph operation is incomplete")
+	}
+	encoded, err := encodeDependencyGraphOperation(operation)
+	if err != nil {
+		return err
+	}
+	gate := s.dependencyGraphGate(string(operation.ProjectID))
+	gate.Lock()
+	defer gate.Unlock()
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	return s.inTx(ctx, "create tracker dependency graph operation", func(q *gen.Queries) error {
+		if err := q.TrimPublishedTrackerDependencyGraphOperations(ctx, gen.TrimPublishedTrackerDependencyGraphOperationsParams{ProjectID: string(operation.ProjectID), ProjectID_2: string(operation.ProjectID)}); err != nil {
+			return err
+		}
+		return q.InsertTrackerDependencyGraphOperation(ctx, gen.InsertTrackerDependencyGraphOperationParams{
+			OperationID:    operation.ID,
+			ProjectID:      string(operation.ProjectID),
+			Repository:     operation.Repository,
+			Identity:       operation.Identity,
+			PlanHash:       operation.PlanHash,
+			IdempotencyKey: operation.IdempotencyKey,
+			State:          operation.State,
+			OperationJson:  encoded,
+			CreatedAt:      operation.CreatedAt,
+			UpdatedAt:      operation.UpdatedAt,
+		})
+	})
+}
+
+// AcquireTrackerDependencyGraphIssueGate serializes the start of graph
+// publication with resolver assignments and intake spawns. The caller holds
+// the returned lease through its external action. Operation creation takes the
+// exclusive project gate, so either that action finishes before the apply is
+// recorded, or it sees the durable apply fence and is skipped.
+func (s *Store) AcquireTrackerDependencyGraphIssueGate(ctx context.Context, projectID string, issue int, issueBody string) (func(), bool, error) {
+	if issue <= 0 {
+		return nil, false, errors.New("dependency graph issue gate requires a positive issue number")
+	}
+	gate := s.dependencyGraphGate(projectID)
+	gate.RLock()
+	release := gate.RUnlock
+	if err := ctx.Err(); err != nil {
+		release()
+		return nil, false, err
+	}
+	fenced, err := s.IsTrackerDependencyGraphIssueFenced(ctx, projectID, issue, issueBody)
+	if err != nil {
+		release()
+		return nil, false, err
+	}
+	if fenced {
+		release()
+		return nil, false, nil
+	}
+	return release, true, nil
+}
+
+func (s *Store) dependencyGraphGate(projectID string) *sync.RWMutex {
+	registry := s.dependencyGraphGates
+	registry.mu.Lock()
+	defer registry.mu.Unlock()
+	gate := registry.gates[projectID]
+	if gate == nil {
+		gate = &sync.RWMutex{}
+		registry.gates[projectID] = gate
+	}
+	return gate
+}
+
+// GetTrackerDependencyGraphOperationByKey returns the durable operation for
+// one project-scoped idempotency key.
+func (s *Store) GetTrackerDependencyGraphOperationByKey(ctx context.Context, projectID, idempotencyKey string) (domain.TrackerDependencyGraphOperation, bool, error) {
+	row, err := s.qr.GetTrackerDependencyGraphOperationByKey(ctx, gen.GetTrackerDependencyGraphOperationByKeyParams{ProjectID: projectID, IdempotencyKey: idempotencyKey})
+	if errors.Is(err, sql.ErrNoRows) {
+		return domain.TrackerDependencyGraphOperation{}, false, nil
+	}
+	if err != nil {
+		return domain.TrackerDependencyGraphOperation{}, false, fmt.Errorf("read tracker dependency graph operation: %w", err)
+	}
+	operation, err := decodeDependencyGraphOperation(row.OperationJson)
+	return operation, err == nil, err
+}
+
+// UpdateTrackerDependencyGraphOperation persists bounded provider progress or
+// a safe failure description. It cannot transition a published operation back
+// into an active state.
+func (s *Store) UpdateTrackerDependencyGraphOperation(ctx context.Context, operation domain.TrackerDependencyGraphOperation) error {
+	if operation.ID == "" || operation.State != "applying" && operation.State != "needs_repair" {
+		return errors.New("tracker dependency graph operation update is invalid")
+	}
+	encoded, err := encodeDependencyGraphOperation(operation)
+	if err != nil {
+		return err
+	}
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	rows, err := s.qw.UpdateTrackerDependencyGraphOperation(ctx, gen.UpdateTrackerDependencyGraphOperationParams{
+		State: operation.State, OperationJson: encoded, UpdatedAt: operation.UpdatedAt, OperationID: operation.ID,
+	})
+	if err != nil {
+		return fmt.Errorf("update tracker dependency graph operation: %w", err)
+	}
+	if rows != 1 {
+		return errors.New("tracker dependency graph operation disappeared")
+	}
+	return nil
+}
+
+// IsTrackerDependencyGraphIssueFenced is an optional intake gate. It returns
+// true for issues mapped to an active apply and issues carrying the marker of
+// an attempted create that has not yet been reconciled.
+func (s *Store) IsTrackerDependencyGraphIssueFenced(ctx context.Context, projectID string, issue int, issueBody string) (bool, error) {
+	operations, err := s.activeDependencyGraphOperations(ctx, projectID)
+	if err != nil {
+		return false, err
+	}
+	for _, operation := range operations {
+		for _, number := range operation.IssueNumbers {
+			if number == issue {
+				return true, nil
+			}
+		}
+		for _, node := range operation.Plan.Nodes {
+			if node.NewIssue == nil || !operation.IssueCreateAttempted[node.Key] || operation.IssueNumbers[node.Key] > 0 {
+				continue
+			}
+			if strings.Contains(issueBody, domain.TrackerDependencyGraphIssueCreationMarker(operation.ID, node.Key)) {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
+}
+
+// IsTrackerDependencyGraphRootFenced protects a root if a local config edit
+// registers it while a provider publication is still incomplete.
+func (s *Store) IsTrackerDependencyGraphRootFenced(ctx context.Context, projectID string, rootIssue int) (bool, error) {
+	operations, err := s.activeDependencyGraphOperations(ctx, projectID)
+	if err != nil {
+		return false, err
+	}
+	for _, operation := range operations {
+		if operation.IssueNumbers[operation.Plan.RootKey] == rootIssue {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func (s *Store) activeDependencyGraphOperations(ctx context.Context, projectID string) ([]domain.TrackerDependencyGraphOperation, error) {
+	rows, err := s.qr.ListActiveTrackerDependencyGraphOperations(ctx, projectID)
+	if err != nil {
+		return nil, fmt.Errorf("list active tracker dependency graph operations: %w", err)
+	}
+	out := make([]domain.TrackerDependencyGraphOperation, 0, len(rows))
+	for _, encoded := range rows {
+		operation, err := decodeDependencyGraphOperation(encoded)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, operation)
+	}
+	return out, nil
+}
+
+// PublishTrackerDependencyGraphOperation atomically adds the project root and
+// changes the operation to published. It takes the exclusive project gate so
+// intake and resolver actions holding a read lease finish before config changes;
+// new actions then read the fully published graph before acting.
+func (s *Store) PublishTrackerDependencyGraphOperation(ctx context.Context, operationID string, now time.Time, defaults domain.ProjectDefaults) error {
+	storedOperation, err := s.qr.GetTrackerDependencyGraphOperationByID(ctx, operationID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return errors.New("tracker dependency graph operation disappeared")
+	}
+	if err != nil {
+		return fmt.Errorf("read tracker dependency graph operation before publication: %w", err)
+	}
+	gate := s.dependencyGraphGate(storedOperation.ProjectID)
+	gate.Lock()
+	defer gate.Unlock()
+
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	return s.inTx(ctx, "publish tracker dependency graph operation", func(q *gen.Queries) error {
+		row, err := q.GetTrackerDependencyGraphOperationByID(ctx, operationID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return errors.New("tracker dependency graph operation disappeared")
+		}
+		if err != nil {
+			return err
+		}
+		operation, err := decodeDependencyGraphOperation(row.OperationJson)
+		if err != nil {
+			return err
+		}
+		if operation.State == "published" {
+			return nil
+		}
+		if operation.State != "applying" || !operation.GraphVerified {
+			return errors.New("dependency graph operation has not verified every planned GitHub mutation")
+		}
+		if len(operation.IssueNumbers) != len(operation.Plan.Nodes) {
+			return errors.New("verified dependency graph operation is missing plan issue mappings")
+		}
+		seenIssues := make(map[int]bool, len(operation.IssueNumbers))
+		for _, node := range operation.Plan.Nodes {
+			number := operation.IssueNumbers[node.Key]
+			if number <= 0 || seenIssues[number] {
+				return errors.New("verified dependency graph operation has invalid issue mappings")
+			}
+			seenIssues[number] = true
+		}
+		rootIssue := operation.IssueNumbers[operation.Plan.RootKey]
+		if rootIssue <= 0 {
+			return errors.New("verified operation has no resolved root issue")
+		}
+		stored, err := q.GetProject(ctx, operation.ProjectID)
+		if errors.Is(err, sql.ErrNoRows) || stored.ArchivedAt.Valid {
+			return errors.New("project is unavailable for dependency graph publication")
+		}
+		if err != nil {
+			return err
+		}
+		project := projectRowFromGen(stored)
+		effectiveIntake, err := validateDependencyGraphPublicationConfig(project, operation, defaults)
+		if err != nil {
+			return err
+		}
+		intake := project.Config.TrackerIntake
+		found := false
+		for _, root := range intake.DependencyRoots {
+			if root.Issue != rootIssue {
+				continue
+			}
+			if !strings.EqualFold(root.ReleaseAssignee, operation.Plan.ReleaseAssignee) {
+				return errors.New("project root is registered with a different release assignee")
+			}
+			found = true
+			break
+		}
+		if !found {
+			if len(intake.DependencyRoots) >= domain.MaxTrackerDependencyRoots {
+				return fmt.Errorf("project already has the maximum of %d dependency roots", domain.MaxTrackerDependencyRoots)
+			}
+			if strings.TrimSpace(intake.Assignee) == "" {
+				intake.Assignee = effectiveIntake.Assignee
+			}
+			intake.DependencyRoots = append(intake.DependencyRoots, domain.TrackerDependencyRoot{Issue: rootIssue, ReleaseAssignee: operation.Plan.ReleaseAssignee})
+			validationConfig := project.Config
+			effectiveIntake.DependencyRoots = append(append([]domain.TrackerDependencyRoot(nil), effectiveIntake.DependencyRoots...), domain.TrackerDependencyRoot{Issue: rootIssue, ReleaseAssignee: operation.Plan.ReleaseAssignee})
+			validationConfig.TrackerIntake = effectiveIntake
+			if err := validationConfig.Validate(); err != nil {
+				return fmt.Errorf("updated project dependency roots are invalid: %w", err)
+			}
+			project.Config.TrackerIntake = intake
+			encodedConfig, err := marshalProjectConfig(project.Config)
+			if err != nil {
+				return err
+			}
+			rows, err := q.UpdateProjectSettings(ctx, gen.UpdateProjectSettingsParams{ID: domain.ProjectID(project.ID), DisplayName: project.DisplayName, Config: encodedConfig})
+			if err != nil {
+				return err
+			}
+			if rows != 1 {
+				return errors.New("project disappeared during dependency graph publication")
+			}
+		}
+		operation.State = "published"
+		operation.LastError = ""
+		operation.RepairRequired = false
+		operation.UpdatedAt = now.UTC()
+		encodedOperation, err := encodeDependencyGraphOperation(operation)
+		if err != nil {
+			return err
+		}
+		rows, err := q.UpdateTrackerDependencyGraphOperation(ctx, gen.UpdateTrackerDependencyGraphOperationParams{
+			State: operation.State, OperationJson: encodedOperation, UpdatedAt: operation.UpdatedAt, OperationID: operation.ID,
+		})
+		if err != nil {
+			return err
+		}
+		if rows != 1 {
+			return errors.New("operation disappeared during publication")
+		}
+		return nil
+	})
+}
+
+func validateDependencyGraphPublicationConfig(project domain.ProjectRecord, operation domain.TrackerDependencyGraphOperation, defaults domain.ProjectDefaults) (domain.TrackerIntakeConfig, error) {
+	if project.Config.WithDefaults().DefaultBranch != operation.DefaultBranchSetting {
+		return domain.TrackerIntakeConfig{}, errors.New("project default branch setting changed before publication")
+	}
+	configured := project.Config.TrackerIntake
+	if !configured.Enabled || configured.Disabled {
+		return domain.TrackerIntakeConfig{}, errors.New("project tracker intake changed before publication")
+	}
+	intake, _ := project.Config.EffectiveTrackerIntake(defaults)
+	intake = intake.WithDefaults()
+	if strings.TrimSpace(intake.Assignee) == "" || !strings.EqualFold(intake.Assignee, "*") && !strings.EqualFold(intake.Assignee, operation.Plan.ReleaseAssignee) {
+		return domain.TrackerIntakeConfig{}, errors.New("project intake assignee changed before publication")
+	}
+	repository, err := domain.ResolveGitHubDependencyRepository(project.RepoOriginURL, intake)
+	if err != nil || !strings.EqualFold(repository, operation.Repository) {
+		return domain.TrackerIntakeConfig{}, errors.New("project repository changed before publication")
+	}
+	if intake.NoPRCompletionPolicy != operation.Plan.CompletionPolicy {
+		return domain.TrackerIntakeConfig{}, errors.New("project completion policy changed before publication")
+	}
+	return intake, nil
+}
+
+func encodeDependencyGraphOperation(operation domain.TrackerDependencyGraphOperation) (string, error) {
+	encoded, err := json.Marshal(operation)
+	if err != nil {
+		return "", fmt.Errorf("encode tracker dependency graph operation: %w", err)
+	}
+	if len(encoded) > maxTrackerDependencyGraphOperationBytes {
+		return "", fmt.Errorf("tracker dependency graph operation exceeds %d bytes", maxTrackerDependencyGraphOperationBytes)
+	}
+	return string(encoded), nil
+}
+
+func decodeDependencyGraphOperation(encoded string) (domain.TrackerDependencyGraphOperation, error) {
+	var operation domain.TrackerDependencyGraphOperation
+	if len(encoded) > maxTrackerDependencyGraphOperationBytes {
+		return operation, errors.New("stored tracker dependency graph operation exceeds its bound")
+	}
+	if err := json.Unmarshal([]byte(encoded), &operation); err != nil {
+		return operation, fmt.Errorf("decode tracker dependency graph operation: %w", err)
+	}
+	if operation.ID == "" || operation.ProjectID == "" || operation.PlanHash == "" || operation.Identity == "" || operation.State == "" {
+		return domain.TrackerDependencyGraphOperation{}, errors.New("stored tracker dependency graph operation is incomplete")
+	}
+	return operation, nil
+}

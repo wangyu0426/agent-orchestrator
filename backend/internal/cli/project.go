@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"os"
 	"slices"
 	"sort"
 	"strings"
@@ -43,6 +44,50 @@ type projectGetOptions struct {
 
 type projectDependencyGraphOptions struct {
 	json bool
+}
+
+type dependencyGraphPlanFileOptions struct {
+	planFile string
+	json     bool
+}
+
+type dependencyGraphApplyOptions struct {
+	planFile         string
+	approvedIdentity string
+	approvedPlanHash string
+	approvalToken    string
+	idempotencyKey   string
+	json             bool
+}
+
+type dependencyGraphPreviewResult struct {
+	ProjectID        string          `json:"projectId"`
+	Repository       string          `json:"repository"`
+	Identity         string          `json:"identity"`
+	CompletionPolicy string          `json:"completionPolicy"`
+	ExpectedBase     string          `json:"expectedBase"`
+	PlanHash         string          `json:"planHash"`
+	IdempotencyKey   string          `json:"idempotencyKey"`
+	ApprovalToken    string          `json:"approvalToken"`
+	ExpiresAt        string          `json:"expiresAt"`
+	SnapshotDigest   string          `json:"snapshotDigest"`
+	RootIssue        int             `json:"rootIssue,omitempty"`
+	Nodes            json.RawMessage `json:"nodes"`
+	Mutations        json.RawMessage `json:"mutations"`
+}
+
+type dependencyGraphApplyResult struct {
+	OperationID    string         `json:"operationId"`
+	ProjectID      string         `json:"projectId"`
+	Repository     string         `json:"repository"`
+	Identity       string         `json:"identity"`
+	PlanHash       string         `json:"planHash"`
+	IdempotencyKey string         `json:"idempotencyKey"`
+	State          string         `json:"state"`
+	IssueNumbers   map[string]int `json:"issueNumbers"`
+	LastError      string         `json:"lastError,omitempty"`
+	RepairRequired bool           `json:"repairRequired"`
+	UpdatedAt      string         `json:"updatedAt"`
 }
 
 type dependencyGraphResponse struct {
@@ -425,7 +470,119 @@ func newProjectDependencyGraphCommand(ctx *commandContext) *cobra.Command {
 		},
 	}
 	cmd.Flags().BoolVar(&opts.json, "json", false, "Output dependency graph as JSON")
+	cmd.AddCommand(newProjectDependencyGraphPreviewCommand(ctx))
+	cmd.AddCommand(newProjectDependencyGraphApplyCommand(ctx))
 	return cmd
+}
+
+func newProjectDependencyGraphPreviewCommand(ctx *commandContext) *cobra.Command {
+	var opts dependencyGraphPlanFileOptions
+	cmd := &cobra.Command{
+		Use:   "preview <id>",
+		Short: "Validate a declarative dependency DAG without changing GitHub",
+		Args: func(cmd *cobra.Command, args []string) error {
+			if err := cobra.ExactArgs(1)(cmd, args); err != nil {
+				return usageError{err}
+			}
+			if strings.TrimSpace(args[0]) == "" || strings.TrimSpace(opts.planFile) == "" {
+				return usageError{errors.New("usage: project dependency-graph preview <id> --plan-file <path>")}
+			}
+			return nil
+		},
+		RunE: func(cmd *cobra.Command, args []string) error {
+			plan, err := readDependencyGraphPlan(opts.planFile)
+			if err != nil {
+				return usageError{err}
+			}
+			id := strings.TrimSpace(args[0])
+			var response dependencyGraphPreviewResult
+			path := "projects/" + url.PathEscape(id) + "/dependency-graph/preview"
+			if err := ctx.postJSON(cmd.Context(), path, plan, &response); err != nil {
+				return err
+			}
+			if opts.json {
+				return writeJSON(cmd.OutOrStdout(), response)
+			}
+			if _, err := fmt.Fprintf(cmd.OutOrStdout(), "Project: %s\nRepository: %s\nPlanner: %s\nPlan hash: %s\nIdempotency key: %s\nApproval token: %s\nExpires: %s\n", response.ProjectID, response.Repository, response.Identity, response.PlanHash, response.IdempotencyKey, response.ApprovalToken, response.ExpiresAt); err != nil {
+				return err
+			}
+			return nil
+		},
+	}
+	cmd.Flags().StringVar(&opts.planFile, "plan-file", "", "Path to a declarative DAG JSON file")
+	cmd.Flags().BoolVar(&opts.json, "json", true, "Output preview as JSON")
+	return cmd
+}
+
+func newProjectDependencyGraphApplyCommand(ctx *commandContext) *cobra.Command {
+	var opts dependencyGraphApplyOptions
+	cmd := &cobra.Command{
+		Use:   "apply <id>",
+		Short: "Apply an explicitly approved dependency DAG and resume the same operation safely",
+		Args: func(cmd *cobra.Command, args []string) error {
+			if err := cobra.ExactArgs(1)(cmd, args); err != nil {
+				return usageError{err}
+			}
+			if strings.TrimSpace(args[0]) == "" || strings.TrimSpace(opts.planFile) == "" || strings.TrimSpace(opts.approvedIdentity) == "" || strings.TrimSpace(opts.approvedPlanHash) == "" || strings.TrimSpace(opts.idempotencyKey) == "" {
+				return usageError{errors.New("usage: project dependency-graph apply <id> --plan-file <path> --approved-identity <login> --approved-plan-hash <hash> [--approval-token <token>] --idempotency-key <key>")}
+			}
+			return nil
+		},
+		RunE: func(cmd *cobra.Command, args []string) error {
+			plan, err := readDependencyGraphPlan(opts.planFile)
+			if err != nil {
+				return usageError{err}
+			}
+			id := strings.TrimSpace(args[0])
+			body := struct {
+				Plan              json.RawMessage `json:"plan"`
+				ApprovedProjectID string          `json:"approvedProjectId"`
+				ApprovedIdentity  string          `json:"approvedIdentity"`
+				ApprovedPlanHash  string          `json:"approvedPlanHash"`
+				ApprovalToken     string          `json:"approvalToken"`
+				IdempotencyKey    string          `json:"idempotencyKey"`
+			}{plan, id, strings.TrimSpace(opts.approvedIdentity), strings.TrimSpace(opts.approvedPlanHash), strings.TrimSpace(opts.approvalToken), strings.TrimSpace(opts.idempotencyKey)}
+			var response dependencyGraphApplyResult
+			path := "projects/" + url.PathEscape(id) + "/dependency-graph/apply"
+			if err := ctx.postJSON(cmd.Context(), path, body, &response); err != nil {
+				return err
+			}
+			if opts.json {
+				return writeJSON(cmd.OutOrStdout(), response)
+			}
+			if _, err := fmt.Fprintf(cmd.OutOrStdout(), "Operation: %s\nState: %s\n", response.OperationID, response.State); err != nil {
+				return err
+			}
+			for key, issue := range response.IssueNumbers {
+				if _, err := fmt.Fprintf(cmd.OutOrStdout(), "  %s -> #%d\n", key, issue); err != nil {
+					return err
+				}
+			}
+			if response.LastError != "" {
+				_, err := fmt.Fprintf(cmd.OutOrStdout(), "Status: %s\nRepair required: %t\n", response.LastError, response.RepairRequired)
+				return err
+			}
+			return nil
+		},
+	}
+	cmd.Flags().StringVar(&opts.planFile, "plan-file", "", "Path to the same declarative DAG JSON file used for preview")
+	cmd.Flags().StringVar(&opts.approvedIdentity, "approved-identity", "", "GitHub identity that approved the preview")
+	cmd.Flags().StringVar(&opts.approvedPlanHash, "approved-plan-hash", "", "Exact planHash returned by preview")
+	cmd.Flags().StringVar(&opts.approvalToken, "approval-token", "", "Short-lived approvalToken returned by preview (required for a new operation; omit when resuming)")
+	cmd.Flags().StringVar(&opts.idempotencyKey, "idempotency-key", "", "Exact idempotencyKey returned by preview, reused for every retry")
+	cmd.Flags().BoolVar(&opts.json, "json", true, "Output operation result as JSON")
+	return cmd
+}
+
+func readDependencyGraphPlan(path string) (json.RawMessage, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read plan file: %w", err)
+	}
+	if len(data) == 0 || len(data) > 512<<10 || !json.Valid(data) {
+		return nil, errors.New("plan file must be valid JSON no larger than 512 KiB")
+	}
+	return json.RawMessage(data), nil
 }
 
 func writeDependencyGraph(cmd *cobra.Command, response dependencyGraphResponse) error {

@@ -88,3 +88,159 @@ loopback API remains local, and the opt-in LAN API remains bearer-authenticated.
 The CLI offers the same read as `ao project dependency-graph <id>`;
 `--json` prints the typed response. The route is also in the generated OpenAPI
 contract and TypeScript client.
+
+## Declarative preview and publication
+
+Planner clients can submit a bounded project-scoped graph to
+`POST /api/v1/projects/{id}/dependency-graph/preview`. This endpoint performs
+provider reads only. It checks that tracker intake is explicitly enabled for
+the project, the target repository is the project's configured GitHub
+repository, every existing issue belongs to that repository and is an open
+issue, the release assignee is valid, the plan is connected to one root and
+acyclic, and planned parent changes do not replace an existing parent. The
+preview also reads the current native parent, sub-issue, and `blocked_by`
+relationships. It follows existing `blocked_by` paths through unplanned issues
+to reject cycles, bounded to 200 issues and 1,000 edges. It also walks existing
+descendants to reject overlap with configured dependency roots, bounded to 200
+issues. Preview and apply fail closed if either graph cannot be verified within
+its bound. Other limits are 200 nodes, 1,000 explicit edges, 512 KiB per plan,
+and 64 KiB for each final new issue body, including AO's recovery marker. The
+caller-provided body must leave room for the marker and its separating
+newlines; Preview rejects plans whose marked body would exceed the limit.
+Preview also rejects any planned parent whose existing children plus new
+parent edges would exceed GitHub's limit of 100 sub-issues.
+
+Each node has a stable `key` and exactly one of `issue` or `newIssue`. Existing
+references may use `#123`, `owner/repo#123`, or a GitHub issue URL; they must
+resolve to the project's repository. `parentKey` declares a native sub-issue
+edge and `prerequisiteKeys` declares native `blocked_by` edges, from the node
+to each prerequisite. The root node must not have a planned parent. The
+completion policy must match the project's existing intake policy. New issue
+specifications contain only title and body; AO creates them open and
+unassigned.
+
+Example preview request:
+
+```json
+{
+  "rootKey": "release",
+  "releaseAssignee": "alice",
+  "completionPolicy": "closed_completed",
+  "nodes": [
+    {"key": "release", "issue": "#213"},
+    {"key": "schema", "newIssue": {"title": "Add schema support"}, "parentKey": "release"},
+    {"key": "api", "newIssue": {"title": "Add API support"}, "parentKey": "release", "prerequisiteKeys": ["schema"]}
+  ]
+}
+```
+
+The response includes canonical repository and planner identity, a `planHash`,
+provider `snapshotDigest`, expected base, proposed additive mutations, a
+random `idempotencyKey`, and a short-lived `approvalToken`. The token binds the
+project, identity, plan hash, expiry, and exact idempotency key. Use that same
+key for the initial apply and every retry; previewing again creates a new key.
+The hash covers the normalized plan, project,
+repository, identity, completion policy, base, configured roots, and existing
+issue facts used by preview. Any changed fact requires a new preview.
+
+`POST /api/v1/projects/{id}/dependency-graph/apply` accepts that same plan and
+requires `approvedProjectId`, `approvedIdentity`, `approvedPlanHash`,
+`approvalToken`, and the exact 16-128 character `idempotencyKey` returned by
+preview. Apply verifies the token and the fresh preview hash before creating a durable operation. A
+retry must use the same project, identity, plan hash, plan, and idempotency key.
+After a daemon restart, an already-recorded operation can resume with those
+same approval fields and key; the short-lived preview token is not needed once
+the durable operation has been created.
+
+AO creates new issues without assignees, adds only missing native sub-issue and
+blocked-by edges, and rereads them to verify each change. It does not replace
+parents, change assignees, close issues, enable auto-merge, or write arbitrary
+repository data. Before the operation is complete, resolver and intake scans
+skip its planned issues and configured root. Once every planned issue and edge
+has been verified, AO atomically adds the project root to the latest project
+configuration and marks the operation published. The existing resolver and
+intake then release ready work using their existing completion, quota, claim,
+and concurrency rules.
+
+Apply is not a GitHub transaction. A response with `state: "applying"` means
+the operation is durably incomplete and can be retried with its original key.
+AO persists each issue-create attempt before calling GitHub. Until an attempted
+create is reconciled to an issue number, intake and resolver fences also match
+the unique AO marker in issue bodies. An issue created before a lost or
+ambiguous response therefore remains fenced even if an external rule assigns
+it; unrelated issues remain eligible for normal intake. The create is
+reconciled by its unique AO marker; if GitHub cannot prove exactly one matching
+issue, AO returns
+`state: "needs_repair"` and leaves the operation fenced for operator repair.
+Neither partial state releases work. Keep the operation ID, response, and
+GitHub issue/edge facts when requesting repair. After an operator repairs the
+reported GitHub facts, retry the same approved apply request with its original
+idempotency key. This moves the operation back to `applying`; AO rechecks the
+stored preview preconditions and every intended edge, and keeps the operation
+fenced unless it can publish the verified graph. If the facts still conflict,
+the operation returns to `needs_repair`.
+
+## Planner gateway contract
+
+This contract lets Muse or another authorized planner use AO without receiving
+GitHub credentials or becoming a second scheduler. A gateway must enforce
+three separate, project-scoped scopes:
+
+| Scope | Permitted method and path | Gateway behavior |
+| --- | --- | --- |
+| `dependency-graph:read` | `GET /api/v1/projects/{id}/dependency-graph` | Read-only dashboard data; never infer a release from sessions. |
+| `dependency-graph:preview` | `POST /api/v1/projects/{id}/dependency-graph/preview` | Submit a bounded declarative plan; record the returned project, identity, hash, snapshot digest, and expiry. |
+| `dependency-graph:apply` | `POST /api/v1/projects/{id}/dependency-graph/apply` | Require a separate explicit approval for the exact preview hash and project, bind it to the authenticated planner identity, and supply one idempotency key. |
+
+The gateway must not widen the current read-only route allowlist. Preview and
+apply must be separately enabled for each authorized planner and project. The
+gateway authenticates and authorizes its caller itself, binds that principal
+to the preview identity, and forwards only these two exact POST paths to the
+local daemon. It must not forward arbitrary URLs, accept a repository or
+credential selector outside the plan contract, expose a GitHub token, or turn
+the approval token into a reusable general-purpose credential. Do not deploy
+or mutate a production gateway as part of this API contract.
+
+Example approval sequence:
+
+1. The planner calls `POST .../preview` with the request above. The gateway
+   stores `projectId`, `identity`, `planHash`, `snapshotDigest`,
+   `idempotencyKey`, `expiresAt`, and the returned token with its own audit
+   record.
+2. An authorized human or policy explicitly approves that exact project and
+   hash before expiry. The gateway records approver, planner identity, time,
+   and the decision. A changed plan or expired preview requires a new approval.
+3. The gateway calls `POST .../apply` with the same plan and the exact returned
+   token/hash/identity/project/idempotency key.
+4. The gateway returns AO's operation ID and state. If state is `applying`, it
+   retries only the same body and key. If state is `needs_repair`, it stops
+   automatic retries and reports the repair requirement. After an operator
+   repairs the reported GitHub facts, an authorized caller may retry the same
+   body and key to request reconciliation. A published operation is complete;
+   no model or gateway worker schedules follow-up issues.
+
+Example apply body:
+
+```json
+{
+  "plan": {"rootKey": "release", "releaseAssignee": "alice", "completionPolicy": "closed_completed", "nodes": [
+    {"key": "release", "issue": "#213"},
+    {"key": "schema", "newIssue": {"title": "Add schema support"}, "parentKey": "release"},
+    {"key": "api", "newIssue": {"title": "Add API support"}, "parentKey": "release", "prerequisiteKeys": ["schema"]}
+  ]},
+  "approvedProjectId": "my-project",
+  "approvedIdentity": "alice",
+  "approvedPlanHash": "<planHash returned by preview>",
+  "approvalToken": "<approvalToken returned by preview>",
+  "idempotencyKey": "<idempotencyKey returned by preview>"
+}
+```
+
+The CLI equivalents are `ao project dependency-graph preview <id> --plan-file
+plan.json` and `ao project dependency-graph apply <id> --plan-file plan.json
+--approved-identity <login> --approved-plan-hash <hash> [--approval-token
+<token>] --idempotency-key <key returned by preview>`. On a retry after the
+operation is durable, the CLI may omit `--approval-token`; the same plan,
+identity, plan hash, and idempotency key remain required. Preview and apply
+print JSON by default so a planner can retain the approval fields without
+parsing human-formatted output.

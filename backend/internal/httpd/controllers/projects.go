@@ -21,8 +21,9 @@ import (
 // ProjectsController owns the /projects routes. The controller depends only on
 // projectsvc.Manager; nil keeps routes registered but returns OpenAPI-backed 501s.
 type ProjectsController struct {
-	Mgr              projectsvc.Manager
-	DependencyGraphs DependencyGraphService
+	Mgr                  projectsvc.Manager
+	DependencyGraphs     DependencyGraphService
+	DependencyGraphPlans DependencyGraphPlannerService
 }
 
 // Register mounts the project routes on the supplied router.
@@ -37,12 +38,56 @@ func (c *ProjectsController) Register(r chi.Router) {
 	r.Post("/projects/clone/cleanup", c.cleanupPreparedClone)
 	r.Post("/projects/initialize", c.initialize)
 	r.Get("/projects/{id}/dependency-graph", c.dependencyGraph)
+	r.Post("/projects/{id}/dependency-graph/preview", c.previewDependencyGraph)
+	r.Post("/projects/{id}/dependency-graph/apply", c.applyDependencyGraph)
 	r.Get("/projects/{id}", c.get)
 	r.Put("/projects/{id}", c.updateSettings)
 	r.Put("/projects/{id}/config", c.setConfig)
 	r.Patch("/projects/{id}/permissions", c.setPermissions)
 	r.Delete("/projects/{id}/permissions", c.forgetPermissions)
 	r.Delete("/projects/{id}", c.remove)
+}
+
+func (c *ProjectsController) previewDependencyGraph(w http.ResponseWriter, r *http.Request) {
+	if c.DependencyGraphPlans == nil {
+		apispec.NotImplemented(w, r, "POST", "/api/v1/projects/{id}/dependency-graph/preview")
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, domain.MaxTrackerDependencyPlanBytes)
+	var in domain.TrackerDependencyGraphPlanRequest
+	if err := decodeJSONStrict(r, &in); err != nil {
+		envelope.WriteAPIError(w, r, http.StatusBadRequest, "bad_request", "INVALID_JSON", "Invalid or oversized JSON body", nil)
+		return
+	}
+	preview, err := c.DependencyGraphPlans.Preview(r.Context(), projectID(r), in)
+	if err != nil {
+		envelope.WriteError(w, r, err)
+		return
+	}
+	envelope.WriteJSON(w, http.StatusOK, preview)
+}
+
+func (c *ProjectsController) applyDependencyGraph(w http.ResponseWriter, r *http.Request) {
+	if c.DependencyGraphPlans == nil {
+		apispec.NotImplemented(w, r, "POST", "/api/v1/projects/{id}/dependency-graph/apply")
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, domain.MaxTrackerDependencyPlanBytes+4096)
+	var in domain.TrackerDependencyGraphApplyRequest
+	if err := decodeJSONStrict(r, &in); err != nil {
+		envelope.WriteAPIError(w, r, http.StatusBadRequest, "bad_request", "INVALID_JSON", "Invalid or oversized JSON body", nil)
+		return
+	}
+	result, err := c.DependencyGraphPlans.Apply(r.Context(), projectID(r), in)
+	if err != nil {
+		envelope.WriteError(w, r, err)
+		return
+	}
+	status := http.StatusOK
+	if result.State == "applying" {
+		status = http.StatusAccepted
+	}
+	envelope.WriteJSON(w, status, result)
 }
 
 func (c *ProjectsController) dependencyGraph(w http.ResponseWriter, r *http.Request) {

@@ -18,6 +18,7 @@ type GitHubIssueReference struct {
 // StateReason is GitHub's closed reason (completed or not_planned).
 type GitHubDependencyIssue struct {
 	Number        int
+	DatabaseID    int64
 	Title         string
 	Body          string
 	State         string
@@ -56,4 +57,20 @@ type GitHubDependencyTracker interface {
 	DefaultBranch(ctx context.Context, repo domain.TrackerRepo) (string, error)
 	ValidateAssignee(ctx context.Context, repo domain.TrackerRepo, login string) error
 	AddAssignee(ctx context.Context, repo domain.TrackerRepo, issue int, login string) (GitHubDependencyIssue, error)
+}
+
+// GitHubDependencyGraphWriter is the deliberately narrow write capability
+// needed to materialize an approved project-scoped dependency plan. It is
+// separate from GitHubDependencyTracker so resolver and admission callers do
+// not gain issue-creation or graph-mutation authority.
+type GitHubDependencyGraphWriter interface {
+	GitHubDependencyTracker
+	AuthenticatedLogin(ctx context.Context) (string, error)
+	HasRepositoryWriteAccess(ctx context.Context, repo domain.TrackerRepo, login string) (bool, error)
+	CreateDependencyIssue(ctx context.Context, repo domain.TrackerRepo, title, body string) (GitHubDependencyIssue, error)
+	FindDependencyIssuesByMarker(ctx context.Context, repo domain.TrackerRepo, marker string) ([]GitHubDependencyIssue, error)
+	GetParentIssue(ctx context.Context, repo domain.TrackerRepo, issue int) (*GitHubIssueReference, error)
+	ListNativeBlockedBy(ctx context.Context, repo domain.TrackerRepo, issue int) ([]GitHubIssueReference, error)
+	AddSubIssue(ctx context.Context, repo domain.TrackerRepo, parentIssue int, subIssueDatabaseID int64) error
+	AddBlockedBy(ctx context.Context, repo domain.TrackerRepo, issue int, blockerDatabaseID int64) error
 }

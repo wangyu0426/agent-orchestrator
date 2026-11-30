@@ -64,6 +64,17 @@ func (f *fakeIntakeStore) ListProjects(_ context.Context) ([]domain.ProjectRecor
 func (f *fakeIntakeStore) ListAllSessions(_ context.Context) ([]domain.SessionRecord, error) {
 	return nil, nil
 }
+func (f *fakeIntakeStore) GetProject(_ context.Context, projectID string) (domain.ProjectRecord, bool, error) {
+	for _, project := range f.projects {
+		if project.ID == projectID {
+			return project, true, nil
+		}
+	}
+	return domain.ProjectRecord{}, false, nil
+}
+func (*fakeIntakeStore) AcquireTrackerDependencyGraphIssueGate(context.Context, string, int, string) (func(), bool, error) {
+	return func() {}, true, nil
+}
 
 func initBareRemoteWithBranch(t *testing.T, branch string, withCommit bool) string {
 	t.Helper()

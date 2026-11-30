@@ -80,7 +80,7 @@ In GitHub App mode, install the daemon App on each configured repository with **
 
 Before dispatch, intake rechecks dependencies even when an issue was already assigned. The session manager fetches and pins the target branch commit, then verifies all prerequisite merge commits are reachable from that exact commit. A stale or unavailable base prevents workspace creation and retries on a later intake pass. Existing quotas, durable issue claims, and owner review/merge remain in control; AO never merges PRs or edits dependency links.
 
-To roll back resolver assignment, remove `dependencyRoots` from the project config or turn `AO_TRACKER_INTAKE=off` off at the daemon. Removing roots stops resolver writes but does not remove assignees already added; manually unassign them if needed. The daemon kill switch also stops intake, so existing assignments cannot dispatch until intake is re-enabled.
+To roll back resolver assignment, set `dependencyRoots` to an empty array in the project config or turn `AO_TRACKER_INTAKE=off` off at the daemon. Settings updates preserve existing roots when the submitted config omits them, so use `"dependencyRoots": []` to deliberately clear all roots. Removing roots stops resolver writes but does not remove assignees already added; manually unassign them if needed. The daemon kill switch also stops intake, so existing assignments cannot dispatch until intake is re-enabled.
 
 ## Configuration Precedence
 

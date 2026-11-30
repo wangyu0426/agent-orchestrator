@@ -1,0 +1,355 @@
+package store_test
+
+import (
+	"context"
+	"testing"
+	"time"
+
+	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite/sqlitetest"
+)
+
+func TestIssueReleaseGateAndOperationCreationSerialize(t *testing.T) {
+	store := sqlitetest.MustOpen(t)
+	ctx := context.Background()
+	seedProject(t, store, "demo")
+	release, allowed, err := store.AcquireTrackerDependencyGraphIssueGate(ctx, "demo", 100, "")
+	if err != nil || !allowed {
+		t.Fatalf("acquire before operation = allowed:%v err:%v", allowed, err)
+	}
+	op := domain.TrackerDependencyGraphOperation{
+		ID: "operation-gate", ProjectID: "demo", Repository: "acme/demo", Identity: "alice", PlanHash: "hash",
+		IdempotencyKey: "dag-key-00000002", State: "applying", Plan: domain.TrackerDependencyGraphPlanRequest{
+			RootKey: "root", ReleaseAssignee: "alice", Nodes: []domain.TrackerDependencyGraphPlanNode{{Key: "root", Issue: "acme/demo#100"}},
+		},
+		IssueNumbers: map[string]int{"root": 100}, Preconditions: map[string]domain.TrackerDependencyGraphNodePrecondition{},
+		IssueCreateAttempted: map[string]bool{}, CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC(),
+	}
+	started := make(chan struct{})
+	created := make(chan error, 1)
+	go func() {
+		close(started)
+		created <- store.CreateTrackerDependencyGraphOperation(ctx, op)
+	}()
+	<-started
+	select {
+	case err := <-created:
+		t.Fatalf("operation creation crossed an active release gate: %v", err)
+	case <-time.After(30 * time.Millisecond):
+	}
+	release()
+	select {
+	case err := <-created:
+		if err != nil {
+			t.Fatalf("create operation after gate release: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("operation creation did not resume after release gate")
+	}
+	if _, allowed, err := store.AcquireTrackerDependencyGraphIssueGate(ctx, "demo", 100, ""); err != nil || allowed {
+		t.Fatalf("active operation did not fence issue: allowed=%v err=%v", allowed, err)
+	}
+}
+
+func TestIssueGateAndDependencyGraphPublicationSerialize(t *testing.T) {
+	store := sqlitetest.MustOpen(t)
+	ctx := context.Background()
+	project := domain.ProjectRecord{
+		ID: "demo", Path: "/tmp/demo", RepoOriginURL: "https://github.com/acme/demo.git",
+		RegisteredAt: time.Now().UTC(), Config: domain.ProjectConfig{
+			DefaultBranch: "auto",
+			TrackerIntake: domain.TrackerIntakeConfig{
+				Enabled: true, Provider: domain.TrackerProviderGitHub, Repo: "acme/demo", Assignee: "*",
+				NoPRCompletionPolicy: domain.TrackerNoPRCompletionClosedCompleted,
+			},
+		},
+	}
+	if err := store.UpsertProject(ctx, project); err != nil {
+		t.Fatalf("seed project: %v", err)
+	}
+	now := time.Now().UTC()
+	operation := domain.TrackerDependencyGraphOperation{
+		ID: "operation-publication-gate", ProjectID: "demo", Repository: "acme/demo", Identity: "alice", PlanHash: "publication-gate-hash",
+		IdempotencyKey: "dag-publication-gate-001", State: "applying", GraphVerified: true,
+		DefaultBranchSetting: "auto", ExpectedBase: "main",
+		Plan: domain.TrackerDependencyGraphPlanRequest{
+			RootKey: "root", ReleaseAssignee: "alice", CompletionPolicy: domain.TrackerNoPRCompletionClosedCompleted,
+			Nodes: []domain.TrackerDependencyGraphPlanNode{{Key: "root", Issue: "acme/demo#100"}},
+		},
+		IssueNumbers: map[string]int{"root": 100}, Preconditions: map[string]domain.TrackerDependencyGraphNodePrecondition{"root": {Number: 100}},
+		IssueCreateAttempted: map[string]bool{}, CreatedAt: now, UpdatedAt: now,
+	}
+	if err := store.CreateTrackerDependencyGraphOperation(ctx, operation); err != nil {
+		t.Fatalf("create operation: %v", err)
+	}
+	release, allowed, err := store.AcquireTrackerDependencyGraphIssueGate(ctx, "demo", 101, "ordinary issue")
+	if err != nil || !allowed {
+		t.Fatalf("acquire gate for unrelated issue = allowed:%v err:%v", allowed, err)
+	}
+	started := make(chan struct{})
+	published := make(chan error, 1)
+	go func() {
+		close(started)
+		published <- store.PublishTrackerDependencyGraphOperation(ctx, operation.ID, now.Add(time.Second), domain.ProjectDefaults{})
+	}()
+	<-started
+	select {
+	case err := <-published:
+		t.Fatalf("publication crossed an active intake gate: %v", err)
+	case <-time.After(30 * time.Millisecond):
+	}
+	release()
+	select {
+	case err := <-published:
+		if err != nil {
+			t.Fatalf("publish after gate release: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("dependency graph publication did not resume after gate release")
+	}
+}
+
+func TestTrackerDependencyGraphOperationFencesUntilAtomicRootPublication(t *testing.T) {
+	store := sqlitetest.MustOpen(t)
+	ctx := context.Background()
+	project := domain.ProjectRecord{
+		ID: "demo", Path: "/tmp/demo", RepoOriginURL: "https://github.com/acme/demo.git",
+		RegisteredAt: time.Now().UTC(), Config: domain.ProjectConfig{
+			DefaultBranch: "auto", SessionPrefix: "preserve-this",
+			TrackerIntake: domain.TrackerIntakeConfig{
+				Enabled: true, Provider: domain.TrackerProviderGitHub, Repo: "acme/demo", Assignee: "*",
+				NoPRCompletionPolicy: domain.TrackerNoPRCompletionClosedCompleted,
+				DependencyRoots:      []domain.TrackerDependencyRoot{{Issue: 90, ReleaseAssignee: "bob"}},
+			},
+		},
+	}
+	if err := store.UpsertProject(ctx, project); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	operation := domain.TrackerDependencyGraphOperation{
+		ID: "operation-1", ProjectID: "demo", Repository: "acme/demo", Identity: "alice", PlanHash: "hash-1",
+		IdempotencyKey: "dag-key-00000001", State: "applying",
+		Plan: domain.TrackerDependencyGraphPlanRequest{
+			RootKey: "root", ReleaseAssignee: "alice", CompletionPolicy: domain.TrackerNoPRCompletionClosedCompleted,
+			Nodes: []domain.TrackerDependencyGraphPlanNode{{Key: "root", Issue: "acme/demo#100"}},
+		},
+		DefaultBranchSetting: "auto", ExpectedBase: "main", IssueNumbers: map[string]int{"root": 100},
+		Preconditions:        map[string]domain.TrackerDependencyGraphNodePrecondition{"root": {Number: 100}},
+		BlockerGraph:         map[int][]int{100: {150}, 150: {160}, 160: {}},
+		IssueCreateAttempted: map[string]bool{}, CreatedAt: now, UpdatedAt: now,
+	}
+	if err := store.CreateTrackerDependencyGraphOperation(ctx, operation); err != nil {
+		t.Fatalf("create operation: %v", err)
+	}
+	if fenced, err := store.IsTrackerDependencyGraphIssueFenced(ctx, "demo", 100, ""); err != nil || !fenced {
+		t.Fatalf("issue fence before publication = %v, %v", fenced, err)
+	}
+	if fenced, err := store.IsTrackerDependencyGraphRootFenced(ctx, "demo", 100); err != nil || !fenced {
+		t.Fatalf("root fence before publication = %v, %v", fenced, err)
+	}
+	if err := store.PublishTrackerDependencyGraphOperation(ctx, operation.ID, now.Add(time.Second), domain.ProjectDefaults{}); err == nil {
+		t.Fatal("published operation before graph verification")
+	}
+	if fenced, err := store.IsTrackerDependencyGraphIssueFenced(ctx, "demo", 100, ""); err != nil || !fenced {
+		t.Fatalf("failed publication lost its fence: %v, %v", fenced, err)
+	}
+	operation.GraphVerified = true
+	if err := store.UpdateTrackerDependencyGraphOperation(ctx, operation); err != nil {
+		t.Fatalf("persist verified state: %v", err)
+	}
+	if err := store.PublishTrackerDependencyGraphOperation(ctx, operation.ID, now.Add(2*time.Second), domain.ProjectDefaults{}); err != nil {
+		t.Fatalf("publish verified graph: %v", err)
+	}
+	project, found, err := store.GetProject(ctx, "demo")
+	if err != nil || !found {
+		t.Fatalf("read project: found=%v err=%v", found, err)
+	}
+	if project.Config.SessionPrefix != "preserve-this" || len(project.Config.TrackerIntake.DependencyRoots) != 2 || project.Config.TrackerIntake.DependencyRoots[0].Issue != 90 || project.Config.TrackerIntake.DependencyRoots[1] != (domain.TrackerDependencyRoot{Issue: 100, ReleaseAssignee: "alice"}) {
+		t.Fatalf("project configuration was not additively preserved: %#v", project.Config)
+	}
+	for _, check := range []struct {
+		name string
+		call func() (bool, error)
+	}{
+		{"issue", func() (bool, error) { return store.IsTrackerDependencyGraphIssueFenced(ctx, "demo", 100, "") }},
+		{"root", func() (bool, error) { return store.IsTrackerDependencyGraphRootFenced(ctx, "demo", 100) }},
+	} {
+		if fenced, err := check.call(); err != nil || fenced {
+			t.Fatalf("%s fence after publication = %v, %v", check.name, fenced, err)
+		}
+	}
+	got, found, err := store.GetTrackerDependencyGraphOperationByKey(ctx, "demo", operation.IdempotencyKey)
+	if err != nil || !found || got.State != "published" || !got.GraphVerified || len(got.BlockerGraph) != 3 || !equalOperationBlockerGraph(got.BlockerGraph, operation.BlockerGraph) {
+		t.Fatalf("operation after publication = %#v found=%v err=%v", got, found, err)
+	}
+}
+
+func TestBackfillProjectRepoOriginURLPreservesPublishedConfig(t *testing.T) {
+	store := sqlitetest.MustOpen(t)
+	ctx := context.Background()
+	project := domain.ProjectRecord{
+		ID: "demo", Path: "/tmp/demo", RegisteredAt: time.Now().UTC(),
+		Config: domain.ProjectConfig{SessionPrefix: "preserve-config"},
+	}
+	if err := store.UpsertProject(ctx, project); err != nil {
+		t.Fatalf("seed project: %v", err)
+	}
+	if _, found, err := store.GetProject(ctx, project.ID); err != nil || !found {
+		t.Fatalf("read stale project before publication: found=%v err=%v", found, err)
+	}
+	project.Config.TrackerIntake.DependencyRoots = []domain.TrackerDependencyRoot{{Issue: 100, ReleaseAssignee: "alice"}}
+	if err := store.UpsertProject(ctx, project); err != nil {
+		t.Fatalf("publish root into project config: %v", err)
+	}
+	if err := store.BackfillProjectRepoOriginURL(ctx, project.ID, "https://github.com/acme/demo.git"); err != nil {
+		t.Fatalf("backfill repository origin: %v", err)
+	}
+	got, found, err := store.GetProject(ctx, project.ID)
+	if err != nil || !found {
+		t.Fatalf("read project after backfill: found=%v err=%v", found, err)
+	}
+	if got.RepoOriginURL != "https://github.com/acme/demo.git" {
+		t.Fatalf("RepoOriginURL = %q, want discovered origin", got.RepoOriginURL)
+	}
+	if got.Config.SessionPrefix != "preserve-config" || len(got.Config.TrackerIntake.DependencyRoots) != 1 || got.Config.TrackerIntake.DependencyRoots[0].Issue != 100 {
+		t.Fatalf("project config after origin backfill = %+v, want published root and unrelated settings preserved", got.Config)
+	}
+}
+
+func equalOperationBlockerGraph(left, right map[int][]int) bool {
+	if len(left) != len(right) {
+		return false
+	}
+	for issue, blockers := range left {
+		other, exists := right[issue]
+		if !exists || len(blockers) != len(other) {
+			return false
+		}
+		for index, blocker := range blockers {
+			if other[index] != blocker {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func TestTrackerDependencyGraphOperationFencesAttemptedCreateByMarker(t *testing.T) {
+	store := sqlitetest.MustOpen(t)
+	ctx := context.Background()
+	seedProject(t, store, "demo")
+	now := time.Now().UTC()
+	operation := domain.TrackerDependencyGraphOperation{
+		ID: "operation-ambiguous-create", ProjectID: "demo", Repository: "acme/demo", Identity: "alice",
+		PlanHash: "ambiguous-create-hash", IdempotencyKey: "dag-ambiguous-create-0001", State: "applying",
+		Plan: domain.TrackerDependencyGraphPlanRequest{
+			RootKey: "root", ReleaseAssignee: "alice", CompletionPolicy: domain.TrackerNoPRCompletionClosedCompleted,
+			Nodes: []domain.TrackerDependencyGraphPlanNode{
+				{Key: "root", Issue: "acme/demo#100"},
+				{Key: "child", NewIssue: &domain.TrackerDependencyGraphNewIssue{Title: "Prepared issue", Body: "prepared body"}, ParentKey: "root"},
+			},
+		},
+		IssueNumbers:         map[string]int{"root": 100},
+		IssueCreateAttempted: map[string]bool{"child": false},
+		CreatedAt:            now, UpdatedAt: now,
+	}
+	if err := store.CreateTrackerDependencyGraphOperation(ctx, operation); err != nil {
+		t.Fatalf("create operation: %v", err)
+	}
+
+	marker := domain.TrackerDependencyGraphIssueCreationMarker(operation.ID, "child")
+	issueBody := "prepared body\n\n" + marker
+	if fenced, err := store.IsTrackerDependencyGraphIssueFenced(ctx, "demo", 201, issueBody); err != nil || fenced {
+		t.Fatalf("issue before create attempt was fenced = %v, %v", fenced, err)
+	}
+	operation.IssueCreateAttempted["child"] = true
+	operation.UpdatedAt = now.Add(time.Second)
+	if err := store.UpdateTrackerDependencyGraphOperation(ctx, operation); err != nil {
+		t.Fatalf("persist create attempt: %v", err)
+	}
+	if fenced, err := store.IsTrackerDependencyGraphIssueFenced(ctx, "demo", 201, issueBody); err != nil || !fenced {
+		t.Fatalf("unreconciled created issue fence = %v, %v", fenced, err)
+	}
+	if _, allowed, err := store.AcquireTrackerDependencyGraphIssueGate(ctx, "demo", 201, issueBody); err != nil || allowed {
+		t.Fatalf("unreconciled created issue gate = allowed:%v err:%v", allowed, err)
+	}
+	if fenced, err := store.IsTrackerDependencyGraphIssueFenced(ctx, "demo", 202, "unrelated issue"); err != nil || fenced {
+		t.Fatalf("unrelated issue fence = %v, %v", fenced, err)
+	}
+}
+
+func TestTrackerDependencyGraphPublicationUsesEffectiveDefaultAssignee(t *testing.T) {
+	for _, test := range []struct {
+		name            string
+		defaultAssignee string
+		wantPublish     bool
+	}{
+		{name: "matching default", defaultAssignee: "alice", wantPublish: true},
+		{name: "changed default", defaultAssignee: "bob"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			store := sqlitetest.MustOpen(t)
+			ctx := context.Background()
+			project := domain.ProjectRecord{
+				ID: "demo", Path: "/tmp/demo", RepoOriginURL: "https://github.com/acme/demo.git",
+				RegisteredAt: time.Now().UTC(), Config: domain.ProjectConfig{
+					DefaultBranch: "auto", SessionPrefix: "preserve-this",
+					TrackerIntake: domain.TrackerIntakeConfig{
+						Enabled: true, Provider: domain.TrackerProviderGitHub, Repo: "acme/demo", Assignee: "",
+						NoPRCompletionPolicy: domain.TrackerNoPRCompletionClosedCompleted,
+					},
+				},
+			}
+			if err := store.UpsertProject(ctx, project); err != nil {
+				t.Fatalf("seed project: %v", err)
+			}
+			now := time.Now().UTC()
+			operation := domain.TrackerDependencyGraphOperation{
+				ID: "operation-effective-assignee", ProjectID: "demo", Repository: "acme/demo", Identity: "alice",
+				PlanHash: "effective-assignee-hash", IdempotencyKey: "dag-effective-assignee-0001", State: "applying",
+				Plan: domain.TrackerDependencyGraphPlanRequest{
+					RootKey: "root", ReleaseAssignee: "alice", CompletionPolicy: domain.TrackerNoPRCompletionClosedCompleted,
+					Nodes: []domain.TrackerDependencyGraphPlanNode{{Key: "root", Issue: "acme/demo#100"}},
+				},
+				DefaultBranchSetting: "auto", ExpectedBase: "main", GraphVerified: true,
+				IssueNumbers: map[string]int{"root": 100}, Preconditions: map[string]domain.TrackerDependencyGraphNodePrecondition{"root": {Number: 100}},
+				IssueCreateAttempted: map[string]bool{}, CreatedAt: now, UpdatedAt: now,
+			}
+			if err := store.CreateTrackerDependencyGraphOperation(ctx, operation); err != nil {
+				t.Fatalf("create operation: %v", err)
+			}
+
+			err := store.PublishTrackerDependencyGraphOperation(ctx, operation.ID, now.Add(time.Second), domain.ProjectDefaults{TrackerIntakeAssignee: test.defaultAssignee})
+			if test.wantPublish && err != nil {
+				t.Fatalf("publish with inherited assignee: %v", err)
+			}
+			if !test.wantPublish && err == nil {
+				t.Fatal("publication accepted a daemon default that differs from the approved assignee")
+			}
+			project, found, readErr := store.GetProject(ctx, "demo")
+			if readErr != nil || !found {
+				t.Fatalf("read project: found=%v err=%v", found, readErr)
+			}
+			operationAfter, found, readErr := store.GetTrackerDependencyGraphOperationByKey(ctx, "demo", operation.IdempotencyKey)
+			if readErr != nil || !found {
+				t.Fatalf("read operation: found=%v err=%v", found, readErr)
+			}
+			if test.wantPublish {
+				if operationAfter.State != "published" || project.Config.TrackerIntake.Assignee != "alice" || len(project.Config.TrackerIntake.DependencyRoots) != 1 || project.Config.TrackerIntake.DependencyRoots[0] != (domain.TrackerDependencyRoot{Issue: 100, ReleaseAssignee: "alice"}) {
+					t.Fatalf("published config/operation = %#v / %#v", project.Config.TrackerIntake, operationAfter)
+				}
+				if err := project.Config.Validate(); err != nil {
+					t.Fatalf("published project settings do not validate for later updates: %v", err)
+				}
+				if fenced, fenceErr := store.IsTrackerDependencyGraphIssueFenced(ctx, "demo", 100, ""); fenceErr != nil || fenced {
+					t.Fatalf("issue fence after publication = %v, %v", fenced, fenceErr)
+				}
+			} else if operationAfter.State != "applying" || len(project.Config.TrackerIntake.DependencyRoots) != 0 {
+				t.Fatalf("rejected publication changed state/config: operation=%#v config=%#v", operationAfter, project.Config.TrackerIntake)
+			} else if fenced, fenceErr := store.IsTrackerDependencyGraphIssueFenced(ctx, "demo", 100, ""); fenceErr != nil || !fenced {
+				t.Fatalf("rejected publication lost issue fence: fenced=%v err=%v", fenced, fenceErr)
+			}
+		})
+	}
+}

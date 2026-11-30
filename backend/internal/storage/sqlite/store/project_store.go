@@ -23,6 +23,18 @@ func (s *Store) UpsertProject(ctx context.Context, r domain.ProjectRecord) error
 	return upsertProject(ctx, s.qw, r, config)
 }
 
+// BackfillProjectRepoOriginURL fills a missing origin without replacing other
+// project fields that may have changed since the caller read the project.
+func (s *Store) BackfillProjectRepoOriginURL(ctx context.Context, projectID, originURL string) error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	_, err := s.qw.BackfillProjectRepoOriginURL(ctx, gen.BackfillProjectRepoOriginURLParams{
+		RepoOriginURL: originURL,
+		ID:            domain.ProjectID(projectID),
+	})
+	return err
+}
+
 // UpsertWorkspaceProject inserts or replaces a workspace project and its child
 // repository registry in one transaction. The child set is authoritative.
 func (s *Store) UpsertWorkspaceProject(ctx context.Context, r domain.ProjectRecord, repos []domain.WorkspaceRepoRecord) error {
@@ -216,6 +228,34 @@ func (s *Store) UpdateProjectSettings(ctx context.Context, id, displayName strin
 	})
 	if err != nil {
 		return false, fmt.Errorf("update project settings %s: %w", id, err)
+	}
+	return rows > 0, nil
+}
+
+// UpdateProjectSettingsIfUnchanged atomically replaces project settings only
+// when the display name and config still match the snapshot read by the caller.
+// This prevents a stale read-modify-write from overwriting a dependency root
+// added by graph publication between the read and write.
+func (s *Store) UpdateProjectSettingsIfUnchanged(ctx context.Context, id, expectedDisplayName string, expectedConfig domain.ProjectConfig, displayName string, config domain.ProjectConfig) (bool, error) {
+	expectedEncodedConfig, err := marshalProjectConfig(expectedConfig)
+	if err != nil {
+		return false, err
+	}
+	encodedConfig, err := marshalProjectConfig(config)
+	if err != nil {
+		return false, err
+	}
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	rows, err := s.qw.UpdateProjectSettingsIfUnchanged(ctx, gen.UpdateProjectSettingsIfUnchangedParams{
+		DisplayName:   displayName,
+		Config:        encodedConfig,
+		ID:            domain.ProjectID(id),
+		DisplayName_2: expectedDisplayName,
+		Config_2:      expectedEncodedConfig,
+	})
+	if err != nil {
+		return false, fmt.Errorf("update project settings %s if unchanged: %w", id, err)
 	}
 	return rows > 0, nil
 }
