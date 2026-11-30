@@ -1048,6 +1048,52 @@ func TestRecoverPartialEdgePublicationQuarantinesOnlyEndpoints(t *testing.T) {
 	}
 }
 
+func TestRecoverLegacyOperationWithoutEdgeAttemptHistoryQuarantinesAllMappedIssues(t *testing.T) {
+	planner, store, writer, _ := graphPlannerFixture(t)
+	writer.issues[101] = ports.GitHubDependencyIssue{Number: 101, DatabaseID: 1010, Title: "Task", State: "open"}
+	writer.blockedBy[101] = []int{100} // provider edge from a partially completed legacy apply
+	plan := domain.TrackerDependencyGraphPlanRequest{
+		RootKey: "root", ReleaseAssignee: "alice", CompletionPolicy: domain.TrackerNoPRCompletionClosedCompleted,
+		Nodes: []domain.TrackerDependencyGraphPlanNode{
+			{Key: "root", Issue: "#100"},
+			{Key: "task", Issue: "#101", PrerequisiteKeys: []string{"root"}},
+		},
+	}
+	const idempotencyKey = "dag-key-legacy-existing-issues"
+	const planHash = "legacy-existing-issues-plan-hash"
+	operation := domain.TrackerDependencyGraphOperation{
+		ID: "legacy-partial-graph", ProjectID: "demo", Repository: "acme/demo", Identity: "alice",
+		PlanHash: planHash, IdempotencyKey: idempotencyKey, State: "needs_repair", Plan: plan,
+		IssueNumbers:         map[string]int{"root": 100, "task": 101},
+		IssueCreateAttempted: map[string]bool{},
+		// Older persisted operations omit edgeMutationAttempted entirely. A nil
+		// slice models that missing history after loading the migrated row.
+		EdgeMutationAttempted: nil,
+	}
+	store.active = true
+	store.operation = map[string]domain.TrackerDependencyGraphOperation{idempotencyKey: cloneOperation(operation)}
+
+	recovered, err := planner.Recover(context.Background(), "demo", operation.ID, domain.TrackerDependencyGraphRecoveryRequest{
+		Action: domain.TrackerDependencyGraphRecoveryQuarantine, ExpectedPlanHash: planHash,
+		IdempotencyKey: idempotencyKey, Reason: "legacy edge attempt history is unavailable; quarantine all mapped plan issues",
+	})
+	if err != nil || recovered.State != "quarantined" || len(recovered.Recovery.AttemptedEdgeMutationKeys) != 0 {
+		t.Fatalf("legacy recovery=%#v err=%v", recovered, err)
+	}
+	if len(recovered.QuarantinedIssueNumbers) != 2 || !containsNumber(recovered.QuarantinedIssueNumbers, 100) || !containsNumber(recovered.QuarantinedIssueNumbers, 101) {
+		t.Fatalf("quarantined issues = %v, want every mapped plan issue [100 101]", recovered.QuarantinedIssueNumbers)
+	}
+	if !containsNumber(recovered.Recovery.AffectedIssueNumbers, 100) || !containsNumber(recovered.Recovery.AffectedIssueNumbers, 101) {
+		t.Fatalf("recovery audit affected issues = %v, want every mapped plan issue [100 101]", recovered.Recovery.AffectedIssueNumbers)
+	}
+	if store.active {
+		t.Fatal("quarantined legacy operation retained the project active-operation slot")
+	}
+	if len(writer.blockedBy[101]) != 1 || writer.blockedBy[101][0] != 100 {
+		t.Fatalf("recovery removed or changed legacy provider edge: blockedBy[101]=%v", writer.blockedBy[101])
+	}
+}
+
 func TestApplyResumesNeedsRepairAfterOperatorRepairsProviderFacts(t *testing.T) {
 	planner, store, writer, plan := graphPlannerFixture(t)
 	writer.rootTitleAfterCreate = "Root changed during apply"

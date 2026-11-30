@@ -193,6 +193,13 @@ func addAttemptedEdgeIssues(operation domain.TrackerDependencyGraphOperation, af
 			}
 		}
 	}
+	if operation.EdgeMutationAttempted == nil {
+		// Operations created before edge attempts were persisted have no way to
+		// distinguish an untouched graph from a partially published one. Fail
+		// closed by quarantining every mapped issue in the known plan.
+		allIssueNumbers()
+		return
+	}
 	for _, attempt := range operation.EdgeMutationAttempted {
 		parts := strings.Split(attempt, ":")
 		if len(parts) != 3 || parts[0] != "parent" && parts[0] != "blocked_by" {
