@@ -614,6 +614,49 @@ func TestApplyResumesNeedsRepairAfterOperatorRepairsProviderFacts(t *testing.T) 
 	}
 }
 
+func TestApplyRejectsBlockerClosureDriftWhenResumingNeedsRepairOperation(t *testing.T) {
+	planner, store, writer, plan := graphPlannerFixture(t)
+	writer.blockedBy[100] = []int{150}
+	writer.blockedBy[150] = []int{160}
+	writer.rootTitleAfterCreate = "Root changed during apply"
+	preview, err := planner.Preview(context.Background(), "demo", plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := approvedApply("demo", plan, preview)
+
+	first, err := planner.Apply(context.Background(), "demo", request)
+	if err != nil || first.State != "needs_repair" || !first.RepairRequired {
+		t.Fatalf("initial apply = %#v, err=%v; want fenced repair state", first, err)
+	}
+	if !store.active {
+		t.Fatal("needs_repair operation was not kept active and fenced")
+	}
+
+	writer.mu.Lock()
+	root := writer.issues[100]
+	root.Title = "Root"
+	writer.issues[100] = root
+	writer.blockedBy[150] = []int{161}
+	writer.rootTitleAfterCreate = ""
+	beforeCreates, beforeParents, beforeBlocked := writer.createCalls, writer.parentWrites, writer.blockedWrites
+	writer.mu.Unlock()
+
+	retried, err := planner.Apply(context.Background(), "demo", request)
+	if err != nil || retried.State != "needs_repair" || !retried.RepairRequired {
+		t.Fatalf("retry after blocker closure drift = %#v, err=%v; want fenced repair state", retried, err)
+	}
+	writer.mu.Lock()
+	afterCreates, afterParents, afterBlocked := writer.createCalls, writer.parentWrites, writer.blockedWrites
+	writer.mu.Unlock()
+	if afterCreates != beforeCreates || afterParents != beforeParents || afterBlocked != beforeBlocked {
+		t.Fatalf("retry wrote to GitHub before rejecting blocker closure drift: creates=%d/%d parents=%d/%d blocked=%d/%d", afterCreates, beforeCreates, afterParents, beforeParents, afterBlocked, beforeBlocked)
+	}
+	if !store.active || len(store.project.Config.TrackerIntake.DependencyRoots) != 0 {
+		t.Fatalf("drifted operation was unfenced or published: active=%t roots=%#v", store.active, store.project.Config.TrackerIntake.DependencyRoots)
+	}
+}
+
 func TestApplyRejectsUnplannedBlockerClosureDriftAfterOperationCreation(t *testing.T) {
 	planner, store, writer, plan := graphPlannerFixture(t)
 	writer.blockedBy[100] = []int{150}
