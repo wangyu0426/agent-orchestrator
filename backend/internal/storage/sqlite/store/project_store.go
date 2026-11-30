@@ -220,6 +220,34 @@ func (s *Store) UpdateProjectSettings(ctx context.Context, id, displayName strin
 	return rows > 0, nil
 }
 
+// UpdateProjectSettingsIfUnchanged atomically replaces project settings only
+// when the display name and config still match the snapshot read by the caller.
+// This prevents a stale read-modify-write from overwriting a dependency root
+// added by graph publication between the read and write.
+func (s *Store) UpdateProjectSettingsIfUnchanged(ctx context.Context, id, expectedDisplayName string, expectedConfig domain.ProjectConfig, displayName string, config domain.ProjectConfig) (bool, error) {
+	expectedEncodedConfig, err := marshalProjectConfig(expectedConfig)
+	if err != nil {
+		return false, err
+	}
+	encodedConfig, err := marshalProjectConfig(config)
+	if err != nil {
+		return false, err
+	}
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	rows, err := s.qw.UpdateProjectSettingsIfUnchanged(ctx, gen.UpdateProjectSettingsIfUnchangedParams{
+		DisplayName:   displayName,
+		Config:        encodedConfig,
+		ID:            domain.ProjectID(id),
+		DisplayName_2: expectedDisplayName,
+		Config_2:      expectedEncodedConfig,
+	})
+	if err != nil {
+		return false, fmt.Errorf("update project settings %s if unchanged: %w", id, err)
+	}
+	return rows > 0, nil
+}
+
 // CountProjectsIncludingArchived returns all registry rows, including projects
 // the user archived. It is intentionally separate from ListProjects so first-run
 // seeding does not recreate Scratch after any project has existed.

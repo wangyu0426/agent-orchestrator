@@ -157,6 +157,35 @@ func (q *Queries) UpdateProjectSettings(ctx context.Context, arg UpdateProjectSe
 	return result.RowsAffected()
 }
 
+const updateProjectSettingsIfUnchanged = `-- name: UpdateProjectSettingsIfUnchanged :execrows
+UPDATE projects
+SET display_name = ?, config = ?
+WHERE id = ? AND archived_at IS NULL
+  AND display_name = ? AND config IS ?
+`
+
+type UpdateProjectSettingsIfUnchangedParams struct {
+	DisplayName   string
+	Config        sql.NullString
+	ID            domain.ProjectID
+	DisplayName_2 string
+	Config_2      sql.NullString
+}
+
+func (q *Queries) UpdateProjectSettingsIfUnchanged(ctx context.Context, arg UpdateProjectSettingsIfUnchangedParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, updateProjectSettingsIfUnchanged,
+		arg.DisplayName,
+		arg.Config,
+		arg.ID,
+		arg.DisplayName_2,
+		arg.Config_2,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
 const upsertImportedProject = `-- name: UpsertImportedProject :exec
 INSERT INTO projects (id, path, repo_origin_url, display_name, registered_at, archived_at, config, kind)
 VALUES (?, ?, ?, ?, ?, ?, ?, ?)

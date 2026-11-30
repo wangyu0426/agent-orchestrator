@@ -41,6 +41,12 @@ UPDATE projects
 SET display_name = ?, config = ?
 WHERE id = ? AND archived_at IS NULL;
 
+-- name: UpdateProjectSettingsIfUnchanged :execrows
+UPDATE projects
+SET display_name = ?, config = ?
+WHERE id = ? AND archived_at IS NULL
+  AND display_name = ? AND config IS ?;
+
 -- name: ArchiveProject :execrows
 UPDATE projects SET archived_at = ? WHERE id = ? AND archived_at IS NULL;
 

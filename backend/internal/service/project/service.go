@@ -887,12 +887,12 @@ func (m *Service) UpdateSettings(ctx context.Context, id domain.ProjectID, in Up
 	if err := in.Config.ValidateCanonicalRepository(row.RepoOriginURL); err != nil {
 		return Project{}, apierr.Invalid("INVALID_PROJECT_CONFIG", err.Error(), nil)
 	}
-	updated, err := m.store.UpdateProjectSettings(ctx, string(id), inDisplayName, in.Config)
+	updated, err := m.store.UpdateProjectSettingsIfUnchanged(ctx, string(id), row.DisplayName, row.Config, inDisplayName, in.Config)
 	if err != nil {
 		return Project{}, apierr.Internal("PROJECT_SETTINGS_UPDATE_FAILED", "Failed to update project settings")
 	}
 	if !updated {
-		return Project{}, apierr.NotFound("PROJECT_NOT_FOUND", "Unknown project")
+		return Project{}, apierr.Conflict("PROJECT_SETTINGS_CHANGED", "Project settings changed while this update was in progress; reload and retry", nil)
 	}
 	row.DisplayName = inDisplayName
 	row.Config = in.Config
@@ -923,10 +923,14 @@ func (m *Service) SetConfig(ctx context.Context, id domain.ProjectID, in SetConf
 	if err := in.Config.ValidateCanonicalRepository(row.RepoOriginURL); err != nil {
 		return Project{}, apierr.Invalid("INVALID_PROJECT_CONFIG", err.Error(), nil)
 	}
-	row.Config = in.Config
-	if err := m.store.UpsertProject(ctx, row); err != nil {
+	updated, err := m.store.UpdateProjectSettingsIfUnchanged(ctx, string(id), row.DisplayName, row.Config, row.DisplayName, in.Config)
+	if err != nil {
 		return Project{}, apierr.Internal("PROJECT_CONFIG_UPDATE_FAILED", "Failed to update project config")
 	}
+	if !updated {
+		return Project{}, apierr.Conflict("PROJECT_SETTINGS_CHANGED", "Project settings changed while this update was in progress; reload and retry", nil)
+	}
+	row.Config = in.Config
 	return m.projectFromRow(ctx, row), nil
 }
 
