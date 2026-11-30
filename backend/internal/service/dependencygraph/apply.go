@@ -138,6 +138,16 @@ func (p *Planner) resumeOperation(ctx context.Context, operation domain.TrackerD
 		}
 		return p.persistFailure(ctx, operation, "GitHub issue creation could not be confirmed; retry apply", false)
 	}
+	if err := p.verifyCurrentFacts(ctx, repo, operation, false); err != nil {
+		var repair *repairError
+		if errors.As(err, &repair) {
+			return p.persistFailure(ctx, operation, repair.message, true)
+		}
+		return p.persistFailure(ctx, operation, "GitHub graph state could not be rechecked before relationship writes; retry apply", false)
+	}
+	if err := validateMappedPlanIssueOrder(operation.Plan, operation.IssueNumbers); err != nil {
+		return p.persistFailure(ctx, operation, err.Error(), true)
+	}
 	if err := p.addPlannedEdges(ctx, repo, &operation); err != nil {
 		var repair *repairError
 		if errors.As(err, &repair) {
@@ -180,7 +190,11 @@ func (p *Planner) resumeOperation(ctx context.Context, operation domain.TrackerD
 }
 
 func (p *Planner) createPlannedIssues(ctx context.Context, repo domain.TrackerRepo, operation *domain.TrackerDependencyGraphOperation) error {
-	for _, node := range operation.Plan.Nodes {
+	orderedNodes, err := orderedPlanNodes(operation.Plan.Nodes)
+	if err != nil {
+		return &repairError{message: "approved dependency graph no longer has a valid creation order; operator repair is required"}
+	}
+	for _, node := range orderedNodes {
 		if node.NewIssue == nil || operation.IssueNumbers[node.Key] > 0 {
 			continue
 		}
@@ -224,6 +238,44 @@ func (p *Planner) createPlannedIssues(ctx context.Context, repo domain.TrackerRe
 	return nil
 }
 
+func orderedPlanNodes(nodes []domain.TrackerDependencyGraphPlanNode) ([]domain.TrackerDependencyGraphPlanNode, error) {
+	order, err := planCreationOrder(nodes)
+	if err != nil {
+		return nil, err
+	}
+	byKey := make(map[string]domain.TrackerDependencyGraphPlanNode, len(nodes))
+	for _, node := range nodes {
+		byKey[node.Key] = node
+	}
+	ordered := make([]domain.TrackerDependencyGraphPlanNode, 0, len(nodes))
+	for _, key := range order {
+		ordered = append(ordered, byKey[key])
+	}
+	return ordered, nil
+}
+
+func validateMappedPlanIssueOrder(plan domain.TrackerDependencyGraphPlanRequest, issueNumbers map[string]int) error {
+	for _, node := range plan.Nodes {
+		if issueNumbers[node.Key] <= 0 {
+			return &repairError{message: "an approved issue has no mapped GitHub issue number before relationship writes; operator repair is required"}
+		}
+	}
+	seen := make(map[int]string, len(issueNumbers))
+	for key, number := range issueNumbers {
+		if number <= 0 {
+			return &repairError{message: "an approved issue has an invalid mapped GitHub issue number; operator repair is required"}
+		}
+		if other, exists := seen[number]; exists && other != key {
+			return &repairError{message: "multiple approved nodes map to the same GitHub issue; operator repair is required"}
+		}
+		seen[number] = key
+	}
+	if err := validateKnownPlanIssueOrder(plan.Nodes, issueNumbers); err != nil {
+		return &repairError{message: "mapped GitHub issue numbers violate increasing edge order: " + err.Error()}
+	}
+	return nil
+}
+
 func (p *Planner) recordCreatedIssue(ctx context.Context, operation *domain.TrackerDependencyGraphOperation, key string, number int) error {
 	if number <= 0 {
 		return &repairError{message: "GitHub returned an invalid created issue number; operator repair is required"}
@@ -238,7 +290,11 @@ func (p *Planner) recordCreatedIssue(ctx context.Context, operation *domain.Trac
 }
 
 func (p *Planner) addPlannedEdges(ctx context.Context, repo domain.TrackerRepo, operation *domain.TrackerDependencyGraphOperation) error {
-	for _, node := range operation.Plan.Nodes {
+	orderedNodes, err := orderedPlanNodes(operation.Plan.Nodes)
+	if err != nil {
+		return &repairError{message: "approved dependency graph no longer has a valid relationship order; operator repair is required"}
+	}
+	for _, node := range orderedNodes {
 		issueNumber := operation.IssueNumbers[node.Key]
 		if issueNumber <= 0 {
 			return &repairError{message: "an approved plan issue has no resolved GitHub issue number; operator repair is required"}
@@ -326,6 +382,9 @@ func (p *Planner) addPlannedEdges(ctx context.Context, repo domain.TrackerRepo, 
 }
 
 func (p *Planner) verifyCurrentFacts(ctx context.Context, repo domain.TrackerRepo, operation domain.TrackerDependencyGraphOperation, requirePlannedEdges bool) error {
+	if err := validateSupportedOperation(operation); err != nil {
+		return err
+	}
 	starts := make([]int, 0, len(operation.IssueNumbers))
 	knownBlockers := make(map[int][]int, len(operation.IssueNumbers))
 	knownParents := make(map[int]int, len(operation.IssueNumbers))
@@ -470,6 +529,13 @@ func (p *Planner) verifyCurrentFacts(ctx context.Context, repo domain.TrackerRep
 	if subIssueErr != nil {
 		return subIssueErr
 	}
+	observedBlockers := make(map[int][]int, len(currentBlockers)+len(knownBlockers))
+	for issue, blockers := range currentBlockers {
+		observedBlockers[issue] = append([]int(nil), blockers...)
+	}
+	for issue, blockers := range knownBlockers {
+		observedBlockers[issue] = append([]int(nil), blockers...)
+	}
 	nodes := make(map[string]domain.TrackerDependencyGraphPlanNode, len(operation.Plan.Nodes))
 	for _, node := range operation.Plan.Nodes {
 		nodes[node.Key] = node
@@ -482,6 +548,29 @@ func (p *Planner) verifyCurrentFacts(ctx context.Context, repo domain.TrackerRep
 	}
 	if err := validateCurrentAndPlannedCycles(nodes, refs, currentSubIssues, currentBlockers); err != nil {
 		return &repairError{message: "current GitHub parent or prerequisite paths and the approved plan contain a cycle; operator repair is required"}
+	}
+	if err := validateCurrentIssueOrder(currentSubIssues, observedBlockers); err != nil {
+		return &repairError{message: err.Error() + "; operator repair is required"}
+	}
+	return nil
+}
+
+func validateSupportedOperation(operation domain.TrackerDependencyGraphOperation) error {
+	existingKeys := make([]string, 0, len(operation.Preconditions))
+	for _, node := range operation.Plan.Nodes {
+		if node.NewIssue == nil {
+			existingKeys = append(existingKeys, node.Key)
+		}
+	}
+	if len(existingKeys) == 0 {
+		return nil
+	}
+	if len(existingKeys) != 1 || existingKeys[0] != operation.Plan.RootKey {
+		return &repairError{message: "operation contains mixed historical issues; operator repair is required"}
+	}
+	root := operation.Preconditions[operation.Plan.RootKey]
+	if root.Number <= 0 || root.ParentIssue != 0 || len(root.Children) != 0 || len(root.BlockedBy) != 0 {
+		return &repairError{message: "operation root was not isolated from historical relationships at preview; operator repair is required"}
 	}
 	return nil
 }

@@ -9542,6 +9542,7 @@ export interface components {
         TrackerDependencyGraphPreview: {
             approvalToken: string;
             completionPolicy: string;
+            creationOrder: string[];
             expectedBase: string;
             /** Format: date-time */
             expiresAt: string;

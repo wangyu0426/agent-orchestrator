@@ -222,6 +222,13 @@ func (p *Planner) validatePlan(ctx context.Context, projectID domain.ProjectID, 
 	if err := validatePlanCycles(request, nodeByKey); err != nil {
 		return invalid(err.Error())
 	}
+	creationOrder, err := planCreationOrder(request.Nodes)
+	if err != nil {
+		return invalid(err.Error())
+	}
+	if err := validateKnownPlanIssueOrder(request.Nodes, refs); err != nil {
+		return invalid(err.Error())
+	}
 
 	preconditions := make(map[string]domain.TrackerDependencyGraphNodePrecondition, len(refs))
 	for key, number := range refs {
@@ -306,7 +313,13 @@ func (p *Planner) validatePlan(ctx context.Context, projectID domain.ProjectID, 
 	if err := validateCurrentAndPlannedCycles(nodeByKey, refs, currentSubIssues, currentBlockers); err != nil {
 		return invalid(err.Error())
 	}
+	if err := validateCurrentIssueOrder(currentSubIssues, currentBlockers); err != nil {
+		return invalid(err.Error())
+	}
 	if err := validatePlannedRelationships(request, nodeByKey, refs, preconditions); err != nil {
+		return invalid(err.Error())
+	}
+	if err := validateSupportedExistingNodes(request.RootKey, refs, preconditions); err != nil {
 		return invalid(err.Error())
 	}
 	if err := validateSubIssueFanout(nodeByKey, refs, preconditions); err != nil {
@@ -365,7 +378,7 @@ func (p *Planner) validatePlan(ctx context.Context, projectID domain.ProjectID, 
 	preview := domain.TrackerDependencyGraphPreview{
 		ProjectID: projectID, Repository: repository, Identity: identity, CompletionPolicy: policy,
 		ExpectedBase: expectedBase, PlanHash: planHash, SnapshotDigest: digestString(string(snapshotBytes)),
-		Nodes: previewNodes, Mutations: mutations,
+		CreationOrder: creationOrder, Nodes: previewNodes, Mutations: mutations,
 	}
 	if number, ok := refs[request.RootKey]; ok {
 		preview.RootIssue = number
@@ -469,6 +482,129 @@ func validatePlanCycles(request domain.TrackerDependencyGraphPlanRequest, nodes 
 	}
 	if len(seen) != len(nodes) {
 		return fmt.Errorf("every plan node must connect to rootKey through a parent or prerequisite edge")
+	}
+	return nil
+}
+
+// planCreationOrder returns a deterministic topological order for planned
+// parent -> child and prerequisite -> dependent edges. When several nodes are
+// ready at once, the stable node key breaks the tie.
+func planCreationOrder(nodes []domain.TrackerDependencyGraphPlanNode) ([]string, error) {
+	byKey := make(map[string]domain.TrackerDependencyGraphPlanNode, len(nodes))
+	indegree := make(map[string]int, len(nodes))
+	children := make(map[string][]string, len(nodes))
+	for _, node := range nodes {
+		byKey[node.Key] = node
+		indegree[node.Key] = 0
+	}
+	addEdge := func(source, destination string) {
+		children[source] = append(children[source], destination)
+		indegree[destination]++
+	}
+	for _, node := range nodes {
+		if node.ParentKey != "" {
+			addEdge(node.ParentKey, node.Key)
+		}
+		for _, prerequisite := range node.PrerequisiteKeys {
+			addEdge(prerequisite, node.Key)
+		}
+	}
+	ready := make([]string, 0, len(nodes))
+	for key := range byKey {
+		if indegree[key] == 0 {
+			ready = append(ready, key)
+		}
+	}
+	sort.Strings(ready)
+	order := make([]string, 0, len(nodes))
+	for len(ready) > 0 {
+		key := ready[0]
+		ready = ready[1:]
+		order = append(order, key)
+		for _, child := range children[key] {
+			indegree[child]--
+			if indegree[child] == 0 {
+				ready = append(ready, child)
+				sort.Strings(ready)
+			}
+		}
+	}
+	if len(order) != len(nodes) {
+		return nil, fmt.Errorf("dependency graph contains a cycle")
+	}
+	return order, nil
+}
+
+// validateKnownPlanIssueOrder rejects impossible issue-number constraints
+// before Apply creates or relates any issues. New GitHub issue numbers are
+// greater than all existing numbers, so a new source cannot precede an
+// existing destination.
+func validateKnownPlanIssueOrder(nodes []domain.TrackerDependencyGraphPlanNode, existing map[string]int) error {
+	byKey := make(map[string]domain.TrackerDependencyGraphPlanNode, len(nodes))
+	for _, node := range nodes {
+		byKey[node.Key] = node
+	}
+	check := func(source, destination string) error {
+		sourceNode := byKey[source]
+		sourceNumber, sourceExists := existing[source]
+		destinationNumber, destinationExists := existing[destination]
+		if !sourceExists && sourceNode.NewIssue != nil && destinationExists {
+			return fmt.Errorf("edge %q -> %q cannot increase issue numbers because a new issue cannot precede existing issue #%d", source, destination, destinationNumber)
+		}
+		if sourceExists && destinationExists && sourceNumber >= destinationNumber {
+			return fmt.Errorf("edge %q -> %q must increase GitHub issue numbers (%d must be less than %d)", source, destination, sourceNumber, destinationNumber)
+		}
+		return nil
+	}
+	for _, node := range nodes {
+		if node.ParentKey != "" {
+			if err := check(node.ParentKey, node.Key); err != nil {
+				return err
+			}
+		}
+		for _, prerequisite := range node.PrerequisiteKeys {
+			if err := check(prerequisite, node.Key); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// validateCurrentIssueOrder checks observed GitHub closures using AO's edge
+// direction. GitHub stores blocked_by in the opposite direction, so blockers
+// are the source and the blocked issue is the destination here.
+func validateCurrentIssueOrder(subIssues, blockers map[int][]int) error {
+	for parent, children := range subIssues {
+		for _, child := range children {
+			if parent >= child {
+				return fmt.Errorf("current GitHub parent edge #%d -> #%d does not increase issue numbers", parent, child)
+			}
+		}
+	}
+	for issue, issueBlockers := range blockers {
+		for _, blocker := range issueBlockers {
+			if blocker >= issue {
+				return fmt.Errorf("current GitHub prerequisite edge #%d -> #%d does not increase issue numbers", blocker, issue)
+			}
+		}
+	}
+	return nil
+}
+
+// validateSupportedExistingNodes deliberately limits this first publication
+// slice to a new tree or a single isolated existing root. Historical nodes
+// and their relationship closures remain under their existing owner.
+func validateSupportedExistingNodes(rootKey string, existing map[string]int, facts map[string]domain.TrackerDependencyGraphNodePrecondition) error {
+	if len(existing) == 0 {
+		return nil
+	}
+	if len(existing) != 1 || existing[rootKey] <= 0 {
+		return fmt.Errorf("managed publication supports only a new tree or one isolated existing root with new descendants; existing prerequisite nodes and mixed historical graphs are unsupported")
+	}
+	root := facts[rootKey]
+	if root.ParentIssue != 0 || len(root.Children) != 0 || len(root.BlockedBy) != 0 {
+		return fmt.Errorf("an existing managed root must be isolated from historical parent, child, and prerequisite relationships")
 	}
 	return nil
 }
