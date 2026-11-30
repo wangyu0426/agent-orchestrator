@@ -29,7 +29,7 @@ const (
 )
 
 var (
-	errSubIssueScanLimit      = errors.New("sub-issue overlap scan exceeded its limit")
+	errSubIssueScanLimit      = errors.New("sub-issue graph scan exceeded its limit")
 	errInvalidSubIssueRef     = errors.New("GitHub returned an invalid or foreign sub-issue reference")
 	errBlockerGraphScanLimit  = errors.New("blocked-by graph scan exceeded its limit")
 	errInvalidBlockerGraphRef = errors.New("GitHub returned an invalid or foreign blocked-by reference")
@@ -278,6 +278,20 @@ func (p *Planner) validatePlan(ctx context.Context, projectID domain.ProjectID, 
 		plannedIssues = append(plannedIssues, precondition.Number)
 		knownBlockers[precondition.Number] = append([]int(nil), precondition.BlockedBy...)
 	}
+	sort.Ints(plannedIssues)
+	knownChildren := make(map[int][]int, len(preconditions))
+	knownParents := make(map[int]int, len(preconditions))
+	for _, precondition := range preconditions {
+		knownChildren[precondition.Number] = append([]int(nil), precondition.Children...)
+		knownParents[precondition.Number] = precondition.ParentIssue
+	}
+	currentSubIssues, subIssueErr := p.currentSubIssueGraph(ctx, repo, plannedIssues, knownChildren, knownParents)
+	if errors.Is(subIssueErr, errSubIssueScanLimit) || errors.Is(subIssueErr, errInvalidSubIssueRef) {
+		return invalid("could not safely verify current GitHub parent paths: " + subIssueErr.Error())
+	}
+	if subIssueErr != nil {
+		return validatedPlan{}, apierr.Unavailable("DEPENDENCY_GRAPH_CHILD_READ", "Could not verify current GitHub parent and child relationships")
+	}
 	currentBlockers, blockerErr := p.currentBlockedByGraph(ctx, repo, plannedIssues, knownBlockers)
 	if errors.Is(blockerErr, errBlockerGraphScanLimit) || errors.Is(blockerErr, errInvalidBlockerGraphRef) {
 		return invalid("could not safely verify current GitHub prerequisite paths: " + blockerErr.Error())
@@ -289,7 +303,7 @@ func (p *Planner) validatePlan(ctx context.Context, projectID domain.ProjectID, 
 	if err != nil || len(preconditionBytes)+len(blockerBytes) > domain.MaxTrackerDependencyPlanBytes {
 		return invalid("current GitHub prerequisite paths exceed the bounded plan snapshot size")
 	}
-	if err := validateCurrentAndPlannedCycles(nodeByKey, refs, preconditions, currentBlockers); err != nil {
+	if err := validateCurrentAndPlannedCycles(nodeByKey, refs, currentSubIssues, currentBlockers); err != nil {
 		return invalid(err.Error())
 	}
 	if err := validatePlannedRelationships(request, nodeByKey, refs, preconditions); err != nil {
@@ -297,12 +311,6 @@ func (p *Planner) validatePlan(ctx context.Context, projectID domain.ProjectID, 
 	}
 	if err := validateSubIssueFanout(nodeByKey, refs, preconditions); err != nil {
 		return invalid(err.Error())
-	}
-	knownChildren := make(map[int][]int, len(preconditions))
-	knownParents := make(map[int]int, len(preconditions))
-	for _, precondition := range preconditions {
-		knownChildren[precondition.Number] = append([]int(nil), precondition.Children...)
-		knownParents[precondition.Number] = precondition.ParentIssue
 	}
 	overlaps, overlapErr := p.configuredRootOverlap(ctx, repo, plannedIssues, intake.DependencyRoots, knownChildren, knownParents)
 	if errors.Is(overlapErr, errSubIssueScanLimit) || errors.Is(overlapErr, errInvalidSubIssueRef) {
@@ -339,19 +347,21 @@ func (p *Planner) validatePlan(ctx context.Context, projectID domain.ProjectID, 
 		ExpectedBase string
 		Plan         domain.TrackerDependencyGraphPlanRequest
 		Facts        map[string]domain.TrackerDependencyGraphNodePrecondition
+		SubIssues    map[int][]int
 		Blockers     map[int][]int
 		Roots        []domain.TrackerDependencyRoot
-	}{projectID, repository, identity, policy, expectedBase, request, preconditions, currentBlockers, sortedDependencyRoots(intake.DependencyRoots)}
+	}{projectID, repository, identity, policy, expectedBase, request, preconditions, currentSubIssues, currentBlockers, sortedDependencyRoots(intake.DependencyRoots)}
 	canonical, err := json.Marshal(digestInput)
 	if err != nil {
 		return validatedPlan{}, apierr.InternalCause("DEPENDENCY_GRAPH_HASH", "Could not hash dependency graph plan", err)
 	}
 	planHash := digestString(string(canonical))
 	snapshotBytes, _ := json.Marshal(struct {
-		Facts    map[string]domain.TrackerDependencyGraphNodePrecondition
-		Blockers map[int][]int
-		Roots    []domain.TrackerDependencyRoot
-	}{preconditions, currentBlockers, sortedDependencyRoots(intake.DependencyRoots)})
+		Facts     map[string]domain.TrackerDependencyGraphNodePrecondition
+		SubIssues map[int][]int
+		Blockers  map[int][]int
+		Roots     []domain.TrackerDependencyRoot
+	}{preconditions, currentSubIssues, currentBlockers, sortedDependencyRoots(intake.DependencyRoots)})
 	preview := domain.TrackerDependencyGraphPreview{
 		ProjectID: projectID, Repository: repository, Identity: identity, CompletionPolicy: policy,
 		ExpectedBase: expectedBase, PlanHash: planHash, SnapshotDigest: digestString(string(snapshotBytes)),
@@ -529,7 +539,129 @@ func (p *Planner) currentBlockedByGraph(ctx context.Context, repo domain.Tracker
 	return graph, nil
 }
 
-func validateCurrentAndPlannedCycles(nodes map[string]domain.TrackerDependencyGraphPlanNode, refs map[string]int, facts map[string]domain.TrackerDependencyGraphNodePrecondition, currentBlockers map[int][]int) error {
+// currentSubIssueGraph follows descendants and each planned issue's ancestor
+// chain. The traversal is bounded so Preview and Apply fail closed instead of
+// approving a cycle whose current GitHub path could not be fully inspected.
+func (p *Planner) currentSubIssueGraph(ctx context.Context, repo domain.TrackerRepo, starts []int, knownChildren map[int][]int, knownParents map[int]int) (map[int][]int, error) {
+	graph := make(map[int][]int)
+	visited := make(map[int]struct{})
+	descendQueue := make([]int, 0, len(starts))
+	seenEdges := make(map[[2]int]struct{})
+	edgeCount := 0
+	addVertex := func(number int, descend bool) error {
+		if number <= 0 {
+			return errInvalidSubIssueRef
+		}
+		if _, exists := visited[number]; exists {
+			return nil
+		}
+		if len(visited) >= domain.MaxTrackerDependencyPlanNodes {
+			return errSubIssueScanLimit
+		}
+		visited[number] = struct{}{}
+		graph[number] = nil
+		if descend {
+			descendQueue = append(descendQueue, number)
+		}
+		return nil
+	}
+	addEdge := func(parent, child int, descend bool) error {
+		if err := addVertex(parent, false); err != nil {
+			return err
+		}
+		if err := addVertex(child, descend); err != nil {
+			return err
+		}
+		edge := [2]int{parent, child}
+		if _, exists := seenEdges[edge]; exists {
+			return nil
+		}
+		if edgeCount >= domain.MaxTrackerDependencyPlanEdges {
+			return errSubIssueScanLimit
+		}
+		seenEdges[edge] = struct{}{}
+		edgeCount++
+		graph[parent] = append(graph[parent], child)
+		return nil
+	}
+	for _, number := range starts {
+		if err := addVertex(number, true); err != nil {
+			return nil, err
+		}
+	}
+	for index := 0; index < len(descendQueue); index++ {
+		parent := descendQueue[index]
+		children, cached := knownChildren[parent]
+		if !cached {
+			references, err := p.tracker.ListSubIssues(ctx, repo, parent)
+			if err != nil {
+				return nil, err
+			}
+			children = make([]int, 0, len(references))
+			for _, reference := range references {
+				if reference.Number <= 0 || !strings.EqualFold(reference.Repository, repo.Native) {
+					return nil, errInvalidSubIssueRef
+				}
+				children = append(children, reference.Number)
+			}
+		}
+		children = append([]int(nil), children...)
+		sort.Ints(children)
+		unique := children[:0]
+		for _, child := range children {
+			if len(unique) > 0 && unique[len(unique)-1] == child {
+				continue
+			}
+			unique = append(unique, child)
+			if err := addEdge(parent, child, true); err != nil {
+				return nil, err
+			}
+		}
+	}
+	parentWalkDone := make(map[int]struct{})
+	for _, start := range starts {
+		issue := start
+		path := make(map[int]struct{})
+		for {
+			if _, exists := path[issue]; exists {
+				return nil, errInvalidSubIssueRef
+			}
+			if _, complete := parentWalkDone[issue]; complete {
+				break
+			}
+			path[issue] = struct{}{}
+			parent, cached := knownParents[issue]
+			if !cached {
+				reference, err := p.tracker.GetParentIssue(ctx, repo, issue)
+				if err != nil {
+					return nil, err
+				}
+				if reference != nil {
+					if reference.Number <= 0 || !strings.EqualFold(reference.Repository, repo.Native) {
+						return nil, errInvalidSubIssueRef
+					}
+					parent = reference.Number
+				}
+			}
+			if parent == 0 {
+				break
+			}
+			if err := addEdge(parent, issue, false); err != nil {
+				return nil, err
+			}
+			issue = parent
+		}
+		for issue := range path {
+			parentWalkDone[issue] = struct{}{}
+		}
+	}
+	for parent := range graph {
+		sort.Ints(graph[parent])
+	}
+	return graph, nil
+}
+
+func validateCurrentAndPlannedCycles(nodes map[string]domain.TrackerDependencyGraphPlanNode, refs map[string]int, currentSubIssues, currentBlockers map[int][]int) error {
 	keys := make([]string, 0, len(nodes))
 	for key := range nodes {
 		keys = append(keys, key)
@@ -555,9 +687,9 @@ func validateCurrentAndPlannedCycles(nodes map[string]domain.TrackerDependencyGr
 		for _, prerequisite := range node.PrerequisiteKeys {
 			adj[graphNode[prerequisite]] = append(adj[graphNode[prerequisite]], graphNode[key])
 		}
-		if pre, exists := facts[key]; exists && pre.ParentIssue > 0 {
-			adj[pre.ParentIssue] = append(adj[pre.ParentIssue], graphNode[key])
-		}
+	}
+	for parent, children := range currentSubIssues {
+		adj[parent] = append(adj[parent], children...)
 	}
 	for issue, blockers := range currentBlockers {
 		for _, blocker := range blockers {

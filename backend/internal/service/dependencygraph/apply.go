@@ -328,6 +328,8 @@ func (p *Planner) addPlannedEdges(ctx context.Context, repo domain.TrackerRepo, 
 func (p *Planner) verifyCurrentFacts(ctx context.Context, repo domain.TrackerRepo, operation domain.TrackerDependencyGraphOperation, requirePlannedEdges bool) error {
 	starts := make([]int, 0, len(operation.IssueNumbers))
 	knownBlockers := make(map[int][]int, len(operation.IssueNumbers))
+	knownParents := make(map[int]int, len(operation.IssueNumbers))
+	knownChildren := make(map[int][]int, len(operation.IssueNumbers))
 	for _, node := range operation.Plan.Nodes {
 		number := operation.IssueNumbers[node.Key]
 		if number == 0 {
@@ -373,6 +375,7 @@ func (p *Planner) verifyCurrentFacts(ctx context.Context, repo domain.TrackerRep
 		if actualParent != baselineParent && actualParent != wantParent || requirePlannedEdges && actualParent != wantParent {
 			return &repairError{message: "native parent relationships differ from the approved additive plan; operator repair is required"}
 		}
+		knownParents[number] = actualParent
 		blocked, err := p.tracker.ListNativeBlockedBy(ctx, repo, number)
 		if err != nil {
 			return err
@@ -405,6 +408,7 @@ func (p *Planner) verifyCurrentFacts(ctx context.Context, repo domain.TrackerRep
 		if len(actualChildren) != len(children) {
 			return &repairError{message: "a planned issue has a foreign native sub-issue; operator repair is required"}
 		}
+		knownChildren[number] = append([]int(nil), actualChildren...)
 		baselineChildren := append([]int(nil), operation.Preconditions[node.Key].Children...)
 		wantChildren := append([]int(nil), baselineChildren...)
 		plannedChildren := make([]int, 0)
@@ -452,6 +456,20 @@ func (p *Planner) verifyCurrentFacts(ctx context.Context, repo domain.TrackerRep
 	if closureErr != nil || !equalBlockerGraphs(approvedClosure, operation.BlockerGraph) {
 		return &repairError{message: "current GitHub prerequisite paths differ from the approved preview; operator repair is required"}
 	}
+	subIssueStarts := make([]int, 0, len(operation.IssueNumbers))
+	for _, number := range operation.IssueNumbers {
+		if number > 0 {
+			subIssueStarts = append(subIssueStarts, number)
+		}
+	}
+	sort.Ints(subIssueStarts)
+	currentSubIssues, subIssueErr := p.currentSubIssueGraph(ctx, repo, subIssueStarts, knownChildren, knownParents)
+	if errors.Is(subIssueErr, errSubIssueScanLimit) || errors.Is(subIssueErr, errInvalidSubIssueRef) {
+		return &repairError{message: "current GitHub parent paths could not be safely verified; operator repair is required"}
+	}
+	if subIssueErr != nil {
+		return subIssueErr
+	}
 	nodes := make(map[string]domain.TrackerDependencyGraphPlanNode, len(operation.Plan.Nodes))
 	for _, node := range operation.Plan.Nodes {
 		nodes[node.Key] = node
@@ -462,8 +480,8 @@ func (p *Planner) verifyCurrentFacts(ctx context.Context, repo domain.TrackerRep
 			refs[key] = number
 		}
 	}
-	if err := validateCurrentAndPlannedCycles(nodes, refs, operation.Preconditions, currentBlockers); err != nil {
-		return &repairError{message: "current GitHub prerequisite paths and the approved plan contain a cycle; operator repair is required"}
+	if err := validateCurrentAndPlannedCycles(nodes, refs, currentSubIssues, currentBlockers); err != nil {
+		return &repairError{message: "current GitHub parent or prerequisite paths and the approved plan contain a cycle; operator repair is required"}
 	}
 	return nil
 }
