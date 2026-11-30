@@ -174,6 +174,7 @@ type graphWriterFake struct {
 	blockedBy            map[int][]int
 	children             map[int][]int
 	nextIssue            int
+	createIssueNumbers   []int
 	createCalls          int
 	parentWrites         int
 	blockedWrites        int
@@ -339,7 +340,12 @@ func (w *graphWriterFake) CreateDependencyIssue(_ context.Context, _ domain.Trac
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	number := w.nextIssue
-	w.nextIssue++
+	if len(w.createIssueNumbers) > 0 {
+		number = w.createIssueNumbers[0]
+		w.createIssueNumbers = w.createIssueNumbers[1:]
+	} else {
+		w.nextIssue++
+	}
 	w.createCalls++
 	issue := ports.GitHubDependencyIssue{Number: number, DatabaseID: int64(number * 10), Title: title, Body: body, State: "open"}
 	w.issues[number] = issue
@@ -430,20 +436,6 @@ func graphPlannerFixture(t *testing.T) (*Planner, *plannerStoreFake, *graphWrite
 	return planner, store, writer, plan
 }
 
-func configuredRootAncestorPlan(writer *graphWriterFake) domain.TrackerDependencyGraphPlanRequest {
-	writer.issues[150] = ports.GitHubDependencyIssue{Number: 150, DatabaseID: 1500, Title: "Nested task", State: "open"}
-	writer.issues[200] = ports.GitHubDependencyIssue{Number: 200, DatabaseID: 2000, Title: "Plan root", State: "open"}
-	writer.parents[150] = 100
-	writer.children[100] = []int{150}
-	return domain.TrackerDependencyGraphPlanRequest{
-		RootKey: "root", ReleaseAssignee: "alice", CompletionPolicy: domain.TrackerNoPRCompletionClosedCompleted,
-		Nodes: []domain.TrackerDependencyGraphPlanNode{
-			{Key: "root", Issue: "#200"},
-			{Key: "task", Issue: "#150", PrerequisiteKeys: []string{"root"}},
-		},
-	}
-}
-
 func TestPreviewRejectsConfiguredRootNestedInExistingSubissueDescendants(t *testing.T) {
 	planner, store, writer, plan := graphPlannerFixture(t)
 	store.project.Config.TrackerIntake.DependencyRoots = []domain.TrackerDependencyRoot{{Issue: 150, ReleaseAssignee: "alice"}}
@@ -462,15 +454,16 @@ func TestPreviewRejectsConfiguredRootNestedInExistingSubissueDescendants(t *test
 	}
 }
 
-func TestPreviewRejectsPlannedIssueUnderConfiguredRootAncestor(t *testing.T) {
-	planner, store, writer, _ := graphPlannerFixture(t)
-	plan := configuredRootAncestorPlan(writer)
-	store.project.Config.TrackerIntake.DependencyRoots = []domain.TrackerDependencyRoot{{Issue: 100, ReleaseAssignee: "alice"}}
+func TestPreviewRejectsExistingRootWithHistoricalParentPath(t *testing.T) {
+	planner, store, writer, plan := graphPlannerFixture(t)
+	writer.issues[90] = ports.GitHubDependencyIssue{Number: 90, DatabaseID: 900, Title: "Existing parent", State: "open"}
+	writer.parents[100] = 90
+	store.project.Config.TrackerIntake.DependencyRoots = []domain.TrackerDependencyRoot{{Issue: 90, ReleaseAssignee: "alice"}}
 
 	_, err := planner.Preview(context.Background(), "demo", plan)
 	var apiError *apierr.Error
 	if !errors.As(err, &apiError) || apiError.Code != "DEPENDENCY_GRAPH_INVALID" {
-		t.Fatalf("Preview error = %v, want configured-root ancestor rejection", err)
+		t.Fatalf("Preview error = %v, want historical parent-path rejection", err)
 	}
 	if writer.createCalls != 0 || writer.parentWrites != 0 || writer.blockedWrites != 0 || store.creates != 0 {
 		t.Fatalf("overlapping preview caused writes: creates=%d parents=%d blocked=%d operations=%d", writer.createCalls, writer.parentWrites, writer.blockedWrites, store.creates)
@@ -496,11 +489,10 @@ func TestPreviewRejectsNewRootWhenProjectRootLimitIsReached(t *testing.T) {
 }
 
 func TestApplyRejectsConfiguredRootAncestorAddedBeforePublication(t *testing.T) {
-	planner, store, writer, _ := graphPlannerFixture(t)
-	plan := configuredRootAncestorPlan(writer)
+	planner, store, writer, plan := graphPlannerFixture(t)
 	preview, err := planner.Preview(context.Background(), "demo", plan)
 	if err != nil {
-		t.Fatalf("Preview before configured ancestor is registered: %v", err)
+		t.Fatalf("Preview before root is registered: %v", err)
 	}
 	writer.afterBlockedWrite = func() {
 		store.project.Config.TrackerIntake.DependencyRoots = []domain.TrackerDependencyRoot{{Issue: 100, ReleaseAssignee: "alice"}}
@@ -510,7 +502,7 @@ func TestApplyRejectsConfiguredRootAncestorAddedBeforePublication(t *testing.T) 
 	if err != nil || result.State != "needs_repair" || !result.RepairRequired {
 		t.Fatalf("Apply after configured ancestor appears = %#v, err=%v; want fenced repair state", result, err)
 	}
-	if writer.createCalls != 0 || writer.parentWrites != 0 || writer.blockedWrites != 1 {
+	if writer.createCalls != 2 || writer.parentWrites != 2 || writer.blockedWrites != 1 {
 		t.Fatalf("publication wrote unexpected graph facts: creates=%d parents=%d blocked=%d", writer.createCalls, writer.parentWrites, writer.blockedWrites)
 	}
 	if !store.active || len(store.project.Config.TrackerIntake.DependencyRoots) != 1 || store.project.Config.TrackerIntake.DependencyRoots[0].Issue != 100 {
@@ -581,45 +573,36 @@ func TestApplyPublishesNativeGraphUnassignedAndRetriesWithoutDuplicates(t *testi
 	}
 }
 
-func TestApplyBlockerScanReservesCapacityForNewPlanIssues(t *testing.T) {
+func TestApplyCreatesMaxSizeNewTreeInTopologicalOrder(t *testing.T) {
 	planner, store, writer, _ := graphPlannerFixture(t)
 	writer.nextIssue = 1000
-	writer.blockedBy[100] = []int{900}
 
 	plan := domain.TrackerDependencyGraphPlanRequest{
 		RootKey: "root", ReleaseAssignee: "alice", CompletionPolicy: domain.TrackerNoPRCompletionClosedCompleted,
-		Nodes: []domain.TrackerDependencyGraphPlanNode{{Key: "root", Issue: "#100"}},
+		Nodes: []domain.TrackerDependencyGraphPlanNode{{Key: "root", NewIssue: &domain.TrackerDependencyGraphNewIssue{Title: "Root"}}},
 	}
 	parentKey := "root"
-	for number := 101; number <= 298; number++ {
-		key := "node-" + strconv.Itoa(number)
-		writer.issues[number] = ports.GitHubDependencyIssue{
-			Number: number, DatabaseID: int64(number * 10), Title: "Existing " + strconv.Itoa(number), State: "open",
-		}
-		writer.parents[number] = number - 1
-		writer.children[number-1] = append(writer.children[number-1], number)
+	for index := 1; index < domain.MaxTrackerDependencyPlanNodes; index++ {
+		key := "node-" + strconv.Itoa(index)
 		plan.Nodes = append(plan.Nodes, domain.TrackerDependencyGraphPlanNode{
-			Key: key, Issue: "#" + strconv.Itoa(number), ParentKey: parentKey,
+			Key: key, NewIssue: &domain.TrackerDependencyGraphNewIssue{Title: "Task " + strconv.Itoa(index)}, ParentKey: parentKey,
 		})
 		parentKey = key
 	}
-	plan.Nodes = append(plan.Nodes, domain.TrackerDependencyGraphPlanNode{
-		Key: "new", NewIssue: &domain.TrackerDependencyGraphNewIssue{Title: "New task"}, ParentKey: parentKey,
-	})
 
 	if len(plan.Nodes) != domain.MaxTrackerDependencyPlanNodes {
 		t.Fatalf("plan node count = %d, want %d", len(plan.Nodes), domain.MaxTrackerDependencyPlanNodes)
 	}
 	preview, err := planner.Preview(context.Background(), "demo", plan)
 	if err != nil {
-		t.Fatalf("Preview with 199 existing issues and one external blocker: %v", err)
+		t.Fatalf("Preview max-size new tree: %v", err)
 	}
 	result, err := planner.Apply(context.Background(), "demo", approvedApply("demo", plan, preview))
 	if err != nil || result.State != "published" || result.RepairRequired {
-		t.Fatalf("Apply at the blocker scan limit = %#v, err=%v", result, err)
+		t.Fatalf("Apply max-size new tree = %#v, err=%v", result, err)
 	}
-	if result.IssueNumbers["new"] != 1000 || writer.createCalls != 1 || writer.parentWrites != 1 || writer.blockedWrites != 0 {
-		t.Fatalf("published graph calls: issue=%d creates=%d parents=%d blockers=%d", result.IssueNumbers["new"], writer.createCalls, writer.parentWrites, writer.blockedWrites)
+	if result.IssueNumbers["root"] != 1000 || result.IssueNumbers["node-199"] != 1199 || writer.createCalls != domain.MaxTrackerDependencyPlanNodes || writer.parentWrites != domain.MaxTrackerDependencyPlanNodes-1 || writer.blockedWrites != 0 {
+		t.Fatalf("published graph calls: root=%d last=%d creates=%d parents=%d blockers=%d", result.IssueNumbers["root"], result.IssueNumbers["node-199"], writer.createCalls, writer.parentWrites, writer.blockedWrites)
 	}
 	if store.active || store.operation[preview.IdempotencyKey].State != "published" {
 		t.Fatalf("successful operation remained fenced: active=%t operation=%#v", store.active, store.operation[preview.IdempotencyKey])
@@ -754,8 +737,6 @@ func TestApplyResumesNeedsRepairAfterOperatorRepairsProviderFacts(t *testing.T) 
 
 func TestApplyRejectsBlockerClosureDriftWhenResumingNeedsRepairOperation(t *testing.T) {
 	planner, store, writer, plan := graphPlannerFixture(t)
-	writer.blockedBy[100] = []int{150}
-	writer.blockedBy[150] = []int{160}
 	writer.rootTitleAfterCreate = "Root changed during apply"
 	preview, err := planner.Preview(context.Background(), "demo", plan)
 	if err != nil {
@@ -775,6 +756,8 @@ func TestApplyRejectsBlockerClosureDriftWhenResumingNeedsRepairOperation(t *test
 	root := writer.issues[100]
 	root.Title = "Root"
 	writer.issues[100] = root
+	writer.issues[150] = ports.GitHubDependencyIssue{Number: 150, DatabaseID: 1500, Title: "New blocker", State: "open"}
+	writer.blockedBy[100] = []int{150}
 	writer.blockedBy[150] = []int{161}
 	writer.rootTitleAfterCreate = ""
 	beforeCreates, beforeParents, beforeBlocked := writer.createCalls, writer.parentWrites, writer.blockedWrites
@@ -797,8 +780,6 @@ func TestApplyRejectsBlockerClosureDriftWhenResumingNeedsRepairOperation(t *test
 
 func TestApplyRejectsUnplannedBlockerClosureDriftAfterOperationCreation(t *testing.T) {
 	planner, store, writer, plan := graphPlannerFixture(t)
-	writer.blockedBy[100] = []int{150}
-	writer.blockedBy[150] = []int{160}
 	preview, err := planner.Preview(context.Background(), "demo", plan)
 	if err != nil {
 		t.Fatal(err)
@@ -808,6 +789,9 @@ func TestApplyRejectsUnplannedBlockerClosureDriftAfterOperationCreation(t *testi
 		plannerStoreFake: store,
 		afterCreate: func() {
 			writer.mu.Lock()
+			writer.issues[150] = ports.GitHubDependencyIssue{Number: 150, DatabaseID: 1500, Title: "New blocker", State: "open"}
+			writer.issues[160] = ports.GitHubDependencyIssue{Number: 160, DatabaseID: 1600, Title: "Transitive blocker", State: "open"}
+			writer.blockedBy[100] = []int{150}
 			writer.blockedBy[150] = []int{161}
 			writer.mu.Unlock()
 		},
@@ -820,49 +804,34 @@ func TestApplyRejectsUnplannedBlockerClosureDriftAfterOperationCreation(t *testi
 		t.Fatalf("Apply wrote GitHub after approved blocker closure drift: creates=%d parents=%d blocked=%d", writer.createCalls, writer.parentWrites, writer.blockedWrites)
 	}
 	operation, exists := store.operation[preview.IdempotencyKey]
-	if !exists || !equalBlockerGraphs(operation.BlockerGraph, map[int][]int{100: {150}, 150: {160}, 160: {}}) {
+	if !exists || !equalBlockerGraphs(operation.BlockerGraph, map[int][]int{100: {}}) {
 		t.Fatalf("durable operation lost the Preview blocker closure: %#v", operation.BlockerGraph)
 	}
 }
 
-func TestApplyRejectsParentCycleThroughUnplannedSubIssuesAfterOperationCreation(t *testing.T) {
-	planner, store, writer, _ := graphPlannerFixture(t)
-	writer.issues[170] = ports.GitHubDependencyIssue{Number: 170, DatabaseID: 1700, Title: "Descendant", State: "open"}
-	writer.issues[200] = ports.GitHubDependencyIssue{Number: 200, DatabaseID: 2000, Title: "Plan root", State: "open"}
-	writer.parents[120] = 100
-	writer.parents[160] = 130
-	writer.parents[170] = 160
-	writer.children[100] = []int{120}
-	writer.children[130] = []int{160}
-	writer.children[160] = []int{170}
-	plan := domain.TrackerDependencyGraphPlanRequest{
-		RootKey: "root", ReleaseAssignee: "alice", CompletionPolicy: domain.TrackerNoPRCompletionClosedCompleted,
-		Nodes: []domain.TrackerDependencyGraphPlanNode{
-			{Key: "root", Issue: "#200"},
-			{Key: "ancestor", Issue: "#100", ParentKey: "descendant"},
-			{Key: "descendant", Issue: "#170", PrerequisiteKeys: []string{"root"}},
-		},
-	}
+func TestApplyRejectsHistoricalParentDriftAfterOperationCreation(t *testing.T) {
+	planner, store, writer, plan := graphPlannerFixture(t)
 	preview, err := planner.Preview(context.Background(), "demo", plan)
 	if err != nil {
-		t.Fatalf("Preview before parent-path drift: %v", err)
+		t.Fatalf("Preview before parent drift: %v", err)
 	}
 
 	planner.store = &plannerStoreAfterCreate{
 		plannerStoreFake: store,
 		afterCreate: func() {
 			writer.mu.Lock()
-			writer.parents[130] = 120
-			writer.children[120] = []int{130}
+			writer.issues[120] = ports.GitHubDependencyIssue{Number: 120, DatabaseID: 1200, Title: "Unexpected parent", State: "open"}
+			writer.parents[100] = 120
+			writer.children[120] = []int{100}
 			writer.mu.Unlock()
 		},
 	}
 	result, err := planner.Apply(context.Background(), "demo", approvedApply("demo", plan, preview))
 	if err != nil || result.State != "needs_repair" || !result.RepairRequired {
-		t.Fatalf("Apply after current parent path becomes cyclic = %#v, err=%v; want needs_repair", result, err)
+		t.Fatalf("Apply after historical parent drift = %#v, err=%v; want needs_repair", result, err)
 	}
 	if writer.createCalls != 0 || writer.parentWrites != 0 || writer.blockedWrites != 0 {
-		t.Fatalf("Apply wrote GitHub after current parent-cycle drift: creates=%d parents=%d blocked=%d", writer.createCalls, writer.parentWrites, writer.blockedWrites)
+		t.Fatalf("Apply wrote GitHub after historical parent drift: creates=%d parents=%d blocked=%d", writer.createCalls, writer.parentWrites, writer.blockedWrites)
 	}
 	operation, exists := store.operation[preview.IdempotencyKey]
 	if !exists || operation.State != "needs_repair" {
@@ -1014,16 +983,12 @@ func TestApplyValidatesReleaseAssigneeBeforeProviderCall(t *testing.T) {
 
 func TestPreviewRejectsCycleThroughUnplannedBlockedByIssues(t *testing.T) {
 	planner, _, writer, _ := graphPlannerFixture(t)
-	writer.issues[101] = ports.GitHubDependencyIssue{Number: 101, DatabaseID: 1010, Title: "Task B", State: "open"}
 	writer.issues[120] = ports.GitHubDependencyIssue{Number: 120, DatabaseID: 1200, Title: "Intermediate blocker", State: "open"}
+	writer.blockedBy[100] = []int{120}
 	writer.blockedBy[120] = []int{100}
-	writer.blockedBy[101] = []int{120}
 	plan := domain.TrackerDependencyGraphPlanRequest{
-		RootKey: "a", ReleaseAssignee: "alice", CompletionPolicy: domain.TrackerNoPRCompletionClosedCompleted,
-		Nodes: []domain.TrackerDependencyGraphPlanNode{
-			{Key: "a", Issue: "#100", PrerequisiteKeys: []string{"b"}},
-			{Key: "b", Issue: "#101"},
-		},
+		RootKey: "root", ReleaseAssignee: "alice", CompletionPolicy: domain.TrackerNoPRCompletionClosedCompleted,
+		Nodes: []domain.TrackerDependencyGraphPlanNode{{Key: "root", Issue: "#100"}},
 	}
 
 	_, err := planner.Preview(context.Background(), "demo", plan)
@@ -1040,18 +1005,15 @@ func TestPreviewRejectsParentCycleThroughUnplannedSubIssues(t *testing.T) {
 	planner, store, writer, _ := graphPlannerFixture(t)
 	writer.issues[120] = ports.GitHubDependencyIssue{Number: 120, DatabaseID: 1200, Title: "Intermediate", State: "open"}
 	writer.issues[150] = ports.GitHubDependencyIssue{Number: 150, DatabaseID: 1500, Title: "Descendant", State: "open"}
-	writer.issues[200] = ports.GitHubDependencyIssue{Number: 200, DatabaseID: 2000, Title: "Plan root", State: "open"}
 	writer.parents[120] = 100
 	writer.parents[150] = 120
+	writer.parents[100] = 150
 	writer.children[100] = []int{120}
 	writer.children[120] = []int{150}
+	writer.children[150] = []int{100}
 	plan := domain.TrackerDependencyGraphPlanRequest{
 		RootKey: "root", ReleaseAssignee: "alice", CompletionPolicy: domain.TrackerNoPRCompletionClosedCompleted,
-		Nodes: []domain.TrackerDependencyGraphPlanNode{
-			{Key: "root", Issue: "#200"},
-			{Key: "ancestor", Issue: "#100", ParentKey: "descendant"},
-			{Key: "descendant", Issue: "#150", PrerequisiteKeys: []string{"root"}},
-		},
+		Nodes: []domain.TrackerDependencyGraphPlanNode{{Key: "root", Issue: "#100"}},
 	}
 
 	_, err := planner.Preview(context.Background(), "demo", plan)
@@ -1061,6 +1023,156 @@ func TestPreviewRejectsParentCycleThroughUnplannedSubIssues(t *testing.T) {
 	}
 	if writer.createCalls != 0 || writer.parentWrites != 0 || writer.blockedWrites != 0 || store.creates != 0 {
 		t.Fatalf("cyclic preview caused writes: creates=%d parents=%d blocked=%d operations=%d", writer.createCalls, writer.parentWrites, writer.blockedWrites, store.creates)
+	}
+}
+
+func TestPreviewReturnsStableTopologicalCreationOrderForBranchingPlan(t *testing.T) {
+	planner, _, _, _ := graphPlannerFixture(t)
+	plan := domain.TrackerDependencyGraphPlanRequest{
+		RootKey: "z-root", ReleaseAssignee: "alice", CompletionPolicy: domain.TrackerNoPRCompletionClosedCompleted,
+		Nodes: []domain.TrackerDependencyGraphPlanNode{
+			{Key: "m-join", NewIssue: &domain.TrackerDependencyGraphNewIssue{Title: "Join"}, ParentKey: "z-root", PrerequisiteKeys: []string{"a-left", "b-right"}},
+			{Key: "b-right", NewIssue: &domain.TrackerDependencyGraphNewIssue{Title: "Right"}, ParentKey: "z-root"},
+			{Key: "a-left", NewIssue: &domain.TrackerDependencyGraphNewIssue{Title: "Left"}, ParentKey: "z-root"},
+			{Key: "z-root", NewIssue: &domain.TrackerDependencyGraphNewIssue{Title: "Root"}},
+		},
+	}
+	preview, err := planner.Preview(context.Background(), "demo", plan)
+	if err != nil {
+		t.Fatalf("Preview: %v", err)
+	}
+	want := []string{"z-root", "a-left", "b-right", "m-join"}
+	if strings.Join(preview.CreationOrder, ",") != strings.Join(want, ",") {
+		t.Fatalf("creation order = %v, want %v", preview.CreationOrder, want)
+	}
+}
+
+func TestApplyUsesPreviewOrderAndAcceptsNonconsecutiveIssueNumbers(t *testing.T) {
+	planner, _, writer, _ := graphPlannerFixture(t)
+	writer.createIssueNumbers = []int{200, 207, 230, 300}
+	plan := domain.TrackerDependencyGraphPlanRequest{
+		RootKey: "z-root", ReleaseAssignee: "alice", CompletionPolicy: domain.TrackerNoPRCompletionClosedCompleted,
+		Nodes: []domain.TrackerDependencyGraphPlanNode{
+			{Key: "m-join", NewIssue: &domain.TrackerDependencyGraphNewIssue{Title: "Join"}, ParentKey: "z-root", PrerequisiteKeys: []string{"a-left", "b-right"}},
+			{Key: "b-right", NewIssue: &domain.TrackerDependencyGraphNewIssue{Title: "Right"}, ParentKey: "z-root"},
+			{Key: "a-left", NewIssue: &domain.TrackerDependencyGraphNewIssue{Title: "Left"}, ParentKey: "z-root"},
+			{Key: "z-root", NewIssue: &domain.TrackerDependencyGraphNewIssue{Title: "Root"}},
+		},
+	}
+	preview, err := planner.Preview(context.Background(), "demo", plan)
+	if err != nil {
+		t.Fatalf("Preview: %v", err)
+	}
+	result, err := planner.Apply(context.Background(), "demo", approvedApply("demo", plan, preview))
+	if err != nil || result.State != "published" {
+		t.Fatalf("Apply = %#v, err=%v", result, err)
+	}
+	wantNumbers := map[string]int{"z-root": 200, "a-left": 207, "b-right": 230, "m-join": 300}
+	for key, want := range wantNumbers {
+		if result.IssueNumbers[key] != want {
+			t.Errorf("issue number for %q = %d, want %d", key, result.IssueNumbers[key], want)
+		}
+	}
+	if writer.parents[207] != 200 || writer.parents[230] != 200 || writer.parents[300] != 200 || !containsNumber(writer.blockedBy[300], 207) || !containsNumber(writer.blockedBy[300], 230) {
+		t.Fatalf("branching edges = parents:%v blockers:%v", writer.parents, writer.blockedBy)
+	}
+}
+
+func TestApplyFencesBackwardMappedEdgeBeforeRelationshipWrites(t *testing.T) {
+	planner, store, writer, _ := graphPlannerFixture(t)
+	writer.createIssueNumbers = []int{200, 207, 400, 300}
+	plan := domain.TrackerDependencyGraphPlanRequest{
+		RootKey: "z-root", ReleaseAssignee: "alice", CompletionPolicy: domain.TrackerNoPRCompletionClosedCompleted,
+		Nodes: []domain.TrackerDependencyGraphPlanNode{
+			{Key: "m-join", NewIssue: &domain.TrackerDependencyGraphNewIssue{Title: "Join"}, ParentKey: "z-root", PrerequisiteKeys: []string{"a-left", "b-right"}},
+			{Key: "b-right", NewIssue: &domain.TrackerDependencyGraphNewIssue{Title: "Right"}, ParentKey: "z-root"},
+			{Key: "a-left", NewIssue: &domain.TrackerDependencyGraphNewIssue{Title: "Left"}, ParentKey: "z-root"},
+			{Key: "z-root", NewIssue: &domain.TrackerDependencyGraphNewIssue{Title: "Root"}},
+		},
+	}
+	preview, err := planner.Preview(context.Background(), "demo", plan)
+	if err != nil {
+		t.Fatalf("Preview: %v", err)
+	}
+	result, err := planner.Apply(context.Background(), "demo", approvedApply("demo", plan, preview))
+	if err != nil || result.State != "needs_repair" || !result.RepairRequired {
+		t.Fatalf("Apply = %#v, err=%v; want fenced repair state", result, err)
+	}
+	if writer.createCalls != 4 || writer.parentWrites != 0 || writer.blockedWrites != 0 {
+		t.Fatalf("relationship writes occurred before mapped-order validation: creates=%d parents=%d blocked=%d", writer.createCalls, writer.parentWrites, writer.blockedWrites)
+	}
+	if !store.active || store.operation[preview.IdempotencyKey].GraphVerified {
+		t.Fatalf("invalid mapped order was published or unfenced: active=%t operation=%#v", store.active, store.operation[preview.IdempotencyKey])
+	}
+}
+
+func TestPreviewRejectsBackwardKnownIssueEdgeBeforeWrites(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		plan domain.TrackerDependencyGraphPlanRequest
+	}{
+		{
+			name: "parent edge",
+			plan: domain.TrackerDependencyGraphPlanRequest{
+				RootKey: "root", ReleaseAssignee: "alice", CompletionPolicy: domain.TrackerNoPRCompletionClosedCompleted,
+				Nodes: []domain.TrackerDependencyGraphPlanNode{{Key: "root", Issue: "#200"}, {Key: "child", Issue: "#100", ParentKey: "root"}},
+			},
+		},
+		{
+			name: "blocked-by edge uses blocker-to-dependent direction",
+			plan: domain.TrackerDependencyGraphPlanRequest{
+				RootKey: "dependent", ReleaseAssignee: "alice", CompletionPolicy: domain.TrackerNoPRCompletionClosedCompleted,
+				Nodes: []domain.TrackerDependencyGraphPlanNode{{Key: "dependent", Issue: "#100", PrerequisiteKeys: []string{"blocker"}}, {Key: "blocker", Issue: "#200"}},
+			},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			planner, store, writer, _ := graphPlannerFixture(t)
+			writer.issues[200] = ports.GitHubDependencyIssue{Number: 200, DatabaseID: 2000, Title: "Later issue", State: "open"}
+			_, err := planner.Preview(context.Background(), "demo", test.plan)
+			if err == nil || !strings.Contains(err.Error(), "must increase GitHub issue numbers") {
+				t.Fatalf("Preview error = %v, want backward known edge rejection", err)
+			}
+			if writer.createCalls != 0 || writer.parentWrites != 0 || writer.blockedWrites != 0 || store.creates != 0 {
+				t.Fatalf("backward known edge caused writes: creates=%d parents=%d blocked=%d operations=%d", writer.createCalls, writer.parentWrites, writer.blockedWrites, store.creates)
+			}
+		})
+	}
+}
+
+func TestPreviewRejectsBackwardEdgeInHiddenExistingAncestorPath(t *testing.T) {
+	planner, store, writer, plan := graphPlannerFixture(t)
+	writer.issues[90] = ports.GitHubDependencyIssue{Number: 90, DatabaseID: 900, Title: "Direct ancestor", State: "open"}
+	writer.issues[120] = ports.GitHubDependencyIssue{Number: 120, DatabaseID: 1200, Title: "Hidden ancestor", State: "open"}
+	writer.parents[100] = 90
+	writer.parents[90] = 120
+	_, err := planner.Preview(context.Background(), "demo", plan)
+	if err == nil || !strings.Contains(err.Error(), "#120 -> #90 does not increase issue numbers") {
+		t.Fatalf("Preview error = %v, want backward hidden-ancestor edge rejection", err)
+	}
+	if writer.createCalls != 0 || writer.parentWrites != 0 || writer.blockedWrites != 0 || store.creates != 0 {
+		t.Fatalf("hidden backward edge caused writes: creates=%d parents=%d blocked=%d operations=%d", writer.createCalls, writer.parentWrites, writer.blockedWrites, store.creates)
+	}
+}
+
+func TestPreviewRejectsMixedHistoricalRelationshipPlan(t *testing.T) {
+	planner, store, writer, _ := graphPlannerFixture(t)
+	writer.issues[150] = ports.GitHubDependencyIssue{Number: 150, DatabaseID: 1500, Title: "Existing child", State: "open"}
+	writer.parents[150] = 100
+	writer.children[100] = []int{150}
+	plan := domain.TrackerDependencyGraphPlanRequest{
+		RootKey: "root", ReleaseAssignee: "alice", CompletionPolicy: domain.TrackerNoPRCompletionClosedCompleted,
+		Nodes: []domain.TrackerDependencyGraphPlanNode{
+			{Key: "root", Issue: "#100"},
+			{Key: "child", Issue: "#150", ParentKey: "root"},
+		},
+	}
+	_, err := planner.Preview(context.Background(), "demo", plan)
+	if err == nil || !strings.Contains(err.Error(), "mixed historical graphs are unsupported") {
+		t.Fatalf("Preview error = %v, want mixed historical relationship rejection", err)
+	}
+	if writer.createCalls != 0 || writer.parentWrites != 0 || writer.blockedWrites != 0 || store.creates != 0 {
+		t.Fatalf("mixed historical plan caused writes: creates=%d parents=%d blocked=%d operations=%d", writer.createCalls, writer.parentWrites, writer.blockedWrites, store.creates)
 	}
 }
 
@@ -1087,17 +1199,13 @@ func TestPreviewFailsClosedWhenCurrentSubIssueGraphExceedsBound(t *testing.T) {
 
 func TestPreviewFailsClosedWhenCurrentBlockedByGraphExceedsBound(t *testing.T) {
 	planner, store, writer, _ := graphPlannerFixture(t)
-	writer.issues[101] = ports.GitHubDependencyIssue{Number: 101, DatabaseID: 1010, Title: "Task B", State: "open"}
+	writer.blockedBy[100] = []int{1000}
 	for number := 1000; number < 1200; number++ {
 		writer.blockedBy[number] = []int{number + 1}
 	}
-	writer.blockedBy[101] = []int{1000}
 	plan := domain.TrackerDependencyGraphPlanRequest{
-		RootKey: "a", ReleaseAssignee: "alice", CompletionPolicy: domain.TrackerNoPRCompletionClosedCompleted,
-		Nodes: []domain.TrackerDependencyGraphPlanNode{
-			{Key: "a", Issue: "#100", PrerequisiteKeys: []string{"b"}},
-			{Key: "b", Issue: "#101"},
-		},
+		RootKey: "root", ReleaseAssignee: "alice", CompletionPolicy: domain.TrackerNoPRCompletionClosedCompleted,
+		Nodes: []domain.TrackerDependencyGraphPlanNode{{Key: "root", Issue: "#100"}},
 	}
 
 	_, err := planner.Preview(context.Background(), "demo", plan)
@@ -1113,46 +1221,25 @@ func TestPreviewFailsClosedWhenCurrentBlockedByGraphExceedsBound(t *testing.T) {
 func TestPreviewEnforcesGitHubSubIssueFanoutLimit(t *testing.T) {
 	tests := []struct {
 		name                 string
-		existingChildren     int
 		plannedChildren      int
-		includeExistingChild bool
-		newParent            bool
 		wantPreviewRejection bool
 	}{
-		{name: "existing children plus planned addition reaches limit", existingChildren: 99, plannedChildren: 1},
-		{name: "existing children plus planned addition exceeds limit", existingChildren: 100, plannedChildren: 1, wantPreviewRejection: true},
-		{name: "already linked planned child is not counted twice", existingChildren: 100, plannedChildren: 1, includeExistingChild: true},
-		{name: "new parent planned fanout exceeds limit", plannedChildren: domain.MaxTrackerDependencySubIssuesPerParent + 1, newParent: true, wantPreviewRejection: true},
+		{name: "new parent reaches GitHub limit", plannedChildren: domain.MaxTrackerDependencySubIssuesPerParent},
+		{name: "new parent exceeds GitHub limit", plannedChildren: domain.MaxTrackerDependencySubIssuesPerParent + 1, wantPreviewRejection: true},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			planner, store, writer, _ := graphPlannerFixture(t)
 			plan := domain.TrackerDependencyGraphPlanRequest{
 				RootKey: "root", ReleaseAssignee: "alice", CompletionPolicy: domain.TrackerNoPRCompletionClosedCompleted,
-			}
-			if test.newParent {
-				plan.Nodes = append(plan.Nodes, domain.TrackerDependencyGraphPlanNode{
-					Key: "root", NewIssue: &domain.TrackerDependencyGraphNewIssue{Title: "Root task"},
-				})
-			} else {
-				plan.Nodes = append(plan.Nodes, domain.TrackerDependencyGraphPlanNode{Key: "root", Issue: "#100"})
-				for i := 0; i < test.existingChildren; i++ {
-					writer.children[100] = append(writer.children[100], 300+i)
-				}
+				Nodes: []domain.TrackerDependencyGraphPlanNode{{Key: "root", NewIssue: &domain.TrackerDependencyGraphNewIssue{Title: "Root task"}}},
 			}
 			for i := 0; i < test.plannedChildren; i++ {
 				child := domain.TrackerDependencyGraphPlanNode{
 					Key:       "child-" + strconv.Itoa(i),
 					ParentKey: "root",
 				}
-				if test.includeExistingChild {
-					childNumber := writer.children[100][0]
-					writer.issues[childNumber] = ports.GitHubDependencyIssue{Number: childNumber, DatabaseID: int64(childNumber * 10), Title: "Existing child", State: "open"}
-					writer.parents[childNumber] = 100
-					child.Issue = "#" + strconv.Itoa(childNumber)
-				} else {
-					child.NewIssue = &domain.TrackerDependencyGraphNewIssue{Title: "Planned child " + strconv.Itoa(i)}
-				}
+				child.NewIssue = &domain.TrackerDependencyGraphNewIssue{Title: "Planned child " + strconv.Itoa(i)}
 				plan.Nodes = append(plan.Nodes, child)
 			}
 

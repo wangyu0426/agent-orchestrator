@@ -99,8 +99,29 @@ provider reads only. It checks that tracker intake is explicitly enabled for
 the project, the target repository is the project's configured GitHub
 repository, every existing issue belongs to that repository and is an open
 issue, the release assignee is valid, the plan is connected to one root and
-acyclic, and planned parent changes do not replace an existing parent. The
-preview also reads the current native parent, sub-issue, and `blocked_by`
+acyclic, and planned parent changes do not replace an existing parent.
+
+The managed publication contract supports a new tree or one isolated existing
+root with new descendants. It rejects existing prerequisite nodes, existing
+non-root plan nodes, and roots already connected to historical parent, child,
+or prerequisite relationships; this first slice does not repair or rewrite
+arbitrary historical graphs. External prerequisites are deferred until their
+relevant existing closure can be verified under the managed ordering and
+resolver contract.
+
+For AO-managed edges, parent -> child and prerequisite -> dependent must
+strictly increase GitHub issue numbers. GitHub stores `blocked_by` in the
+opposite direction, so its blocker number must be lower than its dependent's
+number. Preview checks known numbers and the relevant observed parent and
+prerequisite closures, and returns `creationOrder`: a deterministic
+topological order with stable node-key tie breaks. Apply creates missing
+issues in that order, then verifies every mapped edge's actual issue numbers
+before writing any relationship. It rechecks relevant GitHub relationships
+before publication and fails closed for backward or unverifiable edges. The
+invariant proves acyclicity only for the graph it covers; manually configured
+roots and the resolver's defensive cycle detection are unchanged.
+
+The preview reads current native parent, sub-issue, and `blocked_by`
 relationships. It follows existing `blocked_by` paths through unplanned issues
 to reject cycles, bounded to 200 issues and 1,000 edges. It also walks existing
 descendants to reject overlap with configured dependency roots, bounded to 200
@@ -137,10 +158,11 @@ Example preview request:
 ```
 
 The response includes canonical repository and planner identity, a `planHash`,
-provider `snapshotDigest`, expected base, proposed additive mutations, a
-random `idempotencyKey`, and a short-lived `approvalToken`. The token binds the
-project, identity, plan hash, expiry, and exact idempotency key. Use that same
-key for the initial apply and every retry; previewing again creates a new key.
+provider `snapshotDigest`, expected base, `creationOrder`, proposed additive
+mutations, a random `idempotencyKey`, and a short-lived `approvalToken`. The
+token binds the project, identity, plan hash, expiry, and exact idempotency key.
+Use that same key for the initial apply and every retry; previewing again
+creates a new key.
 The hash covers the normalized plan, project,
 repository, identity, completion policy, base, configured roots, and existing
 issue facts used by preview. Any changed fact requires a new preview.

@@ -26947,6 +26947,10 @@ components:
           type: string
         completionPolicy:
           type: string
+        creationOrder:
+          items:
+            type: string
+          type: array
         expectedBase:
           type: string
         expiresAt:
@@ -26988,6 +26992,7 @@ components:
       - approvalToken
       - expiresAt
       - snapshotDigest
+      - creationOrder
       - nodes
       - mutations
       type: object

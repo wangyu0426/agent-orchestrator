@@ -179,6 +179,7 @@ type TrackerDependencyGraphPreview struct {
 	ExpiresAt        time.Time                               `json:"expiresAt"`
 	SnapshotDigest   string                                  `json:"snapshotDigest"`
 	RootIssue        int                                     `json:"rootIssue,omitempty" minimum:"1"`
+	CreationOrder    []string                                `json:"creationOrder"`
 	Nodes            []TrackerDependencyGraphPlanPreviewNode `json:"nodes"`
 	Mutations        []TrackerDependencyGraphPlannedMutation `json:"mutations"`
 }
