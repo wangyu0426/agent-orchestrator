@@ -170,7 +170,7 @@ func reapExitedAdoptedProviderChildren(hostPID, providerPID int, baseline map[li
 			continue
 		}
 		ppid, processGroup, state, startTime, statErr := linuxProcessSnapshot(pid)
-		if errors.Is(statErr, os.ErrNotExist) {
+		if linuxProcEntryDisappeared(statErr) {
 			continue
 		}
 		if statErr != nil {
@@ -200,7 +200,7 @@ func reapExitedAdoptedProviderChildren(hostPID, providerPID int, baseline map[li
 			continue
 		}
 		checkPPID, checkProcessGroup, checkState, checkStart, checkErr := linuxProcessSnapshot(pid)
-		if errors.Is(checkErr, os.ErrNotExist) {
+		if linuxProcEntryDisappeared(checkErr) {
 			_ = unix.Close(pidfd)
 			continue
 		}
@@ -289,7 +289,7 @@ func terminateAdoptedProviderProcesses(hostPID, providerPID int, baseline map[li
 				continue
 			}
 			ppid, startTime, statErr := linuxProcessStat(pid)
-			if errors.Is(statErr, os.ErrNotExist) {
+			if linuxProcEntryDisappeared(statErr) {
 				continue
 			}
 			if statErr != nil {
@@ -314,7 +314,7 @@ func terminateAdoptedProviderProcesses(hostPID, providerPID int, baseline map[li
 			// Recheck through the pinned pid before signaling. PidfdSendSignal
 			// cannot be redirected to an unrelated process by PID reuse.
 			checkPPID, checkStart, checkErr := linuxProcessStat(pid)
-			if errors.Is(checkErr, os.ErrNotExist) {
+			if linuxProcEntryDisappeared(checkErr) {
 				_ = unix.Close(pidfd)
 				continue
 			}
@@ -390,7 +390,7 @@ func terminateAdoptedProviderProcesses(hostPID, providerPID int, baseline map[li
 					continue
 				}
 				ppid, startTime, statErr := linuxProcessStat(pid)
-				if errors.Is(statErr, os.ErrNotExist) {
+				if linuxProcEntryDisappeared(statErr) {
 					continue
 				}
 				if statErr != nil {
@@ -423,7 +423,7 @@ func directChildIdentities(pid int) (map[linuxProcessKey]struct{}, error) {
 	identities := make(map[linuxProcessKey]struct{}, len(pids))
 	for _, childPID := range pids {
 		ppid, start, err := linuxProcessStat(childPID)
-		if errors.Is(err, os.ErrNotExist) {
+		if linuxProcEntryDisappeared(err) {
 			continue
 		}
 		if err != nil {
@@ -448,7 +448,7 @@ func directChildPIDs(pid int) ([]int, error) {
 		}
 		childrenPath := fmt.Sprintf("/proc/%d/task/%s/children", pid, task.Name())
 		data, err := os.ReadFile(childrenPath)
-		if errors.Is(err, os.ErrNotExist) {
+		if linuxProcEntryDisappeared(err) {
 			continue
 		}
 		if err != nil {
@@ -477,6 +477,12 @@ func linuxProcessStat(pid int) (ppid int, startTime string, err error) {
 func linuxProcessState(pid int) (byte, error) {
 	_, _, state, _, err := linuxProcessSnapshot(pid)
 	return state, err
+}
+
+// linuxProcEntryDisappeared reports the expected races when a process or task
+// vanishes after it was enumerated from procfs. Other errors remain actionable.
+func linuxProcEntryDisappeared(err error) bool {
+	return errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ESRCH)
 }
 
 func linuxProcessSnapshot(pid int) (ppid, processGroup int, state byte, startTime string, err error) {

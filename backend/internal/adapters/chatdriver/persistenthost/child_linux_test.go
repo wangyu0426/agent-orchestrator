@@ -322,6 +322,25 @@ func TestLinuxPersistentHostReapsAdoptedZombiesDuringProviderRuntime(t *testing.
 	cleanupComplete = true
 }
 
+func TestLinuxProcEntryDisappeared(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{name: "missing proc entry", err: &os.PathError{Op: "read", Path: "/proc/1/stat", Err: os.ErrNotExist}, want: true},
+		{name: "process exited during scan", err: &os.PathError{Op: "read", Path: "/proc/1/stat", Err: syscall.ESRCH}, want: true},
+		{name: "permission error", err: &os.PathError{Op: "read", Path: "/proc/1/stat", Err: syscall.EACCES}, want: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := linuxProcEntryDisappeared(tt.err); got != tt.want {
+				t.Fatalf("linuxProcEntryDisappeared(%v) = %t, want %t", tt.err, got, tt.want)
+			}
+		})
+	}
+}
+
 func countAdoptedZombieChildren(hostPID, providerPID int, baseline map[linuxProcessKey]struct{}) (int, error) {
 	pids, err := directChildPIDs(hostPID)
 	if err != nil {
@@ -333,7 +352,7 @@ func countAdoptedZombieChildren(hostPID, providerPID int, baseline map[linuxProc
 			continue
 		}
 		ppid, startTime, statErr := linuxProcessStat(pid)
-		if errors.Is(statErr, os.ErrNotExist) {
+		if linuxProcEntryDisappeared(statErr) {
 			continue
 		}
 		if statErr != nil {
@@ -346,7 +365,7 @@ func countAdoptedZombieChildren(hostPID, providerPID int, baseline map[linuxProc
 			continue
 		}
 		state, stateErr := linuxProcessState(pid)
-		if errors.Is(stateErr, os.ErrNotExist) {
+		if linuxProcEntryDisappeared(stateErr) {
 			continue
 		}
 		if stateErr != nil {
@@ -374,7 +393,7 @@ func waitForLinuxProcessState(pid int, want byte, timeout time.Duration) error {
 func waitForLinuxProcessAbsent(pid int, timeout time.Duration) error {
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
-		if _, err := os.Stat(fmt.Sprintf("/proc/%d", pid)); errors.Is(err, os.ErrNotExist) {
+		if _, err := os.Stat(fmt.Sprintf("/proc/%d", pid)); linuxProcEntryDisappeared(err) {
 			return nil
 		}
 		time.Sleep(10 * time.Millisecond)
@@ -536,7 +555,7 @@ func TestLinuxPersistentHostRuntimeReaperPreservesProviderExitStatus(t *testing.
 
 func countAdoptedProviderChildren(hostPID, providerPID int, baseline map[linuxProcessKey]struct{}) (int, error) {
 	pids, err := directChildPIDs(hostPID)
-	if errors.Is(err, os.ErrNotExist) {
+	if linuxProcEntryDisappeared(err) {
 		return 0, nil
 	}
 	if err != nil {
@@ -548,7 +567,7 @@ func countAdoptedProviderChildren(hostPID, providerPID int, baseline map[linuxPr
 			continue
 		}
 		ppid, startTime, statErr := linuxProcessStat(pid)
-		if errors.Is(statErr, os.ErrNotExist) {
+		if linuxProcEntryDisappeared(statErr) {
 			continue
 		}
 		if statErr != nil {
