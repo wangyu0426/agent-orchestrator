@@ -57,7 +57,7 @@ func (p *Planner) Apply(ctx context.Context, projectID domain.ProjectID, request
 		if err := p.authorizeWrite(ctx, op.Repository, identity); err != nil {
 			return domain.TrackerDependencyGraphOperationResult{}, err
 		}
-		if op.State == "published" || op.State == "needs_repair" {
+		if op.State == "published" {
 			return operationResult(op), nil
 		}
 		return p.resumeOperation(ctx, op)
@@ -98,8 +98,18 @@ func (p *Planner) Apply(ctx context.Context, projectID domain.ProjectID, request
 }
 
 func (p *Planner) resumeOperation(ctx context.Context, operation domain.TrackerDependencyGraphOperation) (domain.TrackerDependencyGraphOperationResult, error) {
-	if operation.State == "published" || operation.State == "needs_repair" {
+	if operation.State == "published" {
 		return operationResult(operation), nil
+	}
+	if operation.State == "needs_repair" {
+		// An explicit retry is the repair transition: keep the operation active
+		// and fenced while rechecking every stored precondition and intended edge.
+		operation.State = "applying"
+		operation.RepairRequired = false
+		operation.LastError = ""
+		if err := p.saveOperation(ctx, &operation); err != nil {
+			return domain.TrackerDependencyGraphOperationResult{}, err
+		}
 	}
 	repo := domain.TrackerRepo{Provider: domain.TrackerProviderGitHub, Native: operation.Repository}
 	if err := p.verifyExpectedBase(ctx, repo, operation); err != nil {

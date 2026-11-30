@@ -151,19 +151,20 @@ func cloneOperation(operation domain.TrackerDependencyGraphOperation) domain.Tra
 }
 
 type graphWriterFake struct {
-	mu              sync.Mutex
-	issues          map[int]ports.GitHubDependencyIssue
-	parents         map[int]int
-	blockedBy       map[int][]int
-	children        map[int][]int
-	nextIssue       int
-	createCalls     int
-	parentWrites    int
-	blockedWrites   int
-	writeAccess     bool
-	assigneeValid   bool
-	ambiguousCreate bool
-	defaultBranch   string
+	mu                   sync.Mutex
+	issues               map[int]ports.GitHubDependencyIssue
+	parents              map[int]int
+	blockedBy            map[int][]int
+	children             map[int][]int
+	nextIssue            int
+	createCalls          int
+	parentWrites         int
+	blockedWrites        int
+	writeAccess          bool
+	assigneeValid        bool
+	ambiguousCreate      bool
+	rootTitleAfterCreate string
+	defaultBranch        string
 }
 
 func newGraphWriterFake() *graphWriterFake {
@@ -314,6 +315,11 @@ func (w *graphWriterFake) CreateDependencyIssue(_ context.Context, _ domain.Trac
 	w.createCalls++
 	issue := ports.GitHubDependencyIssue{Number: number, DatabaseID: int64(number * 10), Title: title, Body: body, State: "open"}
 	w.issues[number] = issue
+	if w.rootTitleAfterCreate != "" {
+		root := w.issues[100]
+		root.Title = w.rootTitleAfterCreate
+		w.issues[100] = root
+	}
 	if w.ambiguousCreate {
 		return ports.GitHubDependencyIssue{}, errors.New("response lost")
 	}
@@ -538,6 +544,42 @@ func TestApplyReconcilesAmbiguousIssueCreateByUniqueMarker(t *testing.T) {
 	result, err := planner.Apply(context.Background(), "demo", approvedApply("demo", plan, preview))
 	if err != nil || result.State != "published" || writer.createCalls != 2 || len(result.IssueNumbers) != 3 {
 		t.Fatalf("ambiguous create result = %#v err=%v createCalls=%d", result, err, writer.createCalls)
+	}
+}
+
+func TestApplyResumesNeedsRepairAfterOperatorRepairsProviderFacts(t *testing.T) {
+	planner, store, writer, plan := graphPlannerFixture(t)
+	writer.rootTitleAfterCreate = "Root changed during apply"
+	preview, err := planner.Preview(context.Background(), "demo", plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := approvedApply("demo", plan, preview)
+
+	first, err := planner.Apply(context.Background(), "demo", request)
+	if err != nil || first.State != "needs_repair" || !first.RepairRequired {
+		t.Fatalf("initial apply = %#v, err=%v; want fenced repair state", first, err)
+	}
+	if !store.active {
+		t.Fatal("needs_repair operation was not kept active and fenced")
+	}
+
+	writer.mu.Lock()
+	root := writer.issues[100]
+	root.Title = "Root"
+	writer.issues[100] = root
+	writer.mu.Unlock()
+	writer.rootTitleAfterCreate = ""
+
+	retried, err := planner.Apply(context.Background(), "demo", request)
+	if err != nil || retried.State != "published" || retried.RepairRequired {
+		t.Fatalf("reconciled apply = %#v, err=%v; want published", retried, err)
+	}
+	if store.active {
+		t.Fatal("published operation remained active and fenced")
+	}
+	if writer.createCalls != 2 || len(writer.issues) != 3 || len(store.project.Config.TrackerIntake.DependencyRoots) != 1 {
+		t.Fatalf("reconciliation duplicated or failed publication: creates=%d issues=%d roots=%#v", writer.createCalls, len(writer.issues), store.project.Config.TrackerIntake.DependencyRoots)
 	}
 }
 

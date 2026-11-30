@@ -160,7 +160,12 @@ An ambiguous issue-create response is reconciled by its unique AO marker; if
 GitHub cannot prove exactly one matching issue, AO returns
 `state: "needs_repair"` and leaves the operation fenced for operator repair.
 Neither partial state releases work. Keep the operation ID, response, and
-GitHub issue/edge facts when requesting repair.
+GitHub issue/edge facts when requesting repair. After an operator repairs the
+reported GitHub facts, retry the same approved apply request with its original
+idempotency key. This moves the operation back to `applying`; AO rechecks the
+stored preview preconditions and every intended edge, and keeps the operation
+fenced unless it can publish the verified graph. If the facts still conflict,
+the operation returns to `needs_repair`.
 
 ## Planner gateway contract
 
@@ -196,8 +201,10 @@ Example approval sequence:
    token/hash/identity/project/idempotency key.
 4. The gateway returns AO's operation ID and state. If state is `applying`, it
    retries only the same body and key. If state is `needs_repair`, it stops
-   retries and reports the repair requirement. A published operation is
-   complete; no model or gateway worker schedules follow-up issues.
+   automatic retries and reports the repair requirement. After an operator
+   repairs the reported GitHub facts, an authorized caller may retry the same
+   body and key to request reconciliation. A published operation is complete;
+   no model or gateway worker schedules follow-up issues.
 
 Example apply body:
 
