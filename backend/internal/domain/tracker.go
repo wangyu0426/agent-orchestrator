@@ -70,6 +70,40 @@ type TrackerRepo struct {
 	Host string `json:"host,omitempty"`
 }
 
+// ResolveGitHubDependencyRepository returns the canonical owner/repository
+// scope used by dependency resolution. A configured tracker repo takes
+// precedence over the project's origin URL, matching the resolver's scan
+// scope.
+func ResolveGitHubDependencyRepository(repoOriginURL string, cfg TrackerIntakeConfig) (string, error) {
+	provider := cfg.Provider
+	if provider == "" {
+		provider = InferTrackerProvider(repoOriginURL)
+	}
+	if provider != TrackerProviderGitHub {
+		return "", fmt.Errorf("dependency roots require GitHub, project resolves to %q", provider)
+	}
+
+	native := strings.TrimSpace(cfg.Repo)
+	if native == "" {
+		raw := strings.TrimSpace(repoOriginURL)
+		if strings.HasPrefix(raw, "git@") {
+			if _, rest, ok := strings.Cut(raw, "@"); ok {
+				if _, path, ok := strings.Cut(rest, ":"); ok {
+					native = path
+				}
+			}
+		} else if parsed, err := url.Parse(raw); err == nil {
+			native = strings.TrimPrefix(parsed.Path, "/")
+		}
+		native = strings.TrimSuffix(native, ".git")
+	}
+	owner, repo, ok := strings.Cut(native, "/")
+	if !ok || owner == "" || repo == "" || strings.Contains(repo, "/") || strings.ContainsAny(native, "# \t\n\r") {
+		return "", fmt.Errorf("project has no valid GitHub repository scope")
+	}
+	return owner + "/" + repo, nil
+}
+
 // ListStateFilter narrows Tracker.List results by the provider's coarse
 // state (open vs closed). It is intentionally NOT the 5-value normalized
 // enum — finer filtering (e.g. "only in-review issues") goes through the

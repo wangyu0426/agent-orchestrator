@@ -44,3 +44,23 @@ For one GitLab issue without enabling intake, use `ao spawn --project my-app --n
 ## Current boundary
 
 Matching issues may create sessions and provide issue context. The current intake path is read-only: it does not post comments, assign workflow states, or close issues after a session finishes. PR and CI observation belongs to Orchestrator's separate [source-control capability](/plugins/scm).
+
+## Read the dependency resolver graph
+
+When a project has GitHub `trackerIntake.dependencyRoots` configured and
+`AO_TRACKER_INTAKE=on`, Orchestrator's dependency resolver records a bounded
+snapshot of native sub-issue and blocked-by edges with its authoritative
+`READY`, `BLOCKED`, `RUNNING`, `DONE`, or `ERROR` classifications. Read it with
+`GET /api/v1/projects/{id}/dependency-graph` or
+`ao project dependency-graph <id> --json`. The GET reads the last completed
+snapshot; it never scans GitHub, assigns an issue, or launches a worker.
+
+For Muse or another dashboard, allow only
+`GET /api/v1/projects/{id}/dependency-graph` in the gateway's GET allowlist.
+Render `freshness`, `complete`, `observedAt`, and `lastScanError` with the graph.
+`stale` means the response contains a last-good snapshot after a failed scan,
+root change, or age limit; `unavailable` means no complete snapshot exists yet.
+Do not infer blockers or completion from AO sessions, and do not present a
+`READY` issue as a unique next-release order. The response schema is available
+from the daemon's generated OpenAPI document at `/api/v1/openapi.yaml`; the
+repository contract is documented in `docs/dependency-graph-api.md`.

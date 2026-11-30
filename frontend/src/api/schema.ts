@@ -2097,6 +2097,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/projects/{id}/dependency-graph": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Read the last complete dependency resolver graph observation for one project */
+        get: operations["getProjectDependencyGraph"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/projects/{id}/permissions": {
         parameters: {
             query?: never;
@@ -9392,6 +9409,62 @@ export interface components {
             default: components["schemas"]["TerminalShellResponse"];
             /** @description Installed shells, one per real binary. */
             shells: components["schemas"]["TerminalShellResponse"][];
+        };
+        TrackerDependencyGraphCompletion: {
+            completed: boolean;
+            error?: string;
+            mergeCommitSha?: string;
+            prNumber?: number;
+            reason?: string;
+            running: boolean;
+        };
+        TrackerDependencyGraphEdge: {
+            fromIssue: number;
+            /** @enum {string} */
+            kind: "parent" | "blocked_by";
+            toIssue: number;
+        };
+        TrackerDependencyGraphIssue: {
+            blockedBy: number[];
+            blockers: string[];
+            completion: components["schemas"]["TrackerDependencyGraphCompletion"];
+            issueState: string;
+            number: number;
+            parentIssue?: number;
+            reason: string;
+            releaseEligible: boolean;
+            requiredMergeCommits: string[];
+            /** @enum {string} */
+            resolverState: "READY" | "BLOCKED" | "RUNNING" | "DONE" | "ERROR";
+            /** @enum {string} */
+            scope: "child" | "prerequisite" | "root";
+            sessionIds: string[];
+            sessionIdsTruncated: boolean;
+            stateReason?: string;
+            title?: string;
+        };
+        TrackerDependencyGraphRoot: {
+            issue: number;
+            issueState?: string;
+            releaseAssignee: string;
+            title?: string;
+        };
+        TrackerDependencyGraphView: {
+            complete: boolean;
+            configuredRoots: components["schemas"]["TrackerDependencyRoot"][];
+            edges: components["schemas"]["TrackerDependencyGraphEdge"][];
+            /** @enum {string} */
+            freshness: "fresh" | "stale" | "unavailable";
+            issues: components["schemas"]["TrackerDependencyGraphIssue"][];
+            /** Format: date-time */
+            lastAttemptAt?: null | string;
+            lastScanError?: string;
+            /** Format: date-time */
+            observedAt?: null | string;
+            projectId: string;
+            snapshotId?: string;
+            snapshotRoots: components["schemas"]["TrackerDependencyGraphRoot"][];
+            staleReason?: string;
         };
         TrackerDependencyRoot: {
             issue: number;
@@ -16857,6 +16930,47 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+        };
+    };
+    getProjectDependencyGraph: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Project identifier (registry key). */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TrackerDependencyGraphView"];
                 };
             };
             /** @description Not Found */

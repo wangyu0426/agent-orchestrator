@@ -1030,6 +1030,13 @@ type TelemetryLifetimeSession struct {
 	Count     int64
 }
 
+type TrackerDependencyGraphObservation struct {
+	ProjectID     string
+	SnapshotJson  string
+	LastAttemptAt time.Time
+	LastScanError string
+}
+
 type UsageBinding struct {
 	ID             int64
 	SessionID      domain.SessionID

@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"net/url"
 	"sort"
 	"strconv"
 	"strings"
@@ -25,10 +24,13 @@ const (
 	// DefaultScanTimeout bounds one project's complete graph observation.
 	DefaultScanTimeout = 4 * time.Minute
 	// DefaultFailureBackoff bounds retries after an incomplete scan or failed assignment.
-	DefaultFailureBackoff = time.Minute
-	maxIssuesPerRoot      = 500
-	maxIssuesPerProject   = 1000
-	maxDepth              = 8
+	DefaultFailureBackoff         = time.Minute
+	maxIssuesPerRoot              = 500
+	maxIssuesPerProject           = 1000
+	maxDependencyEdgesPerRoot     = 5000
+	maxDependencyEdgesPerProject  = 10000
+	maxDepth                      = 8
+	configuredRootDiscoveryReason = "configured root issues are discovery scopes and are not released"
 )
 
 // State is the dependency resolver's conservative outcome for an issue.
@@ -59,6 +61,13 @@ type Result struct {
 type Store interface {
 	ListProjects(ctx context.Context) ([]domain.ProjectRecord, error)
 	ListAllSessions(ctx context.Context) ([]domain.SessionRecord, error)
+}
+
+// SnapshotStore persists complete resolver observations and failed scan
+// attempts for read-only project graph consumers.
+type SnapshotStore interface {
+	SaveTrackerDependencyGraphSnapshot(ctx context.Context, projectID string, snapshot domain.TrackerDependencyGraphSnapshot) error
+	RecordTrackerDependencyGraphFailure(ctx context.Context, projectID string, attemptedAt time.Time, safeError string) error
 }
 
 // TrackerResolver selects a configured provider adapter for each project.
@@ -142,7 +151,6 @@ func (o *Observer) Poll(ctx context.Context) error {
 		return err
 	}
 	active := activeIssues(sessions)
-	now := o.clock().UTC()
 	for _, project := range projects {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -152,14 +160,18 @@ func (o *Observer) Poll(ctx context.Context) error {
 		if !cfg.Enabled || cfg.Disabled || len(cfg.DependencyRoots) == 0 {
 			continue
 		}
-		if err := o.pollProject(ctx, project, cfg, active, now); err != nil {
+		now := o.clock().UTC()
+		if err := o.pollProject(ctx, project, cfg, active, sessions, now); err != nil {
+			if ctx.Err() == nil {
+				o.recordScanFailure(ctx, project.ID, o.clock().UTC(), err)
+			}
 			o.logger.Error("tracker dependency resolver: project scan failed", "project", project.ID, "err", err)
 		}
 	}
 	return nil
 }
 
-func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord, cfg domain.TrackerIntakeConfig, active map[string]bool, now time.Time) error {
+func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord, cfg domain.TrackerIntakeConfig, active map[string]bool, sessions []domain.SessionRecord, now time.Time) error {
 	if err := cfg.Validate(); err != nil {
 		return err
 	}
@@ -206,6 +218,7 @@ func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord
 	snapshotID := now.Format(time.RFC3339Nano)
 	snapshots := make([]rootSnapshot, 0, len(cfg.DependencyRoots))
 	projectIssueCount := 0
+	projectEdgeCount := 0
 	for _, root := range cfg.DependencyRoots {
 		key := rootKey(project.ID, root.Issue)
 		if until, ok := o.backoffUntil[key]; ok && now.Before(until) {
@@ -216,10 +229,18 @@ func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord
 			o.backoffUntil[key] = now.Add(o.failureBackoff)
 			return fmt.Errorf("root #%d observation failed: %w", root.Issue, err)
 		}
-		projectIssueCount += len(snapshot.children) + 1
+		projectIssueCount += len(snapshot.graph) + 1
 		if projectIssueCount > maxIssuesPerProject {
 			o.backoffUntil[key] = now.Add(o.failureBackoff)
 			return fmt.Errorf("configured roots exceed maximum of %d observed issues per project", maxIssuesPerProject)
+		}
+		projectEdgeCount += len(snapshot.children)
+		for _, observation := range snapshot.graph {
+			projectEdgeCount += len(observation.BlockedBy)
+		}
+		if projectEdgeCount > maxDependencyEdgesPerProject {
+			o.backoffUntil[key] = now.Add(o.failureBackoff)
+			return fmt.Errorf("configured roots exceed maximum of %d dependency edges per project", maxDependencyEdgesPerProject)
 		}
 		snapshots = append(snapshots, snapshot)
 	}
@@ -241,7 +262,7 @@ func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord
 		for _, issue := range sortedIssueNumbers(snapshot.children) {
 			result := classify(issue, repo.Native, cfg.NoPRCompletionPolicy, snapshot.graph, active, map[int]bool{}, map[int]Result{})
 			if rootIDs[issue] {
-				result = Result{State: StateError, Reason: "configured root issues are discovery scopes and are not released"}
+				result = Result{State: StateError, Reason: configuredRootDiscoveryReason}
 			}
 			if len(owners[issue]) > 1 {
 				result = Result{State: StateError, Reason: "issue belongs to more than one configured root"}
@@ -255,6 +276,23 @@ func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord
 			"running", counts[StateRunning], "done", counts[StateDone], "error", counts[StateError],
 			"observedAt", now,
 		)
+	}
+	if snapshotStore, ok := o.store.(SnapshotStore); ok {
+		defaultBranch := strings.TrimSpace(project.Config.WithDefaults().DefaultBranch)
+		if strings.EqualFold(defaultBranch, domain.DefaultBranchAuto) {
+			defaultBranch = domain.DefaultBranchAuto
+		}
+		observedAt := o.clock().UTC()
+		stored := makeGraphSnapshot(project.ID, snapshotID, observedAt, cfg.DependencyRoots, snapshots, owners, rootIDs, active, sessions, domain.TrackerDependencyGraphResolverInputs{
+			Repository:           repo.Native,
+			DefaultBranch:        defaultBranch,
+			ExpectedBase:         expectedBase,
+			NoPRCompletionPolicy: cfg.NoPRCompletionPolicy,
+		})
+		if err := snapshotStore.SaveTrackerDependencyGraphSnapshot(ctx, project.ID, stored); err != nil {
+			o.logger.Error("tracker dependency resolver: could not persist complete graph snapshot", "project", project.ID, "snapshot", snapshotID, "err", err)
+			o.recordScanFailure(ctx, project.ID, o.clock().UTC(), err)
+		}
 	}
 
 	for _, snapshot := range snapshots {
@@ -283,10 +321,12 @@ func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord
 }
 
 type rootSnapshot struct {
-	root     int
-	snapshot string
-	children map[int]bool
-	graph    map[int]ports.GitHubDependencyObservation
+	root          int
+	snapshot      string
+	rootIssue     ports.GitHubDependencyIssue
+	children      map[int]bool
+	parentByChild map[int]int
+	graph         map[int]ports.GitHubDependencyObservation
 }
 
 type treeParent struct {
@@ -342,7 +382,7 @@ func buildRootSnapshot(ctx context.Context, dependencies ports.GitHubDependencyT
 	if err != nil {
 		return rootSnapshot{}, err
 	}
-	return rootSnapshot{root: root, snapshot: snapshot, children: children, graph: graph}, nil
+	return rootSnapshot{root: root, snapshot: snapshot, rootIssue: rootIssue, children: children, parentByChild: parentByChild, graph: graph}, nil
 }
 
 func sortedIssueNumbers(issues map[int]bool) []int {
@@ -356,6 +396,7 @@ func sortedIssueNumbers(issues map[int]bool) []int {
 
 func loadGraph(ctx context.Context, dependencies ports.GitHubDependencyTracker, repo domain.TrackerRepo, starts []int, expectedBase string) (map[int]ports.GitHubDependencyObservation, error) {
 	graph := make(map[int]ports.GitHubDependencyObservation)
+	edgeCount := 0
 	queued := make(map[int]bool)
 	queue := append([]int(nil), starts...)
 	for _, issue := range starts {
@@ -379,6 +420,10 @@ func loadGraph(ctx context.Context, dependencies ports.GitHubDependencyTracker, 
 		}
 		if observation.Issue.Number != issue || observation.Issue.IsPullRequest {
 			return nil, fmt.Errorf("issue #%d returned incomplete identity or is a pull request", issue)
+		}
+		edgeCount += len(observation.BlockedBy)
+		if edgeCount > maxDependencyEdgesPerRoot {
+			return nil, fmt.Errorf("dependency graph exceeds maximum of %d blocker edges", maxDependencyEdgesPerRoot)
 		}
 		graph[issue] = observation
 		for _, blocker := range observation.BlockedBy {
@@ -601,32 +646,11 @@ func (o *Observer) logIssueResolution(project, snapshot string, root, issue int,
 }
 
 func trackerRepo(project domain.ProjectRecord, cfg domain.TrackerIntakeConfig) (domain.TrackerRepo, error) {
-	provider := cfg.Provider
-	if provider == "" {
-		provider = domain.InferTrackerProvider(project.RepoOriginURL)
+	native, err := domain.ResolveGitHubDependencyRepository(project.RepoOriginURL, cfg)
+	if err != nil {
+		return domain.TrackerRepo{}, err
 	}
-	if provider != domain.TrackerProviderGitHub {
-		return domain.TrackerRepo{}, fmt.Errorf("dependency roots require GitHub, project resolves to %q", provider)
-	}
-	native := strings.TrimSpace(cfg.Repo)
-	if native == "" {
-		raw := strings.TrimSpace(project.RepoOriginURL)
-		if strings.HasPrefix(raw, "git@") {
-			if _, rest, ok := strings.Cut(raw, "@"); ok {
-				if _, path, ok := strings.Cut(rest, ":"); ok {
-					native = path
-				}
-			}
-		} else if parsed, err := url.Parse(raw); err == nil {
-			native = strings.TrimPrefix(parsed.Path, "/")
-		}
-		native = strings.TrimSuffix(native, ".git")
-	}
-	owner, repo, ok := strings.Cut(native, "/")
-	if !ok || owner == "" || repo == "" || strings.Contains(repo, "/") || strings.ContainsAny(native, "# \t\n\r") {
-		return domain.TrackerRepo{}, fmt.Errorf("project has no valid GitHub repository scope")
-	}
-	return domain.TrackerRepo{Provider: domain.TrackerProviderGitHub, Native: owner + "/" + repo}, nil
+	return domain.TrackerRepo{Provider: domain.TrackerProviderGitHub, Native: native}, nil
 }
 
 func sameRepo(a, b string) bool {

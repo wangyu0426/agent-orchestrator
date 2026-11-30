@@ -53,6 +53,202 @@ func TestPollReleasesIndependentSiblingsThenChildAfterAllBlockersComplete(t *tes
 	}
 }
 
+func TestPollPersistsCompleteGraphFromResolverClassificationAndRetainsItOnFailure(t *testing.T) {
+	const mergeSHA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	tracker := newResolverFakeTracker()
+	tracker.children[100] = []ports.GitHubIssueReference{ref(101)}
+	tracker.children[101] = []ports.GitHubIssueReference{ref(102)}
+	tracker.issues[100] = ports.GitHubDependencyIssue{Number: 100, Title: "Root", State: "open"}
+	tracker.issues[101] = ports.GitHubDependencyIssue{Number: 101, Title: "Completed child", State: "closed", StateReason: "completed"}
+	tracker.observations[101] = ports.GitHubDependencyObservation{
+		Issue:      ports.GitHubDependencyIssue{Number: 101, Title: "Completed child", State: "closed", StateReason: "completed"},
+		Completion: ports.GitHubCompletionEvidence{Completed: true, Reason: "linked pull request merged", PRNumber: 17, MergeCommitSHA: mergeSHA},
+	}
+	tracker.observations[102] = openObservation(102, ref(103))
+	tracker.observations[102] = ports.GitHubDependencyObservation{
+		Issue:     ports.GitHubDependencyIssue{Number: 102, Title: "Undispatched child", State: "open"},
+		BlockedBy: []ports.GitHubIssueReference{ref(103)},
+	}
+	tracker.observations[103] = openObservation(103)
+	store := &resolverFakeStore{
+		projects: []domain.ProjectRecord{dependencyProject()},
+		sessions: []domain.SessionRecord{{ID: "prerequisite-session", ProjectID: "demo", IssueID: "github:acme/demo#103"}},
+	}
+	o := New(resolverFake{tracker: tracker}, store, Config{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	now := time.Date(2026, 11, 29, 14, 0, 0, 0, time.UTC)
+	o.clock = func() time.Time { return now }
+
+	if err := o.Poll(context.Background()); err != nil {
+		t.Fatalf("Poll: %v", err)
+	}
+	if len(tracker.assignments) != 0 {
+		t.Fatalf("assigned issues = %v, want none because #102 is blocked", tracker.assignments)
+	}
+	if store.observations["demo"].Snapshot == nil {
+		t.Fatal("complete graph snapshot was not persisted")
+	}
+	snapshot := store.observations["demo"].Snapshot
+	if snapshot.SnapshotID != now.Format(time.RFC3339Nano) || len(snapshot.Issues) != 3 || len(snapshot.Edges) != 3 {
+		t.Fatalf("snapshot shape = id:%q issues:%d edges:%d", snapshot.SnapshotID, len(snapshot.Issues), len(snapshot.Edges))
+	}
+	wantInputs := domain.TrackerDependencyGraphResolverInputs{
+		Repository: "acme/demo", DefaultBranch: "main", ExpectedBase: "main",
+		NoPRCompletionPolicy: domain.TrackerNoPRCompletionClosedCompleted,
+	}
+	if snapshot.ResolverInputs != wantInputs {
+		t.Fatalf("resolver inputs = %#v, want %#v", snapshot.ResolverInputs, wantInputs)
+	}
+	byNumber := make(map[int]domain.TrackerDependencyGraphIssue, len(snapshot.Issues))
+	for _, issue := range snapshot.Issues {
+		byNumber[issue.Number] = issue
+	}
+	if got := byNumber[101].ResolverState; got != domain.TrackerDependencyGraphDone || byNumber[101].Completion.PRNumber != 17 || byNumber[101].Completion.MergeCommitSHA != mergeSHA {
+		t.Fatalf("completed issue evidence = %#v", byNumber[101])
+	}
+	if got := byNumber[102]; got.ResolverState != domain.TrackerDependencyGraphBlocked || len(got.SessionIDs) != 0 || len(got.BlockedBy) != 1 || got.BlockedBy[0] != 103 || got.Reason != "explicit prerequisites are not complete" {
+		t.Fatalf("blocked undispatched child = %#v", got)
+	}
+	if got := byNumber[103]; got.Scope != domain.TrackerDependencyGraphPrerequisite || got.ResolverState != domain.TrackerDependencyGraphRunning || len(got.SessionIDs) != 1 || got.SessionIDs[0] != "prerequisite-session" {
+		t.Fatalf("linked running prerequisite = %#v", got)
+	}
+
+	previousSnapshotID := snapshot.SnapshotID
+	now = now.Add(time.Minute)
+	tracker.observationErrors = map[int]error{102: errors.New("observation unavailable")}
+	if err := o.Poll(context.Background()); err != nil {
+		t.Fatalf("Poll after observation failure: %v", err)
+	}
+	failed := store.observations["demo"]
+	if failed.Snapshot == nil || failed.Snapshot.SnapshotID != previousSnapshotID || failed.LastScanError == "" || !failed.LastAttemptAt.Equal(now) {
+		t.Fatalf("failed scan replaced or failed to mark last-good snapshot: %#v", failed)
+	}
+}
+
+func TestPollRecordsEachProjectGraphAtObservationCompletion(t *testing.T) {
+	base := time.Date(2026, 11, 29, 14, 0, 0, 0, time.UTC)
+	current := base
+	tracker := newResolverFakeTracker()
+	tracker.observations[100] = openObservation(100)
+	tracker.afterListSubIssues = func(int) {
+		current = current.Add(6 * time.Minute)
+	}
+	first := dependencyProject()
+	second := dependencyProject()
+	second.ID = "second"
+	store := &resolverFakeStore{projects: []domain.ProjectRecord{first, second}}
+	o := New(resolverFake{tracker: tracker}, store, Config{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	o.clock = func() time.Time { return current }
+
+	if err := o.Poll(context.Background()); err != nil {
+		t.Fatalf("Poll: %v", err)
+	}
+
+	for i, projectID := range []string{"demo", "second"} {
+		wantObservedAt := base.Add(time.Duration(i+1) * 6 * time.Minute)
+		observation := store.observations[projectID]
+		if observation.Snapshot == nil || !observation.Snapshot.ObservedAt.Equal(wantObservedAt) {
+			t.Fatalf("%s snapshot observed_at = %v, want %v", projectID, observation.Snapshot, wantObservedAt)
+		}
+		if !observation.LastAttemptAt.Equal(wantObservedAt) {
+			t.Fatalf("%s last_attempt_at = %s, want snapshot save time %s", projectID, observation.LastAttemptAt, wantObservedAt)
+		}
+	}
+	secondSnapshot := store.observations["second"].Snapshot
+	if age := current.Sub(secondSnapshot.ObservedAt); age < 0 || age > 10*time.Minute {
+		t.Fatalf("latest project snapshot age = %s at scan completion, want within freshness window", age)
+	}
+}
+
+func TestPollGraphMarksConfiguredRootPrerequisiteAsNonDispatchable(t *testing.T) {
+	tracker := newResolverFakeTracker()
+	tracker.children[100] = []ports.GitHubIssueReference{ref(101)}
+	tracker.observations[100] = openObservation(100)
+	tracker.observations[101] = openObservation(101, ref(100))
+	store := &resolverFakeStore{projects: []domain.ProjectRecord{dependencyProject()}}
+	o := New(resolverFake{tracker: tracker}, store, Config{
+		Logger:         slog.New(slog.NewTextHandler(io.Discard, nil)),
+		FailureBackoff: time.Second,
+	})
+
+	if err := o.Poll(context.Background()); err != nil {
+		t.Fatalf("Poll: %v", err)
+	}
+	if len(tracker.assignments) != 0 {
+		t.Fatalf("assigned issues = %v, want none while child is blocked by the configured root", tracker.assignments)
+	}
+	snapshot := store.observations["demo"].Snapshot
+	if snapshot == nil {
+		t.Fatal("complete graph snapshot was not persisted")
+	}
+	byNumber := make(map[int]domain.TrackerDependencyGraphIssue, len(snapshot.Issues))
+	for _, issue := range snapshot.Issues {
+		byNumber[issue.Number] = issue
+	}
+	root := byNumber[100]
+	if root.Scope != domain.TrackerDependencyGraphRootScope || root.ResolverState != domain.TrackerDependencyGraphReady || root.ReleaseEligible {
+		t.Fatalf("configured root prerequisite = %#v", root)
+	}
+	child := byNumber[101]
+	if child.ResolverState != domain.TrackerDependencyGraphBlocked || child.ReleaseEligible || child.Reason != "explicit prerequisites are not complete" || !containsString(child.Blockers, "#100:READY") {
+		t.Fatalf("child classification differs from resolver result: %#v", child)
+	}
+}
+
+func TestPollGraphUsesCompletedConfiguredRootAsPrerequisiteAndReleasesChild(t *testing.T) {
+	const mergeSHA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	tracker := newResolverFakeTracker()
+	tracker.children[100] = []ports.GitHubIssueReference{ref(101)}
+	tracker.issues[100] = ports.GitHubDependencyIssue{Number: 100, Title: "Completed root", State: "closed", StateReason: "completed"}
+	tracker.observations[100] = ports.GitHubDependencyObservation{
+		Issue:      ports.GitHubDependencyIssue{Number: 100, Title: "Completed root", State: "closed", StateReason: "completed"},
+		Completion: ports.GitHubCompletionEvidence{Completed: true, Reason: "linked pull request merged", PRNumber: 17, MergeCommitSHA: mergeSHA},
+	}
+	tracker.observations[101] = openObservation(101, ref(100))
+	store := &resolverFakeStore{projects: []domain.ProjectRecord{dependencyProject()}}
+	o := New(resolverFake{tracker: tracker}, store, Config{
+		Logger:         slog.New(slog.NewTextHandler(io.Discard, nil)),
+		FailureBackoff: time.Second,
+	})
+
+	if err := o.Poll(context.Background()); err != nil {
+		t.Fatalf("Poll: %v", err)
+	}
+	if got := tracker.assignedNumbers(); !equalInts(got, []int{101}) {
+		t.Fatalf("assigned issues = %v, want completed root to unblock and release #101", got)
+	}
+	snapshot := store.observations["demo"].Snapshot
+	if snapshot == nil {
+		t.Fatal("complete graph snapshot was not persisted")
+	}
+	byNumber := make(map[int]domain.TrackerDependencyGraphIssue, len(snapshot.Issues))
+	for _, issue := range snapshot.Issues {
+		byNumber[issue.Number] = issue
+	}
+	root := byNumber[100]
+	if root.Scope != domain.TrackerDependencyGraphRootScope || root.ResolverState != domain.TrackerDependencyGraphDone || root.ReleaseEligible || !root.Completion.Completed || root.Completion.PRNumber != 17 || root.Completion.MergeCommitSHA != mergeSHA {
+		t.Fatalf("completed configured root prerequisite = %#v", root)
+	}
+	child := byNumber[101]
+	if child.ResolverState != domain.TrackerDependencyGraphReady || !child.ReleaseEligible || child.Reason != "all explicit prerequisites are complete" {
+		t.Fatalf("released child classification = %#v", child)
+	}
+}
+
+func TestSafeScanErrorRedactsCredentials(t *testing.T) {
+	got := safeScanError(errors.New(`authorization: Bearer abc.def token=ghp_abcdefghijklmnopqrstuvwxyz123456 response={"access_token":"secret-value","password": "private-value"}; Authorization: Basic dXNlcjpwYXNz`))
+	for _, secret := range []string{"abc.def", "ghp_abcdefghijklmnopqrstuvwxyz123456", "secret-value", "private-value", "dXNlcjpwYXNz"} {
+		if strings.Contains(got, secret) {
+			t.Fatalf("safe scan error = %q, still contains %q", got, secret)
+		}
+	}
+	if !strings.Contains(got, "[redacted]") {
+		t.Fatalf("safe scan error = %q, want credential values redacted", got)
+	}
+	if !strings.Contains(got, "Authorization: [redacted]") {
+		t.Fatalf("safe scan error = %q, want the full Basic authorization value redacted", got)
+	}
+}
+
 func TestPollDoesNotTreatRootMembershipAsDependencyAndFailsClosedOnCycle(t *testing.T) {
 	tracker := newResolverFakeTracker()
 	tracker.children[100] = []ports.GitHubIssueReference{{Repository: "acme/demo", Number: 101}}
@@ -284,8 +480,9 @@ func TestCheckAdmissionReportsChangedBlockersWithoutCancellingRunningWork(t *tes
 }
 
 type resolverFakeStore struct {
-	projects []domain.ProjectRecord
-	sessions []domain.SessionRecord
+	projects     []domain.ProjectRecord
+	sessions     []domain.SessionRecord
+	observations map[string]domain.TrackerDependencyGraphObservation
 }
 
 func (s *resolverFakeStore) ListProjects(context.Context) ([]domain.ProjectRecord, error) {
@@ -296,21 +493,42 @@ func (s *resolverFakeStore) ListAllSessions(context.Context) ([]domain.SessionRe
 	return s.sessions, nil
 }
 
+func (s *resolverFakeStore) SaveTrackerDependencyGraphSnapshot(_ context.Context, projectID string, snapshot domain.TrackerDependencyGraphSnapshot) error {
+	if s.observations == nil {
+		s.observations = make(map[string]domain.TrackerDependencyGraphObservation)
+	}
+	s.observations[projectID] = domain.TrackerDependencyGraphObservation{Snapshot: &snapshot, LastAttemptAt: snapshot.ObservedAt}
+	return nil
+}
+
+func (s *resolverFakeStore) RecordTrackerDependencyGraphFailure(_ context.Context, projectID string, attemptedAt time.Time, safeError string) error {
+	if s.observations == nil {
+		s.observations = make(map[string]domain.TrackerDependencyGraphObservation)
+	}
+	observation := s.observations[projectID]
+	observation.LastAttemptAt = attemptedAt
+	observation.LastScanError = safeError
+	s.observations[projectID] = observation
+	return nil
+}
+
 type resolverFake struct{ tracker ports.Tracker }
 
 func (r resolverFake) Resolve(domain.TrackerProvider) (ports.Tracker, error) { return r.tracker, nil }
 
 type resolverFakeTracker struct {
 	ports.Tracker
-	children     map[int][]ports.GitHubIssueReference
-	issues       map[int]ports.GitHubDependencyIssue
-	observations map[int]ports.GitHubDependencyObservation
-	assignments  []int
-	addAttempts  []int
-	listCalls    int
-	entered      chan struct{}
-	unblock      chan struct{}
-	addErr       error
+	children           map[int][]ports.GitHubIssueReference
+	issues             map[int]ports.GitHubDependencyIssue
+	observations       map[int]ports.GitHubDependencyObservation
+	assignments        []int
+	addAttempts        []int
+	observationErrors  map[int]error
+	listCalls          int
+	afterListSubIssues func(int)
+	entered            chan struct{}
+	unblock            chan struct{}
+	addErr             error
 }
 
 func newResolverFakeTracker() *resolverFakeTracker {
@@ -330,6 +548,9 @@ func (f *resolverFakeTracker) ListSubIssues(_ context.Context, _ domain.TrackerR
 		}
 		<-f.unblock
 	}
+	if f.afterListSubIssues != nil {
+		f.afterListSubIssues(parent)
+	}
 	return append([]ports.GitHubIssueReference(nil), f.children[parent]...), nil
 }
 
@@ -342,6 +563,9 @@ func (f *resolverFakeTracker) GetDependencyIssue(_ context.Context, _ domain.Tra
 }
 
 func (f *resolverFakeTracker) ObserveDependencyIssue(_ context.Context, _ domain.TrackerRepo, issue int, _ string) (ports.GitHubDependencyObservation, error) {
+	if err := f.observationErrors[issue]; err != nil {
+		return ports.GitHubDependencyObservation{}, err
+	}
 	value, ok := f.observations[issue]
 	if !ok {
 		return ports.GitHubDependencyObservation{}, errors.New("missing observation")

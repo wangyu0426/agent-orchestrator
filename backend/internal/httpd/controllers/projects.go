@@ -21,7 +21,8 @@ import (
 // ProjectsController owns the /projects routes. The controller depends only on
 // projectsvc.Manager; nil keeps routes registered but returns OpenAPI-backed 501s.
 type ProjectsController struct {
-	Mgr projectsvc.Manager
+	Mgr              projectsvc.Manager
+	DependencyGraphs DependencyGraphService
 }
 
 // Register mounts the project routes on the supplied router.
@@ -35,12 +36,26 @@ func (c *ProjectsController) Register(r chi.Router) {
 	r.Post("/projects/clone/check", c.checkCloneDestination)
 	r.Post("/projects/clone/cleanup", c.cleanupPreparedClone)
 	r.Post("/projects/initialize", c.initialize)
+	r.Get("/projects/{id}/dependency-graph", c.dependencyGraph)
 	r.Get("/projects/{id}", c.get)
 	r.Put("/projects/{id}", c.updateSettings)
 	r.Put("/projects/{id}/config", c.setConfig)
 	r.Patch("/projects/{id}/permissions", c.setPermissions)
 	r.Delete("/projects/{id}/permissions", c.forgetPermissions)
 	r.Delete("/projects/{id}", c.remove)
+}
+
+func (c *ProjectsController) dependencyGraph(w http.ResponseWriter, r *http.Request) {
+	if c.DependencyGraphs == nil {
+		apispec.NotImplemented(w, r, "GET", "/api/v1/projects/{id}/dependency-graph")
+		return
+	}
+	view, err := c.DependencyGraphs.Get(r.Context(), projectID(r))
+	if err != nil {
+		envelope.WriteError(w, r, err)
+		return
+	}
+	envelope.WriteJSON(w, http.StatusOK, view)
 }
 
 func (c *ProjectsController) checkCloneDestination(w http.ResponseWriter, r *http.Request) {
