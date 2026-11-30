@@ -29,6 +29,19 @@ type plannerStoreFake struct {
 	sessions  []domain.SessionRecord
 }
 
+type plannerStoreAfterCreate struct {
+	*plannerStoreFake
+	afterCreate func()
+}
+
+func (s *plannerStoreAfterCreate) CreateTrackerDependencyGraphOperation(ctx context.Context, operation domain.TrackerDependencyGraphOperation) error {
+	if err := s.plannerStoreFake.CreateTrackerDependencyGraphOperation(ctx, operation); err != nil {
+		return err
+	}
+	s.afterCreate()
+	return nil
+}
+
 func (s *plannerStoreFake) GetProject(_ context.Context, _ string) (domain.ProjectRecord, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -598,6 +611,36 @@ func TestApplyResumesNeedsRepairAfterOperatorRepairsProviderFacts(t *testing.T) 
 	}
 	if writer.createCalls != 2 || len(writer.issues) != 3 || len(store.project.Config.TrackerIntake.DependencyRoots) != 1 {
 		t.Fatalf("reconciliation duplicated or failed publication: creates=%d issues=%d roots=%#v", writer.createCalls, len(writer.issues), store.project.Config.TrackerIntake.DependencyRoots)
+	}
+}
+
+func TestApplyRejectsUnplannedBlockerClosureDriftAfterOperationCreation(t *testing.T) {
+	planner, store, writer, plan := graphPlannerFixture(t)
+	writer.blockedBy[100] = []int{150}
+	writer.blockedBy[150] = []int{160}
+	preview, err := planner.Preview(context.Background(), "demo", plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	planner.store = &plannerStoreAfterCreate{
+		plannerStoreFake: store,
+		afterCreate: func() {
+			writer.mu.Lock()
+			writer.blockedBy[150] = []int{161}
+			writer.mu.Unlock()
+		},
+	}
+	result, err := planner.Apply(context.Background(), "demo", approvedApply("demo", plan, preview))
+	if err != nil || result.State != "needs_repair" || !result.RepairRequired {
+		t.Fatalf("Apply after transitive blocker drift = %#v, err=%v; want needs_repair", result, err)
+	}
+	if writer.createCalls != 0 || writer.parentWrites != 0 || writer.blockedWrites != 0 {
+		t.Fatalf("Apply wrote GitHub after approved blocker closure drift: creates=%d parents=%d blocked=%d", writer.createCalls, writer.parentWrites, writer.blockedWrites)
+	}
+	operation, exists := store.operation[preview.IdempotencyKey]
+	if !exists || !equalBlockerGraphs(operation.BlockerGraph, map[int][]int{100: {150}, 150: {160}, 160: {}}) {
+		t.Fatalf("durable operation lost the Preview blocker closure: %#v", operation.BlockerGraph)
 	}
 }
 

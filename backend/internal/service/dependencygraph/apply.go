@@ -85,7 +85,7 @@ func (p *Planner) Apply(ctx context.Context, projectID domain.ProjectID, request
 		ID: opID, ProjectID: projectID, Repository: validated.preview.Repository, Identity: identity,
 		PlanHash: validated.preview.PlanHash, IdempotencyKey: request.IdempotencyKey, State: "applying",
 		Plan: validated.plan, DefaultBranchSetting: validated.defaultBranch, ExpectedBase: validated.preview.ExpectedBase,
-		Preconditions: validated.preconditions, IssueNumbers: issueNumbers, IssueCreateAttempted: map[string]bool{},
+		Preconditions: validated.preconditions, BlockerGraph: validated.blockerGraph, IssueNumbers: issueNumbers, IssueCreateAttempted: map[string]bool{},
 		CreatedAt: now, UpdatedAt: now,
 	}
 	if err := p.store.CreateTrackerDependencyGraphOperation(ctx, op); err != nil {
@@ -426,6 +426,13 @@ func (p *Planner) verifyCurrentFacts(ctx context.Context, repo domain.TrackerRep
 	if blockerErr != nil {
 		return blockerErr
 	}
+	if operation.BlockerGraph == nil {
+		return &repairError{message: "the approved prerequisite paths are unavailable; a new preview and operator repair are required"}
+	}
+	approvedClosure, closureErr := approvedBlockerClosure(currentBlockers, operation)
+	if closureErr != nil || !equalBlockerGraphs(approvedClosure, operation.BlockerGraph) {
+		return &repairError{message: "current GitHub prerequisite paths differ from the approved preview; operator repair is required"}
+	}
 	nodes := make(map[string]domain.TrackerDependencyGraphPlanNode, len(operation.Plan.Nodes))
 	for _, node := range operation.Plan.Nodes {
 		nodes[node.Key] = node
@@ -440,6 +447,79 @@ func (p *Planner) verifyCurrentFacts(ctx context.Context, repo domain.TrackerRep
 		return &repairError{message: "current GitHub prerequisite paths and the approved plan contain a cycle; operator repair is required"}
 	}
 	return nil
+}
+
+func approvedBlockerClosure(current map[int][]int, operation domain.TrackerDependencyGraphOperation) (map[int][]int, error) {
+	filtered := make(map[int][]int, len(current))
+	for issue, blockers := range current {
+		filtered[issue] = append([]int(nil), blockers...)
+	}
+	for _, node := range operation.Plan.Nodes {
+		issue := operation.IssueNumbers[node.Key]
+		if issue <= 0 {
+			continue
+		}
+		approvedBlockers := operation.BlockerGraph[issue]
+		for _, prerequisiteKey := range node.PrerequisiteKeys {
+			blocker := operation.IssueNumbers[prerequisiteKey]
+			if blocker <= 0 || containsNumber(approvedBlockers, blocker) {
+				continue
+			}
+			filtered[issue] = withoutNumber(filtered[issue], blocker)
+		}
+	}
+
+	roots := make([]int, 0, len(operation.Preconditions))
+	for _, precondition := range operation.Preconditions {
+		if precondition.Number > 0 {
+			roots = append(roots, precondition.Number)
+		}
+	}
+	sort.Ints(roots)
+	closure := make(map[int][]int, len(operation.BlockerGraph))
+	queue := append([]int(nil), roots...)
+	for _, root := range roots {
+		closure[root] = nil
+	}
+	for index := 0; index < len(queue); index++ {
+		issue := queue[index]
+		blockers, exists := filtered[issue]
+		if !exists {
+			return nil, fmt.Errorf("current prerequisite closure omitted issue %d", issue)
+		}
+		closure[issue] = append([]int(nil), blockers...)
+		for _, blocker := range blockers {
+			if _, seen := closure[blocker]; seen {
+				continue
+			}
+			closure[blocker] = nil
+			queue = append(queue, blocker)
+		}
+	}
+	return closure, nil
+}
+
+func withoutNumber(values []int, number int) []int {
+	filtered := make([]int, 0, len(values))
+	for _, value := range values {
+		if value != number {
+			filtered = append(filtered, value)
+		}
+	}
+	return filtered
+}
+
+func equalBlockerGraphs(left, right map[int][]int) bool {
+	if len(left) != len(right) {
+		return false
+	}
+	for issue, blockers := range left {
+		other, exists := right[issue]
+		if !exists || !equalNumbers(blockers, other) {
+			return false
+		}
+	}
+	return true
 }
 
 func (p *Planner) verifyExpectedBase(ctx context.Context, repo domain.TrackerRepo, operation domain.TrackerDependencyGraphOperation) error {

@@ -78,6 +78,7 @@ func TestTrackerDependencyGraphOperationFencesUntilAtomicRootPublication(t *test
 		},
 		DefaultBranchSetting: "auto", ExpectedBase: "main", IssueNumbers: map[string]int{"root": 100},
 		Preconditions:        map[string]domain.TrackerDependencyGraphNodePrecondition{"root": {Number: 100}},
+		BlockerGraph:         map[int][]int{100: {150}, 150: {160}, 160: {}},
 		IssueCreateAttempted: map[string]bool{}, CreatedAt: now, UpdatedAt: now,
 	}
 	if err := store.CreateTrackerDependencyGraphOperation(ctx, operation); err != nil {
@@ -121,9 +122,27 @@ func TestTrackerDependencyGraphOperationFencesUntilAtomicRootPublication(t *test
 		}
 	}
 	got, found, err := store.GetTrackerDependencyGraphOperationByKey(ctx, "demo", operation.IdempotencyKey)
-	if err != nil || !found || got.State != "published" || !got.GraphVerified {
+	if err != nil || !found || got.State != "published" || !got.GraphVerified || len(got.BlockerGraph) != 3 || !equalOperationBlockerGraph(got.BlockerGraph, operation.BlockerGraph) {
 		t.Fatalf("operation after publication = %#v found=%v err=%v", got, found, err)
 	}
+}
+
+func equalOperationBlockerGraph(left, right map[int][]int) bool {
+	if len(left) != len(right) {
+		return false
+	}
+	for issue, blockers := range left {
+		other, exists := right[issue]
+		if !exists || len(blockers) != len(other) {
+			return false
+		}
+		for index, blocker := range blockers {
+			if other[index] != blocker {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func TestTrackerDependencyGraphOperationFencesAttemptedCreateByMarker(t *testing.T) {

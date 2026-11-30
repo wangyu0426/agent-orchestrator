@@ -98,6 +98,7 @@ type validatedPlan struct {
 	preview       domain.TrackerDependencyGraphPreview
 	plan          domain.TrackerDependencyGraphPlanRequest
 	preconditions map[string]domain.TrackerDependencyGraphNodePrecondition
+	blockerGraph  map[int][]int
 	issueNumbers  map[string]int
 	defaultBranch string
 }
@@ -354,7 +355,7 @@ func (p *Planner) validatePlan(ctx context.Context, projectID domain.ProjectID, 
 	if number, ok := refs[request.RootKey]; ok {
 		preview.RootIssue = number
 	}
-	return validatedPlan{preview: preview, plan: request, preconditions: preconditions, issueNumbers: refs, defaultBranch: defaultBranchSetting}, nil
+	return validatedPlan{preview: preview, plan: request, preconditions: preconditions, blockerGraph: currentBlockers, issueNumbers: refs, defaultBranch: defaultBranchSetting}, nil
 }
 
 func validateIssueCreationBodies(request domain.TrackerDependencyGraphPlanRequest, operationID string) error {

@@ -234,6 +234,7 @@ type TrackerDependencyGraphOperation struct {
 	DefaultBranchSetting string                                            `json:"defaultBranchSetting"`
 	ExpectedBase         string                                            `json:"expectedBase"`
 	Preconditions        map[string]TrackerDependencyGraphNodePrecondition `json:"preconditions"`
+	BlockerGraph         map[int][]int                                     `json:"blockerGraph"`
 	IssueNumbers         map[string]int                                    `json:"issueNumbers"`
 	IssueCreateAttempted map[string]bool                                   `json:"issueCreateAttempted"`
 	VerifiedMutations    []string                                          `json:"verifiedMutations"`
