@@ -38,8 +38,9 @@ type fakeStore struct {
 	checks         map[string][]domain.PullRequestCheck
 	// detailsUpdatedAt is the provider updatedAt of each PR's stored details,
 	// by PR URL; a PR missing from it has none stored.
-	detailsUpdatedAt map[string]time.Time
-	writeErr         error
+	detailsUpdatedAt         map[string]time.Time
+	writeErr                 error
+	beforeRepoOriginBackfill func(projectID, originURL string)
 
 	writes  []fakeWrite
 	renames []domain.RepositoryRename
@@ -84,13 +85,17 @@ func (s *fakeStore) GetProject(_ context.Context, id string) (domain.ProjectReco
 	return p, ok, nil
 }
 
-func (s *fakeStore) UpsertProject(_ context.Context, row domain.ProjectRecord) error {
+func (s *fakeStore) BackfillProjectRepoOriginURL(_ context.Context, projectID, originURL string) error {
+	if s.beforeRepoOriginBackfill != nil {
+		s.beforeRepoOriginBackfill(projectID, originURL)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.projects == nil {
-		s.projects = map[string]domain.ProjectRecord{}
+	project, ok := s.projects[projectID]
+	if ok && project.RepoOriginURL == "" {
+		project.RepoOriginURL = originURL
+		s.projects[projectID] = project
 	}
-	s.projects[row.ID] = row
 	return nil
 }
 
@@ -2484,6 +2489,15 @@ func TestDiscoverSubjects_BackfillsRepoOriginURL(t *testing.T) {
 		prs:      map[domain.SessionID][]domain.PullRequest{},
 		checks:   map[string][]domain.PullRequestCheck{},
 	}
+	store.beforeRepoOriginBackfill = func(projectID, _ string) {
+		store.mu.Lock()
+		defer store.mu.Unlock()
+		project := store.projects[projectID]
+		project.Config.TrackerIntake.DependencyRoots = append(project.Config.TrackerIntake.DependencyRoots, domain.TrackerDependencyRoot{
+			Issue: 100, ReleaseAssignee: "alice",
+		})
+		store.projects[projectID] = project
+	}
 	provider := &fakeProvider{}
 	obs := newTestObserver(store, provider, &fakeLifecycle{}, time.Unix(0, 0).UTC())
 
@@ -2492,6 +2506,9 @@ func TestDiscoverSubjects_BackfillsRepoOriginURL(t *testing.T) {
 	}
 	if got := store.projects["p"].RepoOriginURL; got != "https://github.com/o/r.git" {
 		t.Fatalf("RepoOriginURL after backfill = %q, want https://github.com/o/r.git", got)
+	}
+	if roots := store.projects["p"].Config.TrackerIntake.DependencyRoots; len(roots) != 1 || roots[0].Issue != 100 {
+		t.Fatalf("dependency roots after concurrent publication = %+v, want published root #100", roots)
 	}
 }
 

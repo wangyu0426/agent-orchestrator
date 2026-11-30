@@ -185,6 +185,38 @@ func TestTrackerDependencyGraphOperationFencesUntilAtomicRootPublication(t *test
 	}
 }
 
+func TestBackfillProjectRepoOriginURLPreservesPublishedConfig(t *testing.T) {
+	store := sqlitetest.MustOpen(t)
+	ctx := context.Background()
+	project := domain.ProjectRecord{
+		ID: "demo", Path: "/tmp/demo", RegisteredAt: time.Now().UTC(),
+		Config: domain.ProjectConfig{SessionPrefix: "preserve-config"},
+	}
+	if err := store.UpsertProject(ctx, project); err != nil {
+		t.Fatalf("seed project: %v", err)
+	}
+	if _, found, err := store.GetProject(ctx, project.ID); err != nil || !found {
+		t.Fatalf("read stale project before publication: found=%v err=%v", found, err)
+	}
+	project.Config.TrackerIntake.DependencyRoots = []domain.TrackerDependencyRoot{{Issue: 100, ReleaseAssignee: "alice"}}
+	if err := store.UpsertProject(ctx, project); err != nil {
+		t.Fatalf("publish root into project config: %v", err)
+	}
+	if err := store.BackfillProjectRepoOriginURL(ctx, project.ID, "https://github.com/acme/demo.git"); err != nil {
+		t.Fatalf("backfill repository origin: %v", err)
+	}
+	got, found, err := store.GetProject(ctx, project.ID)
+	if err != nil || !found {
+		t.Fatalf("read project after backfill: found=%v err=%v", found, err)
+	}
+	if got.RepoOriginURL != "https://github.com/acme/demo.git" {
+		t.Fatalf("RepoOriginURL = %q, want discovered origin", got.RepoOriginURL)
+	}
+	if got.Config.SessionPrefix != "preserve-config" || len(got.Config.TrackerIntake.DependencyRoots) != 1 || got.Config.TrackerIntake.DependencyRoots[0].Issue != 100 {
+		t.Fatalf("project config after origin backfill = %+v, want published root and unrelated settings preserved", got.Config)
+	}
+}
+
 func equalOperationBlockerGraph(left, right map[int][]int) bool {
 	if len(left) != len(right) {
 		return false

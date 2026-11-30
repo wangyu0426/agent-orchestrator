@@ -86,7 +86,7 @@ type Provider interface {
 type Store interface {
 	ListAllSessions(ctx context.Context) ([]domain.SessionRecord, error)
 	GetProject(ctx context.Context, id string) (domain.ProjectRecord, bool, error)
-	UpsertProject(ctx context.Context, row domain.ProjectRecord) error
+	BackfillProjectRepoOriginURL(ctx context.Context, projectID, originURL string) error
 	ListWorkspaceRepos(ctx context.Context, projectID string) ([]domain.WorkspaceRepoRecord, error)
 	ListPRsBySession(ctx context.Context, sessionID domain.SessionID) ([]domain.PullRequest, error)
 	ListChecks(ctx context.Context, prURL string) ([]domain.PullRequestCheck, error)
@@ -964,7 +964,7 @@ func (o *Observer) discoverSubjects(ctx context.Context) (map[string]*subject, [
 			if p.RepoOriginURL == "" && p.Path != "" {
 				if url := resolveGitOriginURL(p.Path); url != "" {
 					p.RepoOriginURL = url
-					if err := o.store.UpsertProject(ctx, p); err != nil {
+					if err := o.store.BackfillProjectRepoOriginURL(ctx, p.ID, url); err != nil {
 						o.logger.Warn("scm observer: backfill origin URL persist failed", "project", p.ID, "err", err)
 					}
 				}

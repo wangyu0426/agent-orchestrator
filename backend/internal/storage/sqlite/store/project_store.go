@@ -23,6 +23,18 @@ func (s *Store) UpsertProject(ctx context.Context, r domain.ProjectRecord) error
 	return upsertProject(ctx, s.qw, r, config)
 }
 
+// BackfillProjectRepoOriginURL fills a missing origin without replacing other
+// project fields that may have changed since the caller read the project.
+func (s *Store) BackfillProjectRepoOriginURL(ctx context.Context, projectID, originURL string) error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	_, err := s.qw.BackfillProjectRepoOriginURL(ctx, gen.BackfillProjectRepoOriginURLParams{
+		RepoOriginURL: originURL,
+		ID:            domain.ProjectID(projectID),
+	})
+	return err
+}
+
 // UpsertWorkspaceProject inserts or replaces a workspace project and its child
 // repository registry in one transaction. The child set is authoritative.
 func (s *Store) UpsertWorkspaceProject(ctx context.Context, r domain.ProjectRecord, repos []domain.WorkspaceRepoRecord) error {

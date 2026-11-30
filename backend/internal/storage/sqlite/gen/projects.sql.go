@@ -30,6 +30,25 @@ func (q *Queries) ArchiveProject(ctx context.Context, arg ArchiveProjectParams) 
 	return result.RowsAffected()
 }
 
+const backfillProjectRepoOriginURL = `-- name: BackfillProjectRepoOriginURL :execrows
+UPDATE projects
+SET repo_origin_url = ?
+WHERE id = ? AND archived_at IS NULL AND repo_origin_url = ''
+`
+
+type BackfillProjectRepoOriginURLParams struct {
+	RepoOriginURL string
+	ID            domain.ProjectID
+}
+
+func (q *Queries) BackfillProjectRepoOriginURL(ctx context.Context, arg BackfillProjectRepoOriginURLParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, backfillProjectRepoOriginURL, arg.RepoOriginURL, arg.ID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
 const countProjectsIncludingArchived = `-- name: CountProjectsIncludingArchived :one
 SELECT COUNT(*) FROM projects
 `

@@ -41,6 +41,11 @@ UPDATE projects
 SET display_name = ?, config = ?
 WHERE id = ? AND archived_at IS NULL;
 
+-- name: BackfillProjectRepoOriginURL :execrows
+UPDATE projects
+SET repo_origin_url = ?
+WHERE id = ? AND archived_at IS NULL AND repo_origin_url = '';
+
 -- name: UpdateProjectSettingsIfUnchanged :execrows
 UPDATE projects
 SET display_name = ?, config = ?
