@@ -108,6 +108,16 @@ func TestGitHubBrokerWorkerWorkflowWriteUsesDurableProjectAndRepoBindings(t *tes
 	if _, err := githubBrokerWorkerWorkflowWrite(ctx, store, "github.com", sessionIDs["enabled"], "enabled", "org/other"); !errors.Is(err, githubbroker.ErrForbiddenRepo) {
 		t.Fatalf("cross-repository binding error = %v, want ErrForbiddenRepo", err)
 	}
+	orchestratorSession, err := store.CreateSession(ctx, domain.SessionRecord{
+		ID: "orchestrator-enabled", ProjectID: "enabled", Kind: domain.KindOrchestrator,
+		Activity: domain.Activity{State: domain.ActivityIdle, LastActivityAt: now},
+	})
+	if err != nil {
+		t.Fatalf("CreateSession orchestrator: %v", err)
+	}
+	if enabled, err := githubBrokerWorkerWorkflowWrite(ctx, store, "github.com", orchestratorSession.ID, "enabled", "org/repo"); !errors.Is(err, githubbroker.ErrForbiddenRepo) || enabled {
+		t.Fatalf("orchestrator workflow policy = %v, %v; want false and ErrForbiddenRepo", enabled, err)
+	}
 
 	if err := store.UpsertWorkspaceProject(ctx, domain.ProjectRecord{
 		ID: "workspace", Kind: domain.ProjectKindWorkspace, RepoOriginURL: "https://github.com/org/root.git", RegisteredAt: now,

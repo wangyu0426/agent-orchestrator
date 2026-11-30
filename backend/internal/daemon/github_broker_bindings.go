@@ -21,7 +21,7 @@ func githubBrokerWorkerWorkflowWrite(ctx context.Context, store *sqlite.Store, h
 	if err != nil {
 		return false, fmt.Errorf("read durable session binding: %w", err)
 	}
-	if !found || rec.ProjectID == "" || rec.ProjectID != grantProjectID || rec.IsTerminated || rec.Activity.State == domain.ActivityExited {
+	if !found || rec.Kind != domain.KindWorker || rec.ProjectID == "" || rec.ProjectID != grantProjectID || rec.IsTerminated || rec.Activity.State == domain.ActivityExited {
 		return false, fmt.Errorf("%w: session project binding is unavailable", githubbroker.ErrForbiddenRepo)
 	}
 	project, found, err := store.GetProject(ctx, string(rec.ProjectID))
