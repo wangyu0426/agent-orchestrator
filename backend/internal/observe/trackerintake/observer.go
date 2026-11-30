@@ -247,11 +247,11 @@ func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord
 		}
 		if repo.Provider == domain.TrackerProviderGitHub {
 			if fence, ok := o.store.(interface {
-				IsTrackerDependencyGraphIssueFenced(context.Context, string, int) (bool, error)
+				IsTrackerDependencyGraphIssueFenced(context.Context, string, int, string) (bool, error)
 			}); ok {
 				number, valid := issueNumberForRepo(issue.ID.Native, repo.Native)
 				if valid {
-					fenced, err := fence.IsTrackerDependencyGraphIssueFenced(ctx, project.ID, number)
+					fenced, err := fence.IsTrackerDependencyGraphIssueFenced(ctx, project.ID, number, issue.Body)
 					if err != nil {
 						o.logger.Error("tracker intake: dependency graph publication fence unavailable", "project", project.ID, "issue", issueID, "err", err)
 						return true
@@ -299,11 +299,11 @@ func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord
 		var releaseGraphGate func()
 		if repo.Provider == domain.TrackerProviderGitHub {
 			if gate, ok := o.store.(interface {
-				AcquireTrackerDependencyGraphIssueGate(context.Context, string, int) (func(), bool, error)
+				AcquireTrackerDependencyGraphIssueGate(context.Context, string, int, string) (func(), bool, error)
 			}); ok {
 				number, valid := issueNumberForRepo(issue.ID.Native, repo.Native)
 				if valid {
-					release, allowed, gateErr := gate.AcquireTrackerDependencyGraphIssueGate(ctx, project.ID, number)
+					release, allowed, gateErr := gate.AcquireTrackerDependencyGraphIssueGate(ctx, project.ID, number, issue.Body)
 					if gateErr != nil {
 						o.logger.Error("tracker intake: dependency graph publication gate unavailable", "project", project.ID, "issue", issueID, "err", gateErr)
 						return true

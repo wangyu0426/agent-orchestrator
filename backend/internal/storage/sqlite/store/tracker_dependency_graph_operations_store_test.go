@@ -13,7 +13,7 @@ func TestIssueReleaseGateAndOperationCreationSerialize(t *testing.T) {
 	store := sqlitetest.MustOpen(t)
 	ctx := context.Background()
 	seedProject(t, store, "demo")
-	release, allowed, err := store.AcquireTrackerDependencyGraphIssueGate(ctx, "demo", 100)
+	release, allowed, err := store.AcquireTrackerDependencyGraphIssueGate(ctx, "demo", 100, "")
 	if err != nil || !allowed {
 		t.Fatalf("acquire before operation = allowed:%v err:%v", allowed, err)
 	}
@@ -46,7 +46,7 @@ func TestIssueReleaseGateAndOperationCreationSerialize(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("operation creation did not resume after release gate")
 	}
-	if _, allowed, err := store.AcquireTrackerDependencyGraphIssueGate(ctx, "demo", 100); err != nil || allowed {
+	if _, allowed, err := store.AcquireTrackerDependencyGraphIssueGate(ctx, "demo", 100, ""); err != nil || allowed {
 		t.Fatalf("active operation did not fence issue: allowed=%v err=%v", allowed, err)
 	}
 }
@@ -83,7 +83,7 @@ func TestTrackerDependencyGraphOperationFencesUntilAtomicRootPublication(t *test
 	if err := store.CreateTrackerDependencyGraphOperation(ctx, operation); err != nil {
 		t.Fatalf("create operation: %v", err)
 	}
-	if fenced, err := store.IsTrackerDependencyGraphIssueFenced(ctx, "demo", 100); err != nil || !fenced {
+	if fenced, err := store.IsTrackerDependencyGraphIssueFenced(ctx, "demo", 100, ""); err != nil || !fenced {
 		t.Fatalf("issue fence before publication = %v, %v", fenced, err)
 	}
 	if fenced, err := store.IsTrackerDependencyGraphRootFenced(ctx, "demo", 100); err != nil || !fenced {
@@ -92,7 +92,7 @@ func TestTrackerDependencyGraphOperationFencesUntilAtomicRootPublication(t *test
 	if err := store.PublishTrackerDependencyGraphOperation(ctx, operation.ID, now.Add(time.Second), domain.ProjectDefaults{}); err == nil {
 		t.Fatal("published operation before graph verification")
 	}
-	if fenced, err := store.IsTrackerDependencyGraphIssueFenced(ctx, "demo", 100); err != nil || !fenced {
+	if fenced, err := store.IsTrackerDependencyGraphIssueFenced(ctx, "demo", 100, ""); err != nil || !fenced {
 		t.Fatalf("failed publication lost its fence: %v, %v", fenced, err)
 	}
 	operation.GraphVerified = true
@@ -113,7 +113,7 @@ func TestTrackerDependencyGraphOperationFencesUntilAtomicRootPublication(t *test
 		name string
 		call func() (bool, error)
 	}{
-		{"issue", func() (bool, error) { return store.IsTrackerDependencyGraphIssueFenced(ctx, "demo", 100) }},
+		{"issue", func() (bool, error) { return store.IsTrackerDependencyGraphIssueFenced(ctx, "demo", 100, "") }},
 		{"root", func() (bool, error) { return store.IsTrackerDependencyGraphRootFenced(ctx, "demo", 100) }},
 	} {
 		if fenced, err := check.call(); err != nil || fenced {
@@ -123,6 +123,50 @@ func TestTrackerDependencyGraphOperationFencesUntilAtomicRootPublication(t *test
 	got, found, err := store.GetTrackerDependencyGraphOperationByKey(ctx, "demo", operation.IdempotencyKey)
 	if err != nil || !found || got.State != "published" || !got.GraphVerified {
 		t.Fatalf("operation after publication = %#v found=%v err=%v", got, found, err)
+	}
+}
+
+func TestTrackerDependencyGraphOperationFencesAttemptedCreateByMarker(t *testing.T) {
+	store := sqlitetest.MustOpen(t)
+	ctx := context.Background()
+	seedProject(t, store, "demo")
+	now := time.Now().UTC()
+	operation := domain.TrackerDependencyGraphOperation{
+		ID: "operation-ambiguous-create", ProjectID: "demo", Repository: "acme/demo", Identity: "alice",
+		PlanHash: "ambiguous-create-hash", IdempotencyKey: "dag-ambiguous-create-0001", State: "applying",
+		Plan: domain.TrackerDependencyGraphPlanRequest{
+			RootKey: "root", ReleaseAssignee: "alice", CompletionPolicy: domain.TrackerNoPRCompletionClosedCompleted,
+			Nodes: []domain.TrackerDependencyGraphPlanNode{
+				{Key: "root", Issue: "acme/demo#100"},
+				{Key: "child", NewIssue: &domain.TrackerDependencyGraphNewIssue{Title: "Prepared issue", Body: "prepared body"}, ParentKey: "root"},
+			},
+		},
+		IssueNumbers:         map[string]int{"root": 100},
+		IssueCreateAttempted: map[string]bool{"child": false},
+		CreatedAt:            now, UpdatedAt: now,
+	}
+	if err := store.CreateTrackerDependencyGraphOperation(ctx, operation); err != nil {
+		t.Fatalf("create operation: %v", err)
+	}
+
+	marker := domain.TrackerDependencyGraphIssueCreationMarker(operation.ID, "child")
+	issueBody := "prepared body\n\n" + marker
+	if fenced, err := store.IsTrackerDependencyGraphIssueFenced(ctx, "demo", 201, issueBody); err != nil || fenced {
+		t.Fatalf("issue before create attempt was fenced = %v, %v", fenced, err)
+	}
+	operation.IssueCreateAttempted["child"] = true
+	operation.UpdatedAt = now.Add(time.Second)
+	if err := store.UpdateTrackerDependencyGraphOperation(ctx, operation); err != nil {
+		t.Fatalf("persist create attempt: %v", err)
+	}
+	if fenced, err := store.IsTrackerDependencyGraphIssueFenced(ctx, "demo", 201, issueBody); err != nil || !fenced {
+		t.Fatalf("unreconciled created issue fence = %v, %v", fenced, err)
+	}
+	if _, allowed, err := store.AcquireTrackerDependencyGraphIssueGate(ctx, "demo", 201, issueBody); err != nil || allowed {
+		t.Fatalf("unreconciled created issue gate = allowed:%v err:%v", allowed, err)
+	}
+	if fenced, err := store.IsTrackerDependencyGraphIssueFenced(ctx, "demo", 202, "unrelated issue"); err != nil || fenced {
+		t.Fatalf("unrelated issue fence = %v, %v", fenced, err)
 	}
 }
 
@@ -186,12 +230,12 @@ func TestTrackerDependencyGraphPublicationUsesEffectiveDefaultAssignee(t *testin
 				if operationAfter.State != "published" || project.Config.TrackerIntake.Assignee != "" || len(project.Config.TrackerIntake.DependencyRoots) != 1 || project.Config.TrackerIntake.DependencyRoots[0] != (domain.TrackerDependencyRoot{Issue: 100, ReleaseAssignee: "alice"}) {
 					t.Fatalf("published config/operation = %#v / %#v", project.Config.TrackerIntake, operationAfter)
 				}
-				if fenced, fenceErr := store.IsTrackerDependencyGraphIssueFenced(ctx, "demo", 100); fenceErr != nil || fenced {
+				if fenced, fenceErr := store.IsTrackerDependencyGraphIssueFenced(ctx, "demo", 100, ""); fenceErr != nil || fenced {
 					t.Fatalf("issue fence after publication = %v, %v", fenced, fenceErr)
 				}
 			} else if operationAfter.State != "applying" || len(project.Config.TrackerIntake.DependencyRoots) != 0 {
 				t.Fatalf("rejected publication changed state/config: operation=%#v config=%#v", operationAfter, project.Config.TrackerIntake)
-			} else if fenced, fenceErr := store.IsTrackerDependencyGraphIssueFenced(ctx, "demo", 100); fenceErr != nil || !fenced {
+			} else if fenced, fenceErr := store.IsTrackerDependencyGraphIssueFenced(ctx, "demo", 100, ""); fenceErr != nil || !fenced {
 				t.Fatalf("rejected publication lost issue fence: fenced=%v err=%v", fenced, fenceErr)
 			}
 		})

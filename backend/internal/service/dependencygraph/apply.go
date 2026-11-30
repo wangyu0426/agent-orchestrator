@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
-	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -179,7 +178,7 @@ func (p *Planner) createPlannedIssues(ctx context.Context, repo domain.TrackerRe
 		if node.NewIssue == nil || operation.IssueNumbers[node.Key] > 0 {
 			continue
 		}
-		marker := issueCreationMarker(operation.ID, node.Key)
+		marker := domain.TrackerDependencyGraphIssueCreationMarker(operation.ID, node.Key)
 		if operation.IssueCreateAttempted[node.Key] {
 			matches, err := p.tracker.FindDependencyIssuesByMarker(ctx, repo, marker)
 			if err != nil {
@@ -341,7 +340,7 @@ func (p *Planner) verifyCurrentFacts(ctx context.Context, repo domain.TrackerRep
 			return &repairError{message: "a planned issue is no longer an open issue; operator repair is required"}
 		}
 		if node.NewIssue != nil {
-			marker := issueCreationMarker(operation.ID, node.Key)
+			marker := domain.TrackerDependencyGraphIssueCreationMarker(operation.ID, node.Key)
 			if err := validateCreatedIssue(issue, node, marker); err != nil {
 				return &repairError{message: "a created issue changed after approval; operator repair is required"}
 			}
@@ -621,10 +620,6 @@ func validateCreatedIssue(issue ports.GitHubDependencyIssue, node domain.Tracker
 		return fmt.Errorf("created issue body does not match the approved specification")
 	}
 	return nil
-}
-
-func issueCreationMarker(operationID, nodeKey string) string {
-	return "<!-- ao-dependency-graph:v1:" + operationID + ":" + base64.RawURLEncoding.EncodeToString([]byte(nodeKey)) + " -->"
 }
 
 func randomOperationID() (string, error) {

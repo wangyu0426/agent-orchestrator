@@ -68,29 +68,53 @@ func TestPollSpawnsWorkerForEligibleIssue(t *testing.T) {
 
 type fencedIntakeStore struct {
 	*fakeStore
-	gateCalls int
+	marker      string
+	fenceCalls  int
+	fenceBodies []string
+	gateCalls   int
+	gateBodies  []string
 }
 
-func (s *fencedIntakeStore) AcquireTrackerDependencyGraphIssueGate(context.Context, string, int) (func(), bool, error) {
+func (s *fencedIntakeStore) IsTrackerDependencyGraphIssueFenced(_ context.Context, _ string, _ int, issueBody string) (bool, error) {
+	s.fenceCalls++
+	s.fenceBodies = append(s.fenceBodies, issueBody)
+	return strings.Contains(issueBody, s.marker), nil
+}
+
+func (s *fencedIntakeStore) AcquireTrackerDependencyGraphIssueGate(_ context.Context, _ string, _ int, issueBody string) (func(), bool, error) {
 	s.gateCalls++
-	return func() {}, false, nil
+	s.gateBodies = append(s.gateBodies, issueBody)
+	return func() {}, !strings.Contains(issueBody, s.marker), nil
 }
 
-func TestPollSkipsSpawnWhenPublicationGateFencesIssue(t *testing.T) {
-	store := &fencedIntakeStore{fakeStore: &fakeStore{projects: []domain.ProjectRecord{{
+func TestPollFencesAmbiguousCreatedIssueByMarkerAndKeepsOtherIntake(t *testing.T) {
+	marker := domain.TrackerDependencyGraphIssueCreationMarker("active-operation", "new-task")
+	store := &fencedIntakeStore{marker: marker, fakeStore: &fakeStore{projects: []domain.ProjectRecord{{
 		ID: "demo", RepoOriginURL: "https://github.com/acme/demo.git",
 		Config: domain.ProjectConfig{TrackerIntake: domain.TrackerIntakeConfig{Enabled: true, Assignee: "alice"}},
 	}}}}
-	tracker := &fakeTracker{issues: []domain.Issue{{
-		ID:    domain.TrackerID{Provider: domain.TrackerProviderGitHub, Native: "acme/demo#12"},
-		Title: "Ready task", State: domain.IssueOpen, Assignees: []string{"alice"},
-	}}}
+	tracker := &fakeTracker{issues: []domain.Issue{
+		{
+			ID:    domain.TrackerID{Provider: domain.TrackerProviderGitHub, Native: "acme/demo#12"},
+			Title: "Ambiguous create", Body: "new issue\n\n" + marker, State: domain.IssueOpen, Assignees: []string{"alice"},
+		},
+		{
+			ID:    domain.TrackerID{Provider: domain.TrackerProviderGitHub, Native: "acme/demo#13"},
+			Title: "Unrelated task", Body: "ordinary issue", State: domain.IssueOpen, Assignees: []string{"alice"},
+		},
+	}}
 	spawner := &fakeSpawner{}
 	if err := New(singleResolver(tracker), store, spawner, Config{Logger: discardLogger()}).Poll(context.Background()); err != nil {
 		t.Fatalf("Poll: %v", err)
 	}
-	if store.gateCalls != 1 || len(spawner.calls) != 0 {
-		t.Fatalf("gate calls=%d spawn calls=%d, want fenced issue skipped", store.gateCalls, len(spawner.calls))
+	if store.fenceCalls != 2 || len(store.fenceBodies) != 2 || store.fenceBodies[0] != "new issue\n\n"+marker || store.fenceBodies[1] != "ordinary issue" {
+		t.Fatalf("fence calls=%d bodies=%q, want both issue bodies checked", store.fenceCalls, store.fenceBodies)
+	}
+	if store.gateCalls != 1 || len(store.gateBodies) != 1 || store.gateBodies[0] != "ordinary issue" {
+		t.Fatalf("gate calls=%d bodies=%q, want only unrelated issue to reach spawn gate", store.gateCalls, store.gateBodies)
+	}
+	if len(spawner.calls) != 1 || spawner.calls[0].IssueID != "github:acme/demo#13" {
+		t.Fatalf("spawn calls=%+v, want only unrelated issue #13", spawner.calls)
 	}
 }
 

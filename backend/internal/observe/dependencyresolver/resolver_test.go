@@ -59,7 +59,7 @@ type fencedReleaseResolverStore struct {
 	gateCalls   int
 }
 
-func (s *fencedReleaseResolverStore) AcquireTrackerDependencyGraphIssueGate(_ context.Context, _ string, issue int) (func(), bool, error) {
+func (s *fencedReleaseResolverStore) AcquireTrackerDependencyGraphIssueGate(_ context.Context, _ string, issue int, _ string) (func(), bool, error) {
 	s.gateCalls++
 	return func() {}, issue != s.fencedIssue, nil
 }

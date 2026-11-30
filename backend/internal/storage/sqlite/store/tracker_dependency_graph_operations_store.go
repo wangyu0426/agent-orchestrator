@@ -61,7 +61,7 @@ func (s *Store) CreateTrackerDependencyGraphOperation(ctx context.Context, opera
 // the returned lease through its external action. Operation creation takes the
 // exclusive project gate, so either that action finishes before the apply is
 // recorded, or it sees the durable apply fence and is skipped.
-func (s *Store) AcquireTrackerDependencyGraphIssueGate(ctx context.Context, projectID string, issue int) (func(), bool, error) {
+func (s *Store) AcquireTrackerDependencyGraphIssueGate(ctx context.Context, projectID string, issue int, issueBody string) (func(), bool, error) {
 	if issue <= 0 {
 		return nil, false, errors.New("dependency graph issue gate requires a positive issue number")
 	}
@@ -72,7 +72,7 @@ func (s *Store) AcquireTrackerDependencyGraphIssueGate(ctx context.Context, proj
 		release()
 		return nil, false, err
 	}
-	fenced, err := s.IsTrackerDependencyGraphIssueFenced(ctx, projectID, issue)
+	fenced, err := s.IsTrackerDependencyGraphIssueFenced(ctx, projectID, issue, issueBody)
 	if err != nil {
 		release()
 		return nil, false, err
@@ -136,8 +136,9 @@ func (s *Store) UpdateTrackerDependencyGraphOperation(ctx context.Context, opera
 }
 
 // IsTrackerDependencyGraphIssueFenced is an optional intake gate. It returns
-// true for every existing or newly reconciled issue named by an active apply.
-func (s *Store) IsTrackerDependencyGraphIssueFenced(ctx context.Context, projectID string, issue int) (bool, error) {
+// true for issues mapped to an active apply and issues carrying the marker of
+// an attempted create that has not yet been reconciled.
+func (s *Store) IsTrackerDependencyGraphIssueFenced(ctx context.Context, projectID string, issue int, issueBody string) (bool, error) {
 	operations, err := s.activeDependencyGraphOperations(ctx, projectID)
 	if err != nil {
 		return false, err
@@ -145,6 +146,14 @@ func (s *Store) IsTrackerDependencyGraphIssueFenced(ctx context.Context, project
 	for _, operation := range operations {
 		for _, number := range operation.IssueNumbers {
 			if number == issue {
+				return true, nil
+			}
+		}
+		for _, node := range operation.Plan.Nodes {
+			if node.NewIssue == nil || !operation.IssueCreateAttempted[node.Key] || operation.IssueNumbers[node.Key] > 0 {
+				continue
+			}
+			if strings.Contains(issueBody, domain.TrackerDependencyGraphIssueCreationMarker(operation.ID, node.Key)) {
 				return true, nil
 			}
 		}

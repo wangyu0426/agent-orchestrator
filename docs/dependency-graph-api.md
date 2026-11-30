@@ -160,8 +160,13 @@ and concurrency rules.
 
 Apply is not a GitHub transaction. A response with `state: "applying"` means
 the operation is durably incomplete and can be retried with its original key.
-An ambiguous issue-create response is reconciled by its unique AO marker; if
-GitHub cannot prove exactly one matching issue, AO returns
+AO persists each issue-create attempt before calling GitHub. Until an attempted
+create is reconciled to an issue number, intake and resolver fences also match
+the unique AO marker in issue bodies. An issue created before a lost or
+ambiguous response therefore remains fenced even if an external rule assigns
+it; unrelated issues remain eligible for normal intake. The create is
+reconciled by its unique AO marker; if GitHub cannot prove exactly one matching
+issue, AO returns
 `state: "needs_repair"` and leaves the operation fenced for operator repair.
 Neither partial state releases work. Keep the operation ID, response, and
 GitHub issue/edge facts when requesting repair. After an operator repairs the

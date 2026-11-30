@@ -1,6 +1,7 @@
 package domain
 
 import (
+	"encoding/base64"
 	"fmt"
 	"strings"
 	"time"
@@ -18,6 +19,14 @@ const (
 	// MaxTrackerDependencyIssueBodyBytes bounds a new issue's caller-provided body.
 	MaxTrackerDependencyIssueBodyBytes = 64 << 10
 )
+
+// TrackerDependencyGraphIssueCreationMarker ties a newly created GitHub issue
+// body to the durable operation and stable plan node that attempted its
+// creation. Intake uses this marker to keep an ambiguous provider create
+// fenced until the operation reconciles or publishes.
+func TrackerDependencyGraphIssueCreationMarker(operationID, nodeKey string) string {
+	return "<!-- ao-dependency-graph:v1:" + operationID + ":" + base64.RawURLEncoding.EncodeToString([]byte(nodeKey)) + " -->"
+}
 
 // TrackerDependencyGraphPlanRequest is a declarative, project-scoped graph.
 // Issue references accept #N, owner/repo#N, or a github.com issue URL; the
