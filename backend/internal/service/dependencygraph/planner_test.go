@@ -397,6 +397,24 @@ func graphPlannerFixture(t *testing.T) (*Planner, *plannerStoreFake, *graphWrite
 	return planner, store, writer, plan
 }
 
+func TestPreviewRejectsConfiguredRootNestedInExistingSubissueDescendants(t *testing.T) {
+	planner, store, writer, plan := graphPlannerFixture(t)
+	store.project.Config.TrackerIntake.DependencyRoots = []domain.TrackerDependencyRoot{{Issue: 150, ReleaseAssignee: "alice"}}
+	writer.issues[120] = ports.GitHubDependencyIssue{Number: 120, DatabaseID: 1200, Title: "Intermediate", State: "open"}
+	writer.issues[150] = ports.GitHubDependencyIssue{Number: 150, DatabaseID: 1500, Title: "Configured root", State: "open"}
+	writer.children[100] = []int{120}
+	writer.children[120] = []int{150}
+
+	_, err := planner.Preview(context.Background(), "demo", plan)
+	var apiError *apierr.Error
+	if !errors.As(err, &apiError) || apiError.Code != "DEPENDENCY_GRAPH_INVALID" {
+		t.Fatalf("Preview error = %v, want nested configured root rejection", err)
+	}
+	if writer.createCalls != 0 || writer.parentWrites != 0 || writer.blockedWrites != 0 || store.creates != 0 {
+		t.Fatalf("overlapping preview caused writes: creates=%d parents=%d blocked=%d operations=%d", writer.createCalls, writer.parentWrites, writer.blockedWrites, store.creates)
+	}
+}
+
 func TestPreviewIsReadOnlyAndApprovalBindsFreshProviderFacts(t *testing.T) {
 	planner, store, writer, plan := graphPlannerFixture(t)
 	preview, err := planner.Preview(context.Background(), "demo", plan)

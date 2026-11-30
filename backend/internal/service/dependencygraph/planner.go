@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
 	"sort"
@@ -24,6 +25,11 @@ import (
 const (
 	previewApprovalLifetime = 5 * time.Minute
 	maxGraphIdempotencyKey  = 128
+)
+
+var (
+	errSubIssueScanLimit  = errors.New("sub-issue overlap scan exceeded its limit")
+	errInvalidSubIssueRef = errors.New("GitHub returned an invalid or foreign sub-issue reference")
 )
 
 // PlannerStore is the durable boundary used for operation recovery and the
@@ -262,10 +268,23 @@ func (p *Planner) validatePlan(ctx context.Context, projectID domain.ProjectID, 
 	if err := validatePlannedRelationships(request, nodeByKey, refs, preconditions); err != nil {
 		return invalid(err.Error())
 	}
-	for _, root := range intake.DependencyRoots {
-		if rootIssueInSubtree(root.Issue, request, refs, preconditions) {
-			return invalid("planned graph overlaps an issue tree already configured as a project root")
-		}
+	knownChildren := make(map[int][]int, len(preconditions))
+	for _, precondition := range preconditions {
+		knownChildren[precondition.Number] = append([]int(nil), precondition.Children...)
+	}
+	plannedIssues := make([]int, 0, len(refs))
+	for _, number := range refs {
+		plannedIssues = append(plannedIssues, number)
+	}
+	overlaps, overlapErr := p.configuredRootOverlap(ctx, repo, plannedIssues, intake.DependencyRoots, knownChildren)
+	if errors.Is(overlapErr, errSubIssueScanLimit) || errors.Is(overlapErr, errInvalidSubIssueRef) {
+		return invalid("could not safely verify overlap with configured project dependency roots: " + overlapErr.Error())
+	}
+	if overlapErr != nil {
+		return validatedPlan{}, apierr.Unavailable("DEPENDENCY_GRAPH_CHILD_READ", "Could not verify configured dependency root sub-issues")
+	}
+	if overlaps {
+		return invalid("planned graph overlaps an issue tree already configured as a project root")
 	}
 
 	normalizedNodes := make([]domain.TrackerDependencyGraphPlanNode, 0, len(request.Nodes))
@@ -486,22 +505,69 @@ func validatePlannedRelationships(request domain.TrackerDependencyGraphPlanReque
 	return nil
 }
 
-func rootIssueInSubtree(root int, request domain.TrackerDependencyGraphPlanRequest, refs map[string]int, facts map[string]domain.TrackerDependencyGraphNodePrecondition) bool {
-	for _, number := range refs {
-		if number == root {
-			return true
+func (p *Planner) configuredRootOverlap(ctx context.Context, repo domain.TrackerRepo, plannedIssues []int, roots []domain.TrackerDependencyRoot, knownChildren map[int][]int) (bool, error) {
+	if len(roots) == 0 || len(plannedIssues) == 0 {
+		return false, nil
+	}
+	configured := make(map[int]struct{}, len(roots))
+	for _, root := range roots {
+		if root.Issue <= 0 {
+			return false, errInvalidSubIssueRef
+		}
+		configured[root.Issue] = struct{}{}
+	}
+	visited := make(map[int]struct{}, len(plannedIssues))
+	queue := make([]int, 0, len(plannedIssues))
+	for _, number := range plannedIssues {
+		if number <= 0 {
+			return false, errInvalidSubIssueRef
+		}
+		if _, exists := visited[number]; exists {
+			continue
+		}
+		visited[number] = struct{}{}
+		queue = append(queue, number)
+		if _, overlaps := configured[number]; overlaps {
+			return true, nil
 		}
 	}
-	for _, pre := range facts {
-		if pre.Number == root {
-			return true
+	if len(visited) > domain.MaxTrackerDependencyPlanNodes {
+		return false, errSubIssueScanLimit
+	}
+	for index := 0; index < len(queue); index++ {
+		parent := queue[index]
+		children, cached := knownChildren[parent]
+		if !cached {
+			references, err := p.tracker.ListSubIssues(ctx, repo, parent)
+			if err != nil {
+				return false, err
+			}
+			children = make([]int, 0, len(references))
+			for _, reference := range references {
+				if reference.Number <= 0 || !strings.EqualFold(reference.Repository, repo.Native) {
+					return false, errInvalidSubIssueRef
+				}
+				children = append(children, reference.Number)
+			}
 		}
-		if containsNumber(pre.Children, root) {
-			return true
+		for _, child := range children {
+			if child <= 0 {
+				return false, errInvalidSubIssueRef
+			}
+			if _, overlaps := configured[child]; overlaps {
+				return true, nil
+			}
+			if _, exists := visited[child]; exists {
+				continue
+			}
+			if len(visited) >= domain.MaxTrackerDependencyPlanNodes {
+				return false, errSubIssueScanLimit
+			}
+			visited[child] = struct{}{}
+			queue = append(queue, child)
 		}
 	}
-	_ = request
-	return false
+	return false, nil
 }
 
 func makePlanPreview(request domain.TrackerDependencyGraphPlanRequest, facts map[string]domain.TrackerDependencyGraphNodePrecondition) ([]domain.TrackerDependencyGraphPlanPreviewNode, []domain.TrackerDependencyGraphPlannedMutation) {
