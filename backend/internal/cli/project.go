@@ -691,21 +691,22 @@ func writeDependencyGraphOperationRecord(cmd *cobra.Command, raw json.RawMessage
 		return writeJSON(cmd.OutOrStdout(), raw)
 	}
 	var operation struct {
-		ID                      string          `json:"id"`
-		State                   string          `json:"state"`
-		Repository              string          `json:"repository"`
-		PlanHash                string          `json:"planHash"`
-		IdempotencyKey          string          `json:"idempotencyKey"`
-		IssueNumbers            map[string]int  `json:"issueNumbers"`
-		IssueCreateAttempted    map[string]bool `json:"issueCreateAttempted"`
-		EdgeMutationAttempted   []string        `json:"edgeMutationAttempted"`
-		QuarantinedIssueNumbers []int           `json:"quarantinedIssueNumbers"`
-		LastError               string          `json:"lastError,omitempty"`
+		ID                          string          `json:"id"`
+		State                       string          `json:"state"`
+		Repository                  string          `json:"repository"`
+		PlanHash                    string          `json:"planHash"`
+		IdempotencyKey              string          `json:"idempotencyKey"`
+		IssueNumbers                map[string]int  `json:"issueNumbers"`
+		IssueCreateAttempted        map[string]bool `json:"issueCreateAttempted"`
+		EdgeMutationAttempted       []string        `json:"edgeMutationAttempted"`
+		EdgeMutationHistoryComplete bool            `json:"edgeMutationHistoryComplete"`
+		QuarantinedIssueNumbers     []int           `json:"quarantinedIssueNumbers"`
+		LastError                   string          `json:"lastError,omitempty"`
 	}
 	if err := json.Unmarshal(raw, &operation); err != nil {
 		return fmt.Errorf("decode dependency graph operation: %w", err)
 	}
-	if _, err := fmt.Fprintf(cmd.OutOrStdout(), "Operation: %s\nState: %s\nRepository: %s\nPlan hash: %s\nIdempotency key: %s\nIssue numbers: %v\nCreate attempts: %v\nEdge attempts: %v\nQuarantined issues: %v\n", operation.ID, operation.State, operation.Repository, operation.PlanHash, operation.IdempotencyKey, operation.IssueNumbers, operation.IssueCreateAttempted, operation.EdgeMutationAttempted, operation.QuarantinedIssueNumbers); err != nil {
+	if _, err := fmt.Fprintf(cmd.OutOrStdout(), "Operation: %s\nState: %s\nRepository: %s\nPlan hash: %s\nIdempotency key: %s\nIssue numbers: %v\nCreate attempts: %v\nEdge attempts: %v\nEdge history complete: %t\nQuarantined issues: %v\n", operation.ID, operation.State, operation.Repository, operation.PlanHash, operation.IdempotencyKey, operation.IssueNumbers, operation.IssueCreateAttempted, operation.EdgeMutationAttempted, operation.EdgeMutationHistoryComplete, operation.QuarantinedIssueNumbers); err != nil {
 		return err
 	}
 	if operation.LastError != "" {

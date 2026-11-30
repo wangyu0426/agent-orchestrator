@@ -9561,6 +9561,7 @@ export interface components {
             createdAt: string;
             defaultBranchSetting: string;
             edgeMutationAttempted: string[];
+            edgeMutationHistoryComplete: boolean;
             expectedBase: string;
             graphVerified: boolean;
             id: string;

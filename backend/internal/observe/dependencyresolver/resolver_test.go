@@ -95,7 +95,7 @@ func (s *markerRootFenceResolverStore) IsTrackerDependencyGraphRootFenced(_ cont
 	return rootIssue == s.rootIssue && strings.Contains(issueBody, s.marker), nil
 }
 
-func TestResolverFencesRootWithUnresolvedCreateMarkerBeforeScanningChildren(t *testing.T) {
+func TestResolverFencesUnresolvedCreateMarkerRootAndDoesNotPublishItsChildren(t *testing.T) {
 	tracker := newResolverFakeTracker()
 	marker := domain.TrackerDependencyGraphIssueCreationMarker("legacy-operation", "root")
 	tracker.issues[100] = ports.GitHubDependencyIssue{Number: 100, Title: "Root", State: "open", Body: "description\n" + marker}
@@ -113,8 +113,85 @@ func TestResolverFencesRootWithUnresolvedCreateMarkerBeforeScanningChildren(t *t
 	if store.calls != 1 || store.body != tracker.issues[100].Body {
 		t.Fatalf("root marker fence calls=%d body=%q, want one check with root issue body", store.calls, store.body)
 	}
-	if tracker.listCalls != 0 || len(tracker.assignments) != 0 || store.observations["demo"].Snapshot != nil {
-		t.Fatalf("resolver scanned or processed fenced root: listCalls=%d assignments=%v snapshot=%#v", tracker.listCalls, tracker.assignments, store.observations["demo"].Snapshot)
+	if tracker.listCalls == 0 || len(tracker.assignments) != 0 || store.observations["demo"].Snapshot != nil || store.observations["demo"].LastScanError == "" {
+		t.Fatalf("resolver processed or published fenced root: listCalls=%d assignments=%v observation=%#v", tracker.listCalls, tracker.assignments, store.observations["demo"])
+	}
+}
+
+func TestPollReleasesIndependentRootWhileKeepingSnapshotIncompleteForFencedRoot(t *testing.T) {
+	project := dependencyProject()
+	project.Config.TrackerIntake.DependencyRoots = []domain.TrackerDependencyRoot{
+		{Issue: 100, ReleaseAssignee: "alice"},
+		{Issue: 200, ReleaseAssignee: "alice"},
+	}
+	tracker := newResolverFakeTracker()
+	marker := domain.TrackerDependencyGraphIssueCreationMarker("legacy-operation", "root")
+	tracker.issues[100] = ports.GitHubDependencyIssue{Number: 100, Title: "Quarantined root", State: "open", Body: "description\n" + marker}
+	tracker.issues[101] = ports.GitHubDependencyIssue{Number: 101, Title: "Quarantined child", State: "open"}
+	tracker.issues[200] = ports.GitHubDependencyIssue{Number: 200, Title: "Independent root", State: "open"}
+	tracker.issues[201] = ports.GitHubDependencyIssue{Number: 201, Title: "Independent task", State: "open"}
+	tracker.children[100] = []ports.GitHubIssueReference{ref(101)}
+	tracker.children[200] = []ports.GitHubIssueReference{ref(201)}
+	tracker.observations[101] = openObservation(101)
+	tracker.observations[201] = openObservation(201)
+	lastGood := &domain.TrackerDependencyGraphSnapshot{SnapshotID: "last-good"}
+	store := &markerRootFenceResolverStore{
+		resolverFakeStore: &resolverFakeStore{
+			projects: []domain.ProjectRecord{project},
+			observations: map[string]domain.TrackerDependencyGraphObservation{
+				"demo": {Snapshot: lastGood},
+			},
+		},
+		rootIssue: 100, marker: marker,
+	}
+	observer := New(resolverFake{tracker: tracker}, store, Config{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+
+	if err := observer.Poll(context.Background()); err != nil {
+		t.Fatalf("Poll: %v", err)
+	}
+	if got := tracker.assignedNumbers(); !equalInts(got, []int{201}) {
+		t.Fatalf("assignments = %v, want only independent root's ready child #201; observation=%#v listCalls=%d fenceCalls=%d", got, store.observations["demo"], tracker.listCalls, store.calls)
+	}
+	observation := store.observations["demo"]
+	if observation.Snapshot == nil || observation.Snapshot.SnapshotID != "last-good" || observation.LastScanError == "" {
+		t.Fatalf("fenced project snapshot = %#v, want last-good snapshot retained and scan marked incomplete", observation)
+	}
+}
+
+func TestPollKeepsRootBlockedWhenItsDependencyGraphOverlapsFencedRoot(t *testing.T) {
+	project := dependencyProject()
+	project.Config.TrackerIntake.DependencyRoots = []domain.TrackerDependencyRoot{
+		{Issue: 100, ReleaseAssignee: "alice"},
+		{Issue: 200, ReleaseAssignee: "alice"},
+	}
+	tracker := newResolverFakeTracker()
+	marker := domain.TrackerDependencyGraphIssueCreationMarker("legacy-operation", "root")
+	tracker.issues[100] = ports.GitHubDependencyIssue{Number: 100, Title: "Quarantined root", State: "open", Body: "description\n" + marker}
+	tracker.issues[101] = ports.GitHubDependencyIssue{Number: 101, Title: "Quarantined prerequisite", State: "closed", StateReason: "completed"}
+	tracker.issues[200] = ports.GitHubDependencyIssue{Number: 200, Title: "Dependent root", State: "open"}
+	tracker.issues[201] = ports.GitHubDependencyIssue{Number: 201, Title: "Dependent task", State: "open"}
+	tracker.children[100] = []ports.GitHubIssueReference{ref(101)}
+	tracker.children[200] = []ports.GitHubIssueReference{ref(201)}
+	tracker.observations[101] = ports.GitHubDependencyObservation{
+		Issue:      tracker.issues[101],
+		Completion: ports.GitHubCompletionEvidence{Completed: true, Reason: "closed as completed"},
+	}
+	tracker.observations[201] = openObservation(201, ref(101))
+	store := &markerRootFenceResolverStore{
+		resolverFakeStore: &resolverFakeStore{projects: []domain.ProjectRecord{project}},
+		rootIssue:         100, marker: marker,
+	}
+	observer := New(resolverFake{tracker: tracker}, store, Config{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+
+	if err := observer.Poll(context.Background()); err != nil {
+		t.Fatalf("Poll: %v", err)
+	}
+	if len(tracker.assignments) != 0 {
+		t.Fatalf("assignments = %v, want no release through a dependency graph overlapping fenced issue #101", tracker.assignments)
+	}
+	observation := store.observations["demo"]
+	if observation.Snapshot != nil || observation.LastScanError == "" {
+		t.Fatalf("fenced project snapshot = %#v, want no incomplete complete-snapshot publication", observation)
 	}
 }
 

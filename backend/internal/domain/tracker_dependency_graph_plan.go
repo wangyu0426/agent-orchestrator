@@ -274,29 +274,30 @@ type TrackerDependencyGraphRecoveryAudit struct {
 // record for one approved apply. Plan stores no credentials; IssueNumbers
 // reconciles new-issue creation by stable node key.
 type TrackerDependencyGraphOperation struct {
-	ID                      string                                            `json:"id"`
-	ProjectID               ProjectID                                         `json:"projectId"`
-	Repository              string                                            `json:"repository"`
-	Identity                string                                            `json:"identity"`
-	PlanHash                string                                            `json:"planHash"`
-	IdempotencyKey          string                                            `json:"idempotencyKey"`
-	State                   string                                            `json:"state" enum:"applying,needs_repair,published,cancelled,quarantined"`
-	Plan                    TrackerDependencyGraphPlanRequest                 `json:"plan"`
-	DefaultBranchSetting    string                                            `json:"defaultBranchSetting"`
-	ExpectedBase            string                                            `json:"expectedBase"`
-	Preconditions           map[string]TrackerDependencyGraphNodePrecondition `json:"preconditions"`
-	BlockerGraph            map[int][]int                                     `json:"blockerGraph"`
-	IssueNumbers            map[string]int                                    `json:"issueNumbers"`
-	IssueCreateAttempted    map[string]bool                                   `json:"issueCreateAttempted"`
-	EdgeMutationAttempted   []string                                          `json:"edgeMutationAttempted"`
-	VerifiedMutations       []string                                          `json:"verifiedMutations"`
-	QuarantinedIssueNumbers []int                                             `json:"quarantinedIssueNumbers,omitempty"`
-	Recovery                *TrackerDependencyGraphRecoveryAudit              `json:"recovery,omitempty"`
-	GraphVerified           bool                                              `json:"graphVerified"`
-	LastError               string                                            `json:"lastError,omitempty"`
-	RepairRequired          bool                                              `json:"repairRequired"`
-	CreatedAt               time.Time                                         `json:"createdAt"`
-	UpdatedAt               time.Time                                         `json:"updatedAt"`
+	ID                          string                                            `json:"id"`
+	ProjectID                   ProjectID                                         `json:"projectId"`
+	Repository                  string                                            `json:"repository"`
+	Identity                    string                                            `json:"identity"`
+	PlanHash                    string                                            `json:"planHash"`
+	IdempotencyKey              string                                            `json:"idempotencyKey"`
+	State                       string                                            `json:"state" enum:"applying,needs_repair,published,cancelled,quarantined"`
+	Plan                        TrackerDependencyGraphPlanRequest                 `json:"plan"`
+	DefaultBranchSetting        string                                            `json:"defaultBranchSetting"`
+	ExpectedBase                string                                            `json:"expectedBase"`
+	Preconditions               map[string]TrackerDependencyGraphNodePrecondition `json:"preconditions"`
+	BlockerGraph                map[int][]int                                     `json:"blockerGraph"`
+	IssueNumbers                map[string]int                                    `json:"issueNumbers"`
+	IssueCreateAttempted        map[string]bool                                   `json:"issueCreateAttempted"`
+	EdgeMutationAttempted       []string                                          `json:"edgeMutationAttempted"`
+	EdgeMutationHistoryComplete bool                                              `json:"edgeMutationHistoryComplete"`
+	VerifiedMutations           []string                                          `json:"verifiedMutations"`
+	QuarantinedIssueNumbers     []int                                             `json:"quarantinedIssueNumbers,omitempty"`
+	Recovery                    *TrackerDependencyGraphRecoveryAudit              `json:"recovery,omitempty"`
+	GraphVerified               bool                                              `json:"graphVerified"`
+	LastError                   string                                            `json:"lastError,omitempty"`
+	RepairRequired              bool                                              `json:"repairRequired"`
+	CreatedAt                   time.Time                                         `json:"createdAt"`
+	UpdatedAt                   time.Time                                         `json:"updatedAt"`
 }
 
 // TrackerDependencyGraphOperationResult is returned by apply and its retry.

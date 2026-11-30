@@ -27029,6 +27029,8 @@ components:
           items:
             type: string
           type: array
+        edgeMutationHistoryComplete:
+          type: boolean
         expectedBase:
           type: string
         graphVerified:
@@ -27106,6 +27108,7 @@ components:
       - issueNumbers
       - issueCreateAttempted
       - edgeMutationAttempted
+      - edgeMutationHistoryComplete
       - verifiedMutations
       - graphVerified
       - repairRequired

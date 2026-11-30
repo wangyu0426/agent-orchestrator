@@ -89,7 +89,7 @@ func (p *Planner) Apply(ctx context.Context, projectID domain.ProjectID, request
 		PlanHash: validated.preview.PlanHash, IdempotencyKey: request.IdempotencyKey, State: "applying",
 		Plan: validated.plan, DefaultBranchSetting: validated.defaultBranch, ExpectedBase: validated.preview.ExpectedBase,
 		Preconditions: validated.preconditions, BlockerGraph: validated.blockerGraph, IssueNumbers: issueNumbers, IssueCreateAttempted: map[string]bool{},
-		EdgeMutationAttempted: []string{}, VerifiedMutations: []string{},
+		EdgeMutationAttempted: []string{}, EdgeMutationHistoryComplete: true, VerifiedMutations: []string{},
 		CreatedAt: now, UpdatedAt: now,
 	}
 	if err := p.store.CreateTrackerDependencyGraphOperation(ctx, op); err != nil {

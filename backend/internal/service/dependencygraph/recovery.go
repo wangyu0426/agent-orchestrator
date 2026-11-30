@@ -193,10 +193,11 @@ func addAttemptedEdgeIssues(operation domain.TrackerDependencyGraphOperation, af
 			}
 		}
 	}
-	if operation.EdgeMutationAttempted == nil {
+	if !operation.EdgeMutationHistoryComplete || operation.EdgeMutationAttempted == nil {
 		// Operations created before edge attempts were persisted have no way to
-		// distinguish an untouched graph from a partially published one. Fail
-		// closed by quarantining every mapped issue in the known plan.
+		// distinguish an untouched graph from a partially published one. Keep
+		// failing closed even after a retry records new attempts, by preserving
+		// the completeness bit independently from the attempt list.
 		allIssueNumbers()
 		return
 	}

@@ -233,6 +233,7 @@ type graphWriterFake struct {
 	createCalls           int
 	parentWrites          int
 	blockedWrites         int
+	afterParentWrite      func()
 	loginChecks           int
 	writeAccess           bool
 	assigneeValid         bool
@@ -454,6 +455,11 @@ func (w *graphWriterFake) AddSubIssue(_ context.Context, _ domain.TrackerRepo, p
 	w.parents[child] = parent
 	w.children[parent] = appendUniqueNumber(w.children[parent], child)
 	w.parentWrites++
+	if w.afterParentWrite != nil {
+		afterWrite := w.afterParentWrite
+		w.afterParentWrite = nil
+		afterWrite()
+	}
 	return nil
 }
 func (w *graphWriterFake) AddBlockedBy(_ context.Context, _ domain.TrackerRepo, issue int, blockerDatabaseID int64) error {
@@ -1096,6 +1102,60 @@ func TestRecoverLegacyOperationWithoutEdgeAttemptHistoryQuarantinesAllMappedIssu
 	}
 	if len(writer.blockedBy[101]) != 1 || writer.blockedBy[101][0] != 100 {
 		t.Fatalf("recovery removed or changed legacy provider edge: blockedBy[101]=%v", writer.blockedBy[101])
+	}
+}
+
+func TestRecoverLegacyOperationKeepsMissingHistoryAcrossRetry(t *testing.T) {
+	planner, store, writer, plan := graphPlannerFixture(t)
+	plan.Nodes = append(plan.Nodes, domain.TrackerDependencyGraphPlanNode{
+		Key: "c", NewIssue: &domain.TrackerDependencyGraphNewIssue{Title: "Task C", Body: "third"}, ParentKey: "root",
+	})
+	preview, err := planner.Preview(context.Background(), "demo", plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := approvedApply("demo", plan, preview)
+	first, err := planner.Apply(context.Background(), "demo", request)
+	if err != nil || first.State != "published" {
+		t.Fatalf("initial apply = %#v err=%v", first, err)
+	}
+
+	operation := store.operation[preview.IdempotencyKey]
+	operation.State = "needs_repair"
+	operation.RepairRequired = true
+	operation.GraphVerified = false
+	operation.EdgeMutationAttempted = nil
+	operation.EdgeMutationHistoryComplete = false
+	store.operation[preview.IdempotencyKey] = cloneOperation(operation)
+	store.active = true
+	// The strand is before the atomic root-registration phase; the current
+	// project config therefore has no published root for this operation.
+	store.project.Config.TrackerIntake.DependencyRoots = nil
+	delete(writer.parents, operation.IssueNumbers["c"])
+	writer.children[100] = withoutNumber(writer.children[100], operation.IssueNumbers["c"])
+
+	writer.afterParentWrite = func() { store.project.Config.TrackerIntake.Disabled = true }
+	retried, err := planner.Apply(context.Background(), "demo", request)
+	if err != nil || retried.State != "needs_repair" {
+		t.Fatalf("legacy retry = %#v err=%v; want another incomplete publication", retried, err)
+	}
+	operation = store.operation[preview.IdempotencyKey]
+	if operation.EdgeMutationHistoryComplete || len(operation.EdgeMutationAttempted) != 1 || operation.EdgeMutationAttempted[0] != "parent:c:root" {
+		t.Fatalf("retry rewrote legacy attempt history metadata: result=%#v operation=%#v complete=%t attempts=%v", retried, operation, operation.EdgeMutationHistoryComplete, operation.EdgeMutationAttempted)
+	}
+
+	store.project.Config.TrackerIntake.Disabled = false
+	recovered, err := planner.Recover(context.Background(), "demo", operation.ID, domain.TrackerDependencyGraphRecoveryRequest{
+		Action: domain.TrackerDependencyGraphRecoveryQuarantine, ExpectedPlanHash: preview.PlanHash,
+		IdempotencyKey: preview.IdempotencyKey, Reason: "legacy history remains incomplete after retry; quarantine every mapped plan issue",
+	})
+	if err != nil || recovered.State != "quarantined" {
+		t.Fatalf("legacy retry recovery = %#v err=%v", recovered, err)
+	}
+	for _, key := range []string{"root", "a", "b", "c"} {
+		if !containsNumber(recovered.QuarantinedIssueNumbers, recovered.IssueNumbers[key]) {
+			t.Fatalf("quarantined issues %v omit plan node %q #%d", recovered.QuarantinedIssueNumbers, key, recovered.IssueNumbers[key])
+		}
 	}
 }
 
