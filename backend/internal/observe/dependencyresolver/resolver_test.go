@@ -81,6 +81,43 @@ func TestResolverSkipsReleaseWhenPublicationGateFencesReadyIssue(t *testing.T) {
 	}
 }
 
+type markerRootFenceResolverStore struct {
+	*resolverFakeStore
+	rootIssue int
+	marker    string
+	calls     int
+	body      string
+}
+
+func (s *markerRootFenceResolverStore) IsTrackerDependencyGraphRootFenced(_ context.Context, _ string, rootIssue int, issueBody string) (bool, error) {
+	s.calls++
+	s.body = issueBody
+	return rootIssue == s.rootIssue && strings.Contains(issueBody, s.marker), nil
+}
+
+func TestResolverFencesRootWithUnresolvedCreateMarkerBeforeScanningChildren(t *testing.T) {
+	tracker := newResolverFakeTracker()
+	marker := domain.TrackerDependencyGraphIssueCreationMarker("legacy-operation", "root")
+	tracker.issues[100] = ports.GitHubDependencyIssue{Number: 100, Title: "Root", State: "open", Body: "description\n" + marker}
+	tracker.children[100] = []ports.GitHubIssueReference{ref(101)}
+	tracker.observations[101] = openObservation(101)
+	store := &markerRootFenceResolverStore{
+		resolverFakeStore: &resolverFakeStore{projects: []domain.ProjectRecord{dependencyProject()}},
+		rootIssue:         100, marker: marker,
+	}
+	observer := New(resolverFake{tracker: tracker}, store, Config{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+
+	if err := observer.Poll(context.Background()); err != nil {
+		t.Fatalf("Poll: %v", err)
+	}
+	if store.calls != 1 || store.body != tracker.issues[100].Body {
+		t.Fatalf("root marker fence calls=%d body=%q, want one check with root issue body", store.calls, store.body)
+	}
+	if tracker.listCalls != 0 || len(tracker.assignments) != 0 || store.observations["demo"].Snapshot != nil {
+		t.Fatalf("resolver scanned or processed fenced root: listCalls=%d assignments=%v snapshot=%#v", tracker.listCalls, tracker.assignments, store.observations["demo"].Snapshot)
+	}
+}
+
 func TestPollPersistsCompleteGraphFromResolverClassificationAndRetainsItOnFailure(t *testing.T) {
 	const mergeSHA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 	tracker := newResolverFakeTracker()

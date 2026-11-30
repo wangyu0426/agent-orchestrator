@@ -216,10 +216,15 @@ func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord
 	projectEdgeCount := 0
 	for _, root := range cfg.DependencyRoots {
 		key := rootKey(project.ID, root.Issue)
+		rootIssue, err := dependencyTracker.GetDependencyIssue(scanCtx, repo, root.Issue)
+		if err != nil {
+			o.backoffUntil[key] = now.Add(o.failureBackoff)
+			return fmt.Errorf("root #%d observation failed: read root issue: %w", root.Issue, err)
+		}
 		if fence, ok := o.store.(interface {
-			IsTrackerDependencyGraphRootFenced(context.Context, string, int) (bool, error)
+			IsTrackerDependencyGraphRootFenced(context.Context, string, int, string) (bool, error)
 		}); ok {
-			fenced, err := fence.IsTrackerDependencyGraphRootFenced(ctx, project.ID, root.Issue)
+			fenced, err := fence.IsTrackerDependencyGraphRootFenced(ctx, project.ID, root.Issue, rootIssue.Body)
 			if err != nil {
 				return fmt.Errorf("root #%d publication fence unavailable: %w", root.Issue, err)
 			}
@@ -234,7 +239,7 @@ func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord
 		if until, ok := o.backoffUntil[key]; ok && now.Before(until) {
 			return fmt.Errorf("root #%d is in failure backoff until %s", root.Issue, until)
 		}
-		snapshot, err := buildRootSnapshot(scanCtx, dependencyTracker, repo, root.Issue, expectedBase, snapshotID)
+		snapshot, err := buildRootSnapshot(scanCtx, dependencyTracker, repo, root.Issue, rootIssue, expectedBase, snapshotID)
 		if err != nil {
 			o.backoffUntil[key] = now.Add(o.failureBackoff)
 			return fmt.Errorf("root #%d observation failed: %w", root.Issue, err)
@@ -356,11 +361,7 @@ type treeParent struct {
 	depth int
 }
 
-func buildRootSnapshot(ctx context.Context, dependencies ports.GitHubDependencyTracker, repo domain.TrackerRepo, root int, expectedBase, snapshot string) (rootSnapshot, error) {
-	rootIssue, err := dependencies.GetDependencyIssue(ctx, repo, root)
-	if err != nil {
-		return rootSnapshot{}, fmt.Errorf("read root issue: %w", err)
-	}
+func buildRootSnapshot(ctx context.Context, dependencies ports.GitHubDependencyTracker, repo domain.TrackerRepo, root int, rootIssue ports.GitHubDependencyIssue, expectedBase, snapshot string) (rootSnapshot, error) {
 	if rootIssue.IsPullRequest {
 		return rootSnapshot{}, fmt.Errorf("configured root #%d is a pull request", root)
 	}

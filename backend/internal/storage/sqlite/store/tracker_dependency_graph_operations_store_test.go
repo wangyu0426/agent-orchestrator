@@ -145,7 +145,7 @@ func TestTrackerDependencyGraphOperationFencesUntilAtomicRootPublication(t *test
 	if fenced, err := store.IsTrackerDependencyGraphIssueFenced(ctx, "demo", 100, ""); err != nil || !fenced {
 		t.Fatalf("issue fence before publication = %v, %v", fenced, err)
 	}
-	if fenced, err := store.IsTrackerDependencyGraphRootFenced(ctx, "demo", 100); err != nil || !fenced {
+	if fenced, err := store.IsTrackerDependencyGraphRootFenced(ctx, "demo", 100, ""); err != nil || !fenced {
 		t.Fatalf("root fence before publication = %v, %v", fenced, err)
 	}
 	if err := store.PublishTrackerDependencyGraphOperation(ctx, operation.ID, now.Add(time.Second), domain.ProjectDefaults{}); err == nil {
@@ -173,7 +173,7 @@ func TestTrackerDependencyGraphOperationFencesUntilAtomicRootPublication(t *test
 		call func() (bool, error)
 	}{
 		{"issue", func() (bool, error) { return store.IsTrackerDependencyGraphIssueFenced(ctx, "demo", 100, "") }},
-		{"root", func() (bool, error) { return store.IsTrackerDependencyGraphRootFenced(ctx, "demo", 100) }},
+		{"root", func() (bool, error) { return store.IsTrackerDependencyGraphRootFenced(ctx, "demo", 100, "") }},
 	} {
 		if fenced, err := check.call(); err != nil || fenced {
 			t.Fatalf("%s fence after publication = %v, %v", check.name, fenced, err)
@@ -304,7 +304,8 @@ func TestQuarantinedOperationReleasesProjectSlotAndKeepsScopedFences(t *testing.
 	operation.QuarantinedIssueNumbers = []int{201}
 	operation.Recovery = &domain.TrackerDependencyGraphRecoveryAudit{
 		Action: domain.TrackerDependencyGraphRecoveryQuarantine, Operator: "alice", Reason: "ambiguous create response",
-		AttemptedIssueCreateKeys: []string{"child"}, AffectedIssueNumbers: []int{201}, At: now.Add(time.Second),
+		AttemptedIssueCreateKeys: []string{"child"}, AffectedIssueNumbers: []int{201},
+		UnresolvedCreateKeys: []string{"child"}, At: now.Add(time.Second),
 	}
 	operation.UpdatedAt = now.Add(time.Second)
 	if err := store.TerminateTrackerDependencyGraphOperation(ctx, operation); err != nil {
@@ -324,11 +325,15 @@ func TestQuarantinedOperationReleasesProjectSlotAndKeepsScopedFences(t *testing.
 			marker := domain.TrackerDependencyGraphIssueCreationMarker(operation.ID, "child")
 			return store.IsTrackerDependencyGraphIssueFenced(ctx, "demo", 202, marker)
 		}, want: true},
+		{name: "unresolved marker used as root", call: func() (bool, error) {
+			marker := domain.TrackerDependencyGraphIssueCreationMarker(operation.ID, "child")
+			return store.IsTrackerDependencyGraphRootFenced(ctx, "demo", 202, marker)
+		}, want: true},
 		{name: "unrelated issue", call: func() (bool, error) {
 			return store.IsTrackerDependencyGraphIssueFenced(ctx, "demo", 203, "ordinary issue")
 		}, want: false},
 		{name: "unaffected root", call: func() (bool, error) { return store.IsTrackerDependencyGraphIssueFenced(ctx, "demo", 100, "") }, want: false},
-		{name: "unaffected root registration", call: func() (bool, error) { return store.IsTrackerDependencyGraphRootFenced(ctx, "demo", 100) }, want: false},
+		{name: "unaffected root registration", call: func() (bool, error) { return store.IsTrackerDependencyGraphRootFenced(ctx, "demo", 100, "") }, want: false},
 	}
 	for _, check := range checks {
 		if got, err := check.call(); err != nil || got != check.want {

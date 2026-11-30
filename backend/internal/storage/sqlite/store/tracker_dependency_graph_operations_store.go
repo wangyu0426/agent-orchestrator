@@ -242,8 +242,8 @@ func (s *Store) IsTrackerDependencyGraphIssueFenced(ctx context.Context, project
 }
 
 // IsTrackerDependencyGraphRootFenced protects an active operation's root and
-// any quarantined root issue while a local config edit is being applied.
-func (s *Store) IsTrackerDependencyGraphRootFenced(ctx context.Context, projectID string, rootIssue int) (bool, error) {
+// any quarantined root issue or unresolved attempted-create marker.
+func (s *Store) IsTrackerDependencyGraphRootFenced(ctx context.Context, projectID string, rootIssue int, issueBody string) (bool, error) {
 	operations, err := s.fencedDependencyGraphOperations(ctx, projectID)
 	if err != nil {
 		return false, err
@@ -255,9 +255,15 @@ func (s *Store) IsTrackerDependencyGraphRootFenced(ctx context.Context, projectI
 					return true, nil
 				}
 			}
+			if issueHasAttemptedCreateMarker(operation, issueBody) {
+				return true, nil
+			}
 			continue
 		}
 		if operation.IssueNumbers[operation.Plan.RootKey] == rootIssue {
+			return true, nil
+		}
+		if issueHasAttemptedCreateMarker(operation, issueBody) {
 			return true, nil
 		}
 	}
