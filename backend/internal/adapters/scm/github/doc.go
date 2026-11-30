@@ -43,12 +43,17 @@
 //     Pending if any context is still running / queued. Cancelled is not
 //     a failure: with nothing running (a run cancelled by hand, no
 //     replacement) it settles as Unknown, even beside passing checks,
-//     because the cancelled check proved nothing.
+//     because the cancelled check proved nothing. A cancelled push check is
+//     superseded only by a newer pull_request check with the same workflow and
+//     job on the observed commit; failures, unknown contexts, and independent
+//     workflows remain in the effective summary.
 //     Passing if all non-skipped contexts concluded SUCCESS / NEUTRAL.
 //     Unknown otherwise. Empty rollup falls back to the rollup-level
-//     "state" field. Only the newest CheckRun per workflow, event and job
-//     counts: a run superseded on the same commit (cancelled by a re-run,
-//     an earlier failed attempt) is dropped, as GitHub's checks list does.
+//     "state" field. The provider check facts retain the newest CheckRun per
+//     workflow, event and job. The effective summary can additionally omit an
+//     older cancelled push run when the same workflow/job has a newer
+//     pull_request run on this commit; it never merges unrelated workflows or
+//     discards a non-cancelled failure.
 //
 //   - Review: from GraphQL pullRequest.reviewDecision:
 //

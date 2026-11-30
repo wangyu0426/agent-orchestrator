@@ -1643,11 +1643,14 @@ func (o *Observer) selectRefreshCandidates(ctx context.Context, subjects map[str
 			// number of tracked PRs. It also fires for every stale PR in the same
 			// tick, so watch secondary-rate-limit burstiness as fleets grow.
 			//
-			// When incremental discovery is active (hasCursor), PRs not in the
-			// updated set are left to the terminal-reconciliation pass — do not
-			// promote them here or reconciliation will skip them (it checks
-			// candidateKeys to avoid double-fetching).
-			if !hasCursor || listedPRs == nil || listedPRs[key] {
+			// When the repo listing changed, PRs not in its updated set are left
+			// to terminal reconciliation — do not promote them here or that pass
+			// will skip them (it checks candidateKeys to avoid double-fetching).
+			// When the listing is a 304, no reconciliation runs, so the max-age
+			// refresh must still re-read stale tracked PRs even if commit checks
+			// are unchanged. Besides bounding stale provider state, this lets new
+			// aggregation rules converge without restarting the observer.
+			if !hasCursor || listedPRs == nil || listedPRs[key] || g.result.NotModified {
 				last := o.Cache.LastPRFetchAt[key]
 				if last.IsZero() || now.Sub(last) > DefaultPRMaxAge {
 					candidate = true

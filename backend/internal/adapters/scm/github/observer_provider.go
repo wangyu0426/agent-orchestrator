@@ -794,10 +794,18 @@ func ciSummaryFromRollupState(pr map[string]any) domain.CIState {
 // scmCISummary is GitHub's rollup state, except a FAILURE that only superseded
 // or cancelled check runs cause: rollup state counts every run on the commit
 // and treats cancelled as failed, so with the full context list in hand the
-// verdict comes from the newest run per check.
+// verdict comes from the effective CI summary. That summary may supersede an
+// older cancelled push run with a newer matching pull_request run while
+// scmChecksFromGraphQL continues to retain both provider check facts.
 func scmCISummary(pr map[string]any) domain.CIState {
 	ci := ciSummaryFromRollupState(pr)
-	if ci != domain.CIFailing || scmContextsPaginated(pr) {
+	if scmContextsPaginated(pr) {
+		// A truncated context list cannot establish an effective summary from
+		// the visible rows. Keep a visible failure authoritative, but do not let
+		// a top-level state hide an unresolved context or cancelled-only failure.
+		return ciSummaryFromGraphQL(pr)
+	}
+	if ci != domain.CIFailing {
 		return ci
 	}
 	if latest := ciSummaryFromGraphQL(pr); latest != domain.CIUnknown || hasCancelledCheck(pr) {
