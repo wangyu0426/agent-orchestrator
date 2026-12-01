@@ -147,15 +147,19 @@ func newIntakeListCommand(ctx *commandContext) *cobra.Command {
 				return err
 			}
 			tw := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 2, 2, ' ', 0)
-			fmt.Fprintln(tw, "ID\tPROJECT\tISSUE\tNOT_BEFORE\tROUTE\tSTATUS\tREASON")
+			if _, err := fmt.Fprintln(tw, "ID\tPROJECT\tISSUE\tNOT_BEFORE\tROUTE\tSTATUS\tREASON"); err != nil {
+				return err
+			}
 			for _, item := range response.Items {
 				route := formatScheduledRoute(item)
 				reason := item.StatusReason
 				if item.SessionID != "" {
 					reason = "session=" + item.SessionID
 				}
-				fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
-					item.ID, item.ProjectID, item.IssueID, item.NotBefore, route, item.Status, reason)
+				if _, err := fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+					item.ID, item.ProjectID, item.IssueID, item.NotBefore, route, item.Status, reason); err != nil {
+					return err
+				}
 			}
 			return tw.Flush()
 		},

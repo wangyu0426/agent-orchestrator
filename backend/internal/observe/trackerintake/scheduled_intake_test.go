@@ -335,7 +335,7 @@ func TestScheduledIntakeCancelledAndDispatchedHoldOrdinaryIntake(t *testing.T) {
 				NotBefore: now.Add(time.Hour), Status: status,
 			})
 			tracker := &fakeTracker{issues: []domain.Issue{{
-				ID: domain.TrackerID{Provider: domain.TrackerProviderGitHub, Native: "Acme/Demo#117"},
+				ID:    domain.TrackerID{Provider: domain.TrackerProviderGitHub, Native: "Acme/Demo#117"},
 				State: domain.IssueOpen, Assignees: []string{"owner"},
 			}}}
 			spawner := &scheduledFakeSpawner{}
@@ -376,7 +376,7 @@ func TestScheduledIntakeRecoversPersistedTerminatedSession(t *testing.T) {
 		CreatedAt: now.Add(-time.Second), IsTerminated: true,
 	}}
 	tracker := &fakeTracker{issues: []domain.Issue{{
-		ID: domain.TrackerID{Provider: domain.TrackerProviderGitHub, Native: "acme/demo#117"},
+		ID:    domain.TrackerID{Provider: domain.TrackerProviderGitHub, Native: "acme/demo#117"},
 		State: domain.IssueOpen, Assignees: []string{"owner"},
 	}}}
 	spawner := &scheduledFakeSpawner{}
