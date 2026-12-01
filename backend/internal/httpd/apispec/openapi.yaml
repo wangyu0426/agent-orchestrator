@@ -5750,6 +5750,10 @@ paths:
         schema:
           description: Project identifier (registry key).
           type: string
+      - in: query
+        name: all
+        schema:
+          type: boolean
       responses:
         "200":
           content:
@@ -7438,6 +7442,15 @@ paths:
   /api/v1/scheduled-intakes:
     get:
       operationId: listScheduledIntakes
+      parameters:
+      - in: query
+        name: projectId
+        schema:
+          type: string
+      - in: query
+        name: all
+        schema:
+          type: boolean
       responses:
         "200":
           content:

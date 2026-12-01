@@ -3315,7 +3315,8 @@ func projectOperations() []operation {
 			},
 		}, {
 			method: http.MethodGet, path: "/api/v1/scheduled-intakes", id: "listScheduledIntakes", tag: "projects",
-			summary: "List one-shot scheduled tracker intakes across projects",
+			summary:    "List one-shot scheduled tracker intakes across projects",
+			pathParams: []any{controllers.ListScheduledIntakesQuery{}},
 			resps: []respUnit{
 				{http.StatusOK, controllers.ScheduledIntakeListResponse{}},
 				{http.StatusInternalServerError, envelope.APIError{}},
@@ -3323,7 +3324,7 @@ func projectOperations() []operation {
 		}, {
 			method: http.MethodGet, path: "/api/v1/projects/{id}/scheduled-intakes", id: "listProjectScheduledIntakes", tag: "projects",
 			summary:    "List one-shot scheduled tracker intakes for one project",
-			pathParams: []any{controllers.ProjectIDParam{}},
+			pathParams: []any{controllers.ProjectIDParam{}, controllers.ListProjectScheduledIntakesQuery{}},
 			resps: []respUnit{
 				{http.StatusOK, controllers.ScheduledIntakeListResponse{}},
 				{http.StatusInternalServerError, envelope.APIError{}},

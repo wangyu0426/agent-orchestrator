@@ -17827,7 +17827,9 @@ export interface operations {
     };
     listProjectScheduledIntakes: {
         parameters: {
-            query?: never;
+            query?: {
+                all?: boolean;
+            };
             header?: never;
             path: {
                 /** @description Project identifier (registry key). */
@@ -19978,7 +19980,10 @@ export interface operations {
     };
     listScheduledIntakes: {
         parameters: {
-            query?: never;
+            query?: {
+                projectId?: string;
+                all?: boolean;
+            };
             header?: never;
             path?: never;
             cookie?: never;

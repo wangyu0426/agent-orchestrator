@@ -360,7 +360,7 @@ func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord
 			o.clearQuotaDeferral(ctx, project.ID, issueID, deferrals, "schedule terminal hold")
 			continue
 		}
-		if seen[issueID] {
+		if seen[scheduleKey] {
 			o.clearQuotaDeferral(ctx, project.ID, issueID, deferrals, "session already exists")
 			if hasSched {
 				o.cancelScheduledIntake(ctx, schedStore, sched, "session already exists", now)
@@ -566,7 +566,7 @@ func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord
 			spawnFailed = true
 			continue
 		}
-		seen[issueID] = true
+		seen[scheduleKey] = true
 		o.clearQuotaDeferral(ctx, project.ID, issueID, deferrals, "session dispatched")
 		if hasSched {
 			o.markScheduledIntakeDispatched(ctx, schedStore, sched, session.ID, now)
@@ -578,7 +578,8 @@ func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord
 			"harness", session.Harness, "model", session.Metadata.Model, "effort", session.Metadata.Effort)
 	}
 	for issueID := range deferrals {
-		if !authorized[ScheduledIssueKey(issueID)] || seen[issueID] {
+		key := ScheduledIssueKey(issueID)
+		if !authorized[key] || seen[key] {
 			o.clearQuotaDeferral(ctx, project.ID, issueID, deferrals, "issue is no longer authorized and open")
 		}
 	}
@@ -586,7 +587,7 @@ func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord
 		if !sched.Status.IsActive() || authorized[issueID] {
 			continue
 		}
-		if seen[sched.IssueID] {
+		if seen[issueID] {
 			o.cancelScheduledIntake(ctx, schedStore, sched, "session already exists", now)
 			continue
 		}
@@ -745,7 +746,7 @@ func seenIssueIDs(sessions []domain.SessionRecord) map[domain.IssueID]bool {
 	seen := make(map[domain.IssueID]bool, len(sessions))
 	for _, sess := range sessions {
 		if sess.IssueID != "" && !sess.IsTerminated {
-			seen[sess.IssueID] = true
+			seen[ScheduledIssueKey(sess.IssueID)] = true
 		}
 	}
 	return seen

@@ -4867,3 +4867,14 @@ type ScheduledIntakeListResponse struct {
 type ScheduleIDParam struct {
 	ScheduleID string `path:"scheduleID" minLength:"1"`
 }
+
+// ListScheduledIntakesQuery is the query parameter set on GET /scheduled-intakes.
+type ListScheduledIntakesQuery struct {
+	ProjectID string `query:"projectId"`
+	All       bool   `query:"all"`
+}
+
+// ListProjectScheduledIntakesQuery is the query parameter set on GET /projects/{id}/scheduled-intakes.
+type ListProjectScheduledIntakesQuery struct {
+	All bool `query:"all"`
+}
