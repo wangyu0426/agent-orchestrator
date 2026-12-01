@@ -167,7 +167,7 @@ func TestBuildProjectConfigRejectsWorkerWorkflowWrite(t *testing.T) {
 	_, err := buildProjectConfig(projectSetConfigOptions{
 		configJSON: `{"workerWorkflowWrite":true}`,
 	}, func(string) bool { return false }, func() (projectConfig, error) { return projectConfig{}, nil })
-	if err == nil || ExitCode(err) != 2 || !strings.Contains(err.Error(), "AO_GITHUB_APP_WORKER_WORKFLOW_WRITE_PROJECTS") {
+	if err == nil || ExitCode(err) != 2 || !strings.Contains(err.Error(), "AO_GITHUB_APP_WORKER_WORKFLOW_WRITE_BINDINGS") {
 		t.Fatalf("workerWorkflowWrite config error = %v, want actionable usage error", err)
 	}
 }

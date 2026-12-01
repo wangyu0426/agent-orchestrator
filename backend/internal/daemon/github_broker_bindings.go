@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/aoagents/agent-orchestrator/backend/internal/config"
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/service/githubbroker"
 	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite"
@@ -13,7 +14,7 @@ import (
 // githubBrokerWorkerWorkflowWrite derives the optional workflow permission
 // from the daemon-owned project allowlist and durable session/project/repository
 // bindings. It deliberately ignores worktree state and caller-supplied config.
-func githubBrokerWorkerWorkflowWrite(ctx context.Context, store *sqlite.Store, host string, sessionID domain.SessionID, grantProjectID domain.ProjectID, repository string, allowedProjectIDs []string) (bool, error) {
+func githubBrokerWorkerWorkflowWrite(ctx context.Context, store *sqlite.Store, host string, sessionID domain.SessionID, grantProjectID domain.ProjectID, repository string, allowedBindings []config.WorkerWorkflowWriteBinding) (bool, error) {
 	if store == nil || sessionID == "" || grantProjectID == "" || strings.TrimSpace(repository) == "" {
 		return false, fmt.Errorf("%w: incomplete durable session repository binding", githubbroker.ErrForbiddenRepo)
 	}
@@ -65,8 +66,8 @@ func githubBrokerWorkerWorkflowWrite(ctx context.Context, store *sqlite.Store, h
 	if matches != 1 {
 		return false, fmt.Errorf("%w: repository does not have exactly one binding in the registered project", githubbroker.ErrForbiddenRepo)
 	}
-	for _, allowedProjectID := range allowedProjectIDs {
-		if allowedProjectID == string(rec.ProjectID) {
+	for _, binding := range allowedBindings {
+		if binding.ProjectID == string(rec.ProjectID) && strings.EqualFold(binding.Repository, repository) {
 			return true, nil
 		}
 	}

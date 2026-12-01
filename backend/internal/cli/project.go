@@ -920,7 +920,7 @@ func buildProjectConfig(opts projectSetConfigOptions, changed func(name string) 
 			return projectConfig{}, usageError{fmt.Errorf("--config-json is not a valid JSON object: %w", err)}
 		}
 		if _, found := supplied["workerWorkflowWrite"]; found {
-			return projectConfig{}, usageError{errors.New("workerWorkflowWrite is daemon-controlled; set AO_GITHUB_APP_WORKER_WORKFLOW_WRITE_PROJECTS before starting the daemon")}
+			return projectConfig{}, usageError{errors.New("workerWorkflowWrite is daemon-controlled; set AO_GITHUB_APP_WORKER_WORKFLOW_WRITE_BINDINGS=project-id=owner/repo before starting the daemon")}
 		}
 		var cfg projectConfig
 		if err := json.Unmarshal([]byte(opts.configJSON), &cfg); err != nil {

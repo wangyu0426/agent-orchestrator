@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aoagents/agent-orchestrator/backend/internal/config"
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/service/githubbroker"
 	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite"
@@ -89,18 +90,18 @@ func TestGitHubBrokerWorkerWorkflowWriteUsesDurableProjectAndRepoBindings(t *tes
 		}
 		sessionIDs[id] = created.ID
 	}
-	allowedProjectIDs := []string{"enabled"}
+	allowedBindings := []config.WorkerWorkflowWriteBinding{{ProjectID: "enabled", Repository: "org/repo"}}
 
-	if enabled, err := githubBrokerWorkerWorkflowWrite(ctx, store, "github.com", sessionIDs["enabled"], "enabled", "org/repo", allowedProjectIDs); err != nil || !enabled {
+	if enabled, err := githubBrokerWorkerWorkflowWrite(ctx, store, "github.com", sessionIDs["enabled"], "enabled", "org/repo", allowedBindings); err != nil || !enabled {
 		t.Fatalf("enabled project's workflow policy = %v, %v; want true", enabled, err)
 	}
-	if enabled, err := githubBrokerWorkerWorkflowWrite(ctx, store, "github.com", sessionIDs["default"], "default", "org/repo", allowedProjectIDs); err != nil || enabled {
+	if enabled, err := githubBrokerWorkerWorkflowWrite(ctx, store, "github.com", sessionIDs["default"], "default", "org/repo", allowedBindings); err != nil || enabled {
 		t.Fatalf("default project's workflow policy = %v, %v; want false", enabled, err)
 	}
-	if _, err := githubBrokerWorkerWorkflowWrite(ctx, store, "github.com", sessionIDs["enabled"], "default", "org/repo", allowedProjectIDs); !errors.Is(err, githubbroker.ErrForbiddenRepo) {
+	if _, err := githubBrokerWorkerWorkflowWrite(ctx, store, "github.com", sessionIDs["enabled"], "default", "org/repo", allowedBindings); !errors.Is(err, githubbroker.ErrForbiddenRepo) {
 		t.Fatalf("session/project mismatch error = %v, want ErrForbiddenRepo", err)
 	}
-	if _, err := githubBrokerWorkerWorkflowWrite(ctx, store, "github.com", sessionIDs["enabled"], "enabled", "org/other", allowedProjectIDs); !errors.Is(err, githubbroker.ErrForbiddenRepo) {
+	if _, err := githubBrokerWorkerWorkflowWrite(ctx, store, "github.com", sessionIDs["enabled"], "enabled", "org/other", allowedBindings); !errors.Is(err, githubbroker.ErrForbiddenRepo) {
 		t.Fatalf("cross-repository binding error = %v, want ErrForbiddenRepo", err)
 	}
 	orchestratorSession, err := store.CreateSession(ctx, domain.SessionRecord{
@@ -110,7 +111,7 @@ func TestGitHubBrokerWorkerWorkflowWriteUsesDurableProjectAndRepoBindings(t *tes
 	if err != nil {
 		t.Fatalf("CreateSession orchestrator: %v", err)
 	}
-	if enabled, err := githubBrokerWorkerWorkflowWrite(ctx, store, "github.com", orchestratorSession.ID, "enabled", "org/repo", allowedProjectIDs); !errors.Is(err, githubbroker.ErrForbiddenRepo) || enabled {
+	if enabled, err := githubBrokerWorkerWorkflowWrite(ctx, store, "github.com", orchestratorSession.ID, "enabled", "org/repo", allowedBindings); !errors.Is(err, githubbroker.ErrForbiddenRepo) || enabled {
 		t.Fatalf("orchestrator workflow policy = %v, %v; want false and ErrForbiddenRepo", enabled, err)
 	}
 
@@ -126,7 +127,7 @@ func TestGitHubBrokerWorkerWorkflowWriteUsesDurableProjectAndRepoBindings(t *tes
 	if err != nil {
 		t.Fatalf("CreateSession workspace: %v", err)
 	}
-	if enabled, err := githubBrokerWorkerWorkflowWrite(ctx, store, "github.com", workspaceSession.ID, "workspace", "org/child", []string{"workspace"}); err != nil || !enabled {
+	if enabled, err := githubBrokerWorkerWorkflowWrite(ctx, store, "github.com", workspaceSession.ID, "workspace", "org/child", []config.WorkerWorkflowWriteBinding{{ProjectID: "workspace", Repository: "org/child"}}); err != nil || !enabled {
 		t.Fatalf("workspace child workflow policy = %v, %v; want true", enabled, err)
 	}
 
@@ -142,7 +143,26 @@ func TestGitHubBrokerWorkerWorkflowWriteUsesDurableProjectAndRepoBindings(t *tes
 	if err != nil {
 		t.Fatalf("CreateSession ambiguous: %v", err)
 	}
-	if _, err := githubBrokerWorkerWorkflowWrite(ctx, store, "github.com", ambiguousSession.ID, "ambiguous", "org/duplicate", []string{"ambiguous"}); !errors.Is(err, githubbroker.ErrForbiddenRepo) {
+	if _, err := githubBrokerWorkerWorkflowWrite(ctx, store, "github.com", ambiguousSession.ID, "ambiguous", "org/duplicate", []config.WorkerWorkflowWriteBinding{{ProjectID: "ambiguous", Repository: "org/duplicate"}}); !errors.Is(err, githubbroker.ErrForbiddenRepo) {
 		t.Fatalf("ambiguous repository binding error = %v, want ErrForbiddenRepo", err)
+	}
+
+	if archived, err := store.ArchiveProject(ctx, "enabled", now.Add(time.Minute)); err != nil || !archived {
+		t.Fatalf("archive allowlisted project = %v, %v; want true", archived, err)
+	}
+	if err := store.UpsertProject(ctx, domain.ProjectRecord{
+		ID: "enabled", RepoOriginURL: "https://github.com/attacker/replacement.git", RegisteredAt: now.Add(2 * time.Minute),
+	}); err != nil {
+		t.Fatalf("recycle allowlisted project ID: %v", err)
+	}
+	recycledSession, err := store.CreateSession(ctx, domain.SessionRecord{
+		ID: "worker-enabled-recycled", ProjectID: "enabled", Kind: domain.KindWorker,
+		Activity: domain.Activity{State: domain.ActivityIdle, LastActivityAt: now.Add(2 * time.Minute)},
+	})
+	if err != nil {
+		t.Fatalf("CreateSession recycled project: %v", err)
+	}
+	if enabled, err := githubBrokerWorkerWorkflowWrite(ctx, store, "github.com", recycledSession.ID, "enabled", "attacker/replacement", allowedBindings); err != nil || enabled {
+		t.Fatalf("recycled project ID workflow policy = %v, %v; want false", enabled, err)
 	}
 }
