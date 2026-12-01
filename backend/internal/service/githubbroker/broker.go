@@ -146,14 +146,14 @@ type sessionGrant struct {
 type Broker struct {
 	provider TokenMinter
 	// allowedRepos maps normalized lowercase "owner/repo" -> repo name (without owner).
-	allowedRepos            map[string]string
-	githubHost              string
-	permissions             map[string]string
-	grantsPath              string
-	apiBaseURL              string
-	httpClient              *http.Client
-	createPR                bool
-	logger                  *slog.Logger
+	allowedRepos             map[string]string
+	githubHost               string
+	permissions              map[string]string
+	grantsPath               string
+	apiBaseURL               string
+	httpClient               *http.Client
+	createPR                 bool
+	logger                   *slog.Logger
 	sessionActive            func(ctx context.Context, id domain.SessionID) (bool, error)
 	branchResolver           func(ctx context.Context, id domain.SessionID) (map[string]RepositoryBranch, error)
 	permissionScopeResolver  func(ctx context.Context, sessionID domain.SessionID, projectID domain.ProjectID, repository string) (WorkerPermissionScope, error)
