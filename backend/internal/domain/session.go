@@ -663,7 +663,7 @@ func (b *SessionPublicationBlocked) MatchesRecovery(repository, head, base, head
 	if strings.TrimSpace(b.Base) != "" && strings.TrimSpace(base) != strings.TrimSpace(b.Base) {
 		return false
 	}
-	if strings.TrimSpace(b.CommitSHA) != "" && strings.TrimSpace(headSHA) != "" &&
+	if strings.TrimSpace(b.CommitSHA) != "" &&
 		!strings.EqualFold(strings.TrimSpace(b.CommitSHA), strings.TrimSpace(headSHA)) {
 		return false
 	}
