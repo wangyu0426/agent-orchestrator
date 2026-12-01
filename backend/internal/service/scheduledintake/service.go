@@ -128,6 +128,12 @@ func (s *Service) Create(ctx context.Context, projectID domain.ProjectID, req Cr
 		}
 		return domain.TrackerScheduledIntake{}, fmt.Errorf("create scheduled intake: %w", err)
 	}
+	// Invalidate any prior quota deferral for this issue under the admission gate
+	// so the new schedule's route constraints are evaluated fresh at notBefore
+	// rather than inheriting an unrelated provider's backoff window.
+	if err := s.store.DeleteTrackerIntakeQuotaDeferral(ctx, project.ID, issueID); err != nil {
+		return domain.TrackerScheduledIntake{}, fmt.Errorf("clear stale quota deferral for scheduled intake: %w", err)
+	}
 	return entry, nil
 }
 
@@ -185,8 +191,7 @@ func (s *Service) Cancel(ctx context.Context, projectID domain.ProjectID, schedu
 		return domain.TrackerScheduledIntake{}, fmt.Errorf("reconcile sessions before cancel: %w", err)
 	}
 	for _, session := range sessions {
-		if session.ProjectID != entry.ProjectID || trackerintake.ScheduledIssueKey(session.IssueID) != trackerintake.ScheduledIssueKey(entry.IssueID) ||
-			session.CreatedAt.IsZero() || session.CreatedAt.Before(entry.CreatedAt) || session.CreatedAt.Before(entry.NotBefore) {
+		if !trackerintake.SessionMatchesScheduledDispatch(session, entry) {
 			continue
 		}
 		entry.Status = domain.TrackerScheduledIntakeDispatched

@@ -374,6 +374,8 @@ func TestScheduledIntakeRecoversPersistedTerminatedSession(t *testing.T) {
 	st.sessions = []domain.SessionRecord{{
 		ID: "demo-1", ProjectID: "demo", IssueID: "github:Acme/Demo#117",
 		CreatedAt: now.Add(-time.Second), IsTerminated: true,
+		ClientRequestID:        ScheduledIntakeClientRequestPrefix("recover") + "1",
+		ClientRequestCommitted: true,
 	}}
 	tracker := &fakeTracker{issues: []domain.Issue{{
 		ID:    domain.TrackerID{Provider: domain.TrackerProviderGitHub, Native: "acme/demo#117"},
@@ -390,5 +392,97 @@ func TestScheduledIntakeRecoversPersistedTerminatedSession(t *testing.T) {
 	got := st.getSchedule("recover")
 	if got.Status != domain.TrackerScheduledIntakeDispatched || got.SessionID != "demo-1" {
 		t.Fatalf("recovered schedule = %+v", got)
+	}
+}
+
+func TestScheduledIntakeReconciliationIgnoresFailedSeedAndHonorsCompletedLaunch(t *testing.T) {
+	now := time.Date(2026, 12, 1, 20, 0, 0, 0, time.UTC)
+	project := domain.ProjectRecord{
+		ID:            "demo",
+		RepoOriginURL: "https://github.com/acme/demo.git",
+		Config: domain.ProjectConfig{
+			TrackerIntake: domain.TrackerIntakeConfig{
+				Enabled:  true,
+				Provider: domain.TrackerProviderGitHub,
+				Assignee: "owner",
+			},
+		},
+	}
+
+	// Case 1: Retained failed/terminated seed session (LaunchCompleted=false) must NOT be treated as dispatched;
+	// next poll retries and spawns.
+	schedFailed := domain.TrackerScheduledIntake{
+		ID:        "sched_failed_seed",
+		ProjectID: "demo",
+		IssueID:   "github:acme/demo#301",
+		NotBefore: now,
+		Harness:   domain.HarnessCodex,
+		Status:    domain.TrackerScheduledIntakeScheduled,
+		CreatedAt: now.Add(-time.Hour),
+		UpdatedAt: now.Add(-time.Hour),
+	}
+	st := newScheduledFakeStore([]domain.ProjectRecord{project}, schedFailed)
+	st.sessions = []domain.SessionRecord{{
+		ID:                     "demo-seed-fail",
+		ProjectID:              "demo",
+		IssueID:                "github:acme/demo#301",
+		IsTerminated:           true,
+		CreatedAt:              now,
+		ClientRequestID:        ScheduledIntakeClientRequestPrefix(schedFailed.ID) + "1",
+		ClientRequestCommitted: false,
+	}}
+	tracker := &fakeTracker{issues: []domain.Issue{{
+		ID:        domain.TrackerID{Provider: domain.TrackerProviderGitHub, Native: "acme/demo#301"},
+		Title:     "Retry after failed seed",
+		State:     domain.IssueOpen,
+		Assignees: []string{"owner"},
+	}}}
+	spawner := &scheduledFakeSpawner{}
+	obs := New(SingleTrackerResolver{Adapter: tracker}, st, spawner, Config{Clock: func() time.Time { return now }})
+	if err := obs.Poll(context.Background()); err != nil {
+		t.Fatalf("Poll failed seed: %v", err)
+	}
+	if len(spawner.calls) != 1 || spawner.calls[0].ClientRequestID == "" {
+		t.Fatalf("expected 1 retry spawn with ClientRequestID, got %+v", spawner.calls)
+	}
+
+	// Case 2: Successful completed session (IsTerminated=true, ClientRequestCommitted=true) reconciles to dispatched
+	// without spawning a duplicate.
+	schedDone := domain.TrackerScheduledIntake{
+		ID:        "sched_completed",
+		ProjectID: "demo",
+		IssueID:   "github:acme/demo#302",
+		NotBefore: now,
+		Harness:   domain.HarnessCodex,
+		Status:    domain.TrackerScheduledIntakeScheduled,
+		CreatedAt: now.Add(-time.Hour),
+		UpdatedAt: now.Add(-time.Hour),
+	}
+	st2 := newScheduledFakeStore([]domain.ProjectRecord{project}, schedDone)
+	st2.sessions = []domain.SessionRecord{{
+		ID:                     "demo-done",
+		ProjectID:              "demo",
+		IssueID:                "github:acme/demo#302",
+		IsTerminated:           true,
+		CreatedAt:              now,
+		ClientRequestID:        ScheduledIntakeClientRequestPrefix(schedDone.ID) + "1",
+		ClientRequestCommitted: true,
+	}}
+	tracker2 := &fakeTracker{issues: []domain.Issue{{
+		ID:        domain.TrackerID{Provider: domain.TrackerProviderGitHub, Native: "acme/demo#302"},
+		Title:     "Already completed",
+		State:     domain.IssueOpen,
+		Assignees: []string{"owner"},
+	}}}
+	spawner2 := &scheduledFakeSpawner{}
+	obs2 := New(SingleTrackerResolver{Adapter: tracker2}, st2, spawner2, Config{Clock: func() time.Time { return now }})
+	if err := obs2.Poll(context.Background()); err != nil {
+		t.Fatalf("Poll completed: %v", err)
+	}
+	if len(spawner2.calls) != 0 {
+		t.Fatalf("expected 0 spawns for completed launch, got %d", len(spawner2.calls))
+	}
+	if got := st2.getSchedule(schedDone.ID); got.Status != domain.TrackerScheduledIntakeDispatched || got.SessionID != "demo-done" {
+		t.Fatalf("reconciled schedule = %+v, want dispatched/demo-done", got)
 	}
 }

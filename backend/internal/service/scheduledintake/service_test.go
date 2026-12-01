@@ -132,3 +132,130 @@ func TestScheduledIntakeGateAndIssueNormalization(t *testing.T) {
 		t.Fatal("stale observer overwrote terminal cancellation")
 	}
 }
+
+func TestScheduledIntakeCancelReconciliationLaunchEvidenceAndStaleDeferral(t *testing.T) {
+	st := sqlitetest.MustOpen(t)
+	ctx := context.Background()
+	if err := st.UpsertProject(ctx, domain.ProjectRecord{
+		ID:            "demo",
+		DisplayName:   "Demo",
+		RepoOriginURL: "https://github.com/acme/demo.git",
+	}); err != nil {
+		t.Fatalf("UpsertProject: %v", err)
+	}
+
+	now := time.Date(2026, 12, 1, 20, 0, 0, 0, time.UTC)
+	svc := scheduledintake.New(st, domain.ProjectDefaults{}, func() time.Time { return now })
+
+	// [P2] Seed an unrelated AGY quota deferral with a far-future NextCheckAt.
+	if err := st.UpsertTrackerIntakeQuotaDeferral(ctx, domain.TrackerIntakeQuotaDeferral{
+		ProjectID:   "demo",
+		IssueID:     "github:acme/demo#201",
+		Reason:      "agy exhausted",
+		NextCheckAt: now.Add(4 * time.Hour),
+		UpdatedAt:   now.Add(-time.Minute),
+	}); err != nil {
+		t.Fatalf("UpsertTrackerIntakeQuotaDeferral: %v", err)
+	}
+	entry, err := svc.Create(ctx, "demo", scheduledintake.CreateRequest{
+		Issue:     "201",
+		NotBefore: now.Format(time.RFC3339),
+		Harness:   domain.HarnessCodex,
+	})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	deferrals, err := st.ListTrackerIntakeQuotaDeferrals(ctx, "demo")
+	if err != nil {
+		t.Fatalf("ListTrackerIntakeQuotaDeferrals: %v", err)
+	}
+	if len(deferrals) != 0 {
+		t.Fatalf("expected stale deferral cleared on schedule create, got %+v", deferrals)
+	}
+
+	// [P1] Retained failed/terminated seed session (ClientRequestCommitted=false) must NOT block Cancel.
+	if _, err := st.CreateSession(ctx, domain.SessionRecord{
+		ID:                     "demo-failed-seed",
+		ProjectID:              "demo",
+		IssueID:                "github:acme/demo#201",
+		Kind:                   domain.KindWorker,
+		Harness:                domain.HarnessCodex,
+		IsTerminated:           true,
+		ClientRequestID:        "scheduled-intake:" + entry.ID + ":1",
+		ClientRequestHash:      "scheduled-intake:" + entry.ID + ":1",
+		ClientRequestCommitted: false,
+		CreatedAt:              now.Add(time.Second),
+		UpdatedAt:              now.Add(time.Second),
+	}); err != nil {
+		t.Fatalf("CreateSession failed seed: %v", err)
+	}
+	cancelled, err := svc.Cancel(ctx, "demo", entry.ID, "abort after failed spawn")
+	if err != nil {
+		t.Fatalf("Cancel with failed seed session err = %v, want nil", err)
+	}
+	if cancelled.Status != domain.TrackerScheduledIntakeCancelled {
+		t.Fatalf("status = %s, want cancelled", cancelled.Status)
+	}
+
+	// [P1] Successful completed session (IsTerminated=true, ClientRequestCommitted=true) MUST block Cancel.
+	entry2, err := svc.Create(ctx, "demo", scheduledintake.CreateRequest{
+		Issue:     "202",
+		NotBefore: now.Format(time.RFC3339),
+		Harness:   domain.HarnessCodex,
+	})
+	if err != nil {
+		t.Fatalf("Create 202: %v", err)
+	}
+	completed, err := st.CreateSession(ctx, domain.SessionRecord{
+		ProjectID:              "demo",
+		IssueID:                "github:acme/demo#202",
+		Kind:                   domain.KindWorker,
+		Harness:                domain.HarnessCodex,
+		IsTerminated:           true,
+		ClientRequestID:        "scheduled-intake:" + entry2.ID + ":1",
+		ClientRequestHash:      "scheduled-intake:" + entry2.ID + ":1",
+		ClientRequestCommitted: false,
+		CreatedAt:              now.Add(time.Second),
+		UpdatedAt:              now.Add(time.Second),
+	})
+	if err != nil {
+		t.Fatalf("CreateSession completed: %v", err)
+	}
+	if err := st.CommitClientRequestSession(ctx, completed.ID); err != nil {
+		t.Fatalf("CommitClientRequestSession completed: %v", err)
+	}
+	_, err = svc.Cancel(ctx, "demo", entry2.ID, "too late")
+	var apiErr *apierr.Error
+	if !errors.As(err, &apiErr) || apiErr.Code != "SCHEDULED_INTAKE_ALREADY_DISPATCHED" {
+		t.Fatalf("Cancel with completed session err = %v, want SCHEDULED_INTAKE_ALREADY_DISPATCHED", err)
+	}
+
+	// [P1] Crash between live launch and schedule update (IsTerminated=false) MUST block Cancel.
+	entry3, err := svc.Create(ctx, "demo", scheduledintake.CreateRequest{
+		Issue:     "203",
+		NotBefore: now.Format(time.RFC3339),
+		Harness:   domain.HarnessCodex,
+	})
+	if err != nil {
+		t.Fatalf("Create 203: %v", err)
+	}
+	if _, err := st.CreateSession(ctx, domain.SessionRecord{
+		ID:                     "demo-live-crash",
+		ProjectID:              "demo",
+		IssueID:                "github:acme/demo#203",
+		Kind:                   domain.KindWorker,
+		Harness:                domain.HarnessCodex,
+		IsTerminated:           false,
+		ClientRequestID:        "scheduled-intake:" + entry3.ID + ":1",
+		ClientRequestHash:      "scheduled-intake:" + entry3.ID + ":1",
+		ClientRequestCommitted: true,
+		CreatedAt:              now.Add(time.Second),
+		UpdatedAt:              now.Add(time.Second),
+	}); err != nil {
+		t.Fatalf("CreateSession live: %v", err)
+	}
+	_, err = svc.Cancel(ctx, "demo", entry3.ID, "too late")
+	if !errors.As(err, &apiErr) || apiErr.Code != "SCHEDULED_INTAKE_ALREADY_DISPATCHED" {
+		t.Fatalf("Cancel with live crashed session err = %v, want SCHEDULED_INTAKE_ALREADY_DISPATCHED", err)
+	}
+}

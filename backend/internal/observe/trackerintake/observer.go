@@ -326,8 +326,7 @@ func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord
 			for _, session := range sessions {
 				key := ScheduledIssueKey(session.IssueID)
 				entry, ok := scheduledByIssue[key]
-				if !ok || !entry.Status.IsActive() || session.ProjectID != entry.ProjectID ||
-					session.CreatedAt.IsZero() || session.CreatedAt.Before(entry.CreatedAt) || session.CreatedAt.Before(entry.NotBefore) {
+				if !ok || !entry.Status.IsActive() || !SessionMatchesScheduledDispatch(session, entry) {
 					continue
 				}
 				o.markScheduledIntakeDispatched(ctx, schedStore, entry, session.ID, now)
@@ -498,6 +497,9 @@ func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord
 			spawnCfg.EnforceWorkerQuota = true
 			spawnCfg.AllowQuotaFallback = &allowFallback
 			spawnCfg.RequireFreshQuota = true
+			reqKey := ScheduledIntakeClientRequestPrefix(sched.ID) + strconv.FormatInt(now.UnixNano(), 10)
+			spawnCfg.ClientRequestID = reqKey
+			spawnCfg.ClientRequestHash = reqKey
 			if sched.Harness != "" {
 				spawnCfg.Harness = sched.Harness
 			}
@@ -747,6 +749,32 @@ func seenIssueIDs(sessions []domain.SessionRecord) map[domain.IssueID]bool {
 		}
 	}
 	return seen
+}
+
+// ScheduledIntakeClientRequestPrefix returns the durable ClientRequestID prefix
+// used to link a worker spawn attempt to a one-shot scheduled intake entry.
+func ScheduledIntakeClientRequestPrefix(scheduleID string) string {
+	return "scheduled-intake:" + strings.TrimSpace(scheduleID) + ":"
+}
+
+// SessionMatchesScheduledDispatch reports whether a persisted session provides
+// durable evidence that a scheduled intake was already launched, distinguishing
+// completed or still-running launches from retained failed/terminated seed
+// sessions whose Spawn returned an error before CommitClientRequestSession.
+func SessionMatchesScheduledDispatch(session domain.SessionRecord, entry domain.TrackerScheduledIntake) bool {
+	if session.ProjectID != entry.ProjectID || ScheduledIssueKey(session.IssueID) != ScheduledIssueKey(entry.IssueID) {
+		return false
+	}
+	if strings.HasPrefix(session.ClientRequestID, "scheduled-intake:") {
+		if !strings.HasPrefix(session.ClientRequestID, ScheduledIntakeClientRequestPrefix(entry.ID)) {
+			return false
+		}
+		return session.ClientRequestCommitted || !session.IsTerminated
+	}
+	if session.IsTerminated {
+		return false
+	}
+	return !session.CreatedAt.IsZero() && !session.CreatedAt.Before(entry.CreatedAt) && !session.CreatedAt.Before(entry.NotBefore)
 }
 
 // ScheduledIssueKey normalizes GitHub's case-insensitive repository identity
