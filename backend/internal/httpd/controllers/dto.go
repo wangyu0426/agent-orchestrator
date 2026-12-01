@@ -4842,3 +4842,41 @@ type ForkSessionResponse struct {
 	SessionID   domain.SessionID `json:"sessionId"`
 	DisplayName string           `json:"displayName"`
 }
+
+// CreateScheduledIntakeRequest is the body of POST /projects/{id}/scheduled-intakes.
+type CreateScheduledIntakeRequest struct {
+	Issue         string              `json:"issue" minLength:"1"`
+	NotBefore     string              `json:"notBefore" minLength:"1"`
+	Harness       domain.AgentHarness `json:"harness,omitempty"`
+	Model         string              `json:"model,omitempty"`
+	Effort        string              `json:"effort,omitempty"`
+	AllowFallback bool                `json:"allowFallback,omitempty"`
+}
+
+// CancelScheduledIntakeRequest is the optional body of POST /projects/{id}/scheduled-intakes/{scheduleID}/cancel.
+type CancelScheduledIntakeRequest struct {
+	Reason string `json:"reason,omitempty"`
+	// ReconcileSessionID acknowledges the ambiguous session and closes the schedule without retrying.
+	ReconcileSessionID *domain.SessionID `json:"reconcileSessionId,omitempty" minLength:"1"`
+}
+
+// ScheduledIntakeListResponse is the response of GET /scheduled-intakes and GET /projects/{id}/scheduled-intakes.
+type ScheduledIntakeListResponse struct {
+	Items []domain.TrackerScheduledIntake `json:"items"`
+}
+
+// ScheduleIDParam is the {scheduleID} path parameter on scheduled intake routes.
+type ScheduleIDParam struct {
+	ScheduleID string `path:"scheduleID" minLength:"1"`
+}
+
+// ListScheduledIntakesQuery is the query parameter set on GET /scheduled-intakes.
+type ListScheduledIntakesQuery struct {
+	ProjectID string `query:"projectId"`
+	All       bool   `query:"all"`
+}
+
+// ListProjectScheduledIntakesQuery is the query parameter set on GET /projects/{id}/scheduled-intakes.
+type ListProjectScheduledIntakesQuery struct {
+	All bool `query:"all"`
+}

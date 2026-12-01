@@ -114,7 +114,14 @@ func (q *Quotum) Read(ctx context.Context, targets []Target) (map[Target][]Windo
 		}
 		for _, card := range q.cards {
 			if card.ID == binding.SourceID && card.Provider == quotumProviders[t.Harness] {
-				result[t] = card.windows(binding.ModelGroups[t.Model])
+				scoped := binding.ModelGroups[t.Model]
+				result[t] = card.windows(scoped)
+				// Ordinary quota selection treats unknown windows as eligible.
+				// Scheduled intake requires a complete fresh observation, so
+				// preserve missing required buckets as an unknown sentinel.
+				if !card.hasRequiredWindows(t.Harness, scoped) {
+					result[t] = append(result[t], Window{})
+				}
 				break
 			}
 		}
@@ -162,6 +169,37 @@ func (c quotumCard) windows(scoped []string) []Window {
 		result = append(result, window)
 	}
 	return result
+}
+
+func (c quotumCard) hasRequiredWindows(harness domain.AgentHarness, scoped []string) bool {
+	required := append([]string(nil), scoped...)
+	switch harness {
+	case domain.HarnessCodex, domain.HarnessClaudeCode:
+		required = append(required, "session", "weekly")
+	case domain.HarnessAgy:
+		// A model-group binding must enumerate all applicable AGY buckets.
+		if len(scoped) == 0 {
+			return false
+		}
+	default:
+		return false
+	}
+	valid := make(map[string]bool, len(c.Windows))
+	for _, w := range c.Windows {
+		if !appliesToModel(w.ID, w.Label, scoped) {
+			continue
+		}
+		if w.Used == nil || *w.Used < 0 || *w.Used > 100 {
+			return false
+		}
+		valid[w.ID] = true
+	}
+	for _, id := range required {
+		if !valid[id] {
+			return false
+		}
+	}
+	return true
 }
 
 func appliesToModel(id, label string, scoped []string) bool {

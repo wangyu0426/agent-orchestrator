@@ -90,6 +90,17 @@ type SpawnConfig struct {
 	// launch/replacement with no explicit overrides) into configured role quota
 	// failover without changing CreatedBy attribution.
 	AllowQuotaFailover bool
+	// EnforceWorkerQuota forces worker quota evaluation even when explicit
+	// harness/model/effort overrides are provided (used by scheduled intake).
+	EnforceWorkerQuota bool
+	// AllowQuotaFallback, when non-nil and false with EnforceWorkerQuota,
+	// restricts admission strictly to the primary/override route without
+	// falling back to other configured providers.
+	AllowQuotaFallback *bool
+	// RequireFreshQuota fails safely (defers) when no fresh quota observation
+	// is available for an eligible route instead of treating unknown/stale
+	// quota as available.
+	RequireFreshQuota bool
 
 	// RequestedOutput is the deliverable the caller asks for. Empty is the ordinary
 	// task flow; artifact adds an artifact-delivery section to the worker prompt.

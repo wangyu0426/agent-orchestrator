@@ -24,6 +24,8 @@ type ProjectsController struct {
 	Mgr                  projectsvc.Manager
 	DependencyGraphs     DependencyGraphService
 	DependencyGraphPlans DependencyGraphPlannerService
+	ScheduledIntakes     ScheduledIntakeService
+	IntakeOwnerDigest    [32]byte
 }
 
 // Register mounts the project routes on the supplied router.
@@ -43,6 +45,10 @@ func (c *ProjectsController) Register(r chi.Router) {
 	r.Get("/projects/{id}/dependency-graph/operations/by-key/{idempotencyKey}", c.dependencyGraphOperationByKey)
 	r.Get("/projects/{id}/dependency-graph/operations/{operationID}", c.dependencyGraphOperation)
 	r.Post("/projects/{id}/dependency-graph/operations/{operationID}/recover", c.recoverDependencyGraphOperation)
+	r.Get("/scheduled-intakes", c.listScheduledIntakes)
+	r.Get("/projects/{id}/scheduled-intakes", c.listProjectScheduledIntakes)
+	r.Post("/projects/{id}/scheduled-intakes", c.createScheduledIntake)
+	r.Post("/projects/{id}/scheduled-intakes/{scheduleID}/cancel", c.cancelScheduledIntake)
 	r.Get("/projects/{id}", c.get)
 	r.Put("/projects/{id}", c.updateSettings)
 	r.Put("/projects/{id}/config", c.setConfig)

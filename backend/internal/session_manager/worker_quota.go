@@ -34,8 +34,13 @@ func autoSpawnAdmitterFrom(ctx context.Context) AutoSpawnAdmitter {
 }
 
 func automaticQuotaSpawn(cfg ports.SpawnConfig) (workerquota.Role, bool) {
-	if cfg.ProjectID == "" ||
-		(!cfg.AllowQuotaFailover && cfg.CreatedBy != domain.SessionCreatedByAutomation && cfg.AutomationRunID == nil && cfg.ParentSessionID == "") ||
+	if cfg.ProjectID == "" {
+		return "", false
+	}
+	if cfg.EnforceWorkerQuota && cfg.Kind == domain.KindWorker {
+		return workerquota.RoleWorker, true
+	}
+	if (!cfg.AllowQuotaFailover && cfg.CreatedBy != domain.SessionCreatedByAutomation && cfg.AutomationRunID == nil && cfg.ParentSessionID == "") ||
 		cfg.Harness != "" || cfg.AgentAccountID != "" || cfg.AgentConfig.Model != "" ||
 		cfg.AgentConfig.Mode != "" || cfg.AgentConfig.Effort != "" || cfg.EffortOverride || cfg.AgentConfigResolved ||
 		cfg.RequestedMode != "" {
@@ -84,14 +89,69 @@ func (m *Manager) selectWorkerQuota(ctx context.Context, cfg *ports.SpawnConfig,
 		return quotaSelection{}, nil
 	}
 	policy := m.quotaPolicyForRole(role)
+	harness := cfg.Harness
+	if harness == "" {
+		harness = effectiveHarnessWithDefaults("", cfg.Kind, project.Config, m.projectDefaults)
+	}
+	base := effectiveAgentConfigWithDefaults(harness, cfg.Kind, project.Config, m.projectDefaults)
+	model := cfg.AgentConfig.Model
+	if model == "" {
+		model = base.Model
+	}
+	effort := cfg.AgentConfig.Effort
+	if effort == "" && !cfg.EffortOverride {
+		effort = base.Effort
+	}
+	primary := workerquota.Target{Harness: harness, Model: model, Effort: effort}
+	configuredPrimary := primary
+	if cfg.EnforceWorkerQuota && cfg.Harness == "" && policy != nil && policy.Primary != nil {
+		configuredPrimary = *policy.Primary
+		if cfg.AgentConfig.Model != "" {
+			configuredPrimary.Model = cfg.AgentConfig.Model
+		}
+		if cfg.AgentConfig.Effort != "" {
+			configuredPrimary.Effort = cfg.AgentConfig.Effort
+		}
+	}
+	var targets []workerquota.Target
+	if cfg.EnforceWorkerQuota && cfg.AllowQuotaFallback != nil && !*cfg.AllowQuotaFallback {
+		if policy != nil && policy.Primary != nil && cfg.Harness == "" {
+			targets = []workerquota.Target{configuredPrimary}
+		} else if primary.Harness != "" {
+			targets = []workerquota.Target{primary}
+		}
+	} else if policy != nil {
+		if cfg.EnforceWorkerQuota && (cfg.Harness != "" || cfg.AgentConfig.Model != "" || cfg.AgentConfig.Effort != "") {
+			routePrimary := primary
+			if cfg.Harness == "" && policy.Primary != nil {
+				routePrimary = configuredPrimary
+			}
+			seen := map[workerquota.Target]bool{routePrimary: true}
+			targets = append(targets, routePrimary)
+			for _, fb := range policy.Fallbacks {
+				if fb.Harness != "" && !seen[fb] {
+					seen[fb] = true
+					targets = append(targets, fb)
+				}
+			}
+		} else {
+			targets = policy.Targets(primary)
+		}
+	}
 	if policy == nil {
+		if cfg.RequireFreshQuota {
+			return quotaSelection{}, &workerquota.DeferredError{
+				Role:             role,
+				Reason:           "quota observation is stale or unavailable",
+				RouteConstraints: append([]workerquota.Target(nil), targets...),
+			}
+		}
 		return quotaSelection{}, nil
 	}
-	harness := effectiveHarnessWithDefaults("", cfg.Kind, project.Config, m.projectDefaults)
-	base := effectiveAgentConfigWithDefaults(harness, cfg.Kind, project.Config, m.projectDefaults)
-	primary := workerquota.Target{Harness: harness, Model: base.Model, Effort: base.Effort}
-	targets := policy.Targets(primary)
 	if len(targets) == 0 {
+		if cfg.RequireFreshQuota {
+			return quotaSelection{}, &workerquota.DeferredError{Role: role, Reason: "quota observation is stale or unavailable"}
+		}
 		return quotaSelection{}, nil
 	}
 	defaults := policy.DefaultModels(ctx, *project, targets)
@@ -103,10 +163,12 @@ func (m *Manager) selectWorkerQuota(ctx context.Context, cfg *ports.SpawnConfig,
 	var selectedPreflightErr error
 	var remaining []workerquota.Target
 	var blocked bool
+	var staleOnly bool
 	var unready bool
 	var firstPauseErr error
 	var firstSandboxErr error
 	compatibleTargets := make([]workerquota.Target, 0, len(targets))
+	now := m.clock()
 	for i, route := range targets {
 		effectiveSandbox := applySpawnAgentConfig(effectiveAgentConfigWithDefaults(route.Harness, cfg.Kind, project.Config, m.projectDefaults), cfg.AgentConfig).Sandbox
 		if err := validateSpawnSandbox(route.Harness, effectiveSandbox); err != nil {
@@ -116,8 +178,13 @@ func (m *Manager) selectWorkerQuota(ctx context.Context, cfg *ports.SpawnConfig,
 			continue
 		}
 		compatibleTargets = append(compatibleTargets, route)
-		if _, ok := workerquota.Select([]workerquota.Target{route}, windows, m.clock()); !ok {
+		if _, ok := workerquota.Select([]workerquota.Target{route}, windows, now); !ok {
 			blocked = true
+			continue
+		}
+		if cfg.RequireFreshQuota && !hasFreshQuotaWindow(windows[route], now) {
+			blocked = true
+			staleOnly = true
 			continue
 		}
 		bypassReady := policy.Primary == nil && route == primary
@@ -164,11 +231,15 @@ func (m *Manager) selectWorkerQuota(ctx context.Context, cfg *ports.SpawnConfig,
 			return quotaSelection{}, firstPauseErr
 		}
 		if blocked && !unready {
-			retryAt, _ := workerquota.NextResetAt(compatibleTargets, windows, m.clock())
+			retryAt, _ := workerquota.NextResetAt(compatibleTargets, windows, now)
+			reason := "all otherwise-compatible worker routes are quota-exhausted"
+			if staleOnly && retryAt.IsZero() {
+				reason = "quota observation is stale or unavailable"
+			}
 			return quotaSelection{}, &workerquota.DeferredError{
 				Role:             role,
 				RetryAt:          retryAt,
-				Reason:           "all otherwise-compatible worker routes are quota-exhausted",
+				Reason:           reason,
 				RouteConstraints: append([]workerquota.Target(nil), targets...),
 				Windows:          windows,
 				ObservedAt:       latestQuotaObservation(windows),
@@ -207,6 +278,11 @@ func (m *Manager) selectWorkerQuota(ctx context.Context, cfg *ports.SpawnConfig,
 			"role", role, "project", cfg.ProjectID, "harness", selected.Harness,
 			"model", cfg.AgentConfig.Model, "effort", selected.Effort, "mode", selectedMode, "account", selected.Account)
 	}
+	// A scheduled admission authorizes the selected fresh route. Do not
+	// persist an unchecked runtime fallback budget for a later provider switch.
+	if cfg.RequireFreshQuota {
+		remaining = []workerquota.Target{}
+	}
 	return quotaSelection{
 		active:           true,
 		remaining:        remaining,
@@ -226,6 +302,19 @@ func latestQuotaObservation(windows map[workerquota.Target][]workerquota.Window)
 		}
 	}
 	return latest
+}
+
+func hasFreshQuotaWindow(windows []workerquota.Window, now time.Time) bool {
+	if len(windows) == 0 {
+		return false
+	}
+	for _, w := range windows {
+		if w.ObservedAt.IsZero() || w.ObservedAt.After(now) || !now.Before(w.ValidUntil) ||
+			(!w.ResetAt.IsZero() && !now.Before(w.ResetAt)) || w.Exhausted {
+			return false
+		}
+	}
+	return true
 }
 
 func (m *Manager) roleQuotaWindows(ctx context.Context, policy *workerquota.Policy, targets []workerquota.Target, defaults map[domain.AgentHarness]string) map[workerquota.Target][]workerquota.Window {

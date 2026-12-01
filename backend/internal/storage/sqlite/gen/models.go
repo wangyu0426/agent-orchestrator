@@ -1062,6 +1062,25 @@ type TrackerIntakeQuotaDeferral struct {
 	UpdatedAt            int64
 }
 
+type TrackerScheduledIntake struct {
+	ID              string
+	ProjectID       string
+	IssueID         string
+	NotBefore       int64
+	Harness         string
+	Model           string
+	Effort          string
+	AllowFallback   int64
+	Status          string
+	StatusReason    string
+	SessionID       string
+	CreatedAt       int64
+	UpdatedAt       int64
+	LastEvaluatedAt int64
+	DispatchedAt    int64
+	CancelledAt     int64
+}
+
 type UsageBinding struct {
 	ID             int64
 	SessionID      domain.SessionID

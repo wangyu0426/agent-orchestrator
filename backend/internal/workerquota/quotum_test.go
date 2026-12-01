@@ -79,3 +79,28 @@ func TestQuotumRejectsRedirectAndKeepsAuthFailuresUnknown(t *testing.T) {
 		t.Fatalf("redirect read = %v, %v, requests=%v", windows, err, requests.Load())
 	}
 }
+
+func TestQuotumMarksMissingScheduledQuotaCoverageUnknown(t *testing.T) {
+	now := time.Now()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, `{"sources":[
+			{"id":"codex-source","provider":"codex","stale":false,"successAt":%d,"staleAfterMs":60000,
+			 "windows":[{"id":"session","label":null,"used":30,"resetAt":%d}]}
+		]}`, now.UnixMilli(), now.Add(time.Hour).UnixMilli())
+	}))
+	t.Cleanup(server.Close)
+	q, err := NewQuotum(server.URL, "", "test-cookie", map[domain.AgentHarness]Binding{
+		domain.HarnessCodex: {SourceID: "codex-source"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := Target{Harness: domain.HarnessCodex}
+	windows, err := q.Read(context.Background(), []Target{target})
+	if err != nil || len(windows[target]) != 2 || !windows[target][1].ObservedAt.IsZero() {
+		t.Fatalf("missing weekly window must be represented as unknown: %+v, %v", windows, err)
+	}
+	if _, ok := Select([]Target{target}, windows, now); !ok {
+		t.Fatal("ordinary selection must keep its existing unknown-quota behavior")
+	}
+}

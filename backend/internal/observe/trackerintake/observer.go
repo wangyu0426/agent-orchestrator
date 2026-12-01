@@ -55,6 +55,35 @@ type Store interface {
 	AcquireTrackerDependencyGraphIssueGate(context.Context, string, int, string) (func(), bool, error)
 }
 
+// ScheduledIntakeStore is an optional store capability for one-shot scheduled
+// tracker intakes with explicit not-before admission.
+type ScheduledIntakeStore interface {
+	ListTrackerScheduledIntakes(ctx context.Context, projectID string) ([]domain.TrackerScheduledIntake, error)
+	UpdateTrackerScheduledIntakeState(ctx context.Context, entry domain.TrackerScheduledIntake) error
+}
+
+// scheduledAdmissionGate serializes schedule mutations and ordinary/scheduled
+// intake admission in the daemon. The daemon's data-directory lock excludes
+// a second daemon; persisted schedule/session records survive restarts.
+var scheduledAdmissionGate = make(chan struct{}, 1)
+
+// AcquireScheduledAdmissionGate is shared by schedule Create/Cancel and Poll.
+func AcquireScheduledAdmissionGate(ctx context.Context) (func(), error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	select {
+	case scheduledAdmissionGate <- struct{}{}:
+		if err := ctx.Err(); err != nil {
+			<-scheduledAdmissionGate
+			return nil, err
+		}
+		return func() { <-scheduledAdmissionGate }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
 // Spawner is the session creation surface used by intake.
 type Spawner interface {
 	Spawn(ctx context.Context, cfg ports.SpawnConfig) (domain.Session, int, int, error)
@@ -157,6 +186,11 @@ func (o *Observer) Poll(ctx context.Context) error {
 	if o.resolver == nil || o.store == nil || o.spawner == nil {
 		return nil
 	}
+	release, err := AcquireScheduledAdmissionGate(ctx)
+	if err != nil {
+		return err
+	}
+	defer release()
 	now := o.clock().UTC()
 	projects, err := o.store.ListProjects(ctx)
 	if err != nil {
@@ -265,6 +299,51 @@ func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord
 	for _, deferral := range persistedDeferrals {
 		deferrals[deferral.IssueID] = deferral
 	}
+	var schedStore ScheduledIntakeStore
+	scheduledByIssue := make(map[domain.IssueID]domain.TrackerScheduledIntake)
+	if ss, ok := o.store.(ScheduledIntakeStore); ok {
+		schedStore = ss
+		allSchedules, err := ss.ListTrackerScheduledIntakes(ctx, project.ID)
+		if err != nil {
+			o.logger.Error("tracker intake: list scheduled intakes failed", "project", project.ID, "err", err)
+			return true
+		}
+		for _, entry := range allSchedules {
+			key := ScheduledIssueKey(entry.IssueID)
+			previous, exists := scheduledByIssue[key]
+			if !exists || (!previous.Status.IsActive() && (entry.Status.IsActive() || entry.CreatedAt.After(previous.CreatedAt))) {
+				scheduledByIssue[key] = entry
+			}
+		}
+		// A matching uncommitted launch holds admission even if the session
+		// terminated. Persist its ID so the hold survives loss of the session row.
+		if len(scheduledByIssue) > 0 {
+			sessions, err := o.store.ListAllSessions(ctx)
+			if err != nil {
+				o.logger.Error("tracker intake: reconcile scheduled sessions failed", "project", project.ID, "err", err)
+				return true
+			}
+			for _, session := range sessions {
+				key := ScheduledIssueKey(session.IssueID)
+				entry, ok := scheduledByIssue[key]
+				if !ok || !entry.Status.IsActive() {
+					continue
+				}
+				switch ClassifyScheduledSession(session, entry) {
+				case ScheduledSessionConfirmedDispatch:
+					o.markScheduledIntakeDispatched(ctx, schedStore, entry, session.ID, now)
+					entry.Status = domain.TrackerScheduledIntakeDispatched
+					scheduledByIssue[key] = entry
+				case ScheduledSessionAmbiguousLaunch:
+					if entry.SessionID == "" {
+						entry.SessionID = session.ID
+						scheduledByIssue[key] = entry
+						o.updateScheduledIntakeStatus(ctx, schedStore, entry, entry.Status, ScheduledLaunchRecoveryMessage(entry), now)
+					}
+				}
+			}
+		}
+	}
 	authorized := make(map[domain.IssueID]bool, len(issues))
 	processed := make(map[domain.IssueID]bool, len(issues))
 	var spawnFailed bool
@@ -279,13 +358,34 @@ func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord
 		if issueID == "" {
 			continue
 		}
-		authorized[issueID] = true
-		if processed[issueID] {
+		scheduleKey := ScheduledIssueKey(issueID)
+		authorized[scheduleKey] = true
+		if processed[scheduleKey] {
 			continue
 		}
-		processed[issueID] = true
-		if seen[issueID] {
+		processed[scheduleKey] = true
+		sched, hasSched := scheduledByIssue[scheduleKey]
+		if hasSched && !sched.Status.IsActive() {
+			o.clearQuotaDeferral(ctx, project.ID, issueID, deferrals, "schedule terminal hold")
+			continue
+		}
+		if hasSched && sched.SessionID != "" {
+			o.logger.Warn("tracker intake: failing closed on ambiguous scheduled launch",
+				"project", project.ID, "issue", issueID, "schedule_id", sched.ID, "session", sched.SessionID)
+			continue
+		}
+		if seen[scheduleKey] {
 			o.clearQuotaDeferral(ctx, project.ID, issueID, deferrals, "session already exists")
+			if hasSched {
+				o.cancelScheduledIntake(ctx, schedStore, sched, "session already exists", now)
+				sched.Status = domain.TrackerScheduledIntakeCancelled
+				scheduledByIssue[scheduleKey] = sched
+			}
+			continue
+		}
+		if hasSched && now.Before(sched.NotBefore) {
+			o.logger.Debug("tracker intake: issue gated by scheduled not-before",
+				"project", project.ID, "issue", issueID, "schedule_id", sched.ID, "not_before", sched.NotBefore)
 			continue
 		}
 		if repo.Provider == domain.TrackerProviderGitHub {
@@ -337,6 +437,9 @@ func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord
 					o.logger.Info("tracker intake: issue not ready under dependency gate", attrs...)
 				}
 				o.clearQuotaDeferral(ctx, project.ID, issueID, deferrals, "dependency admission changed")
+				if hasSched {
+					o.updateScheduledIntakeStatus(ctx, schedStore, sched, domain.TrackerScheduledIntakeScheduled, "dependency gate: "+admission.Reason, now)
+				}
 				continue
 			}
 			requiredBaseCommits = admission.RequiredMergeCommits
@@ -393,7 +496,7 @@ func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord
 				continue
 			}
 		}
-		session, _, _, spawnErr := o.spawner.Spawn(ctx, ports.SpawnConfig{
+		spawnCfg := ports.SpawnConfig{
 			ProjectID:                 domain.ProjectID(project.ID),
 			IssueID:                   issueID,
 			Kind:                      domain.KindWorker,
@@ -402,7 +505,27 @@ func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord
 			RequireFreshDefaultBranch: len(cfg.DependencyRoots) > 0,
 			RequiredBaseBranch:        expectedBase,
 			RequiredBaseCommits:       requiredBaseCommits,
-		})
+		}
+		if hasSched {
+			allowFallback := sched.AllowFallback
+			spawnCfg.EnforceWorkerQuota = true
+			spawnCfg.AllowQuotaFallback = &allowFallback
+			spawnCfg.RequireFreshQuota = true
+			reqKey := ScheduledIntakeClientRequestPrefix(sched.ID) + strconv.FormatInt(now.UnixNano(), 10)
+			spawnCfg.ClientRequestID = reqKey
+			spawnCfg.ClientRequestHash = reqKey
+			if sched.Harness != "" {
+				spawnCfg.Harness = sched.Harness
+			}
+			if sched.Model != "" {
+				spawnCfg.AgentConfig.Model = sched.Model
+			}
+			if sched.Effort != "" {
+				spawnCfg.AgentConfig.Effort = sched.Effort
+				spawnCfg.EffortOverride = true
+			}
+		}
+		session, _, _, spawnErr := o.spawner.Spawn(ctx, spawnCfg)
 		if releaseGraphGate != nil {
 			releaseGraphGate()
 		}
@@ -416,6 +539,9 @@ func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord
 					continue
 				}
 				deferrals[issueID] = deferral
+				if hasSched {
+					o.updateScheduledIntakeStatus(ctx, schedStore, sched, domain.TrackerScheduledIntakePendingQuota, deferral.Reason, now)
+				}
 				o.logger.Info("tracker intake: issue deferred for quota",
 					"project", project.ID, "issue", issueID, "reason", deferral.Reason,
 					"next_check_at", deferral.NextCheckAt, "reset_hint_at", deferral.ResetHintAt,
@@ -425,6 +551,9 @@ func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord
 			}
 			if _, deferred := deferrals[issueID]; deferred {
 				o.clearQuotaDeferral(ctx, project.ID, issueID, deferrals, "admission no longer confirms quota exhaustion")
+			}
+			if hasSched {
+				o.updateScheduledIntakeStatus(ctx, schedStore, sched, domain.TrackerScheduledIntakeScheduled, err.Error(), now)
 			}
 			logAttrs := []any{"project", project.ID, "issue", issueID}
 			if apiErr != nil {
@@ -451,16 +580,41 @@ func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord
 			spawnFailed = true
 			continue
 		}
-		seen[issueID] = true
+		seen[scheduleKey] = true
 		o.clearQuotaDeferral(ctx, project.ID, issueID, deferrals, "session dispatched")
+		if hasSched {
+			o.markScheduledIntakeDispatched(ctx, schedStore, sched, session.ID, now)
+			sched.Status = domain.TrackerScheduledIntakeDispatched
+			scheduledByIssue[scheduleKey] = sched
+		}
 		o.logger.Info("tracker intake: issue dispatched",
 			"project", project.ID, "issue", issueID, "session", session.ID,
 			"harness", session.Harness, "model", session.Metadata.Model, "effort", session.Metadata.Effort)
 	}
 	for issueID := range deferrals {
-		if !authorized[issueID] || seen[issueID] {
+		key := ScheduledIssueKey(issueID)
+		if !authorized[key] || seen[key] {
 			o.clearQuotaDeferral(ctx, project.ID, issueID, deferrals, "issue is no longer authorized and open")
 		}
+	}
+	for issueID, sched := range scheduledByIssue {
+		if !sched.Status.IsActive() || sched.SessionID != "" || authorized[issueID] {
+			continue
+		}
+		if seen[issueID] {
+			o.cancelScheduledIntake(ctx, schedStore, sched, "session already exists", now)
+			continue
+		}
+		if now.Before(sched.NotBefore) {
+			continue
+		}
+		if tid, ok := parseCanonicalIssueID(sched.IssueID); ok {
+			if fetched, err := tracker.Get(ctx, tid); err == nil && (fetched.State == domain.IssueDone || fetched.State == domain.IssueCancelled) {
+				o.cancelScheduledIntake(ctx, schedStore, sched, "issue closed", now)
+				continue
+			}
+		}
+		o.updateScheduledIntakeStatus(ctx, schedStore, sched, domain.TrackerScheduledIntakeScheduled, "waiting for issue authorization", now)
 	}
 	return spawnFailed
 }
@@ -506,6 +660,64 @@ func (o *Observer) clearQuotaDeferral(ctx context.Context, projectID string, iss
 	delete(deferrals, issueID)
 }
 
+func (o *Observer) updateScheduledIntakeStatus(ctx context.Context, schedStore ScheduledIntakeStore, sched domain.TrackerScheduledIntake, status domain.TrackerScheduledIntakeStatus, reason string, now time.Time) {
+	if schedStore == nil {
+		return
+	}
+	sched.Status = status
+	sched.StatusReason = reason
+	sched.LastEvaluatedAt = now
+	sched.UpdatedAt = now
+	if err := schedStore.UpdateTrackerScheduledIntakeState(ctx, sched); err != nil {
+		o.logger.Warn("tracker intake: update scheduled intake status failed", "project", sched.ProjectID, "issue", sched.IssueID, "schedule_id", sched.ID, "err", err)
+	}
+}
+
+func (o *Observer) markScheduledIntakeDispatched(ctx context.Context, schedStore ScheduledIntakeStore, sched domain.TrackerScheduledIntake, sessionID domain.SessionID, now time.Time) {
+	if schedStore == nil {
+		return
+	}
+	sched.Status = domain.TrackerScheduledIntakeDispatched
+	sched.SessionID = sessionID
+	sched.StatusReason = ""
+	sched.DispatchedAt = now
+	sched.LastEvaluatedAt = now
+	sched.UpdatedAt = now
+	if err := schedStore.UpdateTrackerScheduledIntakeState(ctx, sched); err != nil {
+		o.logger.Warn("tracker intake: mark scheduled intake dispatched failed", "project", sched.ProjectID, "issue", sched.IssueID, "schedule_id", sched.ID, "err", err)
+	}
+}
+
+func (o *Observer) cancelScheduledIntake(ctx context.Context, schedStore ScheduledIntakeStore, sched domain.TrackerScheduledIntake, reason string, now time.Time) {
+	if schedStore == nil {
+		return
+	}
+	sched.Status = domain.TrackerScheduledIntakeCancelled
+	sched.StatusReason = reason
+	sched.CancelledAt = now
+	sched.LastEvaluatedAt = now
+	sched.UpdatedAt = now
+	if err := schedStore.UpdateTrackerScheduledIntakeState(ctx, sched); err != nil {
+		o.logger.Warn("tracker intake: cancel scheduled intake failed", "project", sched.ProjectID, "issue", sched.IssueID, "schedule_id", sched.ID, "err", err)
+	}
+}
+
+func parseCanonicalIssueID(issueID domain.IssueID) (domain.TrackerID, bool) {
+	provider, rest, ok := strings.Cut(strings.TrimSpace(string(issueID)), ":")
+	if !ok || provider == "" || rest == "" {
+		return domain.TrackerID{}, false
+	}
+	native, host, _ := strings.Cut(rest, "@")
+	if native == "" {
+		return domain.TrackerID{}, false
+	}
+	return domain.TrackerID{
+		Provider: domain.TrackerProvider(provider),
+		Native:   native,
+		Host:     host,
+	}, true
+}
+
 func sameIntakeSnapshot(snapshot, current domain.ProjectRecord, snapshotIntake, currentIntake domain.TrackerIntakeConfig) bool {
 	return snapshot.Config.DefaultBranch == current.Config.DefaultBranch &&
 		snapshot.RepoOriginURL == current.RepoOriginURL &&
@@ -548,10 +760,110 @@ func seenIssueIDs(sessions []domain.SessionRecord) map[domain.IssueID]bool {
 	seen := make(map[domain.IssueID]bool, len(sessions))
 	for _, sess := range sessions {
 		if sess.IssueID != "" && !sess.IsTerminated {
-			seen[sess.IssueID] = true
+			seen[ScheduledIssueKey(sess.IssueID)] = true
 		}
 	}
 	return seen
+}
+
+// ScheduledIntakeClientRequestPrefix returns the durable ClientRequestID prefix
+// used to link a worker spawn attempt to a one-shot scheduled intake entry.
+func ScheduledIntakeClientRequestPrefix(scheduleID string) string {
+	return "scheduled-intake:" + strings.TrimSpace(scheduleID) + ":"
+}
+
+// ScheduledSessionOutcome classifies a persisted session relative to an active
+// scheduled intake entry.
+type ScheduledSessionOutcome int
+
+const (
+	// ScheduledSessionNone means the session is unrelated to this launch.
+	ScheduledSessionNone ScheduledSessionOutcome = iota
+	// ScheduledSessionConfirmedDispatch means durable launch completion evidence
+	// (ClientRequestCommitted) proves the scheduled launch succeeded.
+	ScheduledSessionConfirmedDispatch
+	// ScheduledSessionAmbiguousLaunch means an uncommitted session exists
+	// for this schedule; admission must fail closed until the operator recovers.
+	ScheduledSessionAmbiguousLaunch
+)
+
+// ClassifyScheduledSession distinguishes confirmed and ambiguous launches
+// from unrelated sessions.
+func ClassifyScheduledSession(session domain.SessionRecord, entry domain.TrackerScheduledIntake) ScheduledSessionOutcome {
+	if session.ProjectID != entry.ProjectID || ScheduledIssueKey(session.IssueID) != ScheduledIssueKey(entry.IssueID) {
+		return ScheduledSessionNone
+	}
+	if strings.HasPrefix(session.ClientRequestID, ScheduledIntakeClientRequestPrefix(entry.ID)) {
+		if session.ClientRequestCommitted {
+			return ScheduledSessionConfirmedDispatch
+		}
+		// Termination alone is not durable proof that execution never started.
+		// Any matching uncommitted scheduled attempt remains ambiguous and fails closed.
+		return ScheduledSessionAmbiguousLaunch
+	}
+	return ScheduledSessionNone
+}
+
+// ScheduledLaunchRecoveryMessage describes how to close a held schedule.
+func ScheduledLaunchRecoveryMessage(entry domain.TrackerScheduledIntake) string {
+	return fmt.Sprintf("ambiguous launch: inspect session %s, then run ao intake cancel %s --project %s --reconcile-session %s to close the schedule without retrying",
+		entry.SessionID, entry.ID, entry.ProjectID, entry.SessionID)
+}
+
+// ScheduledIssueKey normalizes GitHub's case-insensitive repository identity
+// without changing the canonical IDs used by existing session records.
+func ScheduledIssueKey(id domain.IssueID) domain.IssueID {
+	tid, ok := parseCanonicalIssueID(id)
+	if !ok {
+		return id
+	}
+	if tid.Provider == domain.TrackerProviderGitHub {
+		tid.Native = strings.ToLower(tid.Native)
+	}
+	tid.Host = strings.ToLower(tid.Host)
+	return CanonicalIssueID(tid)
+}
+
+// NormalizeScheduledIssueID resolves references against exactly the tracker
+// scope used by ordinary intake, rejecting foreign repositories and hosts.
+func NormalizeScheduledIssueID(project domain.ProjectRecord, cfg domain.TrackerIntakeConfig, raw string) (domain.IssueID, error) {
+	repo, ok := trackerRepo(project, cfg)
+	if !ok || (repo.Provider != domain.TrackerProviderGitHub && repo.Provider != domain.TrackerProviderGitLab) {
+		return "", errors.New("project has no supported tracker repository")
+	}
+	raw = strings.TrimSpace(raw)
+	if provider, rest, found := strings.Cut(raw, ":"); found {
+		if !strings.EqualFold(provider, string(repo.Provider)) {
+			return "", errors.New("issue provider does not match project tracker")
+		}
+		raw = rest
+	}
+	if native, host, found := strings.Cut(raw, "@"); found {
+		if !strings.EqualFold(host, repo.Host) || host == "" {
+			return "", errors.New("issue host does not match project tracker")
+		}
+		raw = native
+	}
+	numberText := strings.TrimPrefix(raw, "#")
+	if !strings.HasPrefix(raw, "#") {
+		if issueRepo, number, found := strings.Cut(raw, "#"); found {
+			sameRepo := issueRepo == repo.Native
+			if repo.Provider == domain.TrackerProviderGitHub {
+				sameRepo = strings.EqualFold(issueRepo, repo.Native)
+			}
+			if !sameRepo {
+				return "", errors.New("issue repository does not match project tracker")
+			}
+			numberText = number
+		}
+	}
+	number, err := strconv.Atoi(numberText)
+	if err != nil || number <= 0 || strings.HasPrefix(numberText, "+") {
+		return "", errors.New("issue must identify a positive issue number in the project tracker")
+	}
+	return ScheduledIssueKey(CanonicalIssueID(domain.TrackerID{
+		Provider: repo.Provider, Native: fmt.Sprintf("%s#%d", repo.Native, number), Host: repo.Host,
+	})), nil
 }
 
 // CanonicalIssueID stores tracker issue ids in sessions.issue_id with the
