@@ -65,8 +65,9 @@ var (
 )
 
 // DefaultWorkerPermissions defines the least-privilege GitHub App permissions
-// minted for worker git push and generic gh/API operations. Project opt-in can
-// add workflows:write; PR creation uses a separate daemon-held token.
+// minted for worker git push and generic gh/API operations. The durable session
+// policy narrows Actions read to Worker sessions and may add workflows:write for
+// allowlisted projects; PR creation uses a separate daemon-held token.
 // Administrative, Actions write, and organization permissions are excluded.
 var DefaultWorkerPermissions = map[string]string{
 	"contents":      "write",
