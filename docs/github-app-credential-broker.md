@@ -15,7 +15,7 @@ The worker credential broker extends [GitHub App Authentication for AO Daemon](g
   - `checks: read`
   - `statuses: read`
   - `actions: read`
-  - `workflows: write` only when the registered project opts in with `workerWorkflowWrite: true`.
+  - `workflows: write` only when the daemon's `AO_GITHUB_APP_WORKER_WORKFLOW_WRITE_PROJECTS` allowlist includes the session's durable project ID.
   - `actions: write`, administrative, and organization permissions are excluded.
 - **Project-derived workflow scope**: The daemon resolves the authenticated session's registered project and repository from SQLite and the broker grant. It fails closed when the durable session, project, and repository bindings disagree or are ambiguous. Worker request fields, issue text, and mutable worktree configuration cannot request extra permissions.
 - **No static `GH_TOKEN` & no global `gh` mutation**:
@@ -33,12 +33,13 @@ The worker broker is **opt-in** and requires `AO_GITHUB_APP_ENABLED=on`.
 | --- | --- | --- |
 | `AO_GITHUB_APP_WORKER_BROKER_ENABLED` | Yes (to enable broker) | Set to `on` / `true` / `1`. Fails closed if `AO_GITHUB_APP_ENABLED` is not `on`. |
 | `AO_GITHUB_APP_INSTALLATION_OWNER` | Yes (when broker enabled) | GitHub org/account owner for the installation, used to bind `AO_GITHUB_APP_REPOSITORIES` to canonical `owner/repo` identities. |
+| `AO_GITHUB_APP_WORKER_WORKFLOW_WRITE_PROJECTS` | No (default empty) | Comma-separated registered project IDs that may receive `workflows:write`. Set on the daemon environment before startup; project settings and worker requests cannot change this allowlist. |
 | `AO_GITHUB_APP_WORKER_ISOLATION` | No (default `strict`) | Isolation verification mode: `strict`, `external-sandbox`, or `unsafe-same-uid`. |
 | `AO_GITHUB_APP_HOST` | No (default `github.com`) | GitHub host served by the broker. |
 
 Every brokered worker token includes `actions:read` so workers can inspect workflow runs, jobs, logs, and artifacts. The Worker App installation must approve Actions read for its repositories before the daemon is upgraded to request this scope. A denied installation scope returns a redacted error directing the operator to approve the requested permissions and verify repository access; AO does not retry with a weaker or personal credential.
 
-`workerWorkflowWrite` is a project configuration field, not an environment variable or worker request option. It defaults to `false`; enabling it adds `workflows:write` only for sessions bound to that project and repository. The broker still requests a single-repository installation token. The PR-create token remains separate (`contents:read`, `pull_requests:write`, `metadata:read`), and Reviewer App permissions and identities are unchanged.
+Workflow-write opt-in is the daemon-owned `AO_GITHUB_APP_WORKER_WORKFLOW_WRITE_PROJECTS` allowlist, for example `trusted-release,docs-site`. An empty or unset value grants no workers `workflows:write`. The daemon loads it at startup and scrubs it from its process environment; restart the daemon after changing it. This authority is intentionally unavailable through project settings, `PUT /api/v1/projects/{id}`, or `ao project set-config`: the loopback API is unauthenticated and worker processes can call it. The broker requires the session's durable kind to be Worker, the project ID to be allowlisted, and the repository binding to match exactly. It still mints a single-repository token. The PR-create token remains separate (`contents:read`, `pull_requests:write`, `metadata:read`), and Reviewer App permissions and identities are unchanged.
 
 Grant workflow-write only to trusted repositories with controlled workflow execution, appropriate runner isolation, scoped secrets, and review of workflow changes. A pull request can execute workflows before merge, particularly on self-hosted runners. Human merge approval remains required, but it does not isolate code that runs before merge. Actions logs and artifacts can contain sensitive data; keep tokens single-repository scoped and retain AO's credential redaction.
 

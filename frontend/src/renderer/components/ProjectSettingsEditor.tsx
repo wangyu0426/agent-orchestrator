@@ -6,7 +6,7 @@ import { useTranslation } from "react-i18next";
 import type { ProjectSettingsSaveState, ProjectSettingsSection as SettingsSection } from "./ProjectSettingsForm";
 import { deriveRepoHost, deriveRepoPath, IntakeFields, intakeNeedsRule } from "./IntakeFields";
 import { ProductExternalLink } from "./ProductExternalLink";
-import { AgentModelField, ProjectAutoReviewToggle, ProjectCoAuthorCommitsToggle, ProjectWorkerWorkflowWriteToggle, ProjectWorkersRequestReviewToggle } from "./settings/ProjectAgentRoleControls";
+import { AgentModelField, ProjectAutoReviewToggle, ProjectCoAuthorCommitsToggle, ProjectWorkersRequestReviewToggle } from "./settings/ProjectAgentRoleControls";
 import { SettingsOptionMenu } from "./settings/SettingsOptionMenu";
 import { Button } from "./ui/button";
 
@@ -30,7 +30,6 @@ export type ProjectSettingsDraft = {
 	orchestratorPermissions: string;
 	reviewerPermissions: string;
 	autoReview: boolean;
-	workerWorkflowWrite: boolean;
 	archiveOnMergeDefault?: "global" | "enabled" | "disabled";
 	/** Local-only: workers may ask AO to review their own PRs. */
 	workersRequestReview?: boolean;
@@ -58,7 +57,6 @@ type Capabilities = {
 	reviewer: boolean;
 	requiredAgents: boolean;
 	workersRequestReview?: boolean;
-	workerWorkflowWrite?: boolean;
     coAuthorCommits?: boolean;
     archiveOnMerge?: boolean;
 	nameLimit?: number;
@@ -206,9 +204,6 @@ export function ProjectSettingsEditor({ initialValues, section, capabilities, de
 						{capabilities.workersRequestReview && <ProjectWorkersRequestReviewToggle checked={draft.workersRequestReview ?? false} onCheckedChange={(workersRequestReview) => patch({ workersRequestReview })} />}
 						{capabilities.coAuthorCommits && <ProjectCoAuthorCommitsToggle checked={draft.coAuthorCommits ?? true} onCheckedChange={(coAuthorCommits) => patch({ coAuthorCommits })} />}
 					</ProjectSettingsSection>
-					{capabilities.workerWorkflowWrite && <ProjectSettingsSection title={t("settings.project.workerPermissions")} grouped>
-						<ProjectWorkerWorkflowWriteToggle checked={draft.workerWorkflowWrite} onCheckedChange={(workerWorkflowWrite) => patch({ workerWorkflowWrite })} />
-					</ProjectSettingsSection>}
 				</>}
 				{generalExtra}
 			</> : <>

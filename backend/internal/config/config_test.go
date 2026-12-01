@@ -14,7 +14,7 @@ import (
 func TestLoadDefaults(t *testing.T) {
 	// Clear every recognised var so we observe pure defaults regardless of the
 	// surrounding environment.
-	for _, k := range []string{"AO_TELEMETRY_RETENTION", "AO_PORT", "AO_REQUEST_TIMEOUT", "AO_SHUTDOWN_TIMEOUT", "AO_INSTALLER_SHUTDOWN_TIMEOUT", "AO_RUN_FILE", "AO_DATA_DIR", "AO_TEMP_ROOT", "AO_TEMP_RETENTION", "AO_AGENT", "AO_ALLOWED_ORIGINS", "AO_TELEMETRY_EVENTS", "AO_TELEMETRY_METRICS", "AO_TELEMETRY_REMOTE", "AO_TELEMETRY_POSTHOG_KEY", "AO_TELEMETRY_POSTHOG_HOST", "AO_TELEMETRY_DISABLED_EVENTS", "AO_TELEMETRY_APP_VERSION", "AO_HARNESS_UPDATE_CHECKS", "AO_HARNESS_UPDATE_INTERVAL", "AO_TRACKER_DEPENDENCY_RESOLVER_INTERVAL"} {
+	for _, k := range []string{"AO_TELEMETRY_RETENTION", "AO_PORT", "AO_REQUEST_TIMEOUT", "AO_SHUTDOWN_TIMEOUT", "AO_INSTALLER_SHUTDOWN_TIMEOUT", "AO_RUN_FILE", "AO_DATA_DIR", "AO_TEMP_ROOT", "AO_TEMP_RETENTION", "AO_AGENT", "AO_ALLOWED_ORIGINS", "AO_TELEMETRY_EVENTS", "AO_TELEMETRY_METRICS", "AO_TELEMETRY_REMOTE", "AO_TELEMETRY_POSTHOG_KEY", "AO_TELEMETRY_POSTHOG_HOST", "AO_TELEMETRY_DISABLED_EVENTS", "AO_TELEMETRY_APP_VERSION", "AO_HARNESS_UPDATE_CHECKS", "AO_HARNESS_UPDATE_INTERVAL", "AO_TRACKER_DEPENDENCY_RESOLVER_INTERVAL", "AO_GITHUB_APP_WORKER_WORKFLOW_WRITE_PROJECTS"} {
 		t.Setenv(k, "")
 	}
 
@@ -58,6 +58,9 @@ func TestLoadDefaults(t *testing.T) {
 	if wantStateDir := filepath.Join(homeDir, ".ao"); cfg.StateDir != wantStateDir {
 		t.Errorf("StateDir = %q, want %q", cfg.StateDir, wantStateDir)
 	}
+	if len(cfg.GitHubApp.WorkerWorkflowWriteProjects) != 0 {
+		t.Errorf("Worker workflow-write project allowlist = %#v, want empty by default", cfg.GitHubApp.WorkerWorkflowWriteProjects)
+	}
 	if wantTempRoot := filepath.Join(homeDir, ".ao", "tmp"); cfg.TempRoot != wantTempRoot {
 		t.Errorf("TempRoot = %q, want %q", cfg.TempRoot, wantTempRoot)
 	}
@@ -69,6 +72,24 @@ func TestLoadDefaults(t *testing.T) {
 	}
 	if cfg.Telemetry.EventsExplicit {
 		t.Fatal("Telemetry.EventsExplicit = true for an absent setting")
+	}
+}
+
+func TestScrubGitHubAppEnvRemovesWorkerWorkflowWriteAllowlist(t *testing.T) {
+	const key = "AO_GITHUB_APP_WORKER_WORKFLOW_WRITE_PROJECTS"
+	for _, appKey := range githubAppEnvKeys {
+		value, ok := os.LookupEnv(appKey)
+		if !ok {
+			value = ""
+		}
+		t.Setenv(appKey, value)
+	}
+	t.Setenv(key, "trusted-project")
+
+	ScrubGitHubAppEnv()
+
+	if value, ok := os.LookupEnv(key); ok {
+		t.Fatalf("%s remains in daemon environment with value %q", key, value)
 	}
 }
 
@@ -206,20 +227,21 @@ func TestLoadInvalid(t *testing.T) {
 
 func TestLoadDistinctGitHubWorkerApp(t *testing.T) {
 	for key, value := range map[string]string{
-		"AO_GITHUB_APP_ENABLED":                 "on",
-		"AO_GITHUB_APP_ID":                      "101",
-		"AO_GITHUB_APP_INSTALLATION_ID":         "202",
-		"AO_GITHUB_APP_PRIVATE_KEY_PATH":        filepath.Join(t.TempDir(), "reviewer.pem"),
-		"AO_GITHUB_APP_REPOSITORIES":            "repo",
-		"AO_GITHUB_APP_WORKER_BROKER_ENABLED":   "on",
-		"AO_GITHUB_APP_INSTALLATION_OWNER":      "org",
-		"AO_GITHUB_APP_WORKER_ISOLATION":        "unsafe-same-uid",
-		"AO_GITHUB_APP_WORKER_APP_ENABLED":      "on",
-		"AO_GITHUB_APP_WORKER_APP_ID":           "303",
-		"AO_GITHUB_APP_WORKER_INSTALLATION_ID":  "404",
-		"AO_GITHUB_APP_WORKER_PRIVATE_KEY_PATH": filepath.Join(t.TempDir(), "worker.pem"),
-		"AO_GITHUB_APP_WORKER_API_BASE_URL":     "",
-		"AO_GITHUB_APP_API_BASE_URL":            "",
+		"AO_GITHUB_APP_ENABLED":                        "on",
+		"AO_GITHUB_APP_ID":                             "101",
+		"AO_GITHUB_APP_INSTALLATION_ID":                "202",
+		"AO_GITHUB_APP_PRIVATE_KEY_PATH":               filepath.Join(t.TempDir(), "reviewer.pem"),
+		"AO_GITHUB_APP_REPOSITORIES":                   "repo",
+		"AO_GITHUB_APP_WORKER_BROKER_ENABLED":          "on",
+		"AO_GITHUB_APP_WORKER_WORKFLOW_WRITE_PROJECTS": "trusted-project, release-tools",
+		"AO_GITHUB_APP_INSTALLATION_OWNER":             "org",
+		"AO_GITHUB_APP_WORKER_ISOLATION":               "unsafe-same-uid",
+		"AO_GITHUB_APP_WORKER_APP_ENABLED":             "on",
+		"AO_GITHUB_APP_WORKER_APP_ID":                  "303",
+		"AO_GITHUB_APP_WORKER_INSTALLATION_ID":         "404",
+		"AO_GITHUB_APP_WORKER_PRIVATE_KEY_PATH":        filepath.Join(t.TempDir(), "worker.pem"),
+		"AO_GITHUB_APP_WORKER_API_BASE_URL":            "",
+		"AO_GITHUB_APP_API_BASE_URL":                   "",
 	} {
 		t.Setenv(key, value)
 	}
@@ -229,6 +251,10 @@ func TestLoadDistinctGitHubWorkerApp(t *testing.T) {
 	}
 	if !cfg.GitHubApp.WorkerAppEnabled || cfg.GitHubApp.WorkerAppID != 303 || cfg.GitHubApp.WorkerInstallationID != 404 {
 		t.Fatalf("Worker App config = %+v, want enabled App 303 installation 404", cfg.GitHubApp)
+	}
+	gotProjects := cfg.GitHubApp.WorkerWorkflowWriteProjects
+	if len(gotProjects) != 2 || gotProjects[0] != "trusted-project" || gotProjects[1] != "release-tools" {
+		t.Fatalf("Worker workflow-write project allowlist = %#v, want [trusted-project release-tools]", gotProjects)
 	}
 	if !filepath.IsAbs(cfg.GitHubApp.WorkerPrivateKeyPath) {
 		t.Fatalf("Worker private key path %q is not absolute", cfg.GitHubApp.WorkerPrivateKeyPath)

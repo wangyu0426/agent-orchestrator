@@ -647,7 +647,7 @@ func Run(buildVersion string) (retErr error) {
 			return githubBrokerSessionBranches(checkCtx, store, ghAuth.workerBroker.GitHubHost(), id)
 		})
 		ghAuth.workerBroker.SetWorkerWorkflowWriteResolver(func(checkCtx context.Context, sessionID domain.SessionID, projectID domain.ProjectID, repository string) (bool, error) {
-			return githubBrokerWorkerWorkflowWrite(checkCtx, store, ghAuth.workerBroker.GitHubHost(), sessionID, projectID, repository)
+			return githubBrokerWorkerWorkflowWrite(checkCtx, store, ghAuth.workerBroker.GitHubHost(), sessionID, projectID, repository, cfg.GitHubApp.WorkerWorkflowWriteProjects)
 		})
 		ghAuth.workerBroker.ReconcileSessions(ctx)
 	}

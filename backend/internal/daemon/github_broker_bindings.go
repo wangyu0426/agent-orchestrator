@@ -11,9 +11,9 @@ import (
 )
 
 // githubBrokerWorkerWorkflowWrite derives the optional workflow permission
-// from the durable session project and repository registry. It deliberately
-// ignores worktree state and caller-supplied configuration.
-func githubBrokerWorkerWorkflowWrite(ctx context.Context, store *sqlite.Store, host string, sessionID domain.SessionID, grantProjectID domain.ProjectID, repository string) (bool, error) {
+// from the daemon-owned project allowlist and durable session/project/repository
+// bindings. It deliberately ignores worktree state and caller-supplied config.
+func githubBrokerWorkerWorkflowWrite(ctx context.Context, store *sqlite.Store, host string, sessionID domain.SessionID, grantProjectID domain.ProjectID, repository string, allowedProjectIDs []string) (bool, error) {
 	if store == nil || sessionID == "" || grantProjectID == "" || strings.TrimSpace(repository) == "" {
 		return false, fmt.Errorf("%w: incomplete durable session repository binding", githubbroker.ErrForbiddenRepo)
 	}
@@ -65,7 +65,12 @@ func githubBrokerWorkerWorkflowWrite(ctx context.Context, store *sqlite.Store, h
 	if matches != 1 {
 		return false, fmt.Errorf("%w: repository does not have exactly one binding in the registered project", githubbroker.ErrForbiddenRepo)
 	}
-	return project.Config.WorkerWorkflowWrite, nil
+	for _, allowedProjectID := range allowedProjectIDs {
+		if allowedProjectID == string(rec.ProjectID) {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func githubBrokerSessionBranches(ctx context.Context, store *sqlite.Store, host string, id domain.SessionID) (map[string]githubbroker.RepositoryBranch, error) {

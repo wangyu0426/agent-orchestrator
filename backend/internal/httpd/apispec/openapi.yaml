@@ -22990,8 +22990,6 @@ components:
           $ref: '#/components/schemas/TrackerIntakeConfig'
         worker:
           $ref: '#/components/schemas/RoleOverride'
-        workerWorkflowWrite:
-          type: boolean
         workersRequestReview:
           type: boolean
       type: object

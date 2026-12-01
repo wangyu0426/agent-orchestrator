@@ -260,12 +260,9 @@ type projectConfig struct {
 	TerminateOnPRMerge    *bool                `json:"terminateOnPrMerge,omitempty"`
 	// WorkersRequestReview must round-trip through set-config so a CLI edit
 	// of another field never silently turns it off.
-	WorkersRequestReview bool `json:"workersRequestReview,omitempty"`
-	// WorkerWorkflowWrite is managed in Project Settings, but must round-trip
-	// when set-config changes another field.
-	WorkerWorkflowWrite bool                     `json:"workerWorkflowWrite,omitempty"`
-	PRCommentFeedback   *prCommentFeedbackConfig `json:"prCommentFeedback,omitempty"`
-	Reviewers           []reviewerConfig         `json:"reviewers,omitempty"`
+	WorkersRequestReview bool                     `json:"workersRequestReview,omitempty"`
+	PRCommentFeedback    *prCommentFeedbackConfig `json:"prCommentFeedback,omitempty"`
+	Reviewers            []reviewerConfig         `json:"reviewers,omitempty"`
 }
 
 // setConfigRequest mirrors the daemon's SetConfigInput body for
@@ -918,6 +915,13 @@ func buildProjectConfig(opts projectSetConfigOptions, changed func(name string) 
 		return projectConfig{}, nil
 	}
 	if opts.configJSON != "" {
+		var supplied map[string]json.RawMessage
+		if err := json.Unmarshal([]byte(opts.configJSON), &supplied); err != nil {
+			return projectConfig{}, usageError{fmt.Errorf("--config-json is not a valid JSON object: %w", err)}
+		}
+		if _, found := supplied["workerWorkflowWrite"]; found {
+			return projectConfig{}, usageError{errors.New("workerWorkflowWrite is daemon-controlled; set AO_GITHUB_APP_WORKER_WORKFLOW_WRITE_PROJECTS before starting the daemon")}
+		}
 		var cfg projectConfig
 		if err := json.Unmarshal([]byte(opts.configJSON), &cfg); err != nil {
 			return projectConfig{}, usageError{fmt.Errorf("--config-json is not a valid JSON object: %w", err)}

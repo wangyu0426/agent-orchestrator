@@ -163,6 +163,15 @@ func TestBuildProjectConfigTrackerIntakeFlags(t *testing.T) {
 	}
 }
 
+func TestBuildProjectConfigRejectsWorkerWorkflowWrite(t *testing.T) {
+	_, err := buildProjectConfig(projectSetConfigOptions{
+		configJSON: `{"workerWorkflowWrite":true}`,
+	}, func(string) bool { return false }, func() (projectConfig, error) { return projectConfig{}, nil })
+	if err == nil || ExitCode(err) != 2 || !strings.Contains(err.Error(), "AO_GITHUB_APP_WORKER_WORKFLOW_WRITE_PROJECTS") {
+		t.Fatalf("workerWorkflowWrite config error = %v, want actionable usage error", err)
+	}
+}
+
 func TestBuildProjectConfigArchiveOnMergeProjectDefaultPreservesFalseAndInheritance(t *testing.T) {
 	current := func() (projectConfig, error) { return projectConfig{}, nil }
 	changed := func(names ...string) func(string) bool {
@@ -250,12 +259,11 @@ func TestProjectConfigFlagsListsEveryFieldFlag(t *testing.T) {
 }
 
 // storedProjectConfig carries fields set in the desktop app that no
-// set-config flag manages (effort, preRemove, workersRequestReview,
-// workerWorkflowWrite).
+// set-config flag manages (effort, preRemove, and workersRequestReview).
 
 const storedProjectConfig = `{"sessionPrefix":"old","env":{"KEEP":"1"},"preRemove":["make clean"],"terminateOnPrMerge":false,` +
 	`"agentConfig":{"model":"m1","effort":"high"},"worker":{"agent":"codex","agentConfig":{"effort":"medium"}},` +
-	`"reviewers":[{"harness":"claude-code","agentConfig":{"effort":"max"}}],"workersRequestReview":true,"workerWorkflowWrite":true,` +
+	`"reviewers":[{"harness":"claude-code","agentConfig":{"effort":"max"}}],"workersRequestReview":true,` +
 	`"trackerIntake":{"enabled":true,"assignee":"alice","dependencyRoots":[{"issue":100,"releaseAssignee":"alice"}]}}`
 
 type projectConfigCapture struct {

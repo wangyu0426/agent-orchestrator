@@ -7991,7 +7991,6 @@ export interface components {
             terminateOnPrMerge?: null | boolean;
             trackerIntake?: components["schemas"]["TrackerIntakeConfig"];
             worker?: components["schemas"]["RoleOverride"];
-            workerWorkflowWrite?: boolean;
             workersRequestReview?: boolean;
         };
         ProjectGetResponse: {

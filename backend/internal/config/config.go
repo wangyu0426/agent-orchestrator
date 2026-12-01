@@ -133,6 +133,11 @@ type GitHubAppConfig struct {
 	WorkerBrokerEnabled bool
 	WorkerIsolationMode string
 	GrantsPath          string
+	// WorkerWorkflowWriteProjects is the daemon-start allowlist of registered
+	// project IDs whose Worker sessions may receive workflows:write. It is
+	// outside mutable project settings because worker processes can reach the
+	// unauthenticated loopback API.
+	WorkerWorkflowWriteProjects []string
 	// WorkerAppEnabled selects a distinct GitHub App installation identity for
 	// worker credentials issued by the repo-scoped broker. When disabled, the
 	// broker retains its legacy behavior and uses the daemon App installation.
@@ -612,6 +617,11 @@ func Load() (Config, error) {
 			return Config{}, fmt.Errorf("AO_GITHUB_APP_INSTALLATION_OWNER is required when AO_GITHUB_APP_WORKER_BROKER_ENABLED is on")
 		}
 		cfg.GitHubApp.InstallationOwner = owner
+		for _, projectID := range strings.Split(os.Getenv("AO_GITHUB_APP_WORKER_WORKFLOW_WRITE_PROJECTS"), ",") {
+			if projectID = strings.TrimSpace(projectID); projectID != "" {
+				cfg.GitHubApp.WorkerWorkflowWriteProjects = append(cfg.GitHubApp.WorkerWorkflowWriteProjects, projectID)
+			}
+		}
 		isoMode := strings.ToLower(strings.TrimSpace(os.Getenv("AO_GITHUB_APP_WORKER_ISOLATION")))
 		switch isoMode {
 		case "", "strict":
@@ -838,6 +848,7 @@ var githubAppEnvKeys = []string{
 	"AO_GITHUB_APP_INSTALLATION_OWNER",
 	"AO_GITHUB_APP_OPERATOR_LOGIN",
 	"AO_GITHUB_APP_WORKER_BROKER_ENABLED",
+	"AO_GITHUB_APP_WORKER_WORKFLOW_WRITE_PROJECTS",
 	"AO_GITHUB_APP_WORKER_ISOLATION",
 	"AO_GITHUB_APP_WORKER_APP_ENABLED",
 	"AO_GITHUB_APP_WORKER_APP_ID",
