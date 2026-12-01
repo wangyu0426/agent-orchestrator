@@ -20,12 +20,40 @@ func TestScheduledIntakeServiceLifecycleAndValidation(t *testing.T) {
 		ID:            "demo",
 		DisplayName:   "Demo",
 		RepoOriginURL: "https://github.com/acme/demo.git",
+		Config: domain.ProjectConfig{
+			TrackerIntake: domain.TrackerIntakeConfig{
+				Enabled:  true,
+				Provider: domain.TrackerProviderGitHub,
+				Assignee: "owner",
+			},
+		},
 	}); err != nil {
 		t.Fatalf("UpsertProject: %v", err)
 	}
 
+	if err := st.UpsertProject(ctx, domain.ProjectRecord{
+		ID:            "disabled",
+		DisplayName:   "Disabled",
+		RepoOriginURL: "https://github.com/acme/disabled.git",
+	}); err != nil {
+		t.Fatalf("UpsertProject disabled: %v", err)
+	}
+
 	now := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
 	svc := scheduledintake.New(st, domain.ProjectDefaults{}, func() time.Time { return now })
+
+	// Rejects project with tracker intake disabled.
+	if _, err := svc.Create(ctx, "disabled", scheduledintake.CreateRequest{
+		Issue:     "115",
+		NotBefore: "2026-12-02T07:00:00+11:00",
+	}); err == nil {
+		t.Fatal("expected error for project with tracker intake disabled")
+	} else {
+		var disabledErr *apierr.Error
+		if !errors.As(err, &disabledErr) || disabledErr.Code != "TRACKER_INTAKE_DISABLED" {
+			t.Fatalf("disabled err = %v, want TRACKER_INTAKE_DISABLED", err)
+		}
+	}
 
 	// Rejects missing timezone offset.
 	if _, err := svc.Create(ctx, "demo", scheduledintake.CreateRequest{
@@ -86,7 +114,16 @@ func TestScheduledIntakeServiceLifecycleAndValidation(t *testing.T) {
 func TestScheduledIntakeGateAndIssueNormalization(t *testing.T) {
 	ctx := context.Background()
 	st := sqlitetest.MustOpen(t)
-	project := domain.ProjectRecord{ID: "demo", DisplayName: "Demo", RepoOriginURL: "https://github.com/Acme/Demo.git"}
+	project := domain.ProjectRecord{
+		ID: "demo", DisplayName: "Demo", RepoOriginURL: "https://github.com/Acme/Demo.git",
+		Config: domain.ProjectConfig{
+			TrackerIntake: domain.TrackerIntakeConfig{
+				Enabled:  true,
+				Provider: domain.TrackerProviderGitHub,
+				Assignee: "owner",
+			},
+		},
+	}
 	if err := st.UpsertProject(ctx, project); err != nil {
 		t.Fatal(err)
 	}
@@ -140,6 +177,13 @@ func TestScheduledIntakeCancelReconciliationLaunchEvidenceAndStaleDeferral(t *te
 		ID:            "demo",
 		DisplayName:   "Demo",
 		RepoOriginURL: "https://github.com/acme/demo.git",
+		Config: domain.ProjectConfig{
+			TrackerIntake: domain.TrackerIntakeConfig{
+				Enabled:  true,
+				Provider: domain.TrackerProviderGitHub,
+				Assignee: "owner",
+			},
+		},
 	}); err != nil {
 		t.Fatalf("UpsertProject: %v", err)
 	}

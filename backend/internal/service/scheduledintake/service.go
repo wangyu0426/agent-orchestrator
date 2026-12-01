@@ -76,6 +76,23 @@ func (s *Service) Create(ctx context.Context, projectID domain.ProjectID, req Cr
 		return domain.TrackerScheduledIntake{}, apierr.NotFound("PROJECT_NOT_FOUND", "project not found")
 	}
 
+	eff, _ := project.Config.EffectiveTrackerIntake(s.projectDefaults)
+	intakeCfg := eff.WithDefaults()
+	if !intakeCfg.Enabled {
+		return domain.TrackerScheduledIntake{}, apierr.Invalid(
+			"TRACKER_INTAKE_DISABLED",
+			fmt.Sprintf("tracker intake is not enabled for project %s", project.ID),
+			nil,
+		)
+	}
+	if err := intakeCfg.Validate(); err != nil {
+		return domain.TrackerScheduledIntake{}, apierr.Invalid(
+			"INVALID_TRACKER_INTAKE_CONFIG",
+			fmt.Sprintf("invalid tracker intake config for project %s: %v", project.ID, err),
+			nil,
+		)
+	}
+
 	notBefore, err := ParseNotBefore(req.NotBefore)
 	if err != nil {
 		return domain.TrackerScheduledIntake{}, apierr.Invalid("INVALID_NOT_BEFORE", err.Error(), nil)
