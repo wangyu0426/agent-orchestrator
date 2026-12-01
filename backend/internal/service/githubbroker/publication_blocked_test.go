@@ -57,12 +57,12 @@ func TestCreatePullRequest_PersistsRedactedPublicationBlockedAndProvenance(t *te
 			wantProvenance: domain.PublicationProvenanceUnpushedLocal,
 		},
 		{
-			name:           "unpushed local commit when remote tip differs",
+			name:           "unverified local commit when remote tip differs",
 			localSHA:       localSHA,
 			remoteStatus:   http.StatusOK,
 			remoteSHA:      pushedSHA,
 			wantSHA:        localSHA,
-			wantProvenance: domain.PublicationProvenanceUnpushedLocal,
+			wantProvenance: domain.PublicationProvenanceLocalCommit,
 		},
 		{
 			name:           "local commit when remote verification fails",

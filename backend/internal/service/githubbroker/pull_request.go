@@ -778,7 +778,10 @@ func (b *Broker) resolvePublicationCommit(
 				if localSHA == "" || localSHA == remoteSHA {
 					return remoteSHA, domain.PublicationProvenanceVerifiedPushed
 				}
-				return localSHA, domain.PublicationProvenanceUnpushedLocal
+				// Remote tip differs from localSHA; without verifying ancestry,
+				// localSHA may already be an ancestor of remoteSHA, so keep it
+				// unverified rather than claiming unpushed_local.
+				return localSHA, domain.PublicationProvenanceLocalCommit
 			}
 			if !found {
 				if localSHA != "" {
