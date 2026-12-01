@@ -764,13 +764,15 @@ func resolveRealGHFromPath(pathEnv, goos, pathExt string) (string, error) {
 
 func buildBrokerGHEnv(baseEnv []string, token, host, configDir string) []string {
 	scrub := map[string]struct{}{
-		"GH_TOKEN":                {},
-		"GITHUB_TOKEN":            {},
-		"AO_GITHUB_TOKEN":         {},
-		"GH_ENTERPRISE_TOKEN":     {},
-		"GITHUB_ENTERPRISE_TOKEN": {},
-		"GH_CONFIG_DIR":           {},
-		"GH_HOST":                 {},
+		"GH_TOKEN":                     {},
+		"GITHUB_TOKEN":                 {},
+		"AO_GITHUB_TOKEN":              {},
+		"GH_ENTERPRISE_TOKEN":          {},
+		"GITHUB_ENTERPRISE_TOKEN":      {},
+		"GITHUB_PERSONAL_ACCESS_TOKEN": {},
+		"GITHUB_PAT":                   {},
+		"GH_CONFIG_DIR":                {},
+		"GH_HOST":                      {},
 	}
 	out := make([]string, 0, len(baseEnv)+3)
 	for _, kv := range baseEnv {

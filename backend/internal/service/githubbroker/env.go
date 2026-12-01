@@ -22,6 +22,9 @@ const (
 	EnvBrokerHost = "AO_GITHUB_BROKER_HOST"
 	// EnvRealGH optionally pins the real gh binary path for the gh shim.
 	EnvRealGH = "AO_GITHUB_BROKER_REAL_GH"
+	// EnvGHShimDir records the session-scoped gh shim directory so runtime PATH
+	// augmentation keeps it ahead of launch, Node, and pinned ao directories.
+	EnvGHShimDir = "AO_GITHUB_BROKER_SHIM_DIR"
 )
 
 // InheritedCredentialEnvKeys are personal GitHub/git credential env vars
@@ -180,6 +183,7 @@ func WorkerEnv(opts WorkerEnvOptions) map[string]string {
 	}
 
 	if opts.GHShimDir != "" {
+		env[EnvGHShimDir] = opts.GHShimDir
 		if opts.CurrentPATH != "" {
 			env["PATH"] = opts.GHShimDir + string(os.PathListSeparator) + opts.CurrentPATH
 		} else {

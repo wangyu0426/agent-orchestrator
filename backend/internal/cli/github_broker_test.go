@@ -86,11 +86,11 @@ func TestGitHubBroker_GitCredentialGetStoreErase(t *testing.T) {
 		t.Fatalf("parseOwnerRepoFromRemoteURL(ssh:22) = %q, want wangyu0426/agent-orchestrator", got)
 	}
 
-	// Verify buildBrokerGHEnv scrubs personal tokens/GH_HOST and injects GH_ENTERPRISE_TOKEN for GHES hosts and GH_TOKEN for github.com.
-	env := buildBrokerGHEnv([]string{"GITHUB_TOKEN=ghp_personal_1234567890", "GH_TOKEN=ghp_old_1234567890", "GH_HOST=evil.example.com", "PATH=/usr/bin"}, "ghs_fresh_1234567890", "ghe.internal.example", "/tmp/iso-gh")
+	// Verify buildBrokerGHEnv scrubs personal/MCP tokens and GH_HOST, and injects GH_ENTERPRISE_TOKEN for GHES hosts and GH_TOKEN for github.com.
+	env := buildBrokerGHEnv([]string{"GITHUB_TOKEN=ghp_personal_1234567890", "GH_TOKEN=ghp_old_1234567890", "GITHUB_PERSONAL_ACCESS_TOKEN=ghp_mcp_1234567890", "GITHUB_PAT=ghp_pat_1234567890", "GH_HOST=evil.example.com", "PATH=/usr/bin"}, "ghs_fresh_1234567890", "ghe.internal.example", "/tmp/iso-gh")
 	joined := strings.Join(env, "\n")
-	if strings.Contains(joined, "ghp_personal") || strings.Contains(joined, "ghp_old") || strings.Contains(joined, "evil.example.com") {
-		t.Fatalf("personal tokens or inherited GH_HOST leaked into gh child env: %s", joined)
+	if strings.Contains(joined, "ghp_personal") || strings.Contains(joined, "ghp_old") || strings.Contains(joined, "ghp_mcp") || strings.Contains(joined, "ghp_pat") || strings.Contains(joined, "evil.example.com") {
+		t.Fatalf("personal/MCP tokens or inherited GH_HOST leaked into gh child env: %s", joined)
 	}
 	if !strings.Contains(joined, "GH_ENTERPRISE_TOKEN=ghs_fresh_1234567890") || !strings.Contains(joined, "GH_HOST=ghe.internal.example") || !strings.Contains(joined, "GH_CONFIG_DIR=/tmp/iso-gh") {
 		t.Fatalf("missing broker GH_ENTERPRISE_TOKEN, GH_HOST, or GH_CONFIG_DIR in child env: %s", joined)

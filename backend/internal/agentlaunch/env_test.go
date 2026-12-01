@@ -167,3 +167,44 @@ func TestProcessEnvForLaunchBinaryAddsNodeForNPMLauncher(t *testing.T) {
 		t.Fatal("process environment was not preserved")
 	}
 }
+
+func TestAugmentRuntimePATHPreservesGitHubBrokerShimPrecedence(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX PATH precedence test")
+	}
+	root := t.TempDir()
+	shimDir := filepath.Join(root, "runtime", "github-broker-bin", "session-1")
+	pinnedDir := filepath.Join(root, "ao-bin")
+	launchDir := filepath.Join(root, "homebrew", "bin")
+	nodeDir := filepath.Join(root, "node", "bin")
+	for _, dir := range []string{shimDir, pinnedDir, launchDir, nodeDir} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	launcher := filepath.Join(launchDir, "codex")
+	if err := os.WriteFile(launcher, []byte("#!/usr/bin/env node\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	env := map[string]string{
+		"AO_GITHUB_BROKER_SHIM_DIR": shimDir,
+		"PATH":                      strings.Join([]string{shimDir, pinnedDir, "/usr/bin"}, string(os.PathListSeparator)),
+	}
+	AugmentRuntimePATHForLaunchBinary(
+		context.Background(),
+		env,
+		[]string{launcher},
+		func(string) (string, error) { return filepath.Join(nodeDir, "node"), nil },
+		pinnedDir,
+	)
+	parts := strings.Split(env["PATH"], string(os.PathListSeparator))
+	if len(parts) < 4 {
+		t.Fatalf("PATH parts = %v, want shim, pinned, launch, node dirs", parts)
+	}
+	if parts[0] != shimDir {
+		t.Fatalf("PATH[0] = %q, want broker gh shim dir %q ahead of pinned/launch/node dirs (full PATH: %v)", parts[0], shimDir, parts)
+	}
+	if parts[1] != pinnedDir {
+		t.Fatalf("PATH[1] = %q, want pinned ao dir %q (full PATH: %v)", parts[1], pinnedDir, parts)
+	}
+}

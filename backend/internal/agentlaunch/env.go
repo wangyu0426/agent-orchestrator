@@ -166,6 +166,7 @@ func AugmentRuntimePATHForLaunchBinary(ctx context.Context, env map[string]strin
 		}
 	}
 	parts = restorePinnedDir(parts, pinnedDir)
+	parts = restorePinnedDir(parts, strings.TrimSpace(env["AO_GITHUB_BROKER_SHIM_DIR"]))
 	env["PATH"] = strings.Join(parts, string(os.PathListSeparator))
 }
 
