@@ -165,6 +165,7 @@ func AugmentRuntimePATHForLaunchBinary(ctx context.Context, env map[string]strin
 			parts = append([]string{dirs[i]}, parts...)
 		}
 	}
+	parts = restoreBrokerGHShimDirs(parts)
 	parts = restorePinnedDir(parts, pinnedDir)
 	env["PATH"] = strings.Join(parts, string(os.PathListSeparator))
 }
@@ -185,6 +186,33 @@ func ProcessEnvForLaunchBinary(ctx context.Context, bin string) []string {
 		env = append(env, entry)
 	}
 	return append(env, "PATH="+overlay["PATH"])
+}
+
+func restoreBrokerGHShimDirs(parts []string) []string {
+	if len(parts) <= 1 {
+		return parts
+	}
+	var shims []string
+	var rest []string
+	for _, part := range parts {
+		if isBrokerGHShimDir(part) {
+			shims = append(shims, part)
+		} else {
+			rest = append(rest, part)
+		}
+	}
+	if len(shims) == 0 {
+		return parts
+	}
+	return append(shims, rest...)
+}
+
+func isBrokerGHShimDir(dir string) bool {
+	clean := filepath.Clean(strings.TrimSpace(dir))
+	if clean == "" || clean == "." {
+		return false
+	}
+	return filepath.Base(filepath.Dir(clean)) == "github-broker-bin"
 }
 
 func restorePinnedDir(parts []string, dir string) []string {

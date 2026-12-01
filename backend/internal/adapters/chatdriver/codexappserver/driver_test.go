@@ -1758,6 +1758,66 @@ func TestEnvSliceWithNoOverlayStillInheritsTheEnvironment(t *testing.T) {
 	}
 }
 
+func TestCodexProcessEnvPreservesBrokerGHShimAndScrubsGitHubTokens(t *testing.T) {
+	t.Setenv("GH_TOKEN", "ghp_personal_host")
+	t.Setenv("GITHUB_TOKEN", "ghp_personal_host_2")
+	t.Setenv("GITHUB_PERSONAL_ACCESS_TOKEN", "ghp_mcp_host")
+	t.Setenv("GITHUB_PAT", "ghp_pat_host")
+	t.Setenv("AO_GITHUB_TOKEN", "ghp_ao_host")
+
+	dataDir := t.TempDir()
+	ghShimDir := filepath.Join(dataDir, "runtime", "github-broker-bin", "sess-codex-1")
+	ghConfigDir := filepath.Join(dataDir, "runtime", "github-broker-gh", "sess-codex-1")
+	launchDir := filepath.Join(t.TempDir(), "homebrew-bin")
+	for _, dir := range []string{ghShimDir, ghConfigDir, launchDir} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	codexBin := filepath.Join(launchDir, "codex")
+	if err := os.WriteFile(codexBin, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	overlay := map[string]string{
+		"AO_DATA_DIR":                  dataDir,
+		"PATH":                         ghShimDir + string(os.PathListSeparator) + "/usr/bin",
+		"GH_CONFIG_DIR":                ghConfigDir,
+		"GH_TOKEN":                     "",
+		"GITHUB_TOKEN":                 "",
+		"GITHUB_PERSONAL_ACCESS_TOKEN": "",
+		"GITHUB_PAT":                   "",
+		"AO_GITHUB_TOKEN":              "",
+	}
+	got := map[string]string{}
+	for _, entry := range codexProcessEnv(context.Background(), codexBin, overlay) {
+		key, value, _ := strings.Cut(entry, "=")
+		got[key] = value
+	}
+
+	for _, key := range []string{"GH_TOKEN", "GITHUB_TOKEN", "GITHUB_PERSONAL_ACCESS_TOKEN", "GITHUB_PAT", "AO_GITHUB_TOKEN"} {
+		if got[key] != "" {
+			t.Fatalf("expected %s to be scrubbed in codexProcessEnv, got %q", key, got[key])
+		}
+	}
+	if got["GH_CONFIG_DIR"] != ghConfigDir {
+		t.Fatalf("GH_CONFIG_DIR = %q, want %q", got["GH_CONFIG_DIR"], ghConfigDir)
+	}
+	parts := strings.Split(got["PATH"], string(os.PathListSeparator))
+	shimIdx, launchIdx := -1, -1
+	for i, p := range parts {
+		if p == ghShimDir {
+			shimIdx = i
+		}
+		if p == launchDir {
+			launchIdx = i
+		}
+	}
+	if shimIdx < 0 || launchIdx < 0 || shimIdx >= launchIdx {
+		t.Fatalf("expected broker gh shim dir (%d) ahead of codex launchDir (%d) in PATH %v", shimIdx, launchIdx, parts)
+	}
+}
+
 func TestReconnectMissingOwnershipEvidenceNeverLaunchesProvider(t *testing.T) {
 	driver := New(fakePlugin{binErr: errors.New("provider installation is unavailable")}, nil)
 	_, err := driver.Reconnect(context.Background(), ports.ChatResumeConfig{

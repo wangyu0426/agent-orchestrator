@@ -167,3 +167,41 @@ func TestProcessEnvForLaunchBinaryAddsNodeForNPMLauncher(t *testing.T) {
 		t.Fatal("process environment was not preserved")
 	}
 }
+
+func TestAugmentRuntimePATHPreservesBrokerGHShimPrecedence(t *testing.T) {
+	dataDir := t.TempDir()
+	pinnedDir := filepath.Join(dataDir, "ao-bin")
+	ghShimDir := filepath.Join(dataDir, "runtime", "github-broker-bin", "sess-1")
+	launchDir := filepath.Join(t.TempDir(), "homebrew-bin")
+	for _, dir := range []string{pinnedDir, ghShimDir, launchDir} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	launcher := filepath.Join(launchDir, "codex")
+	if err := os.WriteFile(launcher, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	env := map[string]string{
+		"PATH": strings.Join([]string{ghShimDir, pinnedDir, "/usr/bin"}, string(os.PathListSeparator)),
+	}
+	AugmentRuntimePATHForLaunchBinary(context.Background(), env, []string{launcher}, exec.LookPath, pinnedDir)
+
+	parts := strings.Split(env["PATH"], string(os.PathListSeparator))
+	shimIdx, launchIdx := -1, -1
+	for i, p := range parts {
+		if p == ghShimDir {
+			shimIdx = i
+		}
+		if p == launchDir {
+			launchIdx = i
+		}
+	}
+	if len(parts) < 3 || parts[0] != pinnedDir {
+		t.Fatalf("expected pinnedDir %q at index 0, got %v", pinnedDir, parts)
+	}
+	if shimIdx < 0 || launchIdx < 0 || shimIdx >= launchIdx {
+		t.Fatalf("expected broker gh shim dir (%d) ahead of launchDir (%d) in PATH %v", shimIdx, launchIdx, parts)
+	}
+}
