@@ -147,10 +147,10 @@ func TestScheduledIntakeCancelReconciliationLaunchEvidenceAndStaleDeferral(t *te
 	now := time.Date(2026, 12, 1, 20, 0, 0, 0, time.UTC)
 	svc := scheduledintake.New(st, domain.ProjectDefaults{}, func() time.Time { return now })
 
-	// [P2] Seed an unrelated AGY quota deferral with a far-future NextCheckAt.
+	// [P2] Seed an unrelated AGY quota deferral with mixed-case issue ID and far-future NextCheckAt.
 	if err := st.UpsertTrackerIntakeQuotaDeferral(ctx, domain.TrackerIntakeQuotaDeferral{
 		ProjectID:   "demo",
-		IssueID:     "github:acme/demo#201",
+		IssueID:     "github:Acme/Demo#201",
 		Reason:      "agy exhausted",
 		NextCheckAt: now.Add(4 * time.Hour),
 		UpdatedAt:   now.Add(-time.Minute),
@@ -230,7 +230,8 @@ func TestScheduledIntakeCancelReconciliationLaunchEvidenceAndStaleDeferral(t *te
 		t.Fatalf("Cancel with completed session err = %v, want SCHEDULED_INTAKE_ALREADY_DISPATCHED", err)
 	}
 
-	// [P1] Crash between live launch and schedule update (IsTerminated=false) MUST block Cancel.
+	// [P1] Ambiguous uncommitted live session (IsTerminated=false, ClientRequestCommitted=false)
+	// allows explicit operator recovery via Cancel rather than falsely claiming dispatch.
 	entry3, err := svc.Create(ctx, "demo", scheduledintake.CreateRequest{
 		Issue:     "203",
 		NotBefore: now.Format(time.RFC3339),
@@ -240,7 +241,6 @@ func TestScheduledIntakeCancelReconciliationLaunchEvidenceAndStaleDeferral(t *te
 		t.Fatalf("Create 203: %v", err)
 	}
 	if _, err := st.CreateSession(ctx, domain.SessionRecord{
-		ID:                     "demo-live-crash",
 		ProjectID:              "demo",
 		IssueID:                "github:acme/demo#203",
 		Kind:                   domain.KindWorker,
@@ -248,14 +248,17 @@ func TestScheduledIntakeCancelReconciliationLaunchEvidenceAndStaleDeferral(t *te
 		IsTerminated:           false,
 		ClientRequestID:        "scheduled-intake:" + entry3.ID + ":1",
 		ClientRequestHash:      "scheduled-intake:" + entry3.ID + ":1",
-		ClientRequestCommitted: true,
+		ClientRequestCommitted: false,
 		CreatedAt:              now.Add(time.Second),
 		UpdatedAt:              now.Add(time.Second),
 	}); err != nil {
-		t.Fatalf("CreateSession live: %v", err)
+		t.Fatalf("CreateSession live ambiguous: %v", err)
 	}
-	_, err = svc.Cancel(ctx, "demo", entry3.ID, "too late")
-	if !errors.As(err, &apiErr) || apiErr.Code != "SCHEDULED_INTAKE_ALREADY_DISPATCHED" {
-		t.Fatalf("Cancel with live crashed session err = %v, want SCHEDULED_INTAKE_ALREADY_DISPATCHED", err)
+	recoveredCancel, err := svc.Cancel(ctx, "demo", entry3.ID, "operator inspected ambiguous session")
+	if err != nil {
+		t.Fatalf("Cancel ambiguous live session err = %v, want explicit operator recovery", err)
+	}
+	if recoveredCancel.Status != domain.TrackerScheduledIntakeCancelled {
+		t.Fatalf("status = %s, want cancelled", recoveredCancel.Status)
 	}
 }

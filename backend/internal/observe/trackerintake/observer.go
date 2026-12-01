@@ -301,6 +301,7 @@ func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord
 	}
 	var schedStore ScheduledIntakeStore
 	scheduledByIssue := make(map[domain.IssueID]domain.TrackerScheduledIntake)
+	ambiguousSchedules := make(map[domain.IssueID]domain.SessionID)
 	if ss, ok := o.store.(ScheduledIntakeStore); ok {
 		schedStore = ss
 		allSchedules, err := ss.ListTrackerScheduledIntakes(ctx, project.ID)
@@ -315,8 +316,10 @@ func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord
 				scheduledByIssue[key] = entry
 			}
 		}
-		// Recover a crash after the durable session was created but before its
-		// schedule was marked dispatched, even if that session has since ended.
+		// Reconcile persisted sessions against active schedules:
+		// - Confirmed launch completion -> mark dispatched.
+		// - Ambiguous uncommitted live session -> fail closed without duplicate spawn.
+		// - Terminated uncommitted failed seed -> safe to retry.
 		if len(scheduledByIssue) > 0 {
 			sessions, err := o.store.ListAllSessions(ctx)
 			if err != nil {
@@ -326,12 +329,19 @@ func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord
 			for _, session := range sessions {
 				key := ScheduledIssueKey(session.IssueID)
 				entry, ok := scheduledByIssue[key]
-				if !ok || !entry.Status.IsActive() || !SessionMatchesScheduledDispatch(session, entry) {
+				if !ok || !entry.Status.IsActive() {
 					continue
 				}
-				o.markScheduledIntakeDispatched(ctx, schedStore, entry, session.ID, now)
-				entry.Status = domain.TrackerScheduledIntakeDispatched
-				scheduledByIssue[key] = entry
+				switch ClassifyScheduledSession(session, entry) {
+				case ScheduledSessionConfirmedDispatch:
+					o.markScheduledIntakeDispatched(ctx, schedStore, entry, session.ID, now)
+					entry.Status = domain.TrackerScheduledIntakeDispatched
+					scheduledByIssue[key] = entry
+				case ScheduledSessionAmbiguousLaunch:
+					ambiguousSchedules[key] = session.ID
+					o.updateScheduledIntakeStatus(ctx, schedStore, entry, entry.Status,
+						fmt.Sprintf("ambiguous launch: uncommitted session %s (inspect session and cancel schedule to recover)", session.ID), now)
+				}
 			}
 		}
 	}
@@ -359,6 +369,13 @@ func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord
 		if hasSched && !sched.Status.IsActive() {
 			o.clearQuotaDeferral(ctx, project.ID, issueID, deferrals, "schedule terminal hold")
 			continue
+		}
+		if hasSched {
+			if ambSessID, ambiguous := ambiguousSchedules[scheduleKey]; ambiguous {
+				o.logger.Warn("tracker intake: failing closed on ambiguous scheduled launch",
+					"project", project.ID, "issue", issueID, "schedule_id", sched.ID, "session", ambSessID)
+				continue
+			}
 		}
 		if seen[scheduleKey] {
 			o.clearQuotaDeferral(ctx, project.ID, issueID, deferrals, "session already exists")
@@ -758,24 +775,45 @@ func ScheduledIntakeClientRequestPrefix(scheduleID string) string {
 	return "scheduled-intake:" + strings.TrimSpace(scheduleID) + ":"
 }
 
-// SessionMatchesScheduledDispatch reports whether a persisted session provides
-// durable evidence that a scheduled intake was already launched, distinguishing
-// completed or still-running launches from retained failed/terminated seed
-// sessions whose Spawn returned an error before CommitClientRequestSession.
-func SessionMatchesScheduledDispatch(session domain.SessionRecord, entry domain.TrackerScheduledIntake) bool {
+// ScheduledSessionOutcome classifies a persisted session relative to an active
+// scheduled intake entry.
+type ScheduledSessionOutcome int
+
+const (
+	// ScheduledSessionNone means the session does not prove dispatch or
+	// ambiguity (including terminated uncommitted failed seed sessions, which
+	// are definitively safe to retry).
+	ScheduledSessionNone ScheduledSessionOutcome = iota
+	// ScheduledSessionConfirmedDispatch means durable launch completion evidence
+	// (ClientRequestCommitted) proves the scheduled launch succeeded.
+	ScheduledSessionConfirmedDispatch
+	// ScheduledSessionAmbiguousLaunch means an uncommitted live session exists
+	// for this schedule; admission must fail closed until the operator recovers.
+	ScheduledSessionAmbiguousLaunch
+)
+
+// ClassifyScheduledSession distinguishes confirmed dispatch, ambiguous
+// uncommitted live launches, and definitively safe retries.
+func ClassifyScheduledSession(session domain.SessionRecord, entry domain.TrackerScheduledIntake) ScheduledSessionOutcome {
 	if session.ProjectID != entry.ProjectID || ScheduledIssueKey(session.IssueID) != ScheduledIssueKey(entry.IssueID) {
-		return false
+		return ScheduledSessionNone
 	}
 	if strings.HasPrefix(session.ClientRequestID, "scheduled-intake:") {
 		if !strings.HasPrefix(session.ClientRequestID, ScheduledIntakeClientRequestPrefix(entry.ID)) {
-			return false
+			return ScheduledSessionNone
 		}
-		return session.ClientRequestCommitted || !session.IsTerminated
+		if session.ClientRequestCommitted {
+			return ScheduledSessionConfirmedDispatch
+		}
+		if !session.IsTerminated {
+			return ScheduledSessionAmbiguousLaunch
+		}
+		return ScheduledSessionNone
 	}
-	if session.IsTerminated {
-		return false
+	if !session.IsTerminated && !session.CreatedAt.IsZero() && !session.CreatedAt.Before(entry.CreatedAt) && !session.CreatedAt.Before(entry.NotBefore) {
+		return ScheduledSessionAmbiguousLaunch
 	}
-	return !session.CreatedAt.IsZero() && !session.CreatedAt.Before(entry.CreatedAt) && !session.CreatedAt.Before(entry.NotBefore)
+	return ScheduledSessionNone
 }
 
 // ScheduledIssueKey normalizes GitHub's case-insensitive repository identity

@@ -485,4 +485,44 @@ func TestScheduledIntakeReconciliationIgnoresFailedSeedAndHonorsCompletedLaunch(
 	if got := st2.getSchedule(schedDone.ID); got.Status != domain.TrackerScheduledIntakeDispatched || got.SessionID != "demo-done" {
 		t.Fatalf("reconciled schedule = %+v, want dispatched/demo-done", got)
 	}
+
+	// Case 3: Ambiguous uncommitted live session (IsTerminated=false, ClientRequestCommitted=false)
+	// MUST fail closed: no duplicate spawn, does not falsely mark dispatched, records operator guidance.
+	schedAmbig := domain.TrackerScheduledIntake{
+		ID:        "sched_ambiguous",
+		ProjectID: "demo",
+		IssueID:   "github:acme/demo#303",
+		NotBefore: now,
+		Harness:   domain.HarnessCodex,
+		Status:    domain.TrackerScheduledIntakeScheduled,
+		CreatedAt: now.Add(-time.Hour),
+		UpdatedAt: now.Add(-time.Hour),
+	}
+	st3 := newScheduledFakeStore([]domain.ProjectRecord{project}, schedAmbig)
+	st3.sessions = []domain.SessionRecord{{
+		ID:                     "demo-ambig",
+		ProjectID:              "demo",
+		IssueID:                "github:acme/demo#303",
+		IsTerminated:           false,
+		CreatedAt:              now,
+		ClientRequestID:        ScheduledIntakeClientRequestPrefix(schedAmbig.ID) + "1",
+		ClientRequestCommitted: false,
+	}}
+	tracker3 := &fakeTracker{issues: []domain.Issue{{
+		ID:        domain.TrackerID{Provider: domain.TrackerProviderGitHub, Native: "acme/demo#303"},
+		Title:     "Ambiguous uncommitted launch",
+		State:     domain.IssueOpen,
+		Assignees: []string{"owner"},
+	}}}
+	spawner3 := &scheduledFakeSpawner{}
+	obs3 := New(SingleTrackerResolver{Adapter: tracker3}, st3, spawner3, Config{Clock: func() time.Time { return now }})
+	if err := obs3.Poll(context.Background()); err != nil {
+		t.Fatalf("Poll ambiguous: %v", err)
+	}
+	if len(spawner3.calls) != 0 {
+		t.Fatalf("expected 0 spawns on ambiguous launch (fail closed), got %d", len(spawner3.calls))
+	}
+	if got := st3.getSchedule(schedAmbig.ID); got.Status != domain.TrackerScheduledIntakeScheduled || got.StatusReason == "" {
+		t.Fatalf("ambiguous schedule = %+v, want scheduled with operator recovery reason", got)
+	}
 }

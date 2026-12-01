@@ -24,6 +24,7 @@ type Store interface {
 	GetTrackerScheduledIntake(ctx context.Context, id string) (domain.TrackerScheduledIntake, bool, error)
 	ListTrackerScheduledIntakes(ctx context.Context, projectID string) ([]domain.TrackerScheduledIntake, error)
 	UpdateTrackerScheduledIntakeState(ctx context.Context, entry domain.TrackerScheduledIntake) error
+	ListTrackerIntakeQuotaDeferrals(ctx context.Context, projectID string) ([]domain.TrackerIntakeQuotaDeferral, error)
 	DeleteTrackerIntakeQuotaDeferral(ctx context.Context, projectID string, issueID domain.IssueID) error
 }
 
@@ -118,6 +119,12 @@ func (s *Service) Create(ctx context.Context, projectID domain.ProjectID, req Cr
 		CreatedAt:     now,
 		UpdatedAt:     now,
 	}
+	// Invalidate any prior quota deferral for this issue under the admission gate
+	// before inserting the new schedule so a cleanup failure never leaves an
+	// orphaned active schedule behind and the new route is evaluated fresh.
+	if err := s.deleteQuotaDeferralsForIssue(ctx, project.ID, issueID); err != nil {
+		return domain.TrackerScheduledIntake{}, fmt.Errorf("clear stale quota deferral for scheduled intake: %w", err)
+	}
 	if err := s.store.CreateTrackerScheduledIntake(ctx, entry); err != nil {
 		if errors.Is(err, store.ErrScheduledIntakeConflict) {
 			return domain.TrackerScheduledIntake{}, apierr.Conflict(
@@ -127,12 +134,6 @@ func (s *Service) Create(ctx context.Context, projectID domain.ProjectID, req Cr
 			)
 		}
 		return domain.TrackerScheduledIntake{}, fmt.Errorf("create scheduled intake: %w", err)
-	}
-	// Invalidate any prior quota deferral for this issue under the admission gate
-	// so the new schedule's route constraints are evaluated fresh at notBefore
-	// rather than inheriting an unrelated provider's backoff window.
-	if err := s.store.DeleteTrackerIntakeQuotaDeferral(ctx, project.ID, issueID); err != nil {
-		return domain.TrackerScheduledIntake{}, fmt.Errorf("clear stale quota deferral for scheduled intake: %w", err)
 	}
 	return entry, nil
 }
@@ -191,7 +192,7 @@ func (s *Service) Cancel(ctx context.Context, projectID domain.ProjectID, schedu
 		return domain.TrackerScheduledIntake{}, fmt.Errorf("reconcile sessions before cancel: %w", err)
 	}
 	for _, session := range sessions {
-		if !trackerintake.SessionMatchesScheduledDispatch(session, entry) {
+		if trackerintake.ClassifyScheduledSession(session, entry) != trackerintake.ScheduledSessionConfirmedDispatch {
 			continue
 		}
 		entry.Status = domain.TrackerScheduledIntakeDispatched
@@ -217,8 +218,24 @@ func (s *Service) Cancel(ctx context.Context, projectID domain.ProjectID, schedu
 	if err := s.store.UpdateTrackerScheduledIntakeState(ctx, entry); err != nil {
 		return domain.TrackerScheduledIntake{}, fmt.Errorf("cancel scheduled intake: %w", err)
 	}
-	_ = s.store.DeleteTrackerIntakeQuotaDeferral(ctx, string(entry.ProjectID), entry.IssueID)
+	_ = s.deleteQuotaDeferralsForIssue(ctx, string(entry.ProjectID), entry.IssueID)
 	return entry, nil
+}
+
+func (s *Service) deleteQuotaDeferralsForIssue(ctx context.Context, projectID string, issueID domain.IssueID) error {
+	deferrals, err := s.store.ListTrackerIntakeQuotaDeferrals(ctx, projectID)
+	if err != nil {
+		return err
+	}
+	targetKey := trackerintake.ScheduledIssueKey(issueID)
+	for _, d := range deferrals {
+		if trackerintake.ScheduledIssueKey(d.IssueID) == targetKey {
+			if err := s.store.DeleteTrackerIntakeQuotaDeferral(ctx, projectID, d.IssueID); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // ParseNotBefore parses an RFC3339 timestamp with an explicit timezone offset
