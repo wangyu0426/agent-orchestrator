@@ -77,4 +77,21 @@ func TestTrackerScheduledIntakeRoundTripAndConflict(t *testing.T) {
 	if err := st.CreateTrackerScheduledIntake(ctx, dup); err != nil {
 		t.Fatalf("CreateTrackerScheduledIntake after cancel: %v", err)
 	}
+
+	// Sub-millisecond NotBefore must round UP so admission never happens before the requested instant.
+	subMs := time.Date(2026, 12, 1, 20, 0, 0, 999999, time.UTC)
+	subEntry := entry
+	subEntry.ID = "sched_subms"
+	subEntry.IssueID = "github:acme/demo#116"
+	subEntry.NotBefore = subMs
+	if err := st.CreateTrackerScheduledIntake(ctx, subEntry); err != nil {
+		t.Fatalf("CreateTrackerScheduledIntake sub-ms: %v", err)
+	}
+	gotSub, ok, err := st.GetTrackerScheduledIntake(ctx, "sched_subms")
+	if err != nil || !ok {
+		t.Fatalf("GetTrackerScheduledIntake sub-ms = (%+v, %v, %v)", gotSub, ok, err)
+	}
+	if gotSub.NotBefore.Before(subMs) {
+		t.Fatalf("stored NotBefore %s is earlier than requested %s", gotSub.NotBefore, subMs)
+	}
 }

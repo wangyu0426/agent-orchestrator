@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite/gen"
@@ -25,11 +26,17 @@ func (s *Store) CreateTrackerScheduledIntake(ctx context.Context, entry domain.T
 	if entry.AllowFallback {
 		allowFallback = 1
 	}
+	notBefore := entry.NotBefore.UTC()
+	if !notBefore.IsZero() {
+		if rem := notBefore.Nanosecond() % int(time.Millisecond); rem != 0 {
+			notBefore = notBefore.Add(time.Millisecond - time.Duration(rem))
+		}
+	}
 	err := s.qw.InsertTrackerScheduledIntake(ctx, gen.InsertTrackerScheduledIntakeParams{
 		ID:              entry.ID,
 		ProjectID:       string(entry.ProjectID),
 		IssueID:         string(entry.IssueID),
-		NotBefore:       timeToUnixMilli(entry.NotBefore),
+		NotBefore:       timeToUnixMilli(notBefore),
 		Harness:         string(entry.Harness),
 		Model:           entry.Model,
 		Effort:          entry.Effort,

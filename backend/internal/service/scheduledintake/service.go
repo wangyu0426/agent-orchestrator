@@ -256,7 +256,9 @@ func (s *Service) deleteQuotaDeferralsForIssue(ctx context.Context, projectID st
 }
 
 // ParseNotBefore parses an RFC3339 timestamp with an explicit timezone offset
-// (Z or +/-HH:MM) and returns its UTC instant.
+// (Z or +/-HH:MM) and returns its UTC instant, rounding sub-millisecond
+// precision up to the next millisecond so storage never admits before the
+// requested deadline.
 func ParseNotBefore(raw string) (time.Time, error) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
@@ -266,7 +268,11 @@ func ParseNotBefore(raw string) (time.Time, error) {
 	if err != nil {
 		return time.Time{}, fmt.Errorf("invalid notBefore %q: must be RFC3339 with timezone offset (e.g. 2026-12-02T07:00:00+11:00)", raw)
 	}
-	return t.UTC(), nil
+	t = t.UTC()
+	if rem := t.Nanosecond() % int(time.Millisecond); rem != 0 {
+		t = t.Add(time.Millisecond - time.Duration(rem))
+	}
+	return t, nil
 }
 
 func (s *Service) normalizeIssueID(project domain.ProjectRecord, raw string) (domain.IssueID, error) {
