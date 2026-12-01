@@ -248,7 +248,7 @@ func (b *Broker) CreatePullRequest(ctx context.Context, req PullRequestCreateReq
 		}
 		if baseErr != nil || !validBranchName(resolvedBase) {
 			if baseErr != nil {
-				return reject("request_validation", "GITHUB_BROKER_INVALID_REQUEST", fmt.Errorf("%w: base branch is required; repository default branch could not be resolved: %v", ErrInvalidRequest, baseErr))
+				return reject("request_validation", "GITHUB_BROKER_INVALID_REQUEST", fmt.Errorf("%w: base branch is required; repository default branch could not be resolved: %w", ErrInvalidRequest, baseErr))
 			}
 			return reject("request_validation", "GITHUB_BROKER_INVALID_REQUEST", fmt.Errorf("%w: base branch is required; repository default branch is empty or invalid", ErrInvalidRequest))
 		}
@@ -864,7 +864,7 @@ func isFullCommitSHA(raw string) bool {
 	}
 	for i := 0; i < len(s); i++ {
 		c := s[i]
-		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') && (c < 'A' || c > 'F') {
 			return false
 		}
 	}

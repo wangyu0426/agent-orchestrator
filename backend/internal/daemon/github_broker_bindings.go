@@ -198,7 +198,7 @@ func githubBrokerSessionLocalCommit(ctx context.Context, store *sqlite.Store, ho
 	}
 	out, err := process.CommandContext(ctx, "git", "-C", worktreePath, "rev-parse", "--verify", "--quiet", "refs/heads/"+branch+"^{commit}").Output()
 	if err != nil {
-		return "", nil
+		return "", err
 	}
 	return strings.TrimSpace(string(out)), nil
 }
