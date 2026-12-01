@@ -184,6 +184,50 @@ type TrackerIntakeQuotaWindow struct {
 	Exhausted  bool              `json:"exhausted"`
 }
 
+// TrackerScheduledIntakeStatus is the durable lifecycle state of a one-shot
+// scheduled tracker intake entry.
+type TrackerScheduledIntakeStatus string
+
+const (
+	// TrackerScheduledIntakeScheduled means the entry is waiting for NotBefore
+	// (or waiting for issue eligibility/dependencies/concurrency at or after NotBefore).
+	TrackerScheduledIntakeScheduled TrackerScheduledIntakeStatus = "scheduled"
+	// TrackerScheduledIntakePendingQuota means NotBefore passed and the issue was
+	// deferred for quota recovery via the existing #110 quota deferral mechanism.
+	TrackerScheduledIntakePendingQuota TrackerScheduledIntakeStatus = "pending_quota"
+	// TrackerScheduledIntakeDispatched means a worker session was spawned once.
+	TrackerScheduledIntakeDispatched TrackerScheduledIntakeStatus = "dispatched"
+	// TrackerScheduledIntakeCancelled means the entry was cancelled by the owner
+	// or closed out because the issue was closed or already has a session.
+	TrackerScheduledIntakeCancelled TrackerScheduledIntakeStatus = "cancelled"
+)
+
+// IsActive reports whether the scheduled intake still governs admission for its issue.
+func (s TrackerScheduledIntakeStatus) IsActive() bool {
+	return s == TrackerScheduledIntakeScheduled || s == TrackerScheduledIntakePendingQuota
+}
+
+// TrackerScheduledIntake is an owner-authorized one-shot scheduled intake entry
+// with an explicit not-before admission instant and optional route constraints.
+type TrackerScheduledIntake struct {
+	ID              string                       `json:"id"`
+	ProjectID       ProjectID                    `json:"projectId"`
+	IssueID         IssueID                      `json:"issueId"`
+	NotBefore       time.Time                    `json:"notBefore"`
+	Harness         AgentHarness                 `json:"harness,omitempty"`
+	Model           string                       `json:"model,omitempty"`
+	Effort          string                       `json:"effort,omitempty"`
+	AllowFallback   bool                         `json:"allowFallback"`
+	Status          TrackerScheduledIntakeStatus `json:"status"`
+	StatusReason    string                       `json:"statusReason,omitempty"`
+	SessionID       SessionID                    `json:"sessionId,omitempty"`
+	CreatedAt       time.Time                    `json:"createdAt"`
+	UpdatedAt       time.Time                    `json:"updatedAt"`
+	LastEvaluatedAt time.Time                    `json:"lastEvaluatedAt,omitempty"`
+	DispatchedAt    time.Time                    `json:"dispatchedAt,omitempty"`
+	CancelledAt     time.Time                    `json:"cancelledAt,omitempty"`
+}
+
 // TrackerNoPRCompletionPolicy controls whether completed issues without an
 // implementation PR can satisfy dependency edges.
 type TrackerNoPRCompletionPolicy string

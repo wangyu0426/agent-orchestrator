@@ -84,6 +84,7 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/service/panes"
 	prsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/pr"
 	projectsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/project"
+	scheduledintakesvc "github.com/aoagents/agent-orchestrator/backend/internal/service/scheduledintake"
 	reportsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/report"
 	"github.com/aoagents/agent-orchestrator/backend/internal/service/sessionimport"
 	settingssvc "github.com/aoagents/agent-orchestrator/backend/internal/service/settings"
@@ -1370,6 +1371,7 @@ func Run(buildVersion string) (retErr error) {
 		Projects:             projectSvc,
 		DependencyGraphs:     dependencyGraphSvc,
 		DependencyGraphPlans: dependencyGraphPlanner,
+		ScheduledIntakes:     scheduledintakesvc.New(store, cfg.ProjectDefaults, nil),
 		ArtifactVersions:     lcStack.ArtifactVersions,
 		HostID:               hostIdentity.HostID,
 		Endpoints:            bs,

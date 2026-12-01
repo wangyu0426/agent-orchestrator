@@ -351,6 +351,11 @@ var schemaNames = map[string]string{ //nolint:gosec // Public OpenAPI type names
 	"DomainTrackerIntakeConfig":                    "TrackerIntakeConfig",
 	"DomainTrackerDependencyRoot":                  "TrackerDependencyRoot",
 	"DomainTrackerDependencyGraphView":             "TrackerDependencyGraphView",
+	"DomainTrackerScheduledIntake":                 "TrackerScheduledIntake",
+	"DomainTrackerScheduledIntakeStatus":           "TrackerScheduledIntakeStatus",
+	"ControllersCreateScheduledIntakeRequest":      "CreateScheduledIntakeRequest",
+	"ControllersCancelScheduledIntakeRequest":      "CancelScheduledIntakeRequest",
+	"ControllersScheduledIntakeListResponse":       "ScheduledIntakeListResponse",
 	"DomainTrackerDependencyGraphRoot":             "TrackerDependencyGraphRoot",
 	"DomainTrackerDependencyGraphIssue":            "TrackerDependencyGraphIssue",
 	"DomainTrackerDependencyGraphEdge":             "TrackerDependencyGraphEdge",
@@ -3305,6 +3310,45 @@ func projectOperations() []operation {
 			resps: []respUnit{
 				{http.StatusOK, projectsvc.InitializeRepositoryResult{}},
 				{http.StatusBadRequest, envelope.APIError{}},
+				{http.StatusConflict, envelope.APIError{}},
+				{http.StatusInternalServerError, envelope.APIError{}},
+			},
+		}, {
+			method: http.MethodGet, path: "/api/v1/scheduled-intakes", id: "listScheduledIntakes", tag: "projects",
+			summary: "List one-shot scheduled tracker intakes across projects",
+			resps: []respUnit{
+				{http.StatusOK, controllers.ScheduledIntakeListResponse{}},
+				{http.StatusInternalServerError, envelope.APIError{}},
+			},
+		}, {
+			method: http.MethodGet, path: "/api/v1/projects/{id}/scheduled-intakes", id: "listProjectScheduledIntakes", tag: "projects",
+			summary:    "List one-shot scheduled tracker intakes for one project",
+			pathParams: []any{controllers.ProjectIDParam{}},
+			resps: []respUnit{
+				{http.StatusOK, controllers.ScheduledIntakeListResponse{}},
+				{http.StatusInternalServerError, envelope.APIError{}},
+			},
+		}, {
+			method: http.MethodPost, path: "/api/v1/projects/{id}/scheduled-intakes", id: "createProjectScheduledIntake", tag: "projects",
+			summary:    "Create an owner-authorized one-shot scheduled tracker intake with explicit not-before admission",
+			pathParams: []any{controllers.ProjectIDParam{}},
+			reqBody:    controllers.CreateScheduledIntakeRequest{},
+			resps: []respUnit{
+				{http.StatusCreated, domain.TrackerScheduledIntake{}},
+				{http.StatusBadRequest, envelope.APIError{}},
+				{http.StatusNotFound, envelope.APIError{}},
+				{http.StatusConflict, envelope.APIError{}},
+				{http.StatusInternalServerError, envelope.APIError{}},
+			},
+		}, {
+			method: http.MethodPost, path: "/api/v1/projects/{id}/scheduled-intakes/{scheduleID}/cancel", id: "cancelProjectScheduledIntake", tag: "projects",
+			summary:    "Cancel a one-shot scheduled tracker intake",
+			pathParams: []any{controllers.ProjectIDParam{}, controllers.ScheduleIDParam{}},
+			reqBody:    controllers.CancelScheduledIntakeRequest{},
+			resps: []respUnit{
+				{http.StatusOK, domain.TrackerScheduledIntake{}},
+				{http.StatusBadRequest, envelope.APIError{}},
+				{http.StatusNotFound, envelope.APIError{}},
 				{http.StatusConflict, envelope.APIError{}},
 				{http.StatusInternalServerError, envelope.APIError{}},
 			},

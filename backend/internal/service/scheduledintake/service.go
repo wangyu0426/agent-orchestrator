@@ -1,0 +1,262 @@
+package scheduledintake
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/apierr"
+	"github.com/aoagents/agent-orchestrator/backend/internal/observe/trackerintake"
+	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite/store"
+)
+
+// Store is the persistence surface required by the scheduled intake service.
+type Store interface {
+	GetProject(ctx context.Context, projectID string) (domain.ProjectRecord, bool, error)
+	ListAllSessions(ctx context.Context) ([]domain.SessionRecord, error)
+	CreateTrackerScheduledIntake(ctx context.Context, entry domain.TrackerScheduledIntake) error
+	GetTrackerScheduledIntake(ctx context.Context, id string) (domain.TrackerScheduledIntake, bool, error)
+	ListTrackerScheduledIntakes(ctx context.Context, projectID string) ([]domain.TrackerScheduledIntake, error)
+	UpdateTrackerScheduledIntakeState(ctx context.Context, entry domain.TrackerScheduledIntake) error
+	DeleteTrackerIntakeQuotaDeferral(ctx context.Context, projectID string, issueID domain.IssueID) error
+}
+
+// CreateRequest is the validated input for scheduling a one-shot tracker intake.
+type CreateRequest struct {
+	Issue         string
+	NotBefore     string
+	Harness       domain.AgentHarness
+	Model         string
+	Effort        string
+	AllowFallback bool
+}
+
+// Service manages owner-authorized one-shot scheduled tracker intakes.
+type Service struct {
+	store           Store
+	projectDefaults domain.ProjectDefaults
+	clock           func() time.Time
+}
+
+// New constructs a scheduled intake service.
+func New(st Store, projectDefaults domain.ProjectDefaults, clock func() time.Time) *Service {
+	if clock == nil {
+		clock = time.Now
+	}
+	return &Service{
+		store:           st,
+		projectDefaults: projectDefaults,
+		clock:           clock,
+	}
+}
+
+// Create validates and persists a new one-shot scheduled intake entry.
+func (s *Service) Create(ctx context.Context, projectID domain.ProjectID, req CreateRequest) (domain.TrackerScheduledIntake, error) {
+	pid := strings.TrimSpace(string(projectID))
+	if pid == "" {
+		return domain.TrackerScheduledIntake{}, apierr.Invalid("INVALID_PROJECT", "project id is required", nil)
+	}
+	project, ok, err := s.store.GetProject(ctx, pid)
+	if err != nil {
+		return domain.TrackerScheduledIntake{}, fmt.Errorf("load project: %w", err)
+	}
+	if !ok || !project.ArchivedAt.IsZero() {
+		return domain.TrackerScheduledIntake{}, apierr.NotFound("PROJECT_NOT_FOUND", "project not found")
+	}
+
+	notBefore, err := ParseNotBefore(req.NotBefore)
+	if err != nil {
+		return domain.TrackerScheduledIntake{}, apierr.Invalid("INVALID_NOT_BEFORE", err.Error(), nil)
+	}
+
+	issueID, err := s.normalizeIssueID(project, req.Issue)
+	if err != nil {
+		return domain.TrackerScheduledIntake{}, apierr.Invalid("INVALID_ISSUE", err.Error(), nil)
+	}
+
+	harness := domain.AgentHarness(strings.TrimSpace(string(req.Harness)))
+	if harness != "" && !slices.Contains(domain.AllHarnesses, harness) {
+		return domain.TrackerScheduledIntake{}, apierr.Invalid("INVALID_HARNESS", fmt.Sprintf("unsupported harness %q", harness), nil)
+	}
+
+	sessions, err := s.store.ListAllSessions(ctx)
+	if err != nil {
+		return domain.TrackerScheduledIntake{}, fmt.Errorf("list sessions: %w", err)
+	}
+	for _, sess := range sessions {
+		if sess.IssueID == issueID && !sess.IsTerminated {
+			return domain.TrackerScheduledIntake{}, apierr.Conflict(
+				"SCHEDULED_INTAKE_SESSION_EXISTS",
+				fmt.Sprintf("an active session (%s) already exists for issue %s", sess.ID, issueID),
+				nil,
+			)
+		}
+	}
+
+	now := s.clock().UTC()
+	entry := domain.TrackerScheduledIntake{
+		ID:            newScheduleID(),
+		ProjectID:     domain.ProjectID(project.ID),
+		IssueID:       issueID,
+		NotBefore:     notBefore,
+		Harness:       harness,
+		Model:         strings.TrimSpace(req.Model),
+		Effort:        strings.TrimSpace(req.Effort),
+		AllowFallback: req.AllowFallback,
+		Status:        domain.TrackerScheduledIntakeScheduled,
+		CreatedAt:     now,
+		UpdatedAt:     now,
+	}
+	if err := s.store.CreateTrackerScheduledIntake(ctx, entry); err != nil {
+		if errors.Is(err, store.ErrScheduledIntakeConflict) {
+			return domain.TrackerScheduledIntake{}, apierr.Conflict(
+				"SCHEDULED_INTAKE_CONFLICT",
+				fmt.Sprintf("an active scheduled intake already exists for issue %s", issueID),
+				nil,
+			)
+		}
+		return domain.TrackerScheduledIntake{}, fmt.Errorf("create scheduled intake: %w", err)
+	}
+	return entry, nil
+}
+
+// List returns scheduled intakes for a project (or all projects when projectID is empty).
+func (s *Service) List(ctx context.Context, projectID domain.ProjectID, includeInactive bool) ([]domain.TrackerScheduledIntake, error) {
+	entries, err := s.store.ListTrackerScheduledIntakes(ctx, strings.TrimSpace(string(projectID)))
+	if err != nil {
+		return nil, fmt.Errorf("list scheduled intakes: %w", err)
+	}
+	if includeInactive {
+		return entries, nil
+	}
+	active := make([]domain.TrackerScheduledIntake, 0, len(entries))
+	for _, entry := range entries {
+		if entry.Status.IsActive() {
+			active = append(active, entry)
+		}
+	}
+	return active, nil
+}
+
+// Cancel cancels an active scheduled intake entry and clears any pending quota deferral.
+func (s *Service) Cancel(ctx context.Context, projectID domain.ProjectID, scheduleID, reason string) (domain.TrackerScheduledIntake, error) {
+	id := strings.TrimSpace(scheduleID)
+	if id == "" {
+		return domain.TrackerScheduledIntake{}, apierr.Invalid("INVALID_SCHEDULE_ID", "schedule id is required", nil)
+	}
+	entry, ok, err := s.store.GetTrackerScheduledIntake(ctx, id)
+	if err != nil {
+		return domain.TrackerScheduledIntake{}, fmt.Errorf("load scheduled intake: %w", err)
+	}
+	if !ok || (projectID != "" && entry.ProjectID != projectID) {
+		return domain.TrackerScheduledIntake{}, apierr.NotFound("SCHEDULED_INTAKE_NOT_FOUND", "scheduled intake not found")
+	}
+	if entry.Status == domain.TrackerScheduledIntakeDispatched {
+		return domain.TrackerScheduledIntake{}, apierr.Conflict(
+			"SCHEDULED_INTAKE_ALREADY_DISPATCHED",
+			fmt.Sprintf("scheduled intake %s was already dispatched as session %s", entry.ID, entry.SessionID),
+			nil,
+		)
+	}
+	if entry.Status == domain.TrackerScheduledIntakeCancelled {
+		return entry, nil
+	}
+	now := s.clock().UTC()
+	reason = strings.TrimSpace(reason)
+	if reason == "" {
+		reason = "cancelled by owner"
+	}
+	entry.Status = domain.TrackerScheduledIntakeCancelled
+	entry.StatusReason = reason
+	entry.CancelledAt = now
+	entry.UpdatedAt = now
+	if err := s.store.UpdateTrackerScheduledIntakeState(ctx, entry); err != nil {
+		return domain.TrackerScheduledIntake{}, fmt.Errorf("cancel scheduled intake: %w", err)
+	}
+	_ = s.store.DeleteTrackerIntakeQuotaDeferral(ctx, string(entry.ProjectID), entry.IssueID)
+	return entry, nil
+}
+
+// ParseNotBefore parses an RFC3339 timestamp with an explicit timezone offset
+// (Z or +/-HH:MM) and returns its UTC instant.
+func ParseNotBefore(raw string) (time.Time, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return time.Time{}, errors.New("notBefore is required (RFC3339 with timezone offset, e.g. 2026-12-02T07:00:00+11:00)")
+	}
+	t, err := time.Parse(time.RFC3339, s)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("invalid notBefore %q: must be RFC3339 with timezone offset (e.g. 2026-12-02T07:00:00+11:00)", raw)
+	}
+	return t.UTC(), nil
+}
+
+func (s *Service) normalizeIssueID(project domain.ProjectRecord, raw string) (domain.IssueID, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", errors.New("issue is required")
+	}
+	if provider, rest, ok := strings.Cut(trimmed, ":"); ok && provider != "" && strings.Contains(rest, "#") {
+		return domain.IssueID(trimmed), nil
+	}
+	eff, _ := project.Config.EffectiveTrackerIntake(s.projectDefaults)
+	cfg := eff.WithDefaults()
+	provider := cfg.Provider
+	if provider == "" {
+		provider = domain.InferTrackerProvider(project.RepoOriginURL)
+	}
+	if provider == "" {
+		provider = domain.TrackerProviderGitHub
+	}
+	if strings.Contains(trimmed, "#") && !strings.HasPrefix(trimmed, "#") {
+		return trackerintake.CanonicalIssueID(domain.TrackerID{
+			Provider: provider,
+			Native:   trimmed,
+		}), nil
+	}
+	numStr := strings.TrimPrefix(trimmed, "#")
+	if num, err := strconv.Atoi(numStr); err == nil && num > 0 {
+		repo := strings.TrimSpace(cfg.Repo)
+		if repo == "" {
+			repo = inferRepoFromOrigin(project.RepoOriginURL)
+		}
+		if repo == "" {
+			return "", fmt.Errorf("cannot resolve shorthand issue %q: project %s has no tracker repo configured", raw, project.ID)
+		}
+		return trackerintake.CanonicalIssueID(domain.TrackerID{
+			Provider: provider,
+			Native:   fmt.Sprintf("%s#%d", repo, num),
+		}), nil
+	}
+	return "", fmt.Errorf("invalid issue reference %q: use issue number (115), owner/repo#115, or github:owner/repo#115", raw)
+}
+
+func inferRepoFromOrigin(origin string) string {
+	origin = strings.TrimSpace(origin)
+	origin = strings.TrimSuffix(origin, ".git")
+	if strings.HasPrefix(origin, "git@") {
+		if _, rest, ok := strings.Cut(origin, ":"); ok {
+			return strings.Trim(rest, "/")
+		}
+	}
+	if idx := strings.Index(origin, "://"); idx >= 0 {
+		rest := origin[idx+3:]
+		if slash := strings.Index(rest, "/"); slash >= 0 {
+			return strings.Trim(rest[slash+1:], "/")
+		}
+	}
+	return ""
+}
+
+func newScheduleID() string {
+	var buf [8]byte
+	_, _ = rand.Read(buf[:])
+	return "sched_" + hex.EncodeToString(buf[:])
+}

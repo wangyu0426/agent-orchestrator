@@ -5739,6 +5739,141 @@ paths:
       summary: Remember project permissions for future sessions
       tags:
       - projects
+  /api/v1/projects/{id}/scheduled-intakes:
+    get:
+      operationId: listProjectScheduledIntakes
+      parameters:
+      - description: Project identifier (registry key).
+        in: path
+        name: id
+        required: true
+        schema:
+          description: Project identifier (registry key).
+          type: string
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ScheduledIntakeListResponse'
+          description: OK
+        "500":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Internal Server Error
+      summary: List one-shot scheduled tracker intakes for one project
+      tags:
+      - projects
+    post:
+      operationId: createProjectScheduledIntake
+      parameters:
+      - description: Project identifier (registry key).
+        in: path
+        name: id
+        required: true
+        schema:
+          description: Project identifier (registry key).
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateScheduledIntakeRequest'
+        required: true
+      responses:
+        "201":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TrackerScheduledIntake'
+          description: Created
+        "400":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Bad Request
+        "404":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Found
+        "409":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Conflict
+        "500":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Internal Server Error
+      summary: Create an owner-authorized one-shot scheduled tracker intake with explicit
+        not-before admission
+      tags:
+      - projects
+  /api/v1/projects/{id}/scheduled-intakes/{scheduleID}/cancel:
+    post:
+      operationId: cancelProjectScheduledIntake
+      parameters:
+      - description: Project identifier (registry key).
+        in: path
+        name: id
+        required: true
+        schema:
+          description: Project identifier (registry key).
+          type: string
+      - in: path
+        name: scheduleID
+        required: true
+        schema:
+          minLength: 1
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CancelScheduledIntakeRequest'
+        required: true
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TrackerScheduledIntake'
+          description: OK
+        "400":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Bad Request
+        "404":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Found
+        "409":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Conflict
+        "500":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Internal Server Error
+      summary: Cancel a one-shot scheduled tracker intake
+      tags:
+      - projects
   /api/v1/projects/{id}/tasks/prepare:
     post:
       operationId: prepareTask
@@ -7288,6 +7423,25 @@ paths:
       summary: Report a reviewer-owned hook signal
       tags:
       - reviews
+  /api/v1/scheduled-intakes:
+    get:
+      operationId: listScheduledIntakes
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ScheduledIntakeListResponse'
+          description: OK
+        "500":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Internal Server Error
+      summary: List one-shot scheduled tracker intakes across projects
+      tags:
+      - projects
   /api/v1/search/index-status:
     get:
       operationId: getSessionSearchIndexStatus
@@ -17801,6 +17955,11 @@ components:
       - reviewerHandleId
       - reviews
       type: object
+    CancelScheduledIntakeRequest:
+      properties:
+        reason:
+          type: string
+      type: object
     CancelSessionInterfaceTransitionResponse:
       properties:
         ok:
@@ -20830,6 +20989,26 @@ components:
           type: string
       required:
       - id
+      type: object
+    CreateScheduledIntakeRequest:
+      properties:
+        allowFallback:
+          type: boolean
+        effort:
+          type: string
+        harness:
+          type: string
+        issue:
+          minLength: 1
+          type: string
+        model:
+          type: string
+        notBefore:
+          minLength: 1
+          type: string
+      required:
+      - issue
+      - notBefore
       type: object
     CueDefinitionRequest:
       properties:
@@ -24022,6 +24201,15 @@ components:
       required:
       - path
       - name
+      type: object
+    ScheduledIntakeListResponse:
+      properties:
+        items:
+          items:
+            $ref: '#/components/schemas/TrackerScheduledIntake'
+          type: array
+      required:
+      - items
       type: object
     SendConversationMessageRequest:
       properties:
@@ -27496,6 +27684,56 @@ components:
           type: string
         repo:
           type: string
+      type: object
+    TrackerScheduledIntake:
+      properties:
+        allowFallback:
+          type: boolean
+        cancelledAt:
+          format: date-time
+          type: string
+        createdAt:
+          format: date-time
+          type: string
+        dispatchedAt:
+          format: date-time
+          type: string
+        effort:
+          type: string
+        harness:
+          type: string
+        id:
+          type: string
+        issueId:
+          type: string
+        lastEvaluatedAt:
+          format: date-time
+          type: string
+        model:
+          type: string
+        notBefore:
+          format: date-time
+          type: string
+        projectId:
+          type: string
+        sessionId:
+          type: string
+        status:
+          type: string
+        statusReason:
+          type: string
+        updatedAt:
+          format: date-time
+          type: string
+      required:
+      - id
+      - projectId
+      - issueId
+      - notBefore
+      - allowFallback
+      - status
+      - createdAt
+      - updatedAt
       type: object
     TriggerReviewRequest:
       properties:
