@@ -85,3 +85,17 @@ func TestScheduledQuotaCodexOnlyNoAGYSpilloverAndStaleFailsSafely(t *testing.T) 
 		t.Fatalf("stale reason = %q, want %q", defErr.Reason, "quota observation is stale or unavailable")
 	}
 }
+
+func TestScheduledQuotaRejectsMixedFreshAndUnknownWindows(t *testing.T) {
+	now := time.Date(2026, 12, 1, 20, 0, 0, 0, time.UTC)
+	fresh := workerquota.Window{ObservedAt: now.Add(-time.Minute), ValidUntil: now.Add(time.Minute)}
+	stale := workerquota.Window{ObservedAt: now.Add(-time.Hour), ValidUntil: now.Add(-time.Minute)}
+	for _, windows := range [][]workerquota.Window{nil, {fresh, stale}, {fresh, {}}, {fresh, {ObservedAt: fresh.ObservedAt, ValidUntil: fresh.ValidUntil, ResetAt: now}}} {
+		if hasFreshQuotaWindow(windows, now) {
+			t.Fatalf("accepted incomplete or stale quota: %+v", windows)
+		}
+	}
+	if !hasFreshQuotaWindow([]workerquota.Window{fresh, fresh}, now) {
+		t.Fatal("rejected complete fresh windows")
+	}
+}

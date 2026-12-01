@@ -105,7 +105,9 @@ func (m *Manager) selectWorkerQuota(ctx context.Context, cfg *ports.SpawnConfig,
 	primary := workerquota.Target{Harness: harness, Model: model, Effort: effort}
 	var targets []workerquota.Target
 	if cfg.EnforceWorkerQuota && cfg.AllowQuotaFallback != nil && !*cfg.AllowQuotaFallback {
-		if primary.Harness != "" {
+		if policy != nil && policy.Primary != nil && cfg.Harness == "" && cfg.AgentConfig.Model == "" && cfg.AgentConfig.Effort == "" {
+			targets = []workerquota.Target{*policy.Primary}
+		} else if primary.Harness != "" {
 			targets = []workerquota.Target{primary}
 		}
 	} else if policy != nil {
@@ -133,6 +135,9 @@ func (m *Manager) selectWorkerQuota(ctx context.Context, cfg *ports.SpawnConfig,
 		return quotaSelection{}, nil
 	}
 	if len(targets) == 0 {
+		if cfg.RequireFreshQuota {
+			return quotaSelection{}, &workerquota.DeferredError{Role: role, Reason: "quota observation is stale or unavailable"}
+		}
 		return quotaSelection{}, nil
 	}
 	defaults := policy.DefaultModels(ctx, *project, targets)
@@ -259,6 +264,11 @@ func (m *Manager) selectWorkerQuota(ctx context.Context, cfg *ports.SpawnConfig,
 			"role", role, "project", cfg.ProjectID, "harness", selected.Harness,
 			"model", cfg.AgentConfig.Model, "effort", selected.Effort, "mode", selectedMode, "account", selected.Account)
 	}
+	// A scheduled admission authorizes the selected fresh route. Do not
+	// persist an unchecked runtime fallback budget for a later provider switch.
+	if cfg.RequireFreshQuota {
+		remaining = []workerquota.Target{}
+	}
 	return quotaSelection{
 		active:           true,
 		remaining:        remaining,
@@ -281,12 +291,16 @@ func latestQuotaObservation(windows map[workerquota.Target][]workerquota.Window)
 }
 
 func hasFreshQuotaWindow(windows []workerquota.Window, now time.Time) bool {
+	if len(windows) == 0 {
+		return false
+	}
 	for _, w := range windows {
-		if !w.ObservedAt.IsZero() && !w.ObservedAt.After(now) && now.Before(w.ValidUntil) {
-			return true
+		if w.ObservedAt.IsZero() || w.ObservedAt.After(now) || !now.Before(w.ValidUntil) ||
+			(!w.ResetAt.IsZero() && !now.Before(w.ResetAt)) || w.Exhausted {
+			return false
 		}
 	}
-	return false
+	return true
 }
 
 func (m *Manager) roleQuotaWindows(ctx context.Context, policy *workerquota.Policy, targets []workerquota.Target, defaults map[domain.AgentHarness]string) map[workerquota.Target][]workerquota.Window {
