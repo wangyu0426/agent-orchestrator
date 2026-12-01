@@ -78,6 +78,13 @@ var DefaultWorkerPermissions = map[string]string{
 	"actions":       "read",
 }
 
+// WorkerPermissionScope contains the only optional permissions the durable
+// session policy may add to or remove from the broker's configured scope.
+type WorkerPermissionScope struct {
+	ActionsRead    bool
+	WorkflowsWrite bool
+}
+
 // PullRequestCreatePermissions are held by the daemon during PR creation and
 // never returned to a worker process.
 var PullRequestCreatePermissions = map[string]string{
@@ -138,17 +145,17 @@ type sessionGrant struct {
 type Broker struct {
 	provider TokenMinter
 	// allowedRepos maps normalized lowercase "owner/repo" -> repo name (without owner).
-	allowedRepos          map[string]string
-	githubHost            string
-	permissions           map[string]string
-	grantsPath            string
-	apiBaseURL            string
-	httpClient            *http.Client
-	createPR              bool
-	logger                *slog.Logger
-	sessionActive         func(ctx context.Context, id domain.SessionID) (bool, error)
-	branchResolver        func(ctx context.Context, id domain.SessionID) (map[string]RepositoryBranch, error)
-	workflowWriteResolver func(ctx context.Context, sessionID domain.SessionID, projectID domain.ProjectID, repository string) (bool, error)
+	allowedRepos            map[string]string
+	githubHost              string
+	permissions             map[string]string
+	grantsPath              string
+	apiBaseURL              string
+	httpClient              *http.Client
+	createPR                bool
+	logger                  *slog.Logger
+	sessionActive           func(ctx context.Context, id domain.SessionID) (bool, error)
+	branchResolver          func(ctx context.Context, id domain.SessionID) (map[string]RepositoryBranch, error)
+	permissionScopeResolver func(ctx context.Context, sessionID domain.SessionID, projectID domain.ProjectID, repository string) (WorkerPermissionScope, error)
 
 	mu         sync.RWMutex
 	createPRMu sync.Mutex
@@ -310,15 +317,15 @@ func (b *Broker) SetSessionBranchResolver(fn func(ctx context.Context, id domain
 	b.mu.Unlock()
 }
 
-// SetWorkerWorkflowWriteResolver installs the durable project/repository
-// policy lookup used to add the single optional workflows:write permission.
+// SetWorkerPermissionScopeResolver installs the durable session/project/repository
+// lookup used to grant Actions read and the optional workflows:write permission.
 // The resolver cannot supply arbitrary token permissions.
-func (b *Broker) SetWorkerWorkflowWriteResolver(fn func(ctx context.Context, sessionID domain.SessionID, projectID domain.ProjectID, repository string) (bool, error)) {
+func (b *Broker) SetWorkerPermissionScopeResolver(fn func(ctx context.Context, sessionID domain.SessionID, projectID domain.ProjectID, repository string) (WorkerPermissionScope, error)) {
 	if b == nil {
 		return
 	}
 	b.mu.Lock()
-	b.workflowWriteResolver = fn
+	b.permissionScopeResolver = fn
 	b.mu.Unlock()
 }
 
@@ -576,25 +583,36 @@ func (b *Broker) InvalidateToken(ctx context.Context, req IssueRequest) error {
 func (b *Broker) workerPermissions(ctx context.Context, sessionID domain.SessionID, projectID domain.ProjectID, repository string) (map[string]string, error) {
 	permissions := cloneMap(b.permissions)
 	b.mu.RLock()
-	resolver := b.workflowWriteResolver
+	resolver := b.permissionScopeResolver
 	b.mu.RUnlock()
 	if resolver == nil {
 		return permissions, nil
 	}
-	enabled, err := resolver(ctx, sessionID, projectID, repository)
+	scope, err := resolver(ctx, sessionID, projectID, repository)
 	if err != nil {
-		return nil, fmt.Errorf("githubbroker: resolve worker workflow permission: %w", err)
+		return nil, fmt.Errorf("githubbroker: resolve worker permission scope: %w", err)
 	}
-	if enabled {
+	delete(permissions, "actions")
+	delete(permissions, "workflows")
+	if scope.ActionsRead {
+		permissions["actions"] = "read"
+	}
+	if scope.ActionsRead && scope.WorkflowsWrite {
 		permissions["workflows"] = "write"
 	}
 	return permissions, nil
 }
 
 func workerPermissionGrantError(permissions map[string]string) error {
-	requested := []string{"Actions: read"}
+	requested := make([]string, 0, 2)
+	if permissions["actions"] == "read" {
+		requested = append(requested, "Actions: read")
+	}
 	if permissions["workflows"] == "write" {
 		requested = append(requested, "Workflows: write")
+	}
+	if len(requested) == 0 {
+		requested = append(requested, "the requested repository permissions")
 	}
 	return fmt.Errorf("%w: github rejected the requested Worker App token scope; confirm the installation has access to this repository and has approved %s, then retry", ErrPermissionGrantRequired, strings.Join(requested, " and "))
 }

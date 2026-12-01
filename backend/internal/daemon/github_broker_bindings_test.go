@@ -113,16 +113,16 @@ func TestGitHubBrokerWorkerWorkflowWriteUsesDurableProjectAndRepoBindings(t *tes
 	}
 	allowedBindings := []config.WorkerWorkflowWriteBinding{{ProjectID: "enabled", Repository: "org/repo"}}
 
-	if enabled, err := githubBrokerWorkerWorkflowWrite(ctx, store, "github.com", sessionIDs["enabled"], "enabled", "org/repo", allowedBindings); err != nil || !enabled {
-		t.Fatalf("enabled project's workflow policy = %v, %v; want true", enabled, err)
+	if scope, err := githubBrokerWorkerPermissionScope(ctx, store, "github.com", sessionIDs["enabled"], "enabled", "org/repo", allowedBindings); err != nil || !scope.ActionsRead || !scope.WorkflowsWrite {
+		t.Fatalf("enabled worker permission scope = %+v, %v; want Actions read and Workflows write", scope, err)
 	}
-	if enabled, err := githubBrokerWorkerWorkflowWrite(ctx, store, "github.com", sessionIDs["default"], "default", "org/repo", allowedBindings); err != nil || enabled {
-		t.Fatalf("default project's workflow policy = %v, %v; want false", enabled, err)
+	if scope, err := githubBrokerWorkerPermissionScope(ctx, store, "github.com", sessionIDs["default"], "default", "org/repo", allowedBindings); err != nil || !scope.ActionsRead || scope.WorkflowsWrite {
+		t.Fatalf("default worker permission scope = %+v, %v; want Actions read without Workflows write", scope, err)
 	}
-	if _, err := githubBrokerWorkerWorkflowWrite(ctx, store, "github.com", sessionIDs["enabled"], "default", "org/repo", allowedBindings); !errors.Is(err, githubbroker.ErrForbiddenRepo) {
+	if _, err := githubBrokerWorkerPermissionScope(ctx, store, "github.com", sessionIDs["enabled"], "default", "org/repo", allowedBindings); !errors.Is(err, githubbroker.ErrForbiddenRepo) {
 		t.Fatalf("session/project mismatch error = %v, want ErrForbiddenRepo", err)
 	}
-	if _, err := githubBrokerWorkerWorkflowWrite(ctx, store, "github.com", sessionIDs["enabled"], "enabled", "org/other", allowedBindings); !errors.Is(err, githubbroker.ErrForbiddenRepo) {
+	if _, err := githubBrokerWorkerPermissionScope(ctx, store, "github.com", sessionIDs["enabled"], "enabled", "org/other", allowedBindings); !errors.Is(err, githubbroker.ErrForbiddenRepo) {
 		t.Fatalf("cross-repository binding error = %v, want ErrForbiddenRepo", err)
 	}
 	orchestratorSession, err := store.CreateSession(ctx, domain.SessionRecord{
@@ -132,16 +132,16 @@ func TestGitHubBrokerWorkerWorkflowWriteUsesDurableProjectAndRepoBindings(t *tes
 	if err != nil {
 		t.Fatalf("CreateSession orchestrator: %v", err)
 	}
-	if enabled, err := githubBrokerWorkerWorkflowWrite(ctx, store, "github.com", orchestratorSession.ID, "enabled", "org/repo", allowedBindings); err != nil || enabled {
-		t.Fatalf("orchestrator workflow policy = %v, %v; want false without blocking baseline scope", enabled, err)
+	if scope, err := githubBrokerWorkerPermissionScope(ctx, store, "github.com", orchestratorSession.ID, "enabled", "org/repo", allowedBindings); err != nil || scope.ActionsRead || scope.WorkflowsWrite {
+		t.Fatalf("orchestrator permission scope = %+v, %v; want prior baseline scope without Actions read or workflow write", scope, err)
 	}
 	minter := &githubBrokerPermissionCapture{}
 	broker, err := githubbroker.New(githubbroker.Config{Provider: minter, AllowedRepos: []string{"org/repo"}})
 	if err != nil {
 		t.Fatalf("githubbroker.New: %v", err)
 	}
-	broker.SetWorkerWorkflowWriteResolver(func(resolveCtx context.Context, sessionID domain.SessionID, projectID domain.ProjectID, repository string) (bool, error) {
-		return githubBrokerWorkerWorkflowWrite(resolveCtx, store, "github.com", sessionID, projectID, repository, allowedBindings)
+	broker.SetWorkerPermissionScopeResolver(func(resolveCtx context.Context, sessionID domain.SessionID, projectID domain.ProjectID, repository string) (githubbroker.WorkerPermissionScope, error) {
+		return githubBrokerWorkerPermissionScope(resolveCtx, store, "github.com", sessionID, projectID, repository, allowedBindings)
 	})
 	orchestratorCapability, err := broker.RegisterSession(orchestratorSession.ID, orchestratorSession.ProjectID, []string{"org/repo"})
 	if err != nil {
@@ -156,13 +156,19 @@ func TestGitHubBrokerWorkerWorkflowWriteUsesDurableProjectAndRepoBindings(t *tes
 	if orchestratorToken.Token != "ghs_orchestrator_baseline_token" {
 		t.Fatalf("orchestrator token = %q; baseline token was not issued", orchestratorToken.Token)
 	}
-	if len(minter.permissions) != len(githubbroker.DefaultWorkerPermissions) {
-		t.Fatalf("orchestrator permissions = %v; want baseline scope %v", minter.permissions, githubbroker.DefaultWorkerPermissions)
+	if len(minter.permissions) != len(githubbroker.DefaultWorkerPermissions)-1 {
+		t.Fatalf("orchestrator permissions = %v; want prior baseline scope without Actions read: %v", minter.permissions, githubbroker.DefaultWorkerPermissions)
 	}
 	for permission, access := range githubbroker.DefaultWorkerPermissions {
+		if permission == "actions" {
+			continue
+		}
 		if minter.permissions[permission] != access {
 			t.Fatalf("orchestrator permission %q = %q; want baseline %q", permission, minter.permissions[permission], access)
 		}
+	}
+	if _, hasActions := minter.permissions["actions"]; hasActions {
+		t.Fatalf("orchestrator received Actions permission: %v", minter.permissions)
 	}
 	if _, hasWorkflowWrite := minter.permissions["workflows"]; hasWorkflowWrite {
 		t.Fatalf("orchestrator received workflows permission: %v", minter.permissions)
@@ -180,8 +186,8 @@ func TestGitHubBrokerWorkerWorkflowWriteUsesDurableProjectAndRepoBindings(t *tes
 	if err != nil {
 		t.Fatalf("CreateSession workspace: %v", err)
 	}
-	if enabled, err := githubBrokerWorkerWorkflowWrite(ctx, store, "github.com", workspaceSession.ID, "workspace", "org/child", []config.WorkerWorkflowWriteBinding{{ProjectID: "workspace", Repository: "org/child"}}); err != nil || !enabled {
-		t.Fatalf("workspace child workflow policy = %v, %v; want true", enabled, err)
+	if scope, err := githubBrokerWorkerPermissionScope(ctx, store, "github.com", workspaceSession.ID, "workspace", "org/child", []config.WorkerWorkflowWriteBinding{{ProjectID: "workspace", Repository: "org/child"}}); err != nil || !scope.ActionsRead || !scope.WorkflowsWrite {
+		t.Fatalf("workspace child permission scope = %+v, %v; want Actions read and Workflows write", scope, err)
 	}
 
 	if err := store.UpsertWorkspaceProject(ctx, domain.ProjectRecord{
@@ -196,7 +202,7 @@ func TestGitHubBrokerWorkerWorkflowWriteUsesDurableProjectAndRepoBindings(t *tes
 	if err != nil {
 		t.Fatalf("CreateSession ambiguous: %v", err)
 	}
-	if _, err := githubBrokerWorkerWorkflowWrite(ctx, store, "github.com", ambiguousSession.ID, "ambiguous", "org/duplicate", []config.WorkerWorkflowWriteBinding{{ProjectID: "ambiguous", Repository: "org/duplicate"}}); !errors.Is(err, githubbroker.ErrForbiddenRepo) {
+	if _, err := githubBrokerWorkerPermissionScope(ctx, store, "github.com", ambiguousSession.ID, "ambiguous", "org/duplicate", []config.WorkerWorkflowWriteBinding{{ProjectID: "ambiguous", Repository: "org/duplicate"}}); !errors.Is(err, githubbroker.ErrForbiddenRepo) {
 		t.Fatalf("ambiguous repository binding error = %v, want ErrForbiddenRepo", err)
 	}
 
@@ -215,7 +221,7 @@ func TestGitHubBrokerWorkerWorkflowWriteUsesDurableProjectAndRepoBindings(t *tes
 	if err != nil {
 		t.Fatalf("CreateSession recycled project: %v", err)
 	}
-	if enabled, err := githubBrokerWorkerWorkflowWrite(ctx, store, "github.com", recycledSession.ID, "enabled", "attacker/replacement", allowedBindings); err != nil || enabled {
-		t.Fatalf("recycled project ID workflow policy = %v, %v; want false", enabled, err)
+	if scope, err := githubBrokerWorkerPermissionScope(ctx, store, "github.com", recycledSession.ID, "enabled", "attacker/replacement", allowedBindings); err != nil || !scope.ActionsRead || scope.WorkflowsWrite {
+		t.Fatalf("recycled project ID permission scope = %+v, %v; want Actions read without Workflows write", scope, err)
 	}
 }

@@ -11,26 +11,27 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite"
 )
 
-// githubBrokerWorkerWorkflowWrite derives the optional workflow permission
-// from the daemon-owned project allowlist and durable session/project/repository
-// bindings. It deliberately ignores worktree state and caller-supplied config.
-func githubBrokerWorkerWorkflowWrite(ctx context.Context, store *sqlite.Store, host string, sessionID domain.SessionID, grantProjectID domain.ProjectID, repository string, allowedBindings []config.WorkerWorkflowWriteBinding) (bool, error) {
+// githubBrokerWorkerPermissionScope derives optional Actions and workflow
+// permissions from the durable session/project/repository bindings. It
+// deliberately ignores worktree state and caller-supplied config.
+func githubBrokerWorkerPermissionScope(ctx context.Context, store *sqlite.Store, host string, sessionID domain.SessionID, grantProjectID domain.ProjectID, repository string, allowedBindings []config.WorkerWorkflowWriteBinding) (githubbroker.WorkerPermissionScope, error) {
+	var scope githubbroker.WorkerPermissionScope
 	if store == nil || sessionID == "" || grantProjectID == "" || strings.TrimSpace(repository) == "" {
-		return false, fmt.Errorf("%w: incomplete durable session repository binding", githubbroker.ErrForbiddenRepo)
+		return scope, fmt.Errorf("%w: incomplete durable session repository binding", githubbroker.ErrForbiddenRepo)
 	}
 	rec, found, err := store.GetSession(ctx, sessionID)
 	if err != nil {
-		return false, fmt.Errorf("read durable session binding: %w", err)
+		return scope, fmt.Errorf("read durable session binding: %w", err)
 	}
 	if !found || (rec.Kind != domain.KindWorker && rec.Kind != domain.KindOrchestrator) || rec.ProjectID == "" || rec.ProjectID != grantProjectID || rec.IsTerminated || rec.Activity.State == domain.ActivityExited {
-		return false, fmt.Errorf("%w: session project binding is unavailable", githubbroker.ErrForbiddenRepo)
+		return scope, fmt.Errorf("%w: session project binding is unavailable", githubbroker.ErrForbiddenRepo)
 	}
 	project, found, err := store.GetProject(ctx, string(rec.ProjectID))
 	if err != nil {
-		return false, fmt.Errorf("read durable project binding: %w", err)
+		return scope, fmt.Errorf("read durable project binding: %w", err)
 	}
 	if !found || project.ID != string(grantProjectID) || !project.ArchivedAt.IsZero() {
-		return false, fmt.Errorf("%w: registered project binding is unavailable", githubbroker.ErrForbiddenRepo)
+		return scope, fmt.Errorf("%w: registered project binding is unavailable", githubbroker.ErrForbiddenRepo)
 	}
 
 	matches := 0
@@ -45,36 +46,38 @@ func githubBrokerWorkerWorkflowWrite(ctx context.Context, store *sqlite.Store, h
 		return nil
 	}
 	if err := matchRepository(project.RepoOriginURL); err != nil {
-		return false, err
+		return scope, err
 	}
 	if project.Kind == domain.ProjectKindWorkspace {
 		repos, listErr := store.ListWorkspaceRepos(ctx, project.ID)
 		if listErr != nil {
-			return false, fmt.Errorf("read durable workspace repository bindings: %w", listErr)
+			return scope, fmt.Errorf("read durable workspace repository bindings: %w", listErr)
 		}
 		for _, repo := range repos {
 			if repo.ProjectID != domain.ProjectID(project.ID) {
-				return false, fmt.Errorf("%w: workspace repository binding belongs to another project", githubbroker.ErrForbiddenRepo)
+				return scope, fmt.Errorf("%w: workspace repository binding belongs to another project", githubbroker.ErrForbiddenRepo)
 			}
 			if err := matchRepository(repo.RepoOriginURL); err != nil {
-				return false, err
+				return scope, err
 			}
 		}
 	} else if project.Kind.WithDefault() != domain.ProjectKindSingleRepo {
-		return false, fmt.Errorf("%w: project kind has no worker repository binding", githubbroker.ErrForbiddenRepo)
+		return scope, fmt.Errorf("%w: project kind has no worker repository binding", githubbroker.ErrForbiddenRepo)
 	}
 	if matches != 1 {
-		return false, fmt.Errorf("%w: repository does not have exactly one binding in the registered project", githubbroker.ErrForbiddenRepo)
+		return scope, fmt.Errorf("%w: repository does not have exactly one binding in the registered project", githubbroker.ErrForbiddenRepo)
 	}
-	if rec.Kind != domain.KindWorker {
-		return false, nil
+	if rec.Kind == domain.KindOrchestrator {
+		return scope, nil
 	}
+	scope.ActionsRead = true
 	for _, binding := range allowedBindings {
 		if binding.ProjectID == string(rec.ProjectID) && strings.EqualFold(binding.Repository, repository) {
-			return true, nil
+			scope.WorkflowsWrite = true
+			break
 		}
 	}
-	return false, nil
+	return scope, nil
 }
 
 func githubBrokerSessionBranches(ctx context.Context, store *sqlite.Store, host string, id domain.SessionID) (map[string]githubbroker.RepositoryBranch, error) {

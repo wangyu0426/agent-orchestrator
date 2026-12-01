@@ -140,7 +140,9 @@ func TestMountGitHubBroker_PermissionGrantErrorIsActionableAndRedacted(t *testin
 	if err != nil {
 		t.Fatalf("githubbroker.New: %v", err)
 	}
-	broker.SetWorkerWorkflowWriteResolver(func(context.Context, domain.SessionID, domain.ProjectID, string) (bool, error) { return true, nil })
+	broker.SetWorkerPermissionScopeResolver(func(context.Context, domain.SessionID, domain.ProjectID, string) (githubbroker.WorkerPermissionScope, error) {
+		return githubbroker.WorkerPermissionScope{ActionsRead: true, WorkflowsWrite: true}, nil
+	})
 	capability, err := broker.RegisterSession("sess-grant", "project-grant", []string{"wangyu0426/agent-orchestrator"})
 	if err != nil {
 		t.Fatalf("RegisterSession: %v", err)

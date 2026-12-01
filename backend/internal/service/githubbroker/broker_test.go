@@ -197,17 +197,20 @@ func TestBroker_WorkflowWriteIsProjectScopedAndUsesDistinctCacheScope(t *testing
 		t.Fatalf("New: %v", err)
 	}
 	workflowWrite := true
-	broker.SetWorkerWorkflowWriteResolver(func(_ context.Context, sessionID domain.SessionID, projectID domain.ProjectID, repository string) (bool, error) {
+	broker.SetWorkerPermissionScopeResolver(func(_ context.Context, sessionID domain.SessionID, projectID domain.ProjectID, repository string) (WorkerPermissionScope, error) {
 		if repository != "org/repo" {
-			return false, fmt.Errorf("unexpected repository binding %q", repository)
+			return WorkerPermissionScope{}, fmt.Errorf("unexpected repository binding %q", repository)
 		}
 		if projectID == "project-enabled" && sessionID == "worker-enabled" {
-			return workflowWrite, nil
+			return WorkerPermissionScope{ActionsRead: true, WorkflowsWrite: workflowWrite}, nil
 		}
 		if projectID == "project-default" && sessionID == "worker-default" {
-			return false, nil
+			return WorkerPermissionScope{ActionsRead: true}, nil
 		}
-		return false, fmt.Errorf("unexpected project/session binding")
+		if projectID == "project-orchestrator" && sessionID == "orchestrator-session" {
+			return WorkerPermissionScope{}, nil
+		}
+		return WorkerPermissionScope{}, fmt.Errorf("unexpected project/session binding")
 	})
 	enabledCapability, err := broker.RegisterSession("worker-enabled", "project-enabled", []string{"org/repo"})
 	if err != nil {
@@ -216,6 +219,10 @@ func TestBroker_WorkflowWriteIsProjectScopedAndUsesDistinctCacheScope(t *testing
 	defaultCapability, err := broker.RegisterSession("worker-default", "project-default", []string{"org/repo"})
 	if err != nil {
 		t.Fatalf("RegisterSession default: %v", err)
+	}
+	orchestratorCapability, err := broker.RegisterSession("orchestrator-session", "project-orchestrator", []string{"org/repo"})
+	if err != nil {
+		t.Fatalf("RegisterSession orchestrator: %v", err)
 	}
 
 	issue := func(sessionID, capability string) IssueResponse {
@@ -249,19 +256,27 @@ func TestBroker_WorkflowWriteIsProjectScopedAndUsesDistinctCacheScope(t *testing
 		t.Fatalf("default repository scope = %v, want [repo]", requests[1].Repositories)
 	}
 
+	orchestrator := issue("orchestrator-session", orchestratorCapability)
+	if orchestrator.Token == wide.Token || orchestrator.Token == narrow.Token {
+		t.Fatalf("orchestrator reused a broader cached token: orchestrator=%q worker-wide=%q worker-default=%q", orchestrator.Token, wide.Token, narrow.Token)
+	}
+	if got := requests[2].Permissions; got["actions"] != "" || got["workflows"] != "" || got["contents"] != "write" {
+		t.Fatalf("orchestrator permissions = %v, want prior baseline without Actions or Workflows", got)
+	}
+
 	workflowWrite = false
 	transitioned := issue("worker-enabled", enabledCapability)
-	if transitioned.Token == wide.Token || transitioned.Token != narrow.Token {
+	if transitioned.Token == wide.Token || transitioned.Token == orchestrator.Token || transitioned.Token != narrow.Token {
 		t.Fatalf("workflow-write-off transition token = %q, want the existing narrow token %q", transitioned.Token, narrow.Token)
 	}
-	if len(requests) != 2 {
+	if len(requests) != 3 {
 		t.Fatalf("scope transition minted an unexpected token: %+v", requests)
 	}
 	if err := broker.InvalidateToken(context.Background(), IssueRequest{SessionID: "worker-enabled", BrokerToken: enabledCapability, Repository: "org/repo"}); err != nil {
 		t.Fatalf("InvalidateToken after workflow-write-off: %v", err)
 	}
 	issue("worker-enabled", enabledCapability)
-	if len(requests) != 3 || requests[2].Permissions["workflows"] != "" {
+	if len(requests) != 4 || requests[3].Permissions["workflows"] != "" || requests[3].Permissions["actions"] != "read" {
 		t.Fatalf("post-invalidation scope requests = %+v, want default-scope mint", requests)
 	}
 
@@ -282,7 +297,9 @@ func TestBroker_WorkerWorkflowPermissionGrantErrorIsActionableAndRedacted(t *tes
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	broker.SetWorkerWorkflowWriteResolver(func(context.Context, domain.SessionID, domain.ProjectID, string) (bool, error) { return true, nil })
+	broker.SetWorkerPermissionScopeResolver(func(context.Context, domain.SessionID, domain.ProjectID, string) (WorkerPermissionScope, error) {
+		return WorkerPermissionScope{ActionsRead: true, WorkflowsWrite: true}, nil
+	})
 	capability, err := broker.RegisterSession("worker", "project", []string{"org/repo"})
 	if err != nil {
 		t.Fatalf("RegisterSession: %v", err)

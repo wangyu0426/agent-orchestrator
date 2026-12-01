@@ -29,6 +29,9 @@ Worker, its project ID/repository pair is allowlisted, and its repository
 binding matches exactly. Binding both values prevents recycling an approved
 project ID for a different repository. Another project cannot inherit a
 broader token because token cache keys include the effective permission scope.
+The shared broker launch path also serves authorized Orchestrator sessions;
+their generic token retains its prior baseline and excludes both `actions:read`
+and `workflows:write`.
 GitHub documents the [review endpoint and permission](https://docs.github.com/en/rest/pulls/reviews#create-a-review-for-a-pull-request)
 and the [line and side fields for inline comments](https://docs.github.com/en/rest/pulls/comments#create-a-review-comment-for-a-pull-request).
 
