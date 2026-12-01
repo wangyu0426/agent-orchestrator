@@ -798,18 +798,12 @@ func ClassifyScheduledSession(session domain.SessionRecord, entry domain.Tracker
 	if session.ProjectID != entry.ProjectID || ScheduledIssueKey(session.IssueID) != ScheduledIssueKey(entry.IssueID) {
 		return ScheduledSessionNone
 	}
-	if strings.HasPrefix(session.ClientRequestID, "scheduled-intake:") {
-		if !strings.HasPrefix(session.ClientRequestID, ScheduledIntakeClientRequestPrefix(entry.ID)) {
-			return ScheduledSessionNone
-		}
+	if strings.HasPrefix(session.ClientRequestID, ScheduledIntakeClientRequestPrefix(entry.ID)) {
 		if session.ClientRequestCommitted {
 			return ScheduledSessionConfirmedDispatch
 		}
 		// Termination alone is not durable proof that execution never started.
 		// Any matching uncommitted scheduled attempt remains ambiguous and fails closed.
-		return ScheduledSessionAmbiguousLaunch
-	}
-	if !session.IsTerminated && !session.CreatedAt.IsZero() && !session.CreatedAt.Before(entry.CreatedAt) && !session.CreatedAt.Before(entry.NotBefore) {
 		return ScheduledSessionAmbiguousLaunch
 	}
 	return ScheduledSessionNone
