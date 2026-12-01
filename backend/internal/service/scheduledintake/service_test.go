@@ -8,6 +8,7 @@ import (
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/apierr"
+	"github.com/aoagents/agent-orchestrator/backend/internal/observe/trackerintake"
 	"github.com/aoagents/agent-orchestrator/backend/internal/service/scheduledintake"
 	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite/sqlitetest"
 )
@@ -79,5 +80,44 @@ func TestScheduledIntakeServiceLifecycleAndValidation(t *testing.T) {
 	all, err := svc.List(ctx, "demo", true)
 	if err != nil || len(all) != 1 {
 		t.Fatalf("all list = (%+v, %v), want 1 entry", all, err)
+	}
+}
+
+func TestScheduledIntakeGateAndIssueNormalization(t *testing.T) {
+	ctx := context.Background()
+	st := sqlitetest.MustOpen(t)
+	project := domain.ProjectRecord{ID: "demo", DisplayName: "Demo", RepoOriginURL: "https://github.com/Acme/Demo.git"}
+	if err := st.UpsertProject(ctx, project); err != nil {
+		t.Fatal(err)
+	}
+	svc := scheduledintake.New(st, domain.ProjectDefaults{}, nil)
+	req := scheduledintake.CreateRequest{Issue: "github:ACME/DEMO#115", NotBefore: "2026-12-02T07:00:00+11:00"}
+	release, err := trackerintake.AcquireScheduledAdmissionGate(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	blocked, cancel := context.WithCancel(ctx)
+	cancel()
+	_, err = svc.Create(blocked, "demo", req)
+	release()
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("create under cancelled admission context: %v", err)
+	}
+	entry, err := svc.Create(ctx, "demo", req)
+	if err != nil || entry.IssueID != "github:acme/demo#115" {
+		t.Fatalf("normalized entry = %+v, err = %v", entry, err)
+	}
+	for _, issue := range []string{"github:foreign/demo#115", "gitlab:acme/demo#115", "acme/demo#oops", "github:acme/demo#115@foreign"} {
+		req.Issue = issue
+		if _, err := svc.Create(ctx, "demo", req); err == nil {
+			t.Fatalf("accepted foreign or malformed issue %s", issue)
+		}
+	}
+	if _, err := svc.Cancel(ctx, "demo", entry.ID, "cancel"); err != nil {
+		t.Fatal(err)
+	}
+	entry.Status = domain.TrackerScheduledIntakeDispatched
+	if err := st.UpdateTrackerScheduledIntakeState(ctx, entry); err == nil {
+		t.Fatal("stale observer overwrote terminal cancellation")
 	}
 }

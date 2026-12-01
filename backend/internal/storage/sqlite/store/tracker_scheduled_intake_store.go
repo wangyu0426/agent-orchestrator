@@ -113,6 +113,13 @@ func (s *Store) ListActiveTrackerScheduledIntakesByProject(ctx context.Context, 
 func (s *Store) UpdateTrackerScheduledIntakeState(ctx context.Context, entry domain.TrackerScheduledIntake) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
+	current, err := s.qw.GetTrackerScheduledIntake(ctx, entry.ID)
+	if err != nil {
+		return fmt.Errorf("read tracker scheduled intake %s before update: %w", entry.ID, err)
+	}
+	if !domain.TrackerScheduledIntakeStatus(current.Status).IsActive() {
+		return ErrScheduledIntakeConflict
+	}
 	if err := s.qw.UpdateTrackerScheduledIntakeState(ctx, gen.UpdateTrackerScheduledIntakeStateParams{
 		Status:          string(entry.Status),
 		StatusReason:    entry.StatusReason,

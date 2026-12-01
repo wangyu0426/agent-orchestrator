@@ -55,12 +55,12 @@ func newScheduledFakeStore(projects []domain.ProjectRecord, schedules ...domain.
 	}
 }
 
-func (s *scheduledFakeStore) ListActiveTrackerScheduledIntakesByProject(_ context.Context, projectID string) ([]domain.TrackerScheduledIntake, error) {
+func (s *scheduledFakeStore) ListTrackerScheduledIntakes(_ context.Context, projectID string) ([]domain.TrackerScheduledIntake, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var out []domain.TrackerScheduledIntake
 	for _, entry := range s.schedules {
-		if string(entry.ProjectID) == projectID && entry.Status.IsActive() {
+		if string(entry.ProjectID) == projectID {
 			out = append(out, entry)
 		}
 	}
@@ -315,5 +315,43 @@ func TestScheduledIntakeIssueUnassignedAndClosed(t *testing.T) {
 	}
 	if got := st.getSchedule("sched_u"); got.Status != domain.TrackerScheduledIntakeCancelled || got.StatusReason != "issue closed" {
 		t.Fatalf("schedule closed = %+v, want cancelled/issue closed", got)
+	}
+}
+
+// A terminal schedule remains a durable hold on ordinary tracker intake.
+func TestScheduledIntakeCancelledAndDispatchedHoldOrdinaryIntake(t *testing.T) {
+	now := time.Date(2026, 12, 1, 20, 0, 0, 0, time.UTC)
+	project := domain.ProjectRecord{
+		ID: "demo", RepoOriginURL: "https://github.com/acme/demo.git",
+		Config: domain.ProjectConfig{TrackerIntake: domain.TrackerIntakeConfig{
+			Enabled: true, Provider: domain.TrackerProviderGitHub, Assignee: "owner",
+		}},
+	}
+	for _, status := range []domain.TrackerScheduledIntakeStatus{domain.TrackerScheduledIntakeCancelled, domain.TrackerScheduledIntakeDispatched} {
+		t.Run(string(status), func(t *testing.T) {
+			st := newScheduledFakeStore([]domain.ProjectRecord{project}, domain.TrackerScheduledIntake{
+				ID: "hold", ProjectID: "demo", IssueID: "github:acme/demo#117",
+				NotBefore: now.Add(time.Hour), Status: status,
+			})
+			tracker := &fakeTracker{issues: []domain.Issue{{
+				ID: domain.TrackerID{Provider: domain.TrackerProviderGitHub, Native: "Acme/Demo#117"},
+				State: domain.IssueOpen, Assignees: []string{"owner"},
+			}}}
+			spawner := &scheduledFakeSpawner{}
+			obs := New(SingleTrackerResolver{Adapter: tracker}, st, spawner, Config{Clock: func() time.Time { return now }})
+			if err := obs.Poll(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			if len(spawner.calls) != 0 {
+				t.Fatal("terminal schedule released ordinary intake")
+			}
+			now = now.Add(2 * time.Hour)
+			if err := obs.Poll(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			if len(spawner.calls) != 0 {
+				t.Fatal("terminal schedule released ordinary intake after deadline")
+			}
+		})
 	}
 }

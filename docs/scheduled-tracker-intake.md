@@ -8,7 +8,8 @@ One-shot scheduled tracker intake lets the project owner pre-authorize a specifi
 - **Time alone is not permission or quota**: At or after `notBefore`, the intake observer rechecks that the issue is still open and authorized (matches the project's configured `trackerIntake.assignee`), passes dependency and concurrency gates, and has fresh, non-exhausted quota for an allowed route.
 - **Codex-only / no spillover**: By default (`--allow-fallback=false`), specifying `--harness codex` restricts admission strictly to Codex and never spills over to AGY or other configured fallbacks.
 - **Quota deferral (#110)**: If quota is exhausted or stale at `notBefore`, the schedule transitions to `pending_quota` and reuses the durable `#110` quota deferral recovery loop.
-- **Persistence**: Schedules are persisted in SQLite (`tracker_scheduled_intakes`) and survive daemon restarts.
+- **Persistence**: Schedules are persisted in SQLite (`tracker_scheduled_intakes`) and survive daemon restarts. A terminal cancelled/dispatched schedule remains a durable hold against ordinary intake, even if the issue stays assigned. An explicit new schedule supersedes that hold; use a new not-before time to reauthorize.
+- **Operator workflow**: Create the schedule before assigning the issue; then assign it to the configured intake assignee immediately, not at the deadline. Schedule creation alone does not change tracker assignment. Unassignment still prevents dispatch. Do not assign first because ordinary intake may already have admitted the issue.
 
 ## CLI commands
 
@@ -71,10 +72,11 @@ AO_TRACKER_INTAKE=on go run ./cmd/ao start
 TARGET=$(TZ=Australia/Sydney date -d '+5 minutes' +%Y-%m-%dT%H:%M:%S%:z)
 ao intake schedule --project <project-id> --issue <number> --not-before "$TARGET" --harness codex
 
-# 3. Verify status shows "scheduled" and UTC notBefore instant:
+# 3. Assign the issue to the configured intake assignee now (if not already assigned).
+# 4. Verify status shows "scheduled" and UTC notBefore instant:
 ao intake list --project <project-id>
 
-# 4. Cancel before the deadline and confirm it moves to "cancelled":
+# 5. Cancel before the deadline and confirm it moves to "cancelled":
 ao intake cancel <schedule-id> --project <project-id> --reason "smoke test cleanup"
 ao intake list --project <project-id> --all
 ```
@@ -82,4 +84,4 @@ ao intake list --project <project-id> --all
 ## Deployment and rollback
 
 - **Deploy**: Build and deploy the daemon binary as usual; the `20261201072728670_tracker_scheduled_intakes.sql` migration runs automatically on daemon startup.
-- **Rollback**: Cancel any active scheduled intakes (`ao intake cancel <id>`), stop the daemon, and revert to the previous binary. Because `tracker_scheduled_intakes` is an additive table, rolling back the binary does not affect existing sessions or ordinary tracker intake.
+- **Rollback**: Cancel active schedules and remove intake assignment from held issues (or disable tracker intake) before reverting. Older binaries ignore schedule holds. Stop the daemon and revert to the previous binary. Because `tracker_scheduled_intakes` is an additive table, rolling back the binary does not affect existing sessions or ordinary tracker intake.

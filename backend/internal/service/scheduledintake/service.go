@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
@@ -59,6 +58,11 @@ func New(st Store, projectDefaults domain.ProjectDefaults, clock func() time.Tim
 
 // Create validates and persists a new one-shot scheduled intake entry.
 func (s *Service) Create(ctx context.Context, projectID domain.ProjectID, req CreateRequest) (domain.TrackerScheduledIntake, error) {
+	release, err := trackerintake.AcquireScheduledAdmissionGate(ctx)
+	if err != nil {
+		return domain.TrackerScheduledIntake{}, err
+	}
+	defer release()
 	pid := strings.TrimSpace(string(projectID))
 	if pid == "" {
 		return domain.TrackerScheduledIntake{}, apierr.Invalid("INVALID_PROJECT", "project id is required", nil)
@@ -91,7 +95,7 @@ func (s *Service) Create(ctx context.Context, projectID domain.ProjectID, req Cr
 		return domain.TrackerScheduledIntake{}, fmt.Errorf("list sessions: %w", err)
 	}
 	for _, sess := range sessions {
-		if sess.IssueID == issueID && !sess.IsTerminated {
+		if trackerintake.ScheduledIssueKey(sess.IssueID) == issueID && !sess.IsTerminated {
 			return domain.TrackerScheduledIntake{}, apierr.Conflict(
 				"SCHEDULED_INTAKE_SESSION_EXISTS",
 				fmt.Sprintf("an active session (%s) already exists for issue %s", sess.ID, issueID),
@@ -147,6 +151,11 @@ func (s *Service) List(ctx context.Context, projectID domain.ProjectID, includeI
 
 // Cancel cancels an active scheduled intake entry and clears any pending quota deferral.
 func (s *Service) Cancel(ctx context.Context, projectID domain.ProjectID, scheduleID, reason string) (domain.TrackerScheduledIntake, error) {
+	release, err := trackerintake.AcquireScheduledAdmissionGate(ctx)
+	if err != nil {
+		return domain.TrackerScheduledIntake{}, err
+	}
+	defer release()
 	id := strings.TrimSpace(scheduleID)
 	if id == "" {
 		return domain.TrackerScheduledIntake{}, apierr.Invalid("INVALID_SCHEDULE_ID", "schedule id is required", nil)
@@ -199,60 +208,8 @@ func ParseNotBefore(raw string) (time.Time, error) {
 }
 
 func (s *Service) normalizeIssueID(project domain.ProjectRecord, raw string) (domain.IssueID, error) {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return "", errors.New("issue is required")
-	}
-	if provider, rest, ok := strings.Cut(trimmed, ":"); ok && provider != "" && strings.Contains(rest, "#") {
-		return domain.IssueID(trimmed), nil
-	}
 	eff, _ := project.Config.EffectiveTrackerIntake(s.projectDefaults)
-	cfg := eff.WithDefaults()
-	provider := cfg.Provider
-	if provider == "" {
-		provider = domain.InferTrackerProvider(project.RepoOriginURL)
-	}
-	if provider == "" {
-		provider = domain.TrackerProviderGitHub
-	}
-	if strings.Contains(trimmed, "#") && !strings.HasPrefix(trimmed, "#") {
-		return trackerintake.CanonicalIssueID(domain.TrackerID{
-			Provider: provider,
-			Native:   trimmed,
-		}), nil
-	}
-	numStr := strings.TrimPrefix(trimmed, "#")
-	if num, err := strconv.Atoi(numStr); err == nil && num > 0 {
-		repo := strings.TrimSpace(cfg.Repo)
-		if repo == "" {
-			repo = inferRepoFromOrigin(project.RepoOriginURL)
-		}
-		if repo == "" {
-			return "", fmt.Errorf("cannot resolve shorthand issue %q: project %s has no tracker repo configured", raw, project.ID)
-		}
-		return trackerintake.CanonicalIssueID(domain.TrackerID{
-			Provider: provider,
-			Native:   fmt.Sprintf("%s#%d", repo, num),
-		}), nil
-	}
-	return "", fmt.Errorf("invalid issue reference %q: use issue number (115), owner/repo#115, or github:owner/repo#115", raw)
-}
-
-func inferRepoFromOrigin(origin string) string {
-	origin = strings.TrimSpace(origin)
-	origin = strings.TrimSuffix(origin, ".git")
-	if strings.HasPrefix(origin, "git@") {
-		if _, rest, ok := strings.Cut(origin, ":"); ok {
-			return strings.Trim(rest, "/")
-		}
-	}
-	if idx := strings.Index(origin, "://"); idx >= 0 {
-		rest := origin[idx+3:]
-		if slash := strings.Index(rest, "/"); slash >= 0 {
-			return strings.Trim(rest[slash+1:], "/")
-		}
-	}
-	return ""
+	return trackerintake.NormalizeScheduledIssueID(project, eff.WithDefaults(), raw)
 }
 
 func newScheduleID() string {
