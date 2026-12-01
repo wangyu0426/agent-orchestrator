@@ -213,6 +213,7 @@ func (m *Manager) renameTaskBranch(namer ports.WorkspaceTaskNamer, rec domain.Se
 	if err == nil && held.Root.Branch != ws.Branch {
 		recordErr := m.recordTaskBranch(ctx, rec.ID, ws.Branch, held)
 		if recordErr == nil {
+			m.syncGitHubBrokerBranches(ctx, rec.ID)
 			return held.Root.Branch, nil
 		}
 		// Keep Git and the row agreeing: put the temporary names back exactly.

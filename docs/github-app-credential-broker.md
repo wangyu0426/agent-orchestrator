@@ -135,3 +135,37 @@ worker or held by GitHub. Restart workers after disabling workflow-write and
 allow any previously issued token to expire before treating the permission
 reduction as complete. The broker invalidates only the current effective scope;
 it does not claim to revoke previously issued installation tokens.
+
+## Branch Binding Lifecycle
+
+- **Durable synchronization:** Broker grants are synchronized with durable SQLite branch facts after `MarkSpawned`, chat launch, and asynchronous task branch naming (`nameTaskBranchLater`). Before authorizing any PR creation, `CreatePullRequest` always refreshes from the durable branch resolver so stale grant snapshots cannot authorize publication.
+- **Exact AO-owned bindings:** Workers must publish from AO's exact durable head and pinned base branch. Worker-initiated checkouts or arbitrary `--base` overrides are rejected fail-closed (`GITHUB_BROKER_BRANCH_FORBIDDEN` / `GITHUB_BROKER_BASE_FORBIDDEN`); only AO-controlled durable updates (such as task branch naming) change the authorized binding.
+- **Structured rejection stages:** Every `create_pr` attempt logs redacted `stage`, `code`, `reason`, `authorized_head`, `requested_head`, `base`, `expected_actor`, `actual_actor`, and `result` fields, separating local `auth`/`session_state`/`branch_binding`/`request_validation` rejections from `actor_resolution`, `token_mint`, `github_api`, and `pr_verification` failures.
+
+## OS Isolation Boundary and Limitations
+
+- **Same-UID PATH hygiene is not an adversarial sandbox.** Scrubbing `GH_TOKEN`, `GITHUB_TOKEN`, `GITHUB_PERSONAL_ACCESS_TOKEN`, `GITHUB_PAT`, SSH env vars, and prepending the `gh` shim prevents accidental personal-credential fallback in supported Codex and AGY worker paths, but a process running under the same OS UID as the operator can still access host files (such as `~/.config/gh` or external MCP configs) if it intentionally bypasses the shim.
+- **Enforced boundary:** `AO_GITHUB_APP_WORKER_ISOLATION=strict` (default) fails closed if the Worker App private key is readable by the worker UID. Production deployments that require adversarial isolation must run workers in a separate OS user, container, or VM (`external-sandbox`). `unsafe-same-uid` is strictly for local development and operator-approved smoke tests.
+
+## Publication-Blocked State and Operator Handoff
+
+If broker PR creation fails, the `gh` shim **never** falls back to personal credentials or `realGH`. Instead, it retains the pushed branch/commit and returns a `publication-blocked` error containing:
+- `session`, `repo`, `branch`, `base`, `commit`, and the redacted rejection reason.
+
+When a worker hits `publication-blocked`:
+1. Do not rerun implementation or switch to personal credentials.
+2. Report the exact branch and commit SHA to the operator.
+3. **Operator-created PR handoff:** The operator may open the PR manually from the pushed branch/commit (via GitHub UI or their own local `gh pr create`) and attach it to the session with `ao session claim-pr <pr-url>` so Orchestrator tracks CI and review comments. Operator-created PRs are attributed to the operator's GitHub account rather than the Worker App; independent review and human merge requirements remain unchanged.
+
+## Operator-Approved Disposable-Repo Smoke Test (Codex and AGY)
+
+Run only against an operator-approved disposable test repository (no production deployment, no automatic merge, no permission broadening):
+
+1. **Configure broker** with the distinct Worker App installed on the disposable repo (`pull_requests:read` on generic worker tokens; daemon-only `pull_requests:write` for `create_pr`).
+2. **Spawn a Codex worker and an AGY worker** on the disposable repo and verify `gh auth status` / generic `gh` calls use the broker shim and cannot create PRs via `gh api repos/<owner>/<repo>/pulls`.
+3. **Verify rejected requests:**
+   - Attempt `gh pr create --head ao/other-namespace/bad --title "reject test" --body "test"` -> confirm rejection with `publication-blocked`, `stage=branch_binding`, `code=GITHUB_BROKER_BRANCH_FORBIDDEN`, and **no** personal-account PR created.
+4. **Verify successful request:**
+   - Commit and push on the session's exact AO-authorized head branch, then run `gh pr create --title "smoke test" --body "test"`.
+   - Confirm the returned PR URL exists on GitHub and its `user.login` matches the configured Worker App (`<worker-app>[bot]`), not the operator's personal account.
+   - Clean up by closing the smoke PR and deleting the disposable branch.

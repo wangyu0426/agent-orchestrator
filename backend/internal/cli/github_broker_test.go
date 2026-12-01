@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -324,5 +325,33 @@ func TestGitHubBrokerPRCreateFailsClosedOnStaleRunFile(t *testing.T) {
 	_, err := c.createWorkerPullRequest(t.Context(), "github.com", "org/repo", ghPRCreateFlags{title: "title"})
 	if err == nil || !strings.Contains(err.Error(), "stale run-file") {
 		t.Fatalf("create with stale run file error = %v, want fail-closed stale run-file error", err)
+	}
+}
+
+func TestFormatPublicationBlockedErrorIncludesHandoffAndRedactsSecrets(t *testing.T) {
+	syntheticSecret := "ghp_" + strings.Repeat("a", 36)
+	err := formatPublicationBlockedError(
+		t.Context(),
+		"agent-orchestrator-47",
+		"wangyu0426/agent-orchestrator",
+		"ao/scheduled-intake/issue-115",
+		"main",
+		errors.New("broker rejected token "+syntheticSecret),
+	)
+	msg := err.Error()
+	for _, want := range []string{
+		"publication-blocked",
+		"session=agent-orchestrator-47",
+		"repo=wangyu0426/agent-orchestrator",
+		"branch=ao/scheduled-intake/issue-115",
+		"base=main",
+		"do not fall back to personal credentials",
+	} {
+		if !strings.Contains(msg, want) {
+			t.Fatalf("expected %q in publication-blocked message: %s", want, msg)
+		}
+	}
+	if strings.Contains(msg, syntheticSecret) {
+		t.Fatalf("expected secret token to be redacted in publication-blocked message: %s", msg)
 	}
 }
