@@ -175,6 +175,19 @@ func (s *Service) List(ctx context.Context, projectID domain.ProjectID, includeI
 
 // Cancel cancels an active scheduled intake entry and clears any pending quota deferral.
 func (s *Service) Cancel(ctx context.Context, projectID domain.ProjectID, scheduleID, reason string) (domain.TrackerScheduledIntake, error) {
+	return s.cancel(ctx, projectID, scheduleID, reason, "")
+}
+
+// Reconcile closes a held schedule after the operator acknowledges the ambiguous session.
+func (s *Service) Reconcile(ctx context.Context, projectID domain.ProjectID, scheduleID, reason string, sessionID domain.SessionID) (domain.TrackerScheduledIntake, error) {
+	sessionID = domain.SessionID(strings.TrimSpace(string(sessionID)))
+	if sessionID == "" {
+		return domain.TrackerScheduledIntake{}, apierr.Invalid("INVALID_SESSION_ID", "reconciliation requires a session id", nil)
+	}
+	return s.cancel(ctx, projectID, scheduleID, reason, sessionID)
+}
+
+func (s *Service) cancel(ctx context.Context, projectID domain.ProjectID, scheduleID, reason string, reconcileSessionID domain.SessionID) (domain.TrackerScheduledIntake, error) {
 	release, err := trackerintake.AcquireScheduledAdmissionGate(ctx)
 	if err != nil {
 		return domain.TrackerScheduledIntake{}, err
@@ -199,6 +212,9 @@ func (s *Service) Cancel(ctx context.Context, projectID domain.ProjectID, schedu
 		)
 	}
 	if entry.Status == domain.TrackerScheduledIntakeCancelled {
+		if reconcileSessionID != "" && reconcileSessionID != entry.SessionID {
+			return domain.TrackerScheduledIntake{}, apierr.Conflict("SCHEDULED_INTAKE_RECONCILIATION_MISMATCH", "cancelled schedule does not match the acknowledged session", nil)
+		}
 		return entry, nil
 	}
 	now := s.clock().UTC()
@@ -208,7 +224,6 @@ func (s *Service) Cancel(ctx context.Context, projectID domain.ProjectID, schedu
 	if err != nil {
 		return domain.TrackerScheduledIntake{}, fmt.Errorf("reconcile sessions before cancel: %w", err)
 	}
-	var ambiguousSessionID domain.SessionID
 	for _, session := range sessions {
 		switch trackerintake.ClassifyScheduledSession(session, entry) {
 		case trackerintake.ScheduledSessionConfirmedDispatch:
@@ -224,26 +239,31 @@ func (s *Service) Cancel(ctx context.Context, projectID domain.ProjectID, schedu
 			return domain.TrackerScheduledIntake{}, apierr.Conflict("SCHEDULED_INTAKE_ALREADY_DISPATCHED",
 				fmt.Sprintf("scheduled intake %s was already dispatched as session %s", entry.ID, session.ID), nil)
 		case trackerintake.ScheduledSessionAmbiguousLaunch:
-			if ambiguousSessionID == "" {
-				ambiguousSessionID = session.ID
+			if entry.SessionID == "" {
+				entry.SessionID = session.ID
 			}
 		}
 	}
-	if ambiguousSessionID != "" {
-		entry.StatusReason = fmt.Sprintf("ambiguous launch: uncommitted session %s requires deliberate operator reconciliation", ambiguousSessionID)
+	if entry.SessionID != "" {
+		entry.StatusReason = trackerintake.ScheduledLaunchRecoveryMessage(entry)
 		entry.LastEvaluatedAt = now
 		entry.UpdatedAt = now
-		if err := s.store.UpdateTrackerScheduledIntakeState(ctx, entry); err != nil {
-			return domain.TrackerScheduledIntake{}, fmt.Errorf("record ambiguous scheduled session: %w", err)
+		if reconcileSessionID != entry.SessionID {
+			if err := s.store.UpdateTrackerScheduledIntakeState(ctx, entry); err != nil {
+				return domain.TrackerScheduledIntake{}, fmt.Errorf("record ambiguous scheduled session: %w", err)
+			}
+			return domain.TrackerScheduledIntake{}, apierr.Conflict("SCHEDULED_INTAKE_AMBIGUOUS_LAUNCH", entry.StatusReason, nil)
 		}
-		return domain.TrackerScheduledIntake{}, apierr.Conflict(
-			"SCHEDULED_INTAKE_AMBIGUOUS_LAUNCH",
-			fmt.Sprintf("scheduled intake %s has an ambiguous uncommitted session %s; inspect and reconcile before cancelling", entry.ID, ambiguousSessionID),
-			nil,
-		)
+	} else if reconcileSessionID != "" {
+		return domain.TrackerScheduledIntake{}, apierr.Conflict("SCHEDULED_INTAKE_NOT_AMBIGUOUS", "scheduled intake has no ambiguous launch to reconcile", nil)
 	}
 	reason = strings.TrimSpace(reason)
-	if reason == "" {
+	if reconcileSessionID != "" {
+		if reason != "" {
+			reason = ": " + reason
+		}
+		reason = "ambiguous launch closed by operator without retry" + reason
+	} else if reason == "" {
 		reason = "cancelled by owner"
 	}
 	entry.Status = domain.TrackerScheduledIntakeCancelled

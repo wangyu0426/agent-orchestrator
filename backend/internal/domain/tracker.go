@@ -209,6 +209,7 @@ func (s TrackerScheduledIntakeStatus) IsActive() bool {
 
 // TrackerScheduledIntake is an owner-authorized one-shot scheduled intake entry
 // with an explicit not-before admission instant and optional route constraints.
+// A SessionID on an active entry records an ambiguous launch hold.
 type TrackerScheduledIntake struct {
 	ID              string                       `json:"id"`
 	ProjectID       ProjectID                    `json:"projectId"`

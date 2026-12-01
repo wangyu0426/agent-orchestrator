@@ -301,7 +301,6 @@ func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord
 	}
 	var schedStore ScheduledIntakeStore
 	scheduledByIssue := make(map[domain.IssueID]domain.TrackerScheduledIntake)
-	ambiguousSchedules := make(map[domain.IssueID]domain.SessionID)
 	if ss, ok := o.store.(ScheduledIntakeStore); ok {
 		schedStore = ss
 		allSchedules, err := ss.ListTrackerScheduledIntakes(ctx, project.ID)
@@ -316,10 +315,8 @@ func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord
 				scheduledByIssue[key] = entry
 			}
 		}
-		// Reconcile persisted sessions against active schedules:
-		// - Confirmed launch completion -> mark dispatched.
-		// - Ambiguous uncommitted live session -> fail closed without duplicate spawn.
-		// - Terminated uncommitted failed seed -> safe to retry.
+		// A matching uncommitted launch holds admission even if the session
+		// terminated. Persist its ID so the hold survives loss of the session row.
 		if len(scheduledByIssue) > 0 {
 			sessions, err := o.store.ListAllSessions(ctx)
 			if err != nil {
@@ -338,9 +335,11 @@ func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord
 					entry.Status = domain.TrackerScheduledIntakeDispatched
 					scheduledByIssue[key] = entry
 				case ScheduledSessionAmbiguousLaunch:
-					ambiguousSchedules[key] = session.ID
-					o.updateScheduledIntakeStatus(ctx, schedStore, entry, entry.Status,
-						fmt.Sprintf("ambiguous launch: uncommitted session %s (inspect session and cancel schedule to recover)", session.ID), now)
+					if entry.SessionID == "" {
+						entry.SessionID = session.ID
+						scheduledByIssue[key] = entry
+						o.updateScheduledIntakeStatus(ctx, schedStore, entry, entry.Status, ScheduledLaunchRecoveryMessage(entry), now)
+					}
 				}
 			}
 		}
@@ -370,12 +369,10 @@ func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord
 			o.clearQuotaDeferral(ctx, project.ID, issueID, deferrals, "schedule terminal hold")
 			continue
 		}
-		if hasSched {
-			if ambSessID, ambiguous := ambiguousSchedules[scheduleKey]; ambiguous {
-				o.logger.Warn("tracker intake: failing closed on ambiguous scheduled launch",
-					"project", project.ID, "issue", issueID, "schedule_id", sched.ID, "session", ambSessID)
-				continue
-			}
+		if hasSched && sched.SessionID != "" {
+			o.logger.Warn("tracker intake: failing closed on ambiguous scheduled launch",
+				"project", project.ID, "issue", issueID, "schedule_id", sched.ID, "session", sched.SessionID)
+			continue
 		}
 		if seen[scheduleKey] {
 			o.clearQuotaDeferral(ctx, project.ID, issueID, deferrals, "session already exists")
@@ -601,7 +598,7 @@ func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord
 		}
 	}
 	for issueID, sched := range scheduledByIssue {
-		if !sched.Status.IsActive() || authorized[issueID] {
+		if !sched.Status.IsActive() || sched.SessionID != "" || authorized[issueID] {
 			continue
 		}
 		if seen[issueID] {
@@ -780,20 +777,18 @@ func ScheduledIntakeClientRequestPrefix(scheduleID string) string {
 type ScheduledSessionOutcome int
 
 const (
-	// ScheduledSessionNone means the session does not prove dispatch or
-	// ambiguity (including terminated uncommitted failed seed sessions, which
-	// are definitively safe to retry).
+	// ScheduledSessionNone means the session is unrelated to this launch.
 	ScheduledSessionNone ScheduledSessionOutcome = iota
 	// ScheduledSessionConfirmedDispatch means durable launch completion evidence
 	// (ClientRequestCommitted) proves the scheduled launch succeeded.
 	ScheduledSessionConfirmedDispatch
-	// ScheduledSessionAmbiguousLaunch means an uncommitted live session exists
+	// ScheduledSessionAmbiguousLaunch means an uncommitted session exists
 	// for this schedule; admission must fail closed until the operator recovers.
 	ScheduledSessionAmbiguousLaunch
 )
 
-// ClassifyScheduledSession distinguishes confirmed dispatch, ambiguous
-// uncommitted live launches, and definitively safe retries.
+// ClassifyScheduledSession distinguishes confirmed and ambiguous launches
+// from unrelated sessions.
 func ClassifyScheduledSession(session domain.SessionRecord, entry domain.TrackerScheduledIntake) ScheduledSessionOutcome {
 	if session.ProjectID != entry.ProjectID || ScheduledIssueKey(session.IssueID) != ScheduledIssueKey(entry.IssueID) {
 		return ScheduledSessionNone
@@ -807,6 +802,12 @@ func ClassifyScheduledSession(session domain.SessionRecord, entry domain.Tracker
 		return ScheduledSessionAmbiguousLaunch
 	}
 	return ScheduledSessionNone
+}
+
+// ScheduledLaunchRecoveryMessage describes how to close a held schedule.
+func ScheduledLaunchRecoveryMessage(entry domain.TrackerScheduledIntake) string {
+	return fmt.Sprintf("ambiguous launch: inspect session %s, then run ao intake cancel %s --project %s --reconcile-session %s to close the schedule without retrying",
+		entry.SessionID, entry.ID, entry.ProjectID, entry.SessionID)
 }
 
 // ScheduledIssueKey normalizes GitHub's case-insensitive repository identity

@@ -6052,6 +6052,7 @@ export interface components {
         };
         CancelScheduledIntakeRequest: {
             reason?: string;
+            reconcileSessionId?: null | string;
         };
         CancelSessionInterfaceTransitionResponse: {
             ok: boolean;

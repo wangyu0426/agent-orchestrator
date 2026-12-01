@@ -3,6 +3,7 @@ package trackerintake
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -395,7 +396,7 @@ func TestScheduledIntakeRecoversPersistedTerminatedSession(t *testing.T) {
 	}
 }
 
-func TestScheduledIntakeReconciliationIgnoresFailedSeedAndHonorsCompletedLaunch(t *testing.T) {
+func TestScheduledIntakeReconciliationHoldsUncommittedAndHonorsCompletedLaunch(t *testing.T) {
 	now := time.Date(2026, 12, 1, 20, 0, 0, 0, time.UTC)
 	project := domain.ProjectRecord{
 		ID:            "demo",
@@ -535,5 +536,67 @@ func TestScheduledIntakeReconciliationIgnoresFailedSeedAndHonorsCompletedLaunch(
 	}
 	if got := st3.getSchedule(schedAmbig.ID); got.Status != domain.TrackerScheduledIntakeScheduled || got.StatusReason == "" {
 		t.Fatalf("ambiguous schedule = %+v, want scheduled with operator recovery reason", got)
+	}
+}
+
+func TestScheduledIntakeAmbiguousHoldSurvivesObserverCleanup(t *testing.T) {
+	now := time.Date(2026, 12, 1, 20, 0, 0, 0, time.UTC)
+	project := domain.ProjectRecord{
+		ID: "demo", RepoOriginURL: "https://github.com/acme/demo.git",
+		Config: domain.ProjectConfig{TrackerIntake: domain.TrackerIntakeConfig{
+			Enabled: true, Provider: domain.TrackerProviderGitHub, Assignee: "owner",
+		}},
+	}
+	sched := domain.TrackerScheduledIntake{
+		ID: "sched_ambiguous", ProjectID: "demo", IssueID: "github:acme/demo#115",
+		NotBefore: now, Status: domain.TrackerScheduledIntakeScheduled,
+	}
+	issue := domain.Issue{
+		ID:    domain.TrackerID{Provider: domain.TrackerProviderGitHub, Native: "acme/demo#115"},
+		State: domain.IssueOpen, Assignees: []string{"owner"},
+	}
+	for _, tc := range []struct {
+		name       string
+		state      domain.NormalizedIssueState
+		terminated bool
+	}{
+		{"live unassigned", domain.IssueOpen, false},
+		{"terminated unassigned", domain.IssueOpen, true},
+		{"terminated closed", domain.IssueDone, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st := newScheduledFakeStore([]domain.ProjectRecord{project}, sched)
+			st.sessions = []domain.SessionRecord{{
+				ID: "demo-1", ProjectID: sched.ProjectID, IssueID: sched.IssueID,
+				IsTerminated: tc.terminated, ClientRequestID: ScheduledIntakeClientRequestPrefix(sched.ID) + "1",
+			}}
+			unauthorized := issue
+			unauthorized.State = tc.state
+			unauthorized.Assignees = nil
+			tracker := &scheduledFakeTracker{fakeTracker: &fakeTracker{}, byID: map[domain.TrackerID]domain.Issue{issue.ID: unauthorized}}
+			spawner := &scheduledFakeSpawner{}
+			poll := func() {
+				t.Helper()
+				obs := New(SingleTrackerResolver{Adapter: tracker}, st, spawner, Config{Clock: func() time.Time { return now }})
+				if err := obs.Poll(context.Background()); err != nil {
+					t.Fatal(err)
+				}
+				got := st.getSchedule(sched.ID)
+				if !got.Status.IsActive() || got.SessionID != "demo-1" || !strings.Contains(got.StatusReason, "--reconcile-session demo-1") {
+					t.Fatalf("ambiguous hold = %+v", got)
+				}
+				if len(spawner.calls) != 0 {
+					t.Fatalf("spawned %d workers under the hold", len(spawner.calls))
+				}
+			}
+			poll()
+
+			// The schedule retains the hold after restart and session removal,
+			// including after the issue is reopened or assigned again.
+			st.sessions = nil
+			poll()
+			tracker.issues = []domain.Issue{issue}
+			poll()
+		})
 	}
 }

@@ -14,7 +14,7 @@ One-shot scheduled tracker intake lets the project owner pre-authorize a specifi
 
 ## Operator authorization
 
-Schedule create/cancel require an explicit operator capability. Configure a high-entropy secret (at least 32 characters) in `AO_SCHEDULED_INTAKE_OWNER_TOKEN` for the daemon at startup and supply the same value only in the trusted operator CLI shell. Use a protected secret configuration or environment file; never put the value in an issue, a prompt, a project environment, logs, or command arguments. The daemon removes it from the environment before launching workers and retains a SHA-256 digest. Mutations fail closed when the capability is unset or wrong. List remains read-only. This is an application capability, not an OS security sandbox: same-UID untrusted workers may inspect daemon state or operator credentials unless isolated externally. Do not expose the mutation endpoints through a remote gateway.
+Schedule creation, cancellation and reconciliation require an explicit operator capability. Configure a high-entropy secret (at least 32 characters) in `AO_SCHEDULED_INTAKE_OWNER_TOKEN` for the daemon at startup and supply the same value only in the trusted operator CLI shell. Use a protected secret configuration or environment file; never put the value in an issue, a prompt, a project environment, logs, or command arguments. The daemon removes it from the environment before launching workers and retains a SHA-256 digest. Mutations fail closed when the capability is unset or wrong. List remains read-only. This is an application capability, not an OS security sandbox: same-UID untrusted workers may inspect daemon state or operator credentials unless isolated externally. Do not expose the mutation endpoints through a remote gateway.
 
 ## CLI commands
 
@@ -53,6 +53,16 @@ ao intake list --json
 ```bash
 ao intake cancel <schedule-id> --project agent-orchestrator --reason "postponed"
 ```
+
+### Reconcile an ambiguous launch
+
+A matching uncommitted session holds the schedule across daemon restarts, session termination, issue closure and unassignment. Ordinary cancellation returns a conflict with the session ID. Inspect the session and any work it produced, then acknowledge that session to close the schedule:
+
+```bash
+ao intake cancel <schedule-id> --project agent-orchestrator --reconcile-session <session-id>
+```
+
+Reconciliation records the session ID on the cancelled schedule and leaves the session untouched. The cancelled schedule continues to block ordinary tracker intake. Only create a new schedule after verifying that running the issue again would be safe.
 
 ## Local smoke test (mocked worker, future timestamp)
 

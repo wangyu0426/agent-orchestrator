@@ -25,6 +25,7 @@ type ScheduledIntakeService interface {
 	Create(ctx context.Context, projectID domain.ProjectID, req scheduledintakesvc.CreateRequest) (domain.TrackerScheduledIntake, error)
 	List(ctx context.Context, projectID domain.ProjectID, includeInactive bool) ([]domain.TrackerScheduledIntake, error)
 	Cancel(ctx context.Context, projectID domain.ProjectID, scheduleID, reason string) (domain.TrackerScheduledIntake, error)
+	Reconcile(ctx context.Context, projectID domain.ProjectID, scheduleID, reason string, sessionID domain.SessionID) (domain.TrackerScheduledIntake, error)
 }
 
 // authorizeScheduledIntakeMutation requires a separate operator capability.
@@ -120,7 +121,13 @@ func (c *ProjectsController) cancelScheduledIntake(w http.ResponseWriter, r *htt
 	}
 	projectID := domain.ProjectID(chi.URLParam(r, "id"))
 	scheduleID := chi.URLParam(r, "scheduleID")
-	entry, err := c.ScheduledIntakes.Cancel(r.Context(), projectID, scheduleID, req.Reason)
+	var entry domain.TrackerScheduledIntake
+	var err error
+	if req.ReconcileSessionID != nil {
+		entry, err = c.ScheduledIntakes.Reconcile(r.Context(), projectID, scheduleID, req.Reason, *req.ReconcileSessionID)
+	} else {
+		entry, err = c.ScheduledIntakes.Cancel(r.Context(), projectID, scheduleID, req.Reason)
+	}
 	if err != nil {
 		envelope.WriteError(w, r, err)
 		return

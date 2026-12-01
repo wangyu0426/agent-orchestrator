@@ -46,7 +46,8 @@ type createScheduledIntakeDTO struct {
 }
 
 type cancelScheduledIntakeDTO struct {
-	Reason string `json:"reason,omitempty"`
+	Reason             string `json:"reason,omitempty"`
+	ReconcileSessionID string `json:"reconcileSessionId,omitempty"`
 }
 
 func newIntakeCommand(ctx *commandContext) *cobra.Command {
@@ -153,7 +154,7 @@ func newIntakeListCommand(ctx *commandContext) *cobra.Command {
 			for _, item := range response.Items {
 				route := formatScheduledRoute(item)
 				reason := item.StatusReason
-				if item.SessionID != "" {
+				if item.SessionID != "" && reason == "" {
 					reason = "session=" + item.SessionID
 				}
 				if _, err := fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
@@ -171,7 +172,7 @@ func newIntakeListCommand(ctx *commandContext) *cobra.Command {
 }
 
 func newIntakeCancelCommand(ctx *commandContext) *cobra.Command {
-	var project, reason string
+	var project, reason, reconcileSessionID string
 	var jsonOutput bool
 	cmd := &cobra.Command{
 		Use:   "cancel <schedule-id>",
@@ -182,13 +183,17 @@ func newIntakeCancelCommand(ctx *commandContext) *cobra.Command {
 			if scheduleID == "" {
 				return usageError{errors.New("schedule id is required")}
 			}
+			body := cancelScheduledIntakeDTO{Reason: strings.TrimSpace(reason), ReconcileSessionID: strings.TrimSpace(reconcileSessionID)}
+			if cmd.Flags().Changed("reconcile-session") && body.ReconcileSessionID == "" {
+				return usageError{errors.New("--reconcile-session requires a session id")}
+			}
 			resolved, err := ctx.resolveSpawnProject(cmd.Context(), project)
 			if err != nil {
 				return err
 			}
 			var response scheduledIntakeDTO
 			path := "projects/" + url.PathEscape(resolved.ID) + "/scheduled-intakes/" + url.PathEscape(scheduleID) + "/cancel"
-			if err := postScheduledIntake(ctx, cmd, path, cancelScheduledIntakeDTO{Reason: strings.TrimSpace(reason)}, &response); err != nil {
+			if err := postScheduledIntake(ctx, cmd, path, body, &response); err != nil {
 				return err
 			}
 			if jsonOutput {
@@ -200,6 +205,7 @@ func newIntakeCancelCommand(ctx *commandContext) *cobra.Command {
 	}
 	cmd.Flags().StringVar(&project, "project", "", "Project id (default: AO_PROJECT_ID, current session, or current registered repo)")
 	cmd.Flags().StringVar(&reason, "reason", "", "Optional cancellation reason")
+	cmd.Flags().StringVar(&reconcileSessionID, "reconcile-session", "", "Acknowledge the ambiguous session ID and close the schedule without retrying")
 	cmd.Flags().BoolVar(&jsonOutput, "json", false, "Print JSON")
 	return cmd
 }

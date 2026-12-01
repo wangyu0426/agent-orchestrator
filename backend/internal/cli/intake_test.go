@@ -36,6 +36,11 @@ func TestIntakeCLIValidation(t *testing.T) {
 			args: []string{"intake", "cancel", "--project", "demo"},
 			want: "accepts 1 arg",
 		},
+		{
+			name: "reconciliation missing session id",
+			args: []string{"intake", "cancel", "sched_abc", "--reconcile-session", ""},
+			want: "--reconcile-session requires a session id",
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -97,6 +102,8 @@ func TestIntakeCLIScheduleListCancel(t *testing.T) {
 					NotBefore:     "2026-12-01T20:00:00Z",
 					Harness:       "codex",
 					AllowFallback: false,
+					SessionID:     "demo-1",
+					StatusReason:  "ambiguous launch: inspect session demo-1",
 					Status:        "scheduled",
 				}},
 			})
@@ -141,7 +148,7 @@ func TestIntakeCLIScheduleListCancel(t *testing.T) {
 	if err != nil {
 		t.Fatalf("list err = %v, stderr = %s", err, stderr)
 	}
-	if !strings.Contains(out, "sched_abc") || !strings.Contains(out, "codex (no-fallback)") {
+	if !strings.Contains(out, "sched_abc") || !strings.Contains(out, "codex (no-fallback)") || !strings.Contains(out, "ambiguous launch: inspect session demo-1") {
 		t.Fatalf("list stdout = %q", out)
 	}
 
@@ -151,5 +158,10 @@ func TestIntakeCLIScheduleListCancel(t *testing.T) {
 	}
 	if gotCancel.Reason != "not needed" || !strings.Contains(out, "cancelled sched_abc") {
 		t.Fatalf("cancel got=%+v stdout=%q", gotCancel, out)
+	}
+
+	out, stderr, err = executeCLI(t, deps, "intake", "cancel", "sched_abc", "--project", "demo", "--reconcile-session", "demo-1")
+	if err != nil || gotCancel.ReconcileSessionID != "demo-1" || !strings.Contains(out, "cancelled sched_abc") {
+		t.Fatalf("reconcile got=%+v stdout=%q stderr=%q err=%v", gotCancel, out, stderr, err)
 	}
 }

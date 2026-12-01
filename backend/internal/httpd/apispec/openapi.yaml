@@ -17984,6 +17984,11 @@ components:
       properties:
         reason:
           type: string
+        reconcileSessionId:
+          minLength: 1
+          type:
+          - "null"
+          - string
       type: object
     CancelSessionInterfaceTransitionResponse:
       properties:

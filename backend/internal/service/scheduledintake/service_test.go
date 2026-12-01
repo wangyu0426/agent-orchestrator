@@ -3,6 +3,7 @@ package scheduledintake_test
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -219,7 +220,7 @@ func TestScheduledIntakeCancelReconciliationLaunchEvidenceAndStaleDeferral(t *te
 
 	// [P1] Terminated uncommitted scheduled attempt (ClientRequestCommitted=false)
 	// MUST remain ambiguous and return an explicit conflict on Cancel.
-	if _, err := st.CreateSession(ctx, domain.SessionRecord{
+	ambiguous, err := st.CreateSession(ctx, domain.SessionRecord{
 		ProjectID:              "demo",
 		IssueID:                "github:acme/demo#201",
 		Kind:                   domain.KindWorker,
@@ -230,13 +231,33 @@ func TestScheduledIntakeCancelReconciliationLaunchEvidenceAndStaleDeferral(t *te
 		ClientRequestCommitted: false,
 		CreatedAt:              now.Add(time.Second),
 		UpdatedAt:              now.Add(time.Second),
-	}); err != nil {
+	})
+	if err != nil {
 		t.Fatalf("CreateSession terminated uncommitted: %v", err)
 	}
 	var apiErr *apierr.Error
 	_, err = svc.Cancel(ctx, "demo", entry.ID, "abort after terminated uncommitted attempt")
 	if !errors.As(err, &apiErr) || apiErr.Code != "SCHEDULED_INTAKE_AMBIGUOUS_LAUNCH" {
 		t.Fatalf("Cancel with terminated uncommitted session err = %v, want SCHEDULED_INTAKE_AMBIGUOUS_LAUNCH", err)
+	}
+
+	if !strings.Contains(apiErr.Message, "--reconcile-session "+string(ambiguous.ID)) {
+		t.Fatalf("conflict lacks reconciliation guidance: %q", apiErr.Message)
+	}
+	if _, err := svc.Reconcile(ctx, "demo", entry.ID, "", "other-session"); !errors.As(err, &apiErr) || apiErr.Code != "SCHEDULED_INTAKE_AMBIGUOUS_LAUNCH" {
+		t.Fatalf("Reconcile with mismatched session err = %v", err)
+	}
+	svc = scheduledintake.New(st, domain.ProjectDefaults{}, func() time.Time { return now })
+	held, ok, err := st.GetTrackerScheduledIntake(ctx, entry.ID)
+	if err != nil || !ok || !held.Status.IsActive() || held.SessionID != ambiguous.ID {
+		t.Fatalf("persisted hold = %+v, found=%v err=%v", held, ok, err)
+	}
+	for range 2 {
+		reconciled, err := svc.Reconcile(ctx, "demo", entry.ID, "session inspected", ambiguous.ID)
+		if err != nil || reconciled.Status != domain.TrackerScheduledIntakeCancelled || reconciled.SessionID != ambiguous.ID ||
+			!reconciled.DispatchedAt.IsZero() || !strings.Contains(reconciled.StatusReason, "without retry") {
+			t.Fatalf("reconciled schedule = %+v, err=%v", reconciled, err)
+		}
 	}
 
 	// [P1] Successful completed session (IsTerminated=true, ClientRequestCommitted=true) MUST block Cancel.
@@ -248,6 +269,10 @@ func TestScheduledIntakeCancelReconciliationLaunchEvidenceAndStaleDeferral(t *te
 	if err != nil {
 		t.Fatalf("Create 202: %v", err)
 	}
+	if _, err := svc.Reconcile(ctx, "demo", entry2.ID, "", ambiguous.ID); !errors.As(err, &apiErr) || apiErr.Code != "SCHEDULED_INTAKE_NOT_AMBIGUOUS" {
+		t.Fatalf("Reconcile without ambiguity err = %v", err)
+	}
+
 	completed, err := st.CreateSession(ctx, domain.SessionRecord{
 		ProjectID:              "demo",
 		IssueID:                "github:acme/demo#202",

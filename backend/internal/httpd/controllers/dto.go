@@ -4856,6 +4856,8 @@ type CreateScheduledIntakeRequest struct {
 // CancelScheduledIntakeRequest is the optional body of POST /projects/{id}/scheduled-intakes/{scheduleID}/cancel.
 type CancelScheduledIntakeRequest struct {
 	Reason string `json:"reason,omitempty"`
+	// ReconcileSessionID acknowledges the ambiguous session and closes the schedule without retrying.
+	ReconcileSessionID *domain.SessionID `json:"reconcileSessionId,omitempty" minLength:"1"`
 }
 
 // ScheduledIntakeListResponse is the response of GET /scheduled-intakes and GET /projects/{id}/scheduled-intakes.
