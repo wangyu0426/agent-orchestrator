@@ -16,6 +16,7 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/apierr"
 	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/apispec"
 	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/envelope"
+	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/requestscope"
 	scheduledintakesvc "github.com/aoagents/agent-orchestrator/backend/internal/service/scheduledintake"
 )
 
@@ -29,6 +30,10 @@ type ScheduledIntakeService interface {
 // authorizeScheduledIntakeMutation requires a separate operator capability.
 // The loopback listener and a caller-session header are not authentication.
 func (c *ProjectsController) authorizeScheduledIntakeMutation(w http.ResponseWriter, r *http.Request) bool {
+	if requestscope.IsLAN(r.Context()) {
+		envelope.WriteError(w, r, apierr.Forbidden("LOOPBACK_ONLY", "scheduled intake mutations are loopback-only"))
+		return false
+	}
 	token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
 	digest := sha256.Sum256([]byte(token))
 	if !ok || token == "" || c.IntakeOwnerDigest == ([32]byte{}) ||
