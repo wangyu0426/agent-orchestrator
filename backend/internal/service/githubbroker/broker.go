@@ -146,17 +146,20 @@ type sessionGrant struct {
 type Broker struct {
 	provider TokenMinter
 	// allowedRepos maps normalized lowercase "owner/repo" -> repo name (without owner).
-	allowedRepos            map[string]string
-	githubHost              string
-	permissions             map[string]string
-	grantsPath              string
-	apiBaseURL              string
-	httpClient              *http.Client
-	createPR                bool
-	logger                  *slog.Logger
-	sessionActive           func(ctx context.Context, id domain.SessionID) (bool, error)
-	branchResolver          func(ctx context.Context, id domain.SessionID) (map[string]RepositoryBranch, error)
-	permissionScopeResolver func(ctx context.Context, sessionID domain.SessionID, projectID domain.ProjectID, repository string) (WorkerPermissionScope, error)
+	allowedRepos             map[string]string
+	githubHost               string
+	permissions              map[string]string
+	grantsPath               string
+	apiBaseURL               string
+	httpClient               *http.Client
+	createPR                 bool
+	logger                   *slog.Logger
+	sessionActive            func(ctx context.Context, id domain.SessionID) (bool, error)
+	branchResolver           func(ctx context.Context, id domain.SessionID) (map[string]RepositoryBranch, error)
+	permissionScopeResolver  func(ctx context.Context, sessionID domain.SessionID, projectID domain.ProjectID, repository string) (WorkerPermissionScope, error)
+	publicationStateRecorder func(ctx context.Context, id domain.SessionID, state *domain.SessionPublicationBlocked) error
+	publicationStateClearer  func(ctx context.Context, id domain.SessionID, repository, head, base, headSHA string) error
+	localCommitResolver      func(ctx context.Context, id domain.SessionID, repository, branch string) (string, error)
 
 	mu         sync.RWMutex
 	createPRMu sync.Mutex
@@ -327,6 +330,39 @@ func (b *Broker) SetWorkerPermissionScopeResolver(fn func(ctx context.Context, s
 	}
 	b.mu.Lock()
 	b.permissionScopeResolver = fn
+	b.mu.Unlock()
+}
+
+// SetPublicationStateRecorder installs the durable callback that persists
+// redacted PR publication-blocked state on a session.
+func (b *Broker) SetPublicationStateRecorder(fn func(ctx context.Context, id domain.SessionID, state *domain.SessionPublicationBlocked) error) {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	b.publicationStateRecorder = fn
+	b.mu.Unlock()
+}
+
+// SetPublicationStateClearer installs the conditional callback that clears a
+// persisted publication-blocked state only when the verified PR matches.
+func (b *Broker) SetPublicationStateClearer(fn func(ctx context.Context, id domain.SessionID, repository, head, base, headSHA string) error) {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	b.publicationStateClearer = fn
+	b.mu.Unlock()
+}
+
+// SetLocalCommitResolver installs the lookup that resolves the local 40-char
+// commit SHA for refs/heads/<branch> in the session's registered worktree.
+func (b *Broker) SetLocalCommitResolver(fn func(ctx context.Context, id domain.SessionID, repository, branch string) (string, error)) {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	b.localCommitResolver = fn
 	b.mu.Unlock()
 }
 

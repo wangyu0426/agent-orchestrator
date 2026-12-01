@@ -528,6 +528,10 @@ type SessionRecord struct {
 	// branch-state reconcile writes it only when a fact changes; nil until the first
 	// observation, and a failed git read keeps the last known value.
 	BranchState *SessionBranchState `json:"branchState,omitempty"`
+	// PublicationBlocked records a durable, redacted PR publication failure and
+	// verified operator handoff facts. It survives daemon restart/adoption and
+	// clears only on verified recovery/claim or explicit operator resolution.
+	PublicationBlocked *SessionPublicationBlocked `json:"publicationBlocked,omitempty"`
 	// BranchNaming is set while a task's generated branch name is on the way:
 	// from the start of naming until the background rename settles. Clients keep
 	// the temporary branch private meanwhile. Written only by its narrow setter.
@@ -602,6 +606,68 @@ type SessionBranchState struct {
 	// Conflicts reports that merging the branch into Base would conflict, read
 	// locally before any provider says so. False also covers "could not tell".
 	Conflicts bool `json:"conflicts"`
+}
+
+// SessionPublicationProvenance distinguishes how the commit SHA recorded for
+// a blocked PR publication was obtained.
+type SessionPublicationProvenance string
+
+const (
+	// PublicationProvenanceUnresolved means neither a remote ref nor a matching
+	// local branch ref could be verified.
+	PublicationProvenanceUnresolved SessionPublicationProvenance = "unresolved"
+	// PublicationProvenanceLocalCommit means the SHA was read from the matching
+	// local branch ref, while remote verification was not feasible.
+	PublicationProvenanceLocalCommit SessionPublicationProvenance = "local_commit"
+	// PublicationProvenanceUnpushedLocal means the SHA was read from the matching
+	// local branch ref and remote verification confirmed it is not pushed (absent
+	// or different remote tip).
+	PublicationProvenanceUnpushedLocal SessionPublicationProvenance = "unpushed_local"
+	// PublicationProvenanceVerifiedPushed means the SHA was verified against the
+	// remote repository ref using repository-scoped credentials.
+	PublicationProvenanceVerifiedPushed SessionPublicationProvenance = "verified_pushed"
+)
+
+// SessionPublicationBlocked records a durable, redacted PR publication failure
+// and actionable operator handoff facts.
+type SessionPublicationBlocked struct {
+	Stage            string                       `json:"stage"`
+	Code             string                       `json:"code"`
+	Reason           string                       `json:"reason"`
+	Repository       string                       `json:"repository,omitempty"`
+	Head             string                       `json:"head,omitempty"`
+	Base             string                       `json:"base,omitempty"`
+	CommitSHA        string                       `json:"commitSha,omitempty"`
+	CommitProvenance SessionPublicationProvenance `json:"commitProvenance" enum:"unresolved,local_commit,unpushed_local,verified_pushed"`
+	NextAction       string                       `json:"nextAction"`
+	BlockedAt        time.Time                    `json:"blockedAt"`
+}
+
+// MatchesRecovery reports whether a verified PR (by repository, head, base,
+// and optional head commit SHA) matches this blocked publication closely enough
+// to clear it automatically. Missing persisted identity is handled
+// conservatively (returns false) so unrelated PRs cannot clear a block.
+func (b *SessionPublicationBlocked) MatchesRecovery(repository, head, base, headSHA string) bool {
+	if b == nil {
+		return false
+	}
+	if strings.TrimSpace(b.Repository) == "" || strings.TrimSpace(b.Head) == "" {
+		return false
+	}
+	if !strings.EqualFold(strings.TrimSpace(b.Repository), strings.TrimSpace(repository)) {
+		return false
+	}
+	if strings.TrimSpace(head) != strings.TrimSpace(b.Head) {
+		return false
+	}
+	if strings.TrimSpace(b.Base) != "" && strings.TrimSpace(base) != strings.TrimSpace(b.Base) {
+		return false
+	}
+	if strings.TrimSpace(b.CommitSHA) != "" &&
+		!strings.EqualFold(strings.TrimSpace(b.CommitSHA), strings.TrimSpace(headSHA)) {
+		return false
+	}
+	return true
 }
 
 // SessionProvisionStepID names one stage of an asynchronous Chat start.

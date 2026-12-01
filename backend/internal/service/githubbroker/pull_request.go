@@ -11,12 +11,17 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/service/githubapp"
 )
 
-const maxPRCreateBodyBytes = 64 << 10
+const (
+	maxPRCreateBodyBytes      = 64 << 10
+	publicationVerifyTimeout  = 3 * time.Second
+	publicationPersistTimeout = 5 * time.Second
+)
 
 // PRCreateError carries structured, redacted rejection metadata so HTTP and CLI
 // layers can distinguish local branch/session rejections from token mint and
@@ -71,6 +76,7 @@ type githubPullRequest struct {
 	} `json:"user"`
 	Head struct {
 		Ref  string `json:"ref"`
+		SHA  string `json:"sha"`
 		Repo *struct {
 			FullName string `json:"full_name"`
 		} `json:"repo"`
@@ -106,6 +112,10 @@ func (b *Broker) CreatePullRequest(ctx context.Context, req PullRequestCreateReq
 		base:          strings.TrimSpace(req.Base),
 		result:        "rejected",
 	}
+	var (
+		authorized bool
+		prToken    string
+	)
 	reject := func(stage, code string, err error) (PullRequestCreateResponse, error) {
 		logFields.stage = stage
 		logFields.code = code
@@ -113,6 +123,9 @@ func (b *Broker) CreatePullRequest(ctx context.Context, req PullRequestCreateReq
 			logFields.reason = githubapp.Redact(err.Error())
 		}
 		b.logPRCreate(logFields)
+		if authorized {
+			b.recordPublicationBlocked(ctx, req.SessionID, stage, code, err, logFields.repository, logFields.requestedHead, logFields.base, prToken)
+		}
 		return PullRequestCreateResponse{}, &PRCreateError{
 			Stage:          stage,
 			Code:           code,
@@ -120,6 +133,14 @@ func (b *Broker) CreatePullRequest(ctx context.Context, req PullRequestCreateReq
 			RequestedHead:  logFields.requestedHead,
 			Err:            err,
 		}
+	}
+	succeed := func(result string, resp PullRequestCreateResponse, headSHA string) (PullRequestCreateResponse, error) {
+		logFields.stage = "complete"
+		logFields.result = result
+		logFields.actualActor = resp.Author
+		b.logPRCreate(logFields)
+		b.clearPublicationBlocked(ctx, req.SessionID, resp.Repository, resp.Head, resp.Base, headSHA)
+		return resp, nil
 	}
 
 	b.createPRMu.Lock()
@@ -132,6 +153,7 @@ func (b *Broker) CreatePullRequest(ctx context.Context, req PullRequestCreateReq
 	if err != nil {
 		return reject("auth", authErrorCode(err), err)
 	}
+	authorized = true
 	if !b.createPR {
 		return reject("auth", "GITHUB_BROKER_DISABLED", ErrDisabled)
 	}
@@ -181,8 +203,8 @@ func (b *Broker) CreatePullRequest(ctx context.Context, req PullRequestCreateReq
 		base = binding.Base
 	}
 	logFields.base = base
-	if !validBranchName(base) {
-		return reject("request_validation", "GITHUB_BROKER_INVALID_REQUEST", fmt.Errorf("%w: base branch is required", ErrInvalidRequest))
+	if base != "" && !validBranchName(base) {
+		return reject("request_validation", "GITHUB_BROKER_INVALID_REQUEST", fmt.Errorf("%w: invalid base branch %q", ErrInvalidRequest, base))
 	}
 	if binding.Base != "" && base != binding.Base {
 		b.logger.Warn("github worker pull request base differs from tracked session base",
@@ -218,12 +240,33 @@ func (b *Broker) CreatePullRequest(ctx context.Context, req PullRequestCreateReq
 	if err != nil {
 		return reject("token_mint", tokenMintErrorCode(err), err)
 	}
+	prToken = token
+	if base == "" {
+		resolvedBase, baseErr := b.resolveRepoDefaultBranch(ctx, token, fullRepo)
+		if isUnauthorizedAPI(baseErr) {
+			token, err = b.refreshPRToken(ctx, tokenReq, fullRepo)
+			if err != nil {
+				return reject("token_mint", tokenMintErrorCode(err), err)
+			}
+			prToken = token
+			resolvedBase, baseErr = b.resolveRepoDefaultBranch(ctx, token, fullRepo)
+		}
+		if baseErr != nil || !validBranchName(resolvedBase) {
+			if baseErr != nil {
+				return reject("request_validation", "GITHUB_BROKER_INVALID_REQUEST", fmt.Errorf("%w: base branch is required; repository default branch could not be resolved: %w", ErrInvalidRequest, baseErr))
+			}
+			return reject("request_validation", "GITHUB_BROKER_INVALID_REQUEST", fmt.Errorf("%w: base branch is required; repository default branch is empty or invalid", ErrInvalidRequest))
+		}
+		base = resolvedBase
+		logFields.base = base
+	}
 	prs, err := b.findMatchingPullRequests(ctx, token, fullRepo, head, base)
 	if isUnauthorizedAPI(err) {
 		token, err = b.refreshPRToken(ctx, tokenReq, fullRepo)
 		if err != nil {
 			return reject("token_mint", tokenMintErrorCode(err), err)
 		}
+		prToken = token
 		prs, err = b.findMatchingPullRequests(ctx, token, fullRepo, head, base)
 	}
 	if err != nil {
@@ -240,11 +283,7 @@ func (b *Broker) CreatePullRequest(ctx context.Context, req PullRequestCreateReq
 			logFields.actualActor = response.Author
 			return reject("pr_verification", "GITHUB_BROKER_PULL_REQUEST_CONFLICT", fmt.Errorf("%w: %s", ErrPullRequestConflict, response.State))
 		}
-		logFields.stage = "complete"
-		logFields.result = "existing"
-		logFields.actualActor = response.Author
-		b.logPRCreate(logFields)
-		return response, nil
+		return succeed("existing", response, pullRequestHeadSHA(prs))
 	}
 
 	// Revalidate current capability and session liveness immediately before POST
@@ -263,15 +302,12 @@ func (b *Broker) CreatePullRequest(ctx context.Context, req PullRequestCreateReq
 		if err != nil {
 			return reject("token_mint", tokenMintErrorCode(err), err)
 		}
+		prToken = token
 		prs, err = b.findMatchingPullRequests(ctx, token, fullRepo, head, base)
 		if err == nil && len(prs) > 0 {
 			response, verifyErr := b.verifyPR(prs, fullRepo, head, base, expectedActor, true)
 			if verifyErr == nil && strings.EqualFold(response.State, "open") {
-				logFields.stage = "complete"
-				logFields.result = "recovered_after_auth_refresh"
-				logFields.actualActor = response.Author
-				b.logPRCreate(logFields)
-				return response, nil
+				return succeed("recovered_after_auth_refresh", response, pullRequestHeadSHA(prs))
 			}
 			logFields.actualActor = pullRequestActor(prs)
 			if verifyErr != nil {
@@ -298,11 +334,7 @@ func (b *Broker) CreatePullRequest(ctx context.Context, req PullRequestCreateReq
 				return reject("pr_verification", prVerifyErrorCode(verifyErr), verifyErr)
 			}
 			if strings.EqualFold(response.State, "open") {
-				logFields.stage = "complete"
-				logFields.result = "recovered"
-				logFields.actualActor = response.Author
-				b.logPRCreate(logFields)
-				return response, nil
+				return succeed("recovered", response, pullRequestHeadSHA(prs))
 			}
 		}
 		if postErr != nil {
@@ -321,11 +353,7 @@ func (b *Broker) CreatePullRequest(ctx context.Context, req PullRequestCreateReq
 		if lookupErr == nil && len(prs) > 0 {
 			response, verifyErr := b.verifyPR(prs, fullRepo, head, base, expectedActor, true)
 			if verifyErr == nil && strings.EqualFold(response.State, "open") {
-				logFields.stage = "complete"
-				logFields.result = "recovered"
-				logFields.actualActor = response.Author
-				b.logPRCreate(logFields)
-				return response, nil
+				return succeed("recovered", response, pullRequestHeadSHA(prs))
 			}
 			logFields.actualActor = pullRequestActor(prs)
 			if verifyErr != nil {
@@ -339,10 +367,7 @@ func (b *Broker) CreatePullRequest(ctx context.Context, req PullRequestCreateReq
 	if err != nil {
 		return reject("pr_verification", prVerifyErrorCode(err), err)
 	}
-	logFields.stage = "complete"
-	logFields.result = "created"
-	b.logPRCreate(logFields)
-	return response, nil
+	return succeed("created", response, strings.TrimSpace(created.Head.SHA))
 }
 
 func (b *Broker) mintPRToken(ctx context.Context, req githubapp.ScopedTokenRequest, fullRepo string) (string, error) {
@@ -662,4 +687,218 @@ func validateAPIBaseURL(raw string) error {
 		}
 	}
 	return errors.New("HTTPS is required except for loopback test/development servers")
+}
+
+func (b *Broker) snapshotPublicationHooks() (
+	recorder func(context.Context, domain.SessionID, *domain.SessionPublicationBlocked) error,
+	clearer func(context.Context, domain.SessionID, string, string, string, string) error,
+	localResolver func(context.Context, domain.SessionID, string, string) (string, error),
+) {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return b.publicationStateRecorder, b.publicationStateClearer, b.localCommitResolver
+}
+
+func (b *Broker) recordPublicationBlocked(ctx context.Context, sessionID domain.SessionID, stage, code string, err error, fullRepo, head, base, token string) {
+	recorder, _, localResolver := b.snapshotPublicationHooks()
+	if recorder == nil || sessionID == "" {
+		return
+	}
+	reason := ""
+	if err != nil {
+		reason = githubapp.Redact(err.Error())
+	}
+	verifyCtx, cancelVerify := context.WithTimeout(context.WithoutCancel(ctx), publicationVerifyTimeout)
+	commitSHA, provenance := b.resolvePublicationCommit(verifyCtx, sessionID, localResolver, token, fullRepo, head)
+	cancelVerify()
+
+	state := &domain.SessionPublicationBlocked{
+		Stage:            stage,
+		Code:             code,
+		Reason:           reason,
+		Repository:       fullRepo,
+		Head:             head,
+		Base:             base,
+		CommitSHA:        commitSHA,
+		CommitProvenance: provenance,
+		NextAction:       buildPublicationNextAction(sessionID, fullRepo, head, base, commitSHA, provenance),
+		BlockedAt:        time.Now().UTC(),
+	}
+	persistCtx, cancelPersist := context.WithTimeout(context.WithoutCancel(ctx), publicationPersistTimeout)
+	defer cancelPersist()
+	if recErr := recorder(persistCtx, sessionID, state); recErr != nil {
+		b.logger.Warn("failed to persist publication-blocked state",
+			"session", sessionID,
+			"stage", stage,
+			"code", code,
+			"err", githubapp.Redact(recErr.Error()),
+		)
+	}
+}
+
+func (b *Broker) clearPublicationBlocked(ctx context.Context, sessionID domain.SessionID, fullRepo, head, base, headSHA string) {
+	_, clearer, _ := b.snapshotPublicationHooks()
+	if clearer == nil || sessionID == "" {
+		return
+	}
+	clearCtx, cancelClear := context.WithTimeout(context.WithoutCancel(ctx), publicationPersistTimeout)
+	defer cancelClear()
+	if clearErr := clearer(clearCtx, sessionID, fullRepo, head, base, headSHA); clearErr != nil {
+		b.logger.Warn("failed to clear publication-blocked state",
+			"session", sessionID,
+			"err", githubapp.Redact(clearErr.Error()),
+		)
+	}
+}
+
+func pullRequestHeadSHA(prs []githubPullRequest) string {
+	if len(prs) == 1 {
+		return strings.TrimSpace(prs[0].Head.SHA)
+	}
+	return ""
+}
+
+func (b *Broker) resolvePublicationCommit(
+	ctx context.Context,
+	sessionID domain.SessionID,
+	localResolver func(context.Context, domain.SessionID, string, string) (string, error),
+	token, fullRepo, head string,
+) (string, domain.SessionPublicationProvenance) {
+	localSHA := ""
+	if localResolver != nil && fullRepo != "" && validBranchName(head) {
+		if sha, err := localResolver(ctx, sessionID, fullRepo, head); err == nil && isFullCommitSHA(sha) {
+			localSHA = strings.ToLower(strings.TrimSpace(sha))
+		}
+	}
+	if token != "" && fullRepo != "" && validBranchName(head) {
+		remoteSHA, found, remoteErr := b.lookupRemoteBranchSHA(ctx, token, fullRepo, head)
+		if remoteErr == nil {
+			if found && isFullCommitSHA(remoteSHA) {
+				remoteSHA = strings.ToLower(strings.TrimSpace(remoteSHA))
+				if localSHA == "" || localSHA == remoteSHA {
+					return remoteSHA, domain.PublicationProvenanceVerifiedPushed
+				}
+				// Remote tip differs from localSHA; without verifying ancestry,
+				// localSHA may already be an ancestor of remoteSHA, so keep it
+				// unverified rather than claiming unpushed_local.
+				return localSHA, domain.PublicationProvenanceLocalCommit
+			}
+			if !found {
+				if localSHA != "" {
+					return localSHA, domain.PublicationProvenanceUnpushedLocal
+				}
+				return "", domain.PublicationProvenanceUnresolved
+			}
+		}
+	}
+	if localSHA != "" {
+		return localSHA, domain.PublicationProvenanceLocalCommit
+	}
+	return "", domain.PublicationProvenanceUnresolved
+}
+
+func (b *Broker) lookupRemoteBranchSHA(ctx context.Context, token, fullRepo, head string) (sha string, found bool, err error) {
+	escapedHead := escapeGitRefPath(head)
+	status, body, err := b.workerAPI(ctx, token, http.MethodGet, githubRepoPath(fullRepo)+"/git/ref/heads/"+escapedHead, nil)
+	if err != nil {
+		return "", false, err
+	}
+	if status == http.StatusNotFound {
+		return "", false, nil
+	}
+	if status != http.StatusOK {
+		return "", false, apiStatusError("verify remote branch ref", status, body)
+	}
+	var ref struct {
+		Ref    string `json:"ref"`
+		Object struct {
+			SHA string `json:"sha"`
+		} `json:"object"`
+	}
+	if err := json.Unmarshal(body, &ref); err != nil {
+		return "", false, err
+	}
+	if ref.Ref != "" && ref.Ref != "refs/heads/"+head {
+		return "", false, nil
+	}
+	if !isFullCommitSHA(ref.Object.SHA) {
+		return "", false, nil
+	}
+	return strings.ToLower(strings.TrimSpace(ref.Object.SHA)), true, nil
+}
+
+func (b *Broker) resolveRepoDefaultBranch(ctx context.Context, token, fullRepo string) (string, error) {
+	status, body, err := b.workerAPI(ctx, token, http.MethodGet, githubRepoPath(fullRepo), nil)
+	if err != nil {
+		return "", fmt.Errorf("githubbroker: resolve repository default branch: %w", err)
+	}
+	if status != http.StatusOK {
+		return "", apiStatusError("resolve repository default branch", status, body)
+	}
+	var repo struct {
+		FullName      string `json:"full_name"`
+		DefaultBranch string `json:"default_branch"`
+	}
+	if err := json.Unmarshal(body, &repo); err != nil {
+		return "", fmt.Errorf("githubbroker: decode repository metadata: %w", err)
+	}
+	if repo.FullName != "" && !strings.EqualFold(repo.FullName, fullRepo) {
+		return "", fmt.Errorf("githubbroker: repository metadata mismatch: got %q, want %q", repo.FullName, fullRepo)
+	}
+	return strings.TrimSpace(repo.DefaultBranch), nil
+}
+
+func buildPublicationNextAction(sessionID domain.SessionID, fullRepo, head, base, commitSHA string, provenance domain.SessionPublicationProvenance) string {
+	shortSHA := commitSHA
+	if len(shortSHA) > 12 {
+		shortSHA = shortSHA[:12]
+	}
+	claimCmd := fmt.Sprintf("ao session claim-pr %s <pr-url>", sessionID)
+	if base == "" {
+		return fmt.Sprintf("Specify an explicit --base branch and retry PR creation, or open a PR for %s and run: %s", firstNonEmptyString(fullRepo, "the repository"), claimCmd)
+	}
+	switch provenance {
+	case domain.PublicationProvenanceVerifiedPushed:
+		return fmt.Sprintf("Remote push verified (%s on %s). Retry PR creation, or open a PR for %s (%s -> %s) and run: %s", shortSHA, head, fullRepo, head, base, claimCmd)
+	case domain.PublicationProvenanceUnpushedLocal:
+		return fmt.Sprintf("Local commit %s on %s is not pushed to remote. Push %s to %s, then retry PR creation or open a PR (%s -> %s) and run: %s", shortSHA, head, head, fullRepo, head, base, claimCmd)
+	case domain.PublicationProvenanceLocalCommit:
+		return fmt.Sprintf("Local commit %s on %s (remote push unverified). Verify %s is pushed to %s, then retry PR creation or open a PR (%s -> %s) and run: %s", shortSHA, head, head, fullRepo, head, base, claimCmd)
+	default:
+		if head != "" && fullRepo != "" {
+			return fmt.Sprintf("Verify branch %s in the session worktree and push to %s, then retry PR creation or open a PR (%s -> %s) and run: %s", head, fullRepo, head, base, claimCmd)
+		}
+		return fmt.Sprintf("Verify the session branch and push to the repository, then retry PR creation or open a PR and run: %s", claimCmd)
+	}
+}
+
+func escapeGitRefPath(ref string) string {
+	parts := strings.Split(ref, "/")
+	for i, part := range parts {
+		parts[i] = url.PathEscape(part)
+	}
+	return strings.Join(parts, "/")
+}
+
+func isFullCommitSHA(raw string) bool {
+	s := strings.TrimSpace(raw)
+	if len(s) != 40 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') && (c < 'A' || c > 'F') {
+			return false
+		}
+	}
+	return true
+}
+
+func firstNonEmptyString(values ...string) string {
+	for _, v := range values {
+		if strings.TrimSpace(v) != "" {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
 }

@@ -136,6 +136,17 @@ func (s *Service) ClaimPR(ctx context.Context, id domain.SessionID, ref string, 
 		return ClaimPRResult{}, err
 	}
 	s.recordClaimed(ctx, id, pr, domain.ActivityStatusCompleted, nil)
+	if rec.PublicationBlocked != nil && rec.PublicationBlocked.MatchesRecovery(repo.Owner+"/"+repo.Name, obs.PR.SourceBranch, obs.PR.TargetBranch, obs.PR.HeadSHA) {
+		if clearer, ok := s.store.(interface {
+			ClearSessionPublicationBlockedIfMatches(context.Context, domain.SessionID, *domain.SessionPublicationBlocked, time.Time) (bool, error)
+		}); ok {
+			clearCtx, cancelClear := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			if _, clearErr := clearer.ClearSessionPublicationBlockedIfMatches(clearCtx, id, rec.PublicationBlocked, now); clearErr != nil && s.logger != nil {
+				s.logger.Warn("claim: clear publication-blocked state failed", "session", id, "err", clearErr)
+			}
+			cancelClear()
+		}
+	}
 	// The PR has changed hands: tell the previous owner now, so a later read
 	// failing doesn't leave it acting on a PR it no longer owns.
 	tookOver := outcome.PreviousOwner != "" && outcome.PreviousOwner != id
@@ -165,6 +176,30 @@ func (s *Service) ClaimPR(ctx context.Context, id domain.SessionID, ref string, 
 		res.TakenOverFrom = []domain.SessionID{outcome.PreviousOwner}
 	}
 	return res, nil
+}
+
+// ResolvePublicationBlocked explicitly clears a persisted publication-blocked
+// state on a session as an operator action, then returns the refreshed session.
+func (s *Service) ResolvePublicationBlocked(ctx context.Context, id domain.SessionID) (domain.Session, error) {
+	rec, ok, err := s.store.GetSession(ctx, id)
+	if err != nil {
+		return domain.Session{}, fmt.Errorf("get %s: %w", id, err)
+	}
+	if !ok {
+		return domain.Session{}, apierr.NotFound("SESSION_NOT_FOUND", "Unknown session")
+	}
+	if rec.PublicationBlocked != nil {
+		setter, ok := s.store.(interface {
+			SetSessionPublicationBlocked(context.Context, domain.SessionID, *domain.SessionPublicationBlocked, time.Time) (bool, error)
+		})
+		if !ok {
+			return domain.Session{}, errors.New("session store does not support publication-blocked updates")
+		}
+		if _, err := setter.SetSessionPublicationBlocked(ctx, id, nil, s.clock().UTC()); err != nil {
+			return domain.Session{}, fmt.Errorf("clear publication-blocked state for %s: %w", id, err)
+		}
+	}
+	return s.Get(ctx, id)
 }
 
 func (s *Service) requireProjectPRRepository(ctx context.Context, project domain.ProjectRecord, prURL string) error {

@@ -95,22 +95,23 @@ type sessionRenameRequest struct {
 }
 
 type sessionDTO struct {
-	ID            string               `json:"id"`
-	ProjectID     string               `json:"projectId"`
-	IssueID       string               `json:"issueId,omitempty"`
-	Kind          string               `json:"kind"`
-	Harness       string               `json:"harness,omitempty"`
-	DisplayName   string               `json:"displayName,omitempty"`
-	Activity      sessionActivity      `json:"activity"`
-	IsTerminated  bool                 `json:"isTerminated"`
-	CreatedAt     time.Time            `json:"createdAt"`
-	UpdatedAt     time.Time            `json:"updatedAt"`
-	Status        string               `json:"status"`
-	Branch        string               `json:"branch,omitempty"`
-	BranchState   *branchStateDTO      `json:"branchState,omitempty"`
-	PRs           []sessionPRDTO       `json:"prs"`
-	Mode          string               `json:"mode,omitempty"`
-	ArtifactFiles []sessionArtifactDTO `json:"artifactFiles,omitempty"`
+	ID                 string                 `json:"id"`
+	ProjectID          string                 `json:"projectId"`
+	IssueID            string                 `json:"issueId,omitempty"`
+	Kind               string                 `json:"kind"`
+	Harness            string                 `json:"harness,omitempty"`
+	DisplayName        string                 `json:"displayName,omitempty"`
+	Activity           sessionActivity        `json:"activity"`
+	IsTerminated       bool                   `json:"isTerminated"`
+	CreatedAt          time.Time              `json:"createdAt"`
+	UpdatedAt          time.Time              `json:"updatedAt"`
+	Status             string                 `json:"status"`
+	Branch             string                 `json:"branch,omitempty"`
+	BranchState        *branchStateDTO        `json:"branchState,omitempty"`
+	PublicationBlocked *publicationBlockedDTO `json:"publicationBlocked,omitempty"`
+	PRs                []sessionPRDTO         `json:"prs"`
+	Mode               string                 `json:"mode,omitempty"`
+	ArtifactFiles      []sessionArtifactDTO   `json:"artifactFiles,omitempty"`
 	// WorkspaceCleanup is the recorded teardown outcome of a terminated
 	// session's workspace, empty when none has been recorded.
 	WorkspaceCleanup string `json:"workspaceCleanup,omitempty"`
@@ -126,6 +127,19 @@ type branchStateDTO struct {
 	Commits      int    `json:"commits"`
 	RemoteBranch string `json:"remoteBranch,omitempty"`
 	Unpushed     int    `json:"unpushed"`
+}
+
+type publicationBlockedDTO struct {
+	Stage            string    `json:"stage"`
+	Code             string    `json:"code"`
+	Reason           string    `json:"reason"`
+	Repository       string    `json:"repository,omitempty"`
+	Head             string    `json:"head,omitempty"`
+	Base             string    `json:"base,omitempty"`
+	CommitSHA        string    `json:"commitSha,omitempty"`
+	CommitProvenance string    `json:"commitProvenance"`
+	NextAction       string    `json:"nextAction"`
+	BlockedAt        time.Time `json:"blockedAt"`
 }
 
 type sessionActivity struct {
@@ -310,6 +324,7 @@ func newSessionCommand(ctx *commandContext) *cobra.Command {
 	cmd.AddCommand(newSessionTempGCCommand(ctx))
 	cmd.AddCommand(newSessionDeleteCommand(ctx))
 	cmd.AddCommand(newSessionClaimPRCommand(ctx))
+	cmd.AddCommand(newSessionResolvePublicationCommand(ctx))
 	cmd.AddCommand(newSessionHistoryCommand(ctx))
 	cmd.AddCommand(newSessionForkCommand(ctx))
 	return cmd
@@ -737,6 +752,31 @@ func (c *commandContext) claimSessionPR(ctx context.Context, cmd *cobra.Command,
 		return writeJSON(cmd.OutOrStdout(), res)
 	}
 	return writeClaimPRResult(cmd, res, opts.review)
+}
+
+func newSessionResolvePublicationCommand(ctx *commandContext) *cobra.Command {
+	var jsonOut bool
+	cmd := &cobra.Command{
+		Use:   "resolve-publication <session-id>",
+		Short: "Explicitly clear a persisted publication-blocked state on a session",
+		Args:  oneSessionIDArg,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			id := strings.TrimSpace(args[0])
+			var resp struct {
+				Session sessionDTO `json:"session"`
+			}
+			if err := ctx.postJSON(cmd.Context(), "sessions/"+url.PathEscape(id)+"/publication/resolve", nil, &resp); err != nil {
+				return err
+			}
+			if jsonOut {
+				return writeJSON(cmd.OutOrStdout(), resp.Session)
+			}
+			_, err := fmt.Fprintf(cmd.OutOrStdout(), "Cleared publication-blocked state for %s.\n", resp.Session.ID)
+			return err
+		},
+	}
+	cmd.Flags().BoolVar(&jsonOut, "json", false, "Output as JSON")
+	return cmd
 }
 
 func (c *commandContext) fetchProjectDetails(ctx context.Context, id string) (projectDetails, error) {
@@ -1569,6 +1609,36 @@ func writeSessionDetails(cmd *cobra.Command, sess sessionDTO) error {
 	if !sess.UpdatedAt.IsZero() {
 		if _, err := fmt.Fprintf(out, "updated: %s\n", sess.UpdatedAt.Format(time.RFC3339)); err != nil {
 			return err
+		}
+	}
+	if pb := sess.PublicationBlocked; pb != nil {
+		if _, err := fmt.Fprintf(out, "publication_blocked: %s (%s)\n", pb.Code, pb.Stage); err != nil {
+			return err
+		}
+		if pb.Reason != "" {
+			if _, err := fmt.Fprintf(out, "publication_reason: %s\n", pb.Reason); err != nil {
+				return err
+			}
+		}
+		if pb.Repository != "" {
+			if _, err := fmt.Fprintf(out, "publication_repository: %s\n", pb.Repository); err != nil {
+				return err
+			}
+		}
+		if pb.Head != "" || pb.Base != "" {
+			if _, err := fmt.Fprintf(out, "publication_branches: %s -> %s\n", pb.Head, pb.Base); err != nil {
+				return err
+			}
+		}
+		if pb.CommitSHA != "" || pb.CommitProvenance != "" {
+			if _, err := fmt.Fprintf(out, "publication_commit: %s (%s)\n", pb.CommitSHA, pb.CommitProvenance); err != nil {
+				return err
+			}
+		}
+		if pb.NextAction != "" {
+			if _, err := fmt.Fprintf(out, "publication_next_action: %s\n", pb.NextAction); err != nil {
+				return err
+			}
 		}
 	}
 	if len(sess.ArtifactFiles) > 0 {

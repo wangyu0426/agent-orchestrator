@@ -664,6 +664,24 @@ func Run(buildVersion string) (retErr error) {
 		ghAuth.workerBroker.SetWorkerPermissionScopeResolver(func(checkCtx context.Context, sessionID domain.SessionID, projectID domain.ProjectID, repository string) (githubbroker.WorkerPermissionScope, error) {
 			return githubBrokerWorkerPermissionScope(checkCtx, store, ghAuth.workerBroker.GitHubHost(), sessionID, projectID, repository, cfg.GitHubApp.WorkerWorkflowWriteBindings)
 		})
+		ghAuth.workerBroker.SetPublicationStateRecorder(func(recCtx context.Context, id domain.SessionID, state *domain.SessionPublicationBlocked) error {
+			_, setErr := store.SetSessionPublicationBlocked(recCtx, id, state, time.Now().UTC())
+			return setErr
+		})
+		ghAuth.workerBroker.SetPublicationStateClearer(func(clearCtx context.Context, id domain.SessionID, repository, head, base, headSHA string) error {
+			rec, found, getErr := store.GetSession(clearCtx, id)
+			if getErr != nil || !found || rec.PublicationBlocked == nil {
+				return getErr
+			}
+			if !rec.PublicationBlocked.MatchesRecovery(repository, head, base, headSHA) {
+				return nil
+			}
+			_, clearErr := store.ClearSessionPublicationBlockedIfMatches(clearCtx, id, rec.PublicationBlocked, time.Now().UTC())
+			return clearErr
+		})
+		ghAuth.workerBroker.SetLocalCommitResolver(func(recCtx context.Context, id domain.SessionID, repository, branch string) (string, error) {
+			return githubBrokerSessionLocalCommit(recCtx, store, ghAuth.workerBroker.GitHubHost(), id, repository, branch)
+		})
 		ghAuth.workerBroker.ReconcileSessions(ctx)
 	}
 	tracker := newMultiTrackerWithAuth(ghAuth, cfg.GitLab, log)
