@@ -193,10 +193,27 @@ func writeBrokerError(w http.ResponseWriter, err error) {
 	case errors.Is(err, githubbroker.ErrActorMismatch), errors.Is(err, githubbroker.ErrPullRequestMismatch), errors.Is(err, githubbroker.ErrPullRequestConflict):
 		status = http.StatusConflict
 	}
-	envelope.WriteJSON(w, status, map[string]any{
+	code := brokerErrorCode(err)
+	payload := map[string]any{
 		"error": githubapp.Redact(err.Error()),
-		"code":  brokerErrorCode(err),
-	})
+		"code":  code,
+	}
+	var prErr *githubbroker.PRCreateError
+	if errors.As(err, &prErr) {
+		if prErr.Code != "" {
+			payload["code"] = prErr.Code
+		}
+		if prErr.Stage != "" {
+			payload["stage"] = prErr.Stage
+		}
+		if prErr.AuthorizedHead != "" {
+			payload["authorized_head"] = prErr.AuthorizedHead
+		}
+		if prErr.RequestedHead != "" {
+			payload["requested_head"] = prErr.RequestedHead
+		}
+	}
+	envelope.WriteJSON(w, status, payload)
 }
 
 func brokerErrorCode(err error) string {

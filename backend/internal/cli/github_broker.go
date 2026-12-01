@@ -431,24 +431,89 @@ func (c *commandContext) createWorkerPullRequest(ctx context.Context, host, repo
 	if sessionID == "" || brokerToken == "" {
 		return brokerPRCreateResponseDTO{}, errors.New("github-broker: missing AO_SESSION_ID or AO_GITHUB_BROKER_TOKEN")
 	}
+	head := strings.TrimSpace(flags.head)
+	if head == "" {
+		head = detectGitCurrentBranch(ctx)
+	}
 	var resp brokerPRCreateResponseDTO
 	err := c.doJSONPathWithHeaders(ctx, http.MethodPost, "/internal/github/broker/pull-requests", brokerPRCreateRequestDTO{
 		SessionID:  sessionID,
 		Host:       host,
 		Repository: repo,
-		Head:       flags.head,
+		Head:       head,
 		Base:       flags.base,
 		Title:      flags.title,
 		Body:       flags.body,
 		Draft:      flags.draft,
 	}, &resp, map[string]string{"Authorization": "Bearer " + brokerToken})
 	if err != nil {
-		return brokerPRCreateResponseDTO{}, fmt.Errorf("github-broker: create pull request: %w", err)
+		return brokerPRCreateResponseDTO{}, formatPublicationBlockedError(ctx, sessionID, repo, head, flags.base, err)
 	}
 	if strings.TrimSpace(resp.URL) == "" || resp.Number <= 0 || strings.TrimSpace(resp.Author) == "" {
 		return brokerPRCreateResponseDTO{}, errors.New("github-broker: daemon returned an incomplete verified pull request")
 	}
 	return resp, nil
+}
+
+func formatPublicationBlockedError(ctx context.Context, sessionID, repo, head, base string, err error) error {
+	branch := normalizeSameRepoHeadForHandoff(head, repo)
+	if branch == "" {
+		branch = detectGitCurrentBranch(ctx)
+	}
+	commit := detectGitCommitSHA(ctx, branch)
+	if repo == "" {
+		repo = "unresolved"
+	}
+	if branch == "" {
+		branch = "unresolved"
+	}
+	if base == "" {
+		base = "unresolved"
+	}
+	if commit == "" {
+		commit = "unresolved"
+	}
+	reason := githubapp.Redact(err.Error())
+	return fmt.Errorf(
+		"github-broker: create pull request: publication-blocked (session=%s repo=%s branch=%s base=%s commit=%s): %s. "+
+			"Pushed branch/commit is retained; do not fall back to personal credentials or rerun implementation. "+
+			"Hand off this branch and commit to an operator to open the PR manually (preserving independent review and human merge)",
+		sessionID, repo, branch, base, commit, reason,
+	)
+}
+
+func normalizeSameRepoHeadForHandoff(rawHead, fullRepo string) string {
+	trimmed := strings.TrimSpace(rawHead)
+	if trimmed == "" {
+		return ""
+	}
+	owner, _, hasRepoOwner := strings.Cut(strings.TrimSpace(fullRepo), "/")
+	if hasRepoOwner && owner != "" {
+		if prefix, rest, ok := strings.Cut(trimmed, ":"); ok && strings.EqualFold(prefix, owner) {
+			return rest
+		}
+	}
+	return trimmed
+}
+
+func detectGitCurrentBranch(ctx context.Context) string {
+	out, err := process.CommandContext(ctx, "git", "symbolic-ref", "--short", "HEAD").Output()
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func detectGitCommitSHA(ctx context.Context, ref string) string {
+	target := strings.TrimSpace(ref)
+	if target == "" {
+		return ""
+	}
+	out, err := process.CommandContext(ctx, "git", "rev-parse", "--verify", target).Output()
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(out))
 }
 
 func parseGitCredentialInput(r io.Reader) map[string]string {

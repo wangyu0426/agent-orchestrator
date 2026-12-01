@@ -1,6 +1,7 @@
 package githubbroker
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -51,6 +52,8 @@ type prTestState struct {
 	posts               int
 	getUnauthorizedOnce bool
 	dropPostResponse    bool
+	postStatus          int
+	postBody            string
 	lastCreatePayload   githubPullRequestCreatePayload
 	lastCreateToken     string
 }
@@ -84,6 +87,11 @@ func (s *prTestState) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	s.lastCreateToken = r.Header.Get("Authorization")
 	if err := json.NewDecoder(r.Body).Decode(&s.lastCreatePayload); err != nil {
 		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	if s.postStatus != 0 {
+		w.WriteHeader(s.postStatus)
+		_, _ = w.Write([]byte(s.postBody))
 		return
 	}
 	pr := makeTestPR(8, "yu-ao-worker[bot]", "open", s.lastCreatePayload.Head, s.lastCreatePayload.Base)
@@ -243,7 +251,7 @@ func TestBroker_CreatePullRequestRejectsWrongSessionRepoAndBranch(t *testing.T) 
 	}{
 		{name: "wrong session", edit: func(r *PullRequestCreateRequest) { r.SessionID = "other-session" }, want: ErrUnauthorized},
 		{name: "wrong repo", edit: func(r *PullRequestCreateRequest) { r.Repository = "org/other" }, want: ErrForbiddenRepo},
-		{name: "wrong branch", edit: func(r *PullRequestCreateRequest) { r.Head = "release" }, want: ErrForbiddenBranch},
+		{name: "cross-repo fork head", edit: func(r *PullRequestCreateRequest) { r.Head = "other-owner:release" }, want: ErrForbiddenBranch},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -488,5 +496,181 @@ func TestBroker_CreatePullRequestReportsActiveSessionFailure(t *testing.T) {
 	}
 	if state.posts != 0 {
 		t.Fatalf("inactive session reached provider create endpoint %d times", state.posts)
+	}
+}
+
+func TestBroker_CreatePullRequestAllowsValidSameRepoHeadWithoutTrackedBinding(t *testing.T) {
+	state := &prTestState{}
+	srv := httptest.NewServer(http.HandlerFunc(state.serveHTTP))
+	t.Cleanup(srv.Close)
+	provider := &prTestProvider{actor: "yu-ao-worker[bot]"}
+	broker, err := New(Config{
+		Provider: provider, AllowedRepos: []string{"org/repo"}, APIBaseURL: srv.URL,
+		PullRequestCreationEnabled: true,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	// Grant has no tracked branch binding (branches=null); an explicit valid
+	// same-repo head/base still succeeds under repository-scoped authorization.
+	token, err := broker.RegisterSession("session-1", "project-1", []string{"org/repo"})
+	if err != nil {
+		t.Fatalf("RegisterSession: %v", err)
+	}
+
+	// Missing head when no tracked binding exists fails with ErrInvalidRequest.
+	_, err = broker.CreatePullRequest(context.Background(), PullRequestCreateRequest{
+		SessionID: "session-1", BrokerToken: token, Host: "github.com", Repository: "org/repo",
+		Base: "main", Title: "missing head",
+	})
+	if !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("missing head err = %v, want ErrInvalidRequest", err)
+	}
+
+	// Explicit same-repo head/base succeeds and verifies Worker App actor.
+	resp, err := broker.CreatePullRequest(context.Background(), PullRequestCreateRequest{
+		SessionID: "session-1", BrokerToken: token, Host: "github.com", Repository: "org/repo",
+		Head: "ao/scheduled-intake/issue-115", Base: "main", Title: "sibling without tracked binding",
+	})
+	if err != nil {
+		t.Fatalf("CreatePullRequest without tracked binding: %v", err)
+	}
+	if resp.Head != "ao/scheduled-intake/issue-115" || resp.Base != "main" || resp.Author != "yu-ao-worker[bot]" {
+		t.Fatalf("unexpected response: %+v", resp)
+	}
+}
+
+func TestBroker_CreatePullRequestWarnsOnTrackedMismatchAndDefaultsToPinnedBase(t *testing.T) {
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&logBuf, nil))
+	state := &prTestState{}
+	srv := httptest.NewServer(http.HandlerFunc(state.serveHTTP))
+	t.Cleanup(srv.Close)
+	provider := &prTestProvider{actor: "yu-ao-worker[bot]"}
+	broker, err := New(Config{
+		Provider: provider, AllowedRepos: []string{"org/repo"}, APIBaseURL: srv.URL,
+		PullRequestCreationEnabled: true, Logger: logger,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	token, err := broker.RegisterSessionWithBranches("session-1", "project-1", []string{"org/repo"}, map[string]RepositoryBranch{
+		"org/repo": {Head: "ao/scheduled-intake/root", Base: "dep/base"},
+	})
+	if err != nil {
+		t.Fatalf("RegisterSessionWithBranches: %v", err)
+	}
+
+	// Sibling head with omitted base defaults to AO's pinned base and logs a
+	// structured warning without failing authorization.
+	resp, err := broker.CreatePullRequest(context.Background(), PullRequestCreateRequest{
+		SessionID: "session-1", BrokerToken: token, Host: "github.com", Repository: "org/repo",
+		Head: "ao/scheduled-intake/issue-115", Title: "sibling PR",
+	})
+	if err != nil {
+		t.Fatalf("sibling CreatePullRequest: %v", err)
+	}
+	if resp.Head != "ao/scheduled-intake/issue-115" || resp.Base != "dep/base" || resp.Author != "yu-ao-worker[bot]" {
+		t.Fatalf("unexpected response: %+v", resp)
+	}
+	if !strings.Contains(logBuf.String(), "github worker pull request head differs from tracked session branch") {
+		t.Fatalf("expected structured mismatch warning in logs, got: %s", logBuf.String())
+	}
+}
+
+func TestBroker_CreatePullRequestDistinguishesLocalVsUpstreamRejectionLogs(t *testing.T) {
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&logBuf, nil))
+	state := &prTestState{postStatus: http.StatusUnprocessableEntity, postBody: `{"message":"Validation Failed"}`}
+	srv := httptest.NewServer(http.HandlerFunc(state.serveHTTP))
+	t.Cleanup(srv.Close)
+	provider := &prTestProvider{actor: "yu-ao-worker[bot]"}
+	broker, err := New(Config{
+		Provider: provider, AllowedRepos: []string{"org/repo"}, APIBaseURL: srv.URL,
+		PullRequestCreationEnabled: true, Logger: logger,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	token, err := broker.RegisterSessionWithBranches("session-1", "project-1", []string{"org/repo"}, map[string]RepositoryBranch{
+		"org/repo": {Head: "ao/session-1", Base: "main"},
+	})
+	if err != nil {
+		t.Fatalf("RegisterSessionWithBranches: %v", err)
+	}
+
+	// 1. Local cross-repo head rejection: stage=branch_binding, expected_actor empty.
+	_, err = broker.CreatePullRequest(context.Background(), PullRequestCreateRequest{
+		SessionID: "session-1", BrokerToken: token, Host: "github.com", Repository: "org/repo",
+		Head: "other-owner:feature", Title: "cross-repo head",
+	})
+	var localErr *PRCreateError
+	if !errors.As(err, &localErr) || localErr.Stage != "branch_binding" || localErr.Code != "GITHUB_BROKER_BRANCH_FORBIDDEN" {
+		t.Fatalf("local rejection = %+v (err=%v), want stage=branch_binding", localErr, err)
+	}
+
+	// 2. Upstream GitHub API rejection: stage=github_api, expected_actor populated.
+	_, err = broker.CreatePullRequest(context.Background(), PullRequestCreateRequest{
+		SessionID: "session-1", BrokerToken: token, Host: "github.com", Repository: "org/repo",
+		Head: "ao/session-1", Title: "upstream failure",
+	})
+	var upstreamErr *PRCreateError
+	if !errors.As(err, &upstreamErr) || upstreamErr.Stage != "github_api" || upstreamErr.Code != "GITHUB_BROKER_GITHUB_API_FAILED" {
+		t.Fatalf("upstream rejection = %+v (err=%v), want stage=github_api", upstreamErr, err)
+	}
+
+	lines := strings.Split(strings.TrimSpace(logBuf.String()), "\n")
+	if len(lines) < 2 {
+		t.Fatalf("expected 2 structured log lines, got %d: %s", len(lines), logBuf.String())
+	}
+	if !strings.Contains(lines[0], `"stage":"branch_binding"`) || !strings.Contains(lines[0], `"code":"GITHUB_BROKER_BRANCH_FORBIDDEN"`) {
+		t.Fatalf("expected local branch_binding log, got %s", lines[0])
+	}
+	if !strings.Contains(lines[1], `"stage":"github_api"`) || !strings.Contains(lines[1], `"expected_actor":"yu-ao-worker[bot]"`) {
+		t.Fatalf("expected upstream github_api log with expected_actor, got %s", lines[1])
+	}
+}
+
+func TestBroker_CreatePullRequestRevalidatesSessionBeforePostAgainstRevoke(t *testing.T) {
+	var onGet func()
+	state := &prTestState{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && onGet != nil {
+			fn := onGet
+			onGet = nil
+			fn()
+		}
+		state.serveHTTP(w, r)
+	}))
+	t.Cleanup(srv.Close)
+
+	provider := &prTestProvider{actor: "yu-ao-worker[bot]"}
+	broker, err := New(Config{
+		Provider: provider, AllowedRepos: []string{"org/repo"}, APIBaseURL: srv.URL,
+		PullRequestCreationEnabled: true,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	token, err := broker.RegisterSessionWithBranches("session-1", "project-1", []string{"org/repo"}, map[string]RepositoryBranch{
+		"org/repo": {Head: "ao/session-1", Base: "main"},
+	})
+	if err != nil {
+		t.Fatalf("RegisterSessionWithBranches: %v", err)
+	}
+
+	// Session revocation during upstream GET lookup blocks POST.
+	onGet = func() {
+		broker.RevokeSession("session-1")
+	}
+	_, err = broker.CreatePullRequest(context.Background(), PullRequestCreateRequest{
+		SessionID: "session-1", BrokerToken: token, Host: "github.com", Repository: "org/repo",
+		Head: "ao/session-1", Title: "revoked mid-flight",
+	})
+	if !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("mid-flight revoke err = %v, want ErrUnauthorized", err)
+	}
+	if state.posts != 0 {
+		t.Fatalf("mid-flight revoke should not POST, got %d posts", state.posts)
 	}
 }

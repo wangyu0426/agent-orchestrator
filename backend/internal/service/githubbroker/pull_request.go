@@ -18,6 +18,45 @@ import (
 
 const maxPRCreateBodyBytes = 64 << 10
 
+// PRCreateError carries structured, redacted rejection metadata so HTTP and CLI
+// layers can distinguish local branch/session rejections from token mint and
+// upstream GitHub API failures without leaking secrets.
+type PRCreateError struct {
+	Stage          string
+	Code           string
+	AuthorizedHead string
+	RequestedHead  string
+	Err            error
+}
+
+func (e *PRCreateError) Error() string {
+	if e == nil || e.Err == nil {
+		return ""
+	}
+	return e.Err.Error()
+}
+
+func (e *PRCreateError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
+
+type prCreateLogFields struct {
+	sessionID      domain.SessionID
+	repository     string
+	stage          string
+	code           string
+	reason         string
+	authorizedHead string
+	requestedHead  string
+	base           string
+	expectedActor  string
+	actualActor    string
+	result         string
+}
+
 type appActorResolver interface {
 	AppActorLogin(context.Context) (string, error)
 }
@@ -58,85 +97,118 @@ type githubPullRequestCreatePayload struct {
 // creates by looking up the same head/base, and verifies the returned actor and
 // repository facts before returning success.
 func (b *Broker) CreatePullRequest(ctx context.Context, req PullRequestCreateRequest) (PullRequestCreateResponse, error) {
-	result := "rejected"
-	expectedActor, actualActor := "", ""
 	if b == nil {
 		return PullRequestCreateResponse{}, ErrDisabled
 	}
-	_, fullRepo, repoName, err := b.authorize(IssueRequest{
-		SessionID: req.SessionID, BrokerToken: req.BrokerToken, Host: req.Host, Repository: req.Repository,
-	})
-	if err != nil {
-		b.logPRCreate(req, fullRepo, expectedActor, actualActor, result)
-		return PullRequestCreateResponse{}, err
+	logFields := prCreateLogFields{
+		sessionID:     req.SessionID,
+		requestedHead: strings.TrimSpace(req.Head),
+		base:          strings.TrimSpace(req.Base),
+		result:        "rejected",
 	}
-	if !b.createPR {
-		b.logPRCreate(req, fullRepo, expectedActor, actualActor, result)
-		return PullRequestCreateResponse{}, ErrDisabled
-	}
-
-	b.mu.RLock()
-	grant := b.grants[req.SessionID]
-	var binding RepositoryBranch
-	if grant != nil {
-		binding = grant.branches[strings.ToLower(fullRepo)]
-	}
-	checker := b.sessionActive
-	b.mu.RUnlock()
-	if checker != nil {
-		active, checkErr := checker(ctx, req.SessionID)
-		if checkErr != nil {
-			b.logPRCreate(req, fullRepo, expectedActor, actualActor, result)
-			return PullRequestCreateResponse{}, fmt.Errorf("githubbroker: verify session state: %w", checkErr)
+	reject := func(stage, code string, err error) (PullRequestCreateResponse, error) {
+		logFields.stage = stage
+		logFields.code = code
+		if err != nil {
+			logFields.reason = githubapp.Redact(err.Error())
 		}
-		if !active {
-			b.RevokeSession(req.SessionID)
-			b.logPRCreate(req, fullRepo, expectedActor, actualActor, result)
-			return PullRequestCreateResponse{}, ErrUnauthorized
+		b.logPRCreate(logFields)
+		return PullRequestCreateResponse{}, &PRCreateError{
+			Stage:          stage,
+			Code:           code,
+			AuthorizedHead: logFields.authorizedHead,
+			RequestedHead:  logFields.requestedHead,
+			Err:            err,
 		}
-	}
-	if !validBranchName(binding.Head) {
-		b.logPRCreate(req, fullRepo, expectedActor, actualActor, result)
-		return PullRequestCreateResponse{}, fmt.Errorf("%w: no branch is bound for %s", ErrForbiddenBranch, fullRepo)
-	}
-	head := binding.Head
-	if requested := strings.TrimSpace(req.Head); requested != "" {
-		requested = normalizeHeadSelector(requested, fullRepo)
-		if requested != head {
-			b.logPRCreate(req, fullRepo, expectedActor, actualActor, result)
-			return PullRequestCreateResponse{}, fmt.Errorf("%w: requested %q, expected %q", ErrForbiddenBranch, requested, head)
-		}
-	}
-	base := strings.TrimSpace(req.Base)
-	if base == "" {
-		base = binding.Base
-	}
-	if !validBranchName(base) {
-		b.logPRCreate(req, fullRepo, expectedActor, actualActor, result)
-		return PullRequestCreateResponse{}, fmt.Errorf("%w: base branch is required", ErrInvalidRequest)
-	}
-	title := strings.TrimSpace(req.Title)
-	if title == "" || len(title) > 256 || strings.ContainsAny(title, "\r\n") || len(req.Body) > maxPRCreateBodyBytes {
-		b.logPRCreate(req, fullRepo, expectedActor, actualActor, result)
-		return PullRequestCreateResponse{}, fmt.Errorf("%w: title is required (maximum 256 characters) and body must not exceed %d bytes", ErrInvalidRequest, maxPRCreateBodyBytes)
-	}
-
-	actorResolver, ok := b.provider.(appActorResolver)
-	if !ok {
-		b.logPRCreate(req, fullRepo, expectedActor, actualActor, result)
-		return PullRequestCreateResponse{}, errors.New("githubbroker: Worker App identity lookup is unavailable")
-	}
-	expectedActor, err = actorResolver.AppActorLogin(ctx)
-	if err != nil || strings.TrimSpace(expectedActor) == "" {
-		b.logPRCreate(req, fullRepo, expectedActor, actualActor, result)
-		if err == nil {
-			err = errors.New("empty Worker App actor")
-		}
-		return PullRequestCreateResponse{}, fmt.Errorf("githubbroker: resolve Worker App actor: %w", err)
 	}
 
 	b.createPRMu.Lock()
 	defer b.createPRMu.Unlock()
+
+	_, fullRepo, repoName, err := b.authorize(IssueRequest{
+		SessionID: req.SessionID, BrokerToken: req.BrokerToken, Host: req.Host, Repository: req.Repository,
+	})
+	logFields.repository = fullRepo
+	if err != nil {
+		return reject("auth", authErrorCode(err), err)
+	}
+	if !b.createPR {
+		return reject("auth", "GITHUB_BROKER_DISABLED", ErrDisabled)
+	}
+
+	repoKey := strings.ToLower(fullRepo)
+	binding, checker := b.snapshotPRBinding(req.SessionID, repoKey)
+	if checker != nil {
+		active, checkErr := checker(ctx, req.SessionID)
+		if checkErr != nil {
+			return reject("session_state", "GITHUB_BROKER_SESSION_LOOKUP_FAILED", fmt.Errorf("githubbroker: verify session state: %w", checkErr))
+		}
+		if !active {
+			b.RevokeSession(req.SessionID)
+			return reject("session_state", "GITHUB_BROKER_UNAUTHORIZED", ErrUnauthorized)
+		}
+	}
+
+	logFields.authorizedHead = binding.Head
+	var head string
+	if rawHead := strings.TrimSpace(req.Head); rawHead != "" {
+		normalized, sameRepo := normalizeSameRepoHeadSelector(rawHead, fullRepo)
+		logFields.requestedHead = normalized
+		if !sameRepo {
+			return reject("branch_binding", "GITHUB_BROKER_BRANCH_FORBIDDEN", fmt.Errorf("%w: cross-repository head %q is not allowed for %s", ErrForbiddenBranch, rawHead, fullRepo))
+		}
+		if !validBranchName(normalized) {
+			return reject("request_validation", "GITHUB_BROKER_INVALID_REQUEST", fmt.Errorf("%w: invalid head branch %q", ErrInvalidRequest, normalized))
+		}
+		head = normalized
+	} else if validBranchName(binding.Head) {
+		head = binding.Head
+		logFields.requestedHead = head
+	} else {
+		return reject("request_validation", "GITHUB_BROKER_INVALID_REQUEST", fmt.Errorf("%w: head branch is required", ErrInvalidRequest))
+	}
+	if binding.Head != "" && head != binding.Head {
+		b.logger.Warn("github worker pull request head differs from tracked session branch",
+			"session", req.SessionID,
+			"repository", fullRepo,
+			"tracked_head", binding.Head,
+			"requested_head", head,
+		)
+	}
+
+	base := strings.TrimSpace(req.Base)
+	if base == "" {
+		base = binding.Base
+	}
+	logFields.base = base
+	if !validBranchName(base) {
+		return reject("request_validation", "GITHUB_BROKER_INVALID_REQUEST", fmt.Errorf("%w: base branch is required", ErrInvalidRequest))
+	}
+	if binding.Base != "" && base != binding.Base {
+		b.logger.Warn("github worker pull request base differs from tracked session base",
+			"session", req.SessionID,
+			"repository", fullRepo,
+			"tracked_base", binding.Base,
+			"requested_base", base,
+		)
+	}
+	title := strings.TrimSpace(req.Title)
+	if title == "" || len(title) > 256 || strings.ContainsAny(title, "\r\n") || len(req.Body) > maxPRCreateBodyBytes {
+		return reject("request_validation", "GITHUB_BROKER_INVALID_REQUEST", fmt.Errorf("%w: title is required (maximum 256 characters) and body must not exceed %d bytes", ErrInvalidRequest, maxPRCreateBodyBytes))
+	}
+
+	actorResolver, ok := b.provider.(appActorResolver)
+	if !ok {
+		return reject("actor_resolution", "GITHUB_BROKER_ACTOR_RESOLUTION_FAILED", errors.New("githubbroker: Worker App identity lookup is unavailable"))
+	}
+	expectedActor, err := actorResolver.AppActorLogin(ctx)
+	logFields.expectedActor = expectedActor
+	if err != nil || strings.TrimSpace(expectedActor) == "" {
+		if err == nil {
+			err = errors.New("empty Worker App actor")
+		}
+		return reject("actor_resolution", "GITHUB_BROKER_ACTOR_RESOLUTION_FAILED", fmt.Errorf("githubbroker: resolve Worker App actor: %w", err))
+	}
 
 	tokenReq := githubapp.ScopedTokenRequest{
 		Repositories: []string{repoName},
@@ -144,63 +216,74 @@ func (b *Broker) CreatePullRequest(ctx context.Context, req PullRequestCreateReq
 	}
 	token, err := b.mintPRToken(ctx, tokenReq, fullRepo)
 	if err != nil {
-		b.logPRCreate(req, fullRepo, expectedActor, actualActor, result)
-		return PullRequestCreateResponse{}, err
+		return reject("token_mint", tokenMintErrorCode(err), err)
 	}
 	prs, err := b.findMatchingPullRequests(ctx, token, fullRepo, head, base)
 	if isUnauthorizedAPI(err) {
 		token, err = b.refreshPRToken(ctx, tokenReq, fullRepo)
-		if err == nil {
-			prs, err = b.findMatchingPullRequests(ctx, token, fullRepo, head, base)
+		if err != nil {
+			return reject("token_mint", tokenMintErrorCode(err), err)
 		}
+		prs, err = b.findMatchingPullRequests(ctx, token, fullRepo, head, base)
 	}
 	if err != nil {
-		b.logPRCreate(req, fullRepo, expectedActor, actualActor, result)
-		return PullRequestCreateResponse{}, err
+		return reject("github_api", githubAPIErrorCode(err), err)
 	}
 	if len(prs) > 0 {
 		response, verifyErr := b.verifyPR(prs, fullRepo, head, base, expectedActor, true)
 		if verifyErr != nil {
-			actualActor = pullRequestActor(prs)
-			b.logPRCreate(req, fullRepo, expectedActor, actualActor, result)
-			return PullRequestCreateResponse{}, verifyErr
+			logFields.actualActor = pullRequestActor(prs)
+			return reject("pr_verification", prVerifyErrorCode(verifyErr), verifyErr)
 		}
 		if !strings.EqualFold(response.State, "open") {
-			result = "existing_non_open"
-			b.logPRCreate(req, fullRepo, expectedActor, response.Author, result)
-			return PullRequestCreateResponse{}, fmt.Errorf("%w: %s", ErrPullRequestConflict, response.State)
+			logFields.result = "existing_non_open"
+			logFields.actualActor = response.Author
+			return reject("pr_verification", "GITHUB_BROKER_PULL_REQUEST_CONFLICT", fmt.Errorf("%w: %s", ErrPullRequestConflict, response.State))
 		}
-		result = "existing"
-		b.logPRCreate(req, fullRepo, expectedActor, response.Author, result)
+		logFields.stage = "complete"
+		logFields.result = "existing"
+		logFields.actualActor = response.Author
+		b.logPRCreate(logFields)
 		return response, nil
+	}
+
+	// Revalidate current capability and session liveness immediately before POST
+	// so revocation during upstream lookup cannot publish a PR.
+	if stage, code, revalErr := b.revalidatePRSession(ctx, req, fullRepo); revalErr != nil {
+		return reject(stage, code, revalErr)
 	}
 
 	payload := githubPullRequestCreatePayload{Title: title, Body: req.Body, Head: head, Base: base, Draft: req.Draft}
 	status, body, postErr := b.workerAPI(ctx, token, http.MethodPost, githubRepoPath(fullRepo)+"/pulls", payload)
 	if postErr == nil && status == http.StatusUnauthorized {
+		if stage, code, revalErr := b.revalidatePRSession(ctx, req, fullRepo); revalErr != nil {
+			return reject(stage, code, revalErr)
+		}
 		token, err = b.refreshPRToken(ctx, tokenReq, fullRepo)
 		if err != nil {
-			b.logPRCreate(req, fullRepo, expectedActor, actualActor, result)
-			return PullRequestCreateResponse{}, err
+			return reject("token_mint", tokenMintErrorCode(err), err)
 		}
 		prs, err = b.findMatchingPullRequests(ctx, token, fullRepo, head, base)
 		if err == nil && len(prs) > 0 {
 			response, verifyErr := b.verifyPR(prs, fullRepo, head, base, expectedActor, true)
 			if verifyErr == nil && strings.EqualFold(response.State, "open") {
-				result = "recovered_after_auth_refresh"
-				b.logPRCreate(req, fullRepo, expectedActor, response.Author, result)
+				logFields.stage = "complete"
+				logFields.result = "recovered_after_auth_refresh"
+				logFields.actualActor = response.Author
+				b.logPRCreate(logFields)
 				return response, nil
 			}
-			actualActor = pullRequestActor(prs)
-			b.logPRCreate(req, fullRepo, expectedActor, actualActor, result)
+			logFields.actualActor = pullRequestActor(prs)
 			if verifyErr != nil {
-				return PullRequestCreateResponse{}, verifyErr
+				return reject("pr_verification", prVerifyErrorCode(verifyErr), verifyErr)
 			}
-			return PullRequestCreateResponse{}, fmt.Errorf("%w: %s", ErrPullRequestConflict, response.State)
+			return reject("pr_verification", "GITHUB_BROKER_PULL_REQUEST_CONFLICT", fmt.Errorf("%w: %s", ErrPullRequestConflict, response.State))
 		}
 		if err != nil {
-			b.logPRCreate(req, fullRepo, expectedActor, actualActor, result)
-			return PullRequestCreateResponse{}, err
+			return reject("github_api", githubAPIErrorCode(err), err)
+		}
+		if stage, code, revalErr := b.revalidatePRSession(ctx, req, fullRepo); revalErr != nil {
+			return reject(stage, code, revalErr)
 		}
 		status, body, postErr = b.workerAPI(ctx, token, http.MethodPost, githubRepoPath(fullRepo)+"/pulls", payload)
 	}
@@ -211,24 +294,24 @@ func (b *Broker) CreatePullRequest(ctx context.Context, req PullRequestCreateReq
 		if lookupErr == nil && len(prs) > 0 {
 			response, verifyErr := b.verifyPR(prs, fullRepo, head, base, expectedActor, true)
 			if verifyErr != nil {
-				actualActor = pullRequestActor(prs)
-				b.logPRCreate(req, fullRepo, expectedActor, actualActor, result)
-				return PullRequestCreateResponse{}, verifyErr
+				logFields.actualActor = pullRequestActor(prs)
+				return reject("pr_verification", prVerifyErrorCode(verifyErr), verifyErr)
 			}
 			if strings.EqualFold(response.State, "open") {
-				result = "recovered"
-				b.logPRCreate(req, fullRepo, expectedActor, response.Author, result)
+				logFields.stage = "complete"
+				logFields.result = "recovered"
+				logFields.actualActor = response.Author
+				b.logPRCreate(logFields)
 				return response, nil
 			}
 		}
-		b.logPRCreate(req, fullRepo, expectedActor, actualActor, result)
 		if postErr != nil {
-			return PullRequestCreateResponse{}, fmt.Errorf("githubbroker: create pull request request failed; recovery lookup did not find a matching PR: %w", postErr)
+			return reject("github_api", "GITHUB_BROKER_GITHUB_API_FAILED", fmt.Errorf("githubbroker: create pull request request failed; recovery lookup did not find a matching PR: %w", postErr))
 		}
 		if lookupErr != nil {
-			return PullRequestCreateResponse{}, fmt.Errorf("githubbroker: create pull request returned HTTP %d and recovery lookup failed: %w", status, lookupErr)
+			return reject("github_api", "GITHUB_BROKER_GITHUB_API_FAILED", fmt.Errorf("githubbroker: create pull request returned HTTP %d and recovery lookup failed: %w", status, lookupErr))
 		}
-		return PullRequestCreateResponse{}, fmt.Errorf("githubbroker: create pull request returned HTTP %d: %s", status, githubapp.Redact(githubErrorMessage(body)))
+		return reject("github_api", "GITHUB_BROKER_GITHUB_API_FAILED", fmt.Errorf("githubbroker: create pull request returned HTTP %d: %s", status, githubapp.Redact(githubErrorMessage(body))))
 	}
 
 	var created githubPullRequest
@@ -238,27 +321,27 @@ func (b *Broker) CreatePullRequest(ctx context.Context, req PullRequestCreateReq
 		if lookupErr == nil && len(prs) > 0 {
 			response, verifyErr := b.verifyPR(prs, fullRepo, head, base, expectedActor, true)
 			if verifyErr == nil && strings.EqualFold(response.State, "open") {
-				result = "recovered"
-				b.logPRCreate(req, fullRepo, expectedActor, response.Author, result)
+				logFields.stage = "complete"
+				logFields.result = "recovered"
+				logFields.actualActor = response.Author
+				b.logPRCreate(logFields)
 				return response, nil
 			}
-			actualActor = pullRequestActor(prs)
-			b.logPRCreate(req, fullRepo, expectedActor, actualActor, result)
+			logFields.actualActor = pullRequestActor(prs)
 			if verifyErr != nil {
-				return PullRequestCreateResponse{}, verifyErr
+				return reject("pr_verification", prVerifyErrorCode(verifyErr), verifyErr)
 			}
 		}
-		b.logPRCreate(req, fullRepo, expectedActor, actualActor, result)
-		return PullRequestCreateResponse{}, fmt.Errorf("githubbroker: decode create pull request response: %w", err)
+		return reject("github_api", "GITHUB_BROKER_GITHUB_API_FAILED", fmt.Errorf("githubbroker: decode create pull request response: %w", err))
 	}
 	response, err := b.verifyPR([]githubPullRequest{created}, fullRepo, head, base, expectedActor, false)
-	actualActor = created.User.Login
+	logFields.actualActor = created.User.Login
 	if err != nil {
-		b.logPRCreate(req, fullRepo, expectedActor, actualActor, result)
-		return PullRequestCreateResponse{}, err
+		return reject("pr_verification", prVerifyErrorCode(err), err)
 	}
-	result = "created"
-	b.logPRCreate(req, fullRepo, expectedActor, actualActor, result)
+	logFields.stage = "complete"
+	logFields.result = "created"
+	b.logPRCreate(logFields)
 	return response, nil
 }
 
@@ -374,27 +457,112 @@ func (b *Broker) workerAPI(ctx context.Context, token, method, apiPath string, p
 	return resp.StatusCode, responseBody, nil
 }
 
-func (b *Broker) logPRCreate(req PullRequestCreateRequest, repository, expectedActor, actualActor, result string) {
+func (b *Broker) revalidatePRSession(ctx context.Context, req PullRequestCreateRequest, fullRepo string) (stage, code string, err error) {
+	if _, _, _, err = b.authorize(IssueRequest{
+		SessionID: req.SessionID, BrokerToken: req.BrokerToken, Host: req.Host, Repository: fullRepo,
+	}); err != nil {
+		return "auth", authErrorCode(err), err
+	}
+	_, checker := b.snapshotPRBinding(req.SessionID, strings.ToLower(fullRepo))
+	if checker != nil {
+		active, checkErr := checker(ctx, req.SessionID)
+		if checkErr != nil {
+			return "session_state", "GITHUB_BROKER_SESSION_LOOKUP_FAILED", fmt.Errorf("githubbroker: verify session state: %w", checkErr)
+		}
+		if !active {
+			b.RevokeSession(req.SessionID)
+			return "session_state", "GITHUB_BROKER_UNAUTHORIZED", ErrUnauthorized
+		}
+	}
+	return "", "", nil
+}
+
+func (b *Broker) snapshotPRBinding(sessionID domain.SessionID, repoKey string) (
+	binding RepositoryBranch,
+	checker func(context.Context, domain.SessionID) (bool, error),
+) {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	if grant := b.grants[sessionID]; grant != nil {
+		binding = grant.branches[repoKey]
+	}
+	return binding, b.sessionActive
+}
+
+func authErrorCode(err error) string {
+	switch {
+	case errors.Is(err, ErrUnauthorized):
+		return "GITHUB_BROKER_UNAUTHORIZED"
+	case errors.Is(err, ErrForbiddenRepo):
+		return "GITHUB_BROKER_REPOSITORY_FORBIDDEN"
+	case errors.Is(err, ErrInvalidRequest):
+		return "GITHUB_BROKER_INVALID_REQUEST"
+	case errors.Is(err, ErrDisabled):
+		return "GITHUB_BROKER_DISABLED"
+	default:
+		return "GITHUB_BROKER_AUTH_FAILED"
+	}
+}
+
+func tokenMintErrorCode(err error) string {
+	if errors.Is(err, ErrForbiddenRepo) {
+		return "GITHUB_BROKER_REPOSITORY_FORBIDDEN"
+	}
+	return "GITHUB_BROKER_TOKEN_MINT_FAILED"
+}
+
+func githubAPIErrorCode(err error) string {
+	if errors.Is(err, ErrPullRequestMismatch) {
+		return "GITHUB_BROKER_PULL_REQUEST_MISMATCH"
+	}
+	return "GITHUB_BROKER_GITHUB_API_FAILED"
+}
+
+func prVerifyErrorCode(err error) string {
+	switch {
+	case errors.Is(err, ErrActorMismatch):
+		return "GITHUB_BROKER_ACTOR_MISMATCH"
+	case errors.Is(err, ErrPullRequestMismatch):
+		return "GITHUB_BROKER_PULL_REQUEST_MISMATCH"
+	case errors.Is(err, ErrPullRequestConflict):
+		return "GITHUB_BROKER_PULL_REQUEST_CONFLICT"
+	default:
+		return "GITHUB_BROKER_PR_VERIFICATION_FAILED"
+	}
+}
+
+func (b *Broker) logPRCreate(f prCreateLogFields) {
+	repository := f.repository
 	if repository == "" {
 		repository = "unresolved"
 	}
 	b.logger.Info("github worker pull request operation",
-		"session", req.SessionID,
+		"session", f.sessionID,
 		"repository", repository,
 		"operation", "create_pr",
 		"credential_route", "worker_app_installation",
-		"expected_actor", expectedActor,
-		"actual_actor", actualActor,
-		"result", result,
+		"stage", f.stage,
+		"code", f.code,
+		"reason", f.reason,
+		"authorized_head", f.authorizedHead,
+		"requested_head", f.requestedHead,
+		"base", f.base,
+		"expected_actor", f.expectedActor,
+		"actual_actor", f.actualActor,
+		"result", f.result,
 	)
 }
 
-func normalizeHeadSelector(raw, fullRepo string) string {
+func normalizeSameRepoHeadSelector(raw, fullRepo string) (branch string, sameRepo bool) {
+	trimmed := strings.TrimSpace(raw)
 	owner := strings.SplitN(fullRepo, "/", 2)[0]
-	if prefix, branch, ok := strings.Cut(strings.TrimSpace(raw), ":"); ok && strings.EqualFold(prefix, owner) {
-		return branch
+	if prefix, rest, ok := strings.Cut(trimmed, ":"); ok {
+		if !strings.EqualFold(prefix, owner) {
+			return trimmed, false
+		}
+		return rest, true
 	}
-	return strings.TrimSpace(raw)
+	return trimmed, true
 }
 
 func pullRequestActor(prs []githubPullRequest) string {

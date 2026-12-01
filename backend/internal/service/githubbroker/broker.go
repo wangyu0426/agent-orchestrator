@@ -306,9 +306,9 @@ func (b *Broker) SetSessionActiveChecker(fn func(ctx context.Context, id domain.
 	b.mu.Unlock()
 }
 
-// SetSessionBranchResolver installs the durable lookup used to restore branch
-// bindings for surviving workers after a daemon replacement. It updates only
-// the grant's repository branch data and never rotates the worker capability.
+// SetSessionBranchResolver installs the durable lookup used to restore tracked
+// branch metadata for surviving workers after a daemon replacement. It updates
+// only the grant's repository branch data and never rotates the worker capability.
 func (b *Broker) SetSessionBranchResolver(fn func(ctx context.Context, id domain.SessionID) (map[string]RepositoryBranch, error)) {
 	if b == nil {
 		return
