@@ -456,7 +456,7 @@ func (c *commandContext) createWorkerPullRequest(ctx context.Context, host, repo
 }
 
 func formatPublicationBlockedError(ctx context.Context, sessionID, repo, head, base string, err error) error {
-	branch := strings.TrimSpace(head)
+	branch := normalizeSameRepoHeadForHandoff(head, repo)
 	if branch == "" {
 		branch = detectGitCurrentBranch(ctx)
 	}
@@ -480,6 +480,20 @@ func formatPublicationBlockedError(ctx context.Context, sessionID, repo, head, b
 			"Hand off this branch and commit to an operator to open the PR manually (preserving independent review and human merge)",
 		sessionID, repo, branch, base, commit, reason,
 	)
+}
+
+func normalizeSameRepoHeadForHandoff(rawHead, fullRepo string) string {
+	trimmed := strings.TrimSpace(rawHead)
+	if trimmed == "" {
+		return ""
+	}
+	owner, _, hasRepoOwner := strings.Cut(strings.TrimSpace(fullRepo), "/")
+	if hasRepoOwner && owner != "" {
+		if prefix, rest, ok := strings.Cut(trimmed, ":"); ok && strings.EqualFold(prefix, owner) {
+			return rest
+		}
+	}
+	return trimmed
 }
 
 func detectGitCurrentBranch(ctx context.Context) string {
