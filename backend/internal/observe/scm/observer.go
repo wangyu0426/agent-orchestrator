@@ -179,6 +179,9 @@ type Config struct {
 	// host. Without a matching identity, new automatic attachments are disabled;
 	// existing attachments continue to refresh and explicit claims still work.
 	ScopedIdentityResolver ports.ScopedIdentityResolver
+	// WorkerAppActor resolves the trusted Worker App login for this repository.
+	// An empty login means the repository is outside the configured App scope.
+	WorkerAppActor func(context.Context, ports.SCMRepo) (string, error)
 	// BranchStates refreshes sessions' local commit and push facts on this
 	// tick. Nil skips it.
 	BranchStates BranchStateReconciler
@@ -269,6 +272,7 @@ type Observer struct {
 	disabled bool
 	// scopedIdentityResolver resolves the authenticated identity per provider key.
 	scopedIdentityResolver ports.ScopedIdentityResolver
+	workerAppActor         func(context.Context, ports.SCMRepo) (string, error)
 	// rateLimitUntil records, per provider key, the time until which that
 	// provider's calls should be skipped. Set when a provider returns a
 	// rate-limit error so the observer applies a cooldown instead of polling
@@ -304,7 +308,7 @@ type Observer struct {
 // New constructs an Observer with default cadence/cache settings for zero
 // values in cfg.
 func New(provider Provider, store Store, lifecycle Lifecycle, cfg Config) *Observer {
-	o := &Observer{provider: provider, store: store, lifecycle: lifecycle, tick: cfg.Tick, reviewInterval: cfg.ReviewInterval, clock: cfg.Clock, logger: cfg.Logger, scopedIdentityResolver: cfg.ScopedIdentityResolver, Cache: newCache(cfg.CacheMax), rateLimitUntil: map[string]time.Time{}, branchStates: cfg.BranchStates, lifecycleTimeout: DefaultLifecycleTimeout, forcedReviews: map[string]bool{}, forcedSessions: map[domain.SessionID]bool{}, lifecycleFailures: map[string]lifecycleFailureLog{}, sessionRefreshDebounce: 500 * time.Millisecond, trigger: make(chan struct{}, 1)}
+	o := &Observer{provider: provider, store: store, lifecycle: lifecycle, tick: cfg.Tick, reviewInterval: cfg.ReviewInterval, clock: cfg.Clock, logger: cfg.Logger, scopedIdentityResolver: cfg.ScopedIdentityResolver, workerAppActor: cfg.WorkerAppActor, Cache: newCache(cfg.CacheMax), rateLimitUntil: map[string]time.Time{}, branchStates: cfg.BranchStates, lifecycleTimeout: DefaultLifecycleTimeout, forcedReviews: map[string]bool{}, forcedSessions: map[domain.SessionID]bool{}, lifecycleFailures: map[string]lifecycleFailureLog{}, sessionRefreshDebounce: 500 * time.Millisecond, trigger: make(chan struct{}, 1)}
 	if o.tick <= 0 {
 		o.tick = DefaultTickInterval
 	}
@@ -563,7 +567,7 @@ func (o *Observer) Poll(ctx context.Context) (pollErr error) {
 		}
 	}
 	// markRepoListFailed marks incomplete discovery (a failed listing or missing
-	// human identity). It sets repoListFailed so
+	// discovery identity). It sets repoListFailed so
 	// markRepoRefreshOK cannot clear it within the same poll, and also
 	// marks the repo refresh-incomplete via markRepoRefreshFailed.
 	markRepoListFailed := func(repo ports.SCMRepo) {
@@ -1231,7 +1235,7 @@ func pendingRepoRefreshes(guards map[string]repoGuardState) map[string]bool {
 // NotModified against a known ETag are skipped, since nothing new can have
 // appeared since the last poll.
 func (o *Observer) discoverNewPRs(ctx context.Context, sessionRepos []sessionRepo, subjects map[string]*subject, guards map[string]repoGuardState, now time.Time, markRepoFailed func(ports.SCMRepo)) (listedPRs, listedRepos map[string]bool) {
-	identities := o.resolveIdentities(ctx, sessionRepos)
+	identities, identityFailed := o.resolveIdentities(ctx, sessionRepos)
 	byRepo := map[string][]sessionRepo{}
 	repos := map[string]ports.SCMRepo{}
 	for _, sr := range sessionRepos {
@@ -1246,8 +1250,20 @@ func (o *Observer) discoverNewPRs(ctx context.Context, sessionRepos []sessionRep
 	listedPRs = map[string]bool{}
 	listedRepos = map[string]bool{}
 	pullsByRepo := map[string][]ports.SCMPRObservation{}
+	workerActors := map[string]string{}
 	for repoKey, repo := range repos {
-		if _, ok := identities[identityKey(repo.Provider, repo.Host)]; !ok {
+		var actorErr error
+		if o.workerAppActor != nil {
+			workerActors[repoKey], actorErr = o.workerAppActor(ctx, repo)
+			if actorErr != nil {
+				delete(workerActors, repoKey)
+				o.logger.Debug("scm observer: Worker App identity unavailable", "repo", repoFullName(repo), "err", actorErr)
+			}
+		}
+		scope := identityKey(repo.Provider, repo.Host)
+		_, hasHuman := identities[scope]
+		canDiscover := hasHuman || workerActors[repoKey] != ""
+		if actorErr != nil || identityFailed[scope] || !canDiscover {
 			// Do not acknowledge discoveries we could not attribute. Clear even
 			// an older cursor/ETag so recovery retries a full listing after an
 			// identity outage longer than the incremental overlap window.
@@ -1256,6 +1272,8 @@ func (o *Observer) discoverNewPRs(ctx context.Context, sessionRepos []sessionRep
 			if markRepoFailed != nil {
 				markRepoFailed(repo)
 			}
+		}
+		if !canDiscover {
 			continue
 		}
 		g := guards[repoKey]
@@ -1331,7 +1349,14 @@ func (o *Observer) discoverNewPRs(ctx context.Context, sessionRepos []sessionRep
 			}
 			id := identities[identityKey(repo.Provider, repo.Host)]
 			if !id.Authored(pr.Author) {
-				continue
+				actor := workerActors[repoKey]
+				fullName := repoFullName(repo)
+				// Brokered Worker App PRs have both branches in the scoped
+				// repository. Check the provider's names before rename handling.
+				if actor == "" || !strings.EqualFold(actor, strings.TrimSpace(pr.Author)) ||
+					!strings.EqualFold(fullName, pr.BaseRepo) || !strings.EqualFold(fullName, pr.HeadRepo) {
+					continue
+				}
 			}
 			if _, ok := subjects[prKey(repo, pr.Number)]; ok {
 				continue
@@ -1403,14 +1428,14 @@ func (o *Observer) discoverNewPRs(ctx context.Context, sessionRepos []sessionRep
 	return listedPRs, listedRepos
 }
 
-// resolveIdentities resolves each provider/host once per poll. Unknown or bot
-// accounts disable discovery only for that scope; other accounts keep working.
-func (o *Observer) resolveIdentities(ctx context.Context, sessionRepos []sessionRepo) map[string]ports.SCMIdentity {
+// resolveIdentities resolves human attribution once per provider/host per poll.
+func (o *Observer) resolveIdentities(ctx context.Context, sessionRepos []sessionRepo) (map[string]ports.SCMIdentity, map[string]bool) {
 	if o.scopedIdentityResolver == nil {
-		return nil
+		return nil, nil
 	}
 	seen := map[string]bool{}
 	identities := map[string]ports.SCMIdentity{}
+	failed := map[string]bool{}
 	for _, sr := range sessionRepos {
 		ik := identityKey(sr.repo.Provider, sr.repo.Host)
 		if seen[ik] {
@@ -1419,7 +1444,8 @@ func (o *Observer) resolveIdentities(ctx context.Context, sessionRepos []session
 		seen[ik] = true
 		id, err := o.scopedIdentityResolver.AuthenticatedIdentityForProvider(ctx, sr.repo.Provider, sr.repo.Host)
 		if err != nil {
-			o.logger.Debug("scm observer: identity unavailable; automatic discovery disabled for scope", "provider", sr.repo.Provider, "host", sr.repo.Host, "err", err)
+			failed[ik] = true
+			o.logger.Debug("scm observer: human identity unavailable", "provider", sr.repo.Provider, "host", sr.repo.Host, "err", err)
 			continue
 		}
 		id.Login = strings.TrimSpace(id.Login)
@@ -1428,7 +1454,7 @@ func (o *Observer) resolveIdentities(ctx context.Context, sessionRepos []session
 		}
 		identities[ik] = id
 	}
-	return identities
+	return identities, failed
 }
 
 func candidatesForHeadRepo(candidates []sessionRepo, headRepo string) []sessionRepo {

@@ -3,11 +3,14 @@ package scm
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
+	"github.com/aoagents/agent-orchestrator/backend/internal/autoreview"
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
+	reviewcore "github.com/aoagents/agent-orchestrator/backend/internal/review"
 	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite/sqlitetest"
 )
 
@@ -161,4 +164,189 @@ func TestPoll_ExistingAndExplicitAttachmentsStayStable(t *testing.T) {
 			t.Fatalf("attachment reassigned to matching session: %+v, %v", got, err)
 		}
 	}
+}
+
+type discoveryReviewTrigger func(context.Context, domain.SessionID, domain.ReviewerHarness) (reviewcore.TriggerResult, error)
+
+func (f discoveryReviewTrigger) TriggerAuto(ctx context.Context, id domain.SessionID, harness domain.ReviewerHarness) (reviewcore.TriggerResult, error) {
+	return f(ctx, id, harness)
+}
+
+func TestPoll_WorkerAppDiscoveryReconcilesAfterUpgrade(t *testing.T) {
+	const actor = "yu-ao-worker[bot]"
+	ctx := context.Background()
+	store := sqlitetest.MustOpen(t)
+	now := time.Unix(1_800_000_000, 0).UTC()
+	if err := store.UpsertProject(ctx, domain.ProjectRecord{
+		ID: "p", Path: t.TempDir(), RepoOriginURL: "https://github.com/o/r.git", RegisteredAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	repoKey := prKey(testRepo, 0)
+	provider := &discoveryRecoveryProvider{fakeProvider: &fakeProvider{
+		identity:     ports.SCMIdentity{Login: "alice", Human: true},
+		openPRs:      map[string][]ports.SCMPRObservation{},
+		observations: map[string]ports.SCMObservation{},
+	}}
+	cases := []struct {
+		number                        int
+		namespace, author, base, head string
+		want                          bool
+	}{
+		{275, "120", "alice", "o/r", "o/r", true},
+		{274, "121", actor, "o/r", "o/r", true},
+		{277, "122", actor, "o/r", "o/r", true},
+		{276, "123", actor, "o/r", "o/r", true},
+		{278, "other-bot", "unrelated[bot]", "o/r", "o/r", false},
+		{279, "wrong-base", actor, "other/r", "other/r", false},
+		{280, "fork", actor, "o/r", "other/r", false},
+		{281, "ambiguous", actor, "o/r", "o/r", false},
+		{0, "ambiguous", "", "", "", false},
+	}
+	sessions := make([]domain.SessionID, 0, len(cases))
+	for _, tc := range cases {
+		root := "ao/" + tc.namespace
+		rec, err := store.CreateSession(ctx, domain.SessionRecord{
+			ProjectID: "p", Kind: domain.KindWorker, Harness: domain.HarnessCodex,
+			Activity:          domain.Activity{State: domain.ActivityIdle, LastActivityAt: now.Add(-time.Hour)},
+			Metadata:          domain.SessionMetadata{Branch: root + "/root"},
+			AutoReviewEnabled: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sessions = append(sessions, rec.ID)
+		if tc.number == 0 {
+			continue
+		}
+		obs := testObs(tc.number)
+		obs.PR.ProviderID = fmt.Sprintf("PR_%d", tc.number)
+		obs.PR.SourceBranch = root + "/fix"
+		obs.PR.Author, obs.PR.BaseRepo, obs.PR.HeadRepo = tc.author, tc.base, tc.head
+		obs.PR.UpdatedAtProvider = now.Add(-time.Hour)
+		provider.observations[prKey(testRepo, tc.number)] = obs
+		provider.openPRs[repoKey] = append(provider.openPRs[repoKey], obs.PR)
+	}
+
+	cfg := Config{Logger: quietSlog(), Clock: func() time.Time { return now }, ScopedIdentityResolver: provider}
+	lc := &fakeLifecycle{}
+	poll := func(obs *Observer) {
+		t.Helper()
+		if err := obs.Poll(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	assertPRs := func(withWorkerApp bool) {
+		t.Helper()
+		for i, tc := range cases {
+			prs, err := store.ListPRsBySession(ctx, sessions[i])
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.want && (withWorkerApp || tc.author == "alice") {
+				if len(prs) != 1 || prs[0].Number != tc.number || prs[0].Author != tc.author || prs[0].CI != domain.CIPassing {
+					t.Errorf("session %s: expected one refreshed PR %d by %s, got %+v", tc.namespace, tc.number, tc.author, prs)
+				}
+			} else if len(prs) != 0 {
+				t.Errorf("session %s: unexpectedly attached %+v", tc.namespace, prs)
+			}
+		}
+	}
+
+	legacy := New(provider, store, lc, cfg)
+	poll(legacy)
+	assertPRs(false)
+	if legacy.Cache.RepoPRListETag[repoKey] != "v2" || legacy.Cache.LastSyncCursor[repoKey].IsZero() {
+		t.Fatal("legacy observer did not acknowledge the listing")
+	}
+
+	cfg.WorkerAppActor = func(context.Context, ports.SCMRepo) (string, error) { return actor, nil }
+	upgraded := New(provider, store, lc, cfg)
+	poll(upgraded)
+	if len(provider.listedAfter) != 2 || !provider.listedAfter[1].IsZero() || provider.guardETags[1] != "" {
+		t.Fatalf("upgrade did not request a full listing: cursors=%v etags=%v", provider.listedAfter, provider.guardETags)
+	}
+	assertPRs(true)
+	if len(lc.observed) != 4 {
+		t.Fatalf("lifecycle observations = %d, want one per discovered PR", len(lc.observed))
+	}
+
+	launches := 0
+	trigger := discoveryReviewTrigger(func(ctx context.Context, id domain.SessionID, harness domain.ReviewerHarness) (reviewcore.TriggerResult, error) {
+		launches++
+		prs, err := store.ListPRsBySession(ctx, id)
+		if err != nil {
+			return reviewcore.TriggerResult{}, err
+		}
+		pr := prs[0]
+		reviewID := fmt.Sprintf("review-%d", launches)
+		if err := store.UpsertReview(ctx, domain.Review{
+			ID: reviewID, SessionID: id, ProjectID: "p", Harness: harness, CreatedAt: now, UpdatedAt: now,
+		}); err != nil {
+			return reviewcore.TriggerResult{}, err
+		}
+		err = store.InsertReviewRun(ctx, domain.ReviewRun{
+			ID: reviewID + "-run", ReviewID: reviewID, SessionID: id, PRURL: pr.URL, TargetSHA: pr.HeadSHA,
+			Harness: harness, Status: domain.ReviewRunComplete, Verdict: domain.VerdictApproved,
+			TriggerSource: domain.ReviewTriggerAuto, CreatedAt: now,
+		})
+		return reviewcore.TriggerResult{Created: true}, err
+	})
+	sweep := func(want int) {
+		t.Helper()
+		coordinator := autoreview.New(store, trigger, autoreview.Config{Clock: cfg.Clock, Logger: cfg.Logger})
+		for _, id := range sessions {
+			if _, err := coordinator.EvaluateSession(ctx, id); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if launches != want {
+			t.Fatalf("review launches = %d, want %d", launches, want)
+		}
+	}
+	sweep(4)
+	poll(upgraded)                      // 304 with unchanged provider state
+	poll(New(provider, store, lc, cfg)) // cold reconciliation of already tracked PRs
+	assertPRs(true)
+	sweep(4)
+}
+
+func TestPoll_WorkerAppIdentityRecoveryPreservesHumanDiscovery(t *testing.T) {
+	store := testStoreWithSession()
+	now := time.Unix(1_800_000_000, 0).UTC()
+	human, worker := testObs(1), testObs(2)
+	human.PR.Author, human.PR.HeadRepo = "alice", "o/r"
+	worker.PR.Author, worker.PR.BaseRepo, worker.PR.HeadRepo = "worker[bot]", "o/r", "o/r"
+	worker.PR.UpdatedAtProvider = now.Add(-time.Hour)
+	key := prKey(testRepo, 0)
+	provider := &discoveryRecoveryProvider{fakeProvider: &fakeProvider{
+		identity:     ports.SCMIdentity{Login: "alice", Human: true},
+		openPRs:      map[string][]ports.SCMPRObservation{key: {human.PR, worker.PR}},
+		observations: map[string]ports.SCMObservation{prKey(testRepo, 1): human, prKey(testRepo, 2): worker},
+	}}
+	actorErr := errors.New("temporary Worker App lookup failure")
+	obs := New(provider, store, &fakeLifecycle{}, Config{
+		Logger: quietSlog(), Clock: func() time.Time { return now }, ScopedIdentityResolver: provider,
+		WorkerAppActor: func(context.Context, ports.SCMRepo) (string, error) { return "worker[bot]", actorErr },
+	})
+	if err := obs.Poll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(store.writes) == 0 || store.writes[0].pr.Number != 1 {
+		t.Fatal("human PR was not discovered during Worker App lookup failure")
+	}
+	if obs.Cache.RepoPRListETag[key] != "" || !obs.Cache.LastSyncCursor[key].IsZero() {
+		t.Fatal("incomplete discovery was acknowledged")
+	}
+	actorErr = nil
+	provider.identity = ports.SCMIdentity{}
+	if err := obs.Poll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	for _, write := range store.writes {
+		if write.pr.Number == 2 {
+			return
+		}
+	}
+	t.Fatal("missed Worker App PR was not discovered after recovery without a human identity")
 }

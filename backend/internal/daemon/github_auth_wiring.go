@@ -160,6 +160,16 @@ func (w githubAuthWiring) attributionResolver(base ports.ScopedIdentityResolver)
 	}
 }
 
+// workerAppActor is only used for automatic discovery. Explicit claims keep
+// using the existing attribution and ownership rules.
+func (w githubAuthWiring) workerAppActor(ctx context.Context, repo ports.SCMRepo) (string, error) {
+	if w.workerAppProvider == nil || w.workerBroker == nil || repo.Provider != "github" ||
+		!w.workerBroker.AllowsRepository(repo.Host, repo.Owner+"/"+repo.Name) {
+		return "", nil
+	}
+	return w.workerAppProvider.AppActorLogin(ctx)
+}
+
 type operatorAttributionResolver struct {
 	operatorLogin string
 	fallback      ports.ScopedIdentityResolver
