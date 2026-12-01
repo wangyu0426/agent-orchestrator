@@ -136,10 +136,10 @@ allow any previously issued token to expire before treating the permission
 reduction as complete. The broker invalidates only the current effective scope;
 it does not claim to revoke previously issued installation tokens.
 
-## Branch Binding Lifecycle
+## Repository-Scoped PR Authorization
 
-- **Durable synchronization:** Broker grants are synchronized with durable SQLite branch facts after `MarkSpawned`, chat launch, and asynchronous task branch naming (`nameTaskBranchLater`). Before authorizing any PR creation, `CreatePullRequest` always refreshes from the durable branch resolver so stale grant snapshots cannot authorize publication.
-- **Exact AO-owned bindings:** Workers must publish from AO's exact durable head and pinned base branch. Worker-initiated checkouts or arbitrary `--base` overrides are rejected fail-closed (`GITHUB_BROKER_BRANCH_FORBIDDEN` / `GITHUB_BROKER_BASE_FORBIDDEN`); only AO-controlled durable updates (such as task branch naming) change the authorized binding.
+- **Repository-scoped policy:** Under AO's trusted-worker model, a valid active session capability may create a PR within its authorized repository using any valid same-repository `head` and `base`. Cross-repository/fork heads (for example `other-owner:branch`) are rejected fail-closed (`GITHUB_BROKER_BRANCH_FORBIDDEN`).
+- **Tracked branch defaults & warnings:** Tracked session branch/base metadata is preserved as orchestration state and defaults (preferring AO's dependency-pinned `base` when `--base` is omitted). When a requested `head` or `base` differs from AO's tracked branch/base, the broker logs a structured warning rather than failing authorization.
 - **Structured rejection stages:** Every `create_pr` attempt logs redacted `stage`, `code`, `reason`, `authorized_head`, `requested_head`, `base`, `expected_actor`, `actual_actor`, and `result` fields, separating local `auth`/`session_state`/`branch_binding`/`request_validation` rejections from `actor_resolution`, `token_mint`, `github_api`, and `pr_verification` failures.
 
 ## OS Isolation Boundary and Limitations
@@ -164,8 +164,8 @@ Run only against an operator-approved disposable test repository (no production 
 1. **Configure broker** with the distinct Worker App installed on the disposable repo (`pull_requests:read` on generic worker tokens; daemon-only `pull_requests:write` for `create_pr`).
 2. **Spawn a Codex worker and an AGY worker** on the disposable repo and verify `gh auth status` / generic `gh` calls use the broker shim and cannot create PRs via `gh api repos/<owner>/<repo>/pulls`.
 3. **Verify rejected requests:**
-   - Attempt `gh pr create --head ao/other-namespace/bad --title "reject test" --body "test"` -> confirm rejection with `publication-blocked`, `stage=branch_binding`, `code=GITHUB_BROKER_BRANCH_FORBIDDEN`, and **no** personal-account PR created.
+   - Attempt `gh pr create --head other-owner:bad --title "reject test" --body "test"` (cross-repository head) -> confirm rejection with `publication-blocked`, `stage=branch_binding`, `code=GITHUB_BROKER_BRANCH_FORBIDDEN`, and **no** personal-account PR created.
 4. **Verify successful request:**
-   - Commit and push on the session's exact AO-authorized head branch, then run `gh pr create --title "smoke test" --body "test"`.
+   - Commit and push on a valid same-repository branch (root or sibling), then run `gh pr create --title "smoke test" --body "test"`.
    - Confirm the returned PR URL exists on GitHub and its `user.login` matches the configured Worker App (`<worker-app>[bot]`), not the operator's personal account.
    - Clean up by closing the smoke PR and deleting the disposable branch.

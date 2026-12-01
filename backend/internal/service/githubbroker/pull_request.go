@@ -137,7 +137,7 @@ func (b *Broker) CreatePullRequest(ctx context.Context, req PullRequestCreateReq
 	}
 
 	repoKey := strings.ToLower(fullRepo)
-	binding, checker, branchResolver := b.snapshotPRBinding(req.SessionID, repoKey)
+	binding, checker := b.snapshotPRBinding(req.SessionID, repoKey)
 	if checker != nil {
 		active, checkErr := checker(ctx, req.SessionID)
 		if checkErr != nil {
@@ -149,41 +149,48 @@ func (b *Broker) CreatePullRequest(ctx context.Context, req PullRequestCreateReq
 		}
 	}
 
-	// Always validate against the current durable branch binding when a resolver
-	// is configured so stale grant snapshots can never authorize publication.
-	if branchResolver != nil {
-		if syncErr := b.SyncSessionBranches(ctx, req.SessionID); syncErr != nil {
-			return reject("branch_binding", "GITHUB_BROKER_BRANCH_FORBIDDEN", fmt.Errorf("%w: refresh durable branch binding for %s: %v", ErrForbiddenBranch, fullRepo, githubapp.Redact(syncErr.Error())))
-		}
-		binding, _, _ = b.snapshotPRBinding(req.SessionID, repoKey)
-	}
 	logFields.authorizedHead = binding.Head
-	if !validBranchName(binding.Head) {
-		return reject("branch_binding", "GITHUB_BROKER_BRANCH_BINDING_MISSING", fmt.Errorf("%w: no branch is bound for %s; ensure the session worktree branch is persisted before publishing", ErrForbiddenBranch, fullRepo))
-	}
-
-	head := binding.Head
-	if requested := strings.TrimSpace(req.Head); requested != "" {
-		requested = normalizeHeadSelector(requested, fullRepo)
-		logFields.requestedHead = requested
-		if requested != head {
-			return reject("branch_binding", "GITHUB_BROKER_BRANCH_FORBIDDEN", fmt.Errorf("%w: requested %q, expected %q", ErrForbiddenBranch, requested, head))
+	var head string
+	if rawHead := strings.TrimSpace(req.Head); rawHead != "" {
+		normalized, sameRepo := normalizeSameRepoHeadSelector(rawHead, fullRepo)
+		logFields.requestedHead = normalized
+		if !sameRepo {
+			return reject("branch_binding", "GITHUB_BROKER_BRANCH_FORBIDDEN", fmt.Errorf("%w: cross-repository head %q is not allowed for %s", ErrForbiddenBranch, rawHead, fullRepo))
 		}
+		if !validBranchName(normalized) {
+			return reject("request_validation", "GITHUB_BROKER_INVALID_REQUEST", fmt.Errorf("%w: invalid head branch %q", ErrInvalidRequest, normalized))
+		}
+		head = normalized
+	} else if validBranchName(binding.Head) {
+		head = binding.Head
+		logFields.requestedHead = head
+	} else {
+		return reject("request_validation", "GITHUB_BROKER_INVALID_REQUEST", fmt.Errorf("%w: head branch is required", ErrInvalidRequest))
+	}
+	if binding.Head != "" && head != binding.Head {
+		b.logger.Warn("github worker pull request head differs from tracked session branch",
+			"session", req.SessionID,
+			"repository", fullRepo,
+			"tracked_head", binding.Head,
+			"requested_head", head,
+		)
 	}
 
 	base := strings.TrimSpace(req.Base)
 	if base == "" {
 		base = binding.Base
-	} else if binding.Base == "" {
-		logFields.base = base
-		return reject("branch_binding", "GITHUB_BROKER_BASE_FORBIDDEN", fmt.Errorf("%w: explicit base %q is not allowed when no durable base branch is pinned for %s", ErrForbiddenBranch, base, fullRepo))
-	} else if base != binding.Base {
-		logFields.base = base
-		return reject("branch_binding", "GITHUB_BROKER_BASE_FORBIDDEN", fmt.Errorf("%w: requested base %q does not match pinned base %q", ErrForbiddenBranch, base, binding.Base))
 	}
 	logFields.base = base
 	if !validBranchName(base) {
 		return reject("request_validation", "GITHUB_BROKER_INVALID_REQUEST", fmt.Errorf("%w: base branch is required", ErrInvalidRequest))
+	}
+	if binding.Base != "" && base != binding.Base {
+		b.logger.Warn("github worker pull request base differs from tracked session base",
+			"session", req.SessionID,
+			"repository", fullRepo,
+			"tracked_base", binding.Base,
+			"requested_base", base,
+		)
 	}
 	title := strings.TrimSpace(req.Title)
 	if title == "" || len(title) > 256 || strings.ContainsAny(title, "\r\n") || len(req.Body) > maxPRCreateBodyBytes {
@@ -240,17 +247,16 @@ func (b *Broker) CreatePullRequest(ctx context.Context, req PullRequestCreateReq
 		return response, nil
 	}
 
-	// Revalidate current capability, session liveness, and durable branch binding
-	// immediately before POST so concurrent revocation, replacement, or rename
-	// during upstream lookup cannot authorize a stale PR creation.
-	if stage, code, revalErr := b.revalidatePRAuthorization(ctx, req, fullRepo, head, base); revalErr != nil {
+	// Revalidate current capability and session liveness immediately before POST
+	// so revocation during upstream lookup cannot publish a PR.
+	if stage, code, revalErr := b.revalidatePRSession(ctx, req, fullRepo); revalErr != nil {
 		return reject(stage, code, revalErr)
 	}
 
 	payload := githubPullRequestCreatePayload{Title: title, Body: req.Body, Head: head, Base: base, Draft: req.Draft}
 	status, body, postErr := b.workerAPI(ctx, token, http.MethodPost, githubRepoPath(fullRepo)+"/pulls", payload)
 	if postErr == nil && status == http.StatusUnauthorized {
-		if stage, code, revalErr := b.revalidatePRAuthorization(ctx, req, fullRepo, head, base); revalErr != nil {
+		if stage, code, revalErr := b.revalidatePRSession(ctx, req, fullRepo); revalErr != nil {
 			return reject(stage, code, revalErr)
 		}
 		token, err = b.refreshPRToken(ctx, tokenReq, fullRepo)
@@ -276,7 +282,7 @@ func (b *Broker) CreatePullRequest(ctx context.Context, req PullRequestCreateReq
 		if err != nil {
 			return reject("github_api", githubAPIErrorCode(err), err)
 		}
-		if stage, code, revalErr := b.revalidatePRAuthorization(ctx, req, fullRepo, head, base); revalErr != nil {
+		if stage, code, revalErr := b.revalidatePRSession(ctx, req, fullRepo); revalErr != nil {
 			return reject(stage, code, revalErr)
 		}
 		status, body, postErr = b.workerAPI(ctx, token, http.MethodPost, githubRepoPath(fullRepo)+"/pulls", payload)
@@ -451,14 +457,13 @@ func (b *Broker) workerAPI(ctx context.Context, token, method, apiPath string, p
 	return resp.StatusCode, responseBody, nil
 }
 
-func (b *Broker) revalidatePRAuthorization(ctx context.Context, req PullRequestCreateRequest, fullRepo, head, base string) (stage, code string, err error) {
+func (b *Broker) revalidatePRSession(ctx context.Context, req PullRequestCreateRequest, fullRepo string) (stage, code string, err error) {
 	if _, _, _, err = b.authorize(IssueRequest{
 		SessionID: req.SessionID, BrokerToken: req.BrokerToken, Host: req.Host, Repository: fullRepo,
 	}); err != nil {
 		return "auth", authErrorCode(err), err
 	}
-	repoKey := strings.ToLower(fullRepo)
-	binding, checker, branchResolver := b.snapshotPRBinding(req.SessionID, repoKey)
+	_, checker := b.snapshotPRBinding(req.SessionID, strings.ToLower(fullRepo))
 	if checker != nil {
 		active, checkErr := checker(ctx, req.SessionID)
 		if checkErr != nil {
@@ -469,38 +474,19 @@ func (b *Broker) revalidatePRAuthorization(ctx context.Context, req PullRequestC
 			return "session_state", "GITHUB_BROKER_UNAUTHORIZED", ErrUnauthorized
 		}
 	}
-	if branchResolver != nil {
-		if syncErr := b.SyncSessionBranches(ctx, req.SessionID); syncErr != nil {
-			return "branch_binding", "GITHUB_BROKER_BRANCH_FORBIDDEN", fmt.Errorf("%w: refresh durable branch binding for %s: %v", ErrForbiddenBranch, fullRepo, githubapp.Redact(syncErr.Error()))
-		}
-		binding, _, _ = b.snapshotPRBinding(req.SessionID, repoKey)
-	}
-	if !validBranchName(binding.Head) {
-		return "branch_binding", "GITHUB_BROKER_BRANCH_BINDING_MISSING", fmt.Errorf("%w: no branch is bound for %s", ErrForbiddenBranch, fullRepo)
-	}
-	if binding.Head != head {
-		return "branch_binding", "GITHUB_BROKER_BRANCH_FORBIDDEN", fmt.Errorf("%w: requested %q, expected %q", ErrForbiddenBranch, head, binding.Head)
-	}
-	if binding.Base == "" {
-		return "branch_binding", "GITHUB_BROKER_BASE_FORBIDDEN", fmt.Errorf("%w: durable base branch is no longer pinned for %s", ErrForbiddenBranch, fullRepo)
-	}
-	if binding.Base != base {
-		return "branch_binding", "GITHUB_BROKER_BASE_FORBIDDEN", fmt.Errorf("%w: requested base %q does not match pinned base %q", ErrForbiddenBranch, base, binding.Base)
-	}
 	return "", "", nil
 }
 
 func (b *Broker) snapshotPRBinding(sessionID domain.SessionID, repoKey string) (
 	binding RepositoryBranch,
 	checker func(context.Context, domain.SessionID) (bool, error),
-	branchResolver func(context.Context, domain.SessionID) (map[string]RepositoryBranch, error),
 ) {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
 	if grant := b.grants[sessionID]; grant != nil {
 		binding = grant.branches[repoKey]
 	}
-	return binding, b.sessionActive, b.branchResolver
+	return binding, b.sessionActive
 }
 
 func authErrorCode(err error) string {
@@ -567,12 +553,16 @@ func (b *Broker) logPRCreate(f prCreateLogFields) {
 	)
 }
 
-func normalizeHeadSelector(raw, fullRepo string) string {
+func normalizeSameRepoHeadSelector(raw, fullRepo string) (branch string, sameRepo bool) {
+	trimmed := strings.TrimSpace(raw)
 	owner := strings.SplitN(fullRepo, "/", 2)[0]
-	if prefix, branch, ok := strings.Cut(strings.TrimSpace(raw), ":"); ok && strings.EqualFold(prefix, owner) {
-		return branch
+	if prefix, rest, ok := strings.Cut(trimmed, ":"); ok {
+		if !strings.EqualFold(prefix, owner) {
+			return trimmed, false
+		}
+		return rest, true
 	}
-	return strings.TrimSpace(raw)
+	return trimmed, true
 }
 
 func pullRequestActor(prs []githubPullRequest) string {

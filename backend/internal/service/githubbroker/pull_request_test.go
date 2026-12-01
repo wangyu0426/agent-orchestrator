@@ -251,7 +251,7 @@ func TestBroker_CreatePullRequestRejectsWrongSessionRepoAndBranch(t *testing.T) 
 	}{
 		{name: "wrong session", edit: func(r *PullRequestCreateRequest) { r.SessionID = "other-session" }, want: ErrUnauthorized},
 		{name: "wrong repo", edit: func(r *PullRequestCreateRequest) { r.Repository = "org/other" }, want: ErrForbiddenRepo},
-		{name: "wrong branch", edit: func(r *PullRequestCreateRequest) { r.Head = "release" }, want: ErrForbiddenBranch},
+		{name: "cross-repo fork head", edit: func(r *PullRequestCreateRequest) { r.Head = "other-owner:release" }, want: ErrForbiddenBranch},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -499,7 +499,7 @@ func TestBroker_CreatePullRequestReportsActiveSessionFailure(t *testing.T) {
 	}
 }
 
-func TestBroker_CreatePullRequestRecoversNullBranchBindingFromDurableResolver(t *testing.T) {
+func TestBroker_CreatePullRequestAllowsValidSameRepoHeadWithoutTrackedBinding(t *testing.T) {
 	state := &prTestState{}
 	srv := httptest.NewServer(http.HandlerFunc(state.serveHTTP))
 	t.Cleanup(srv.Close)
@@ -511,49 +511,45 @@ func TestBroker_CreatePullRequestRecoversNullBranchBindingFromDurableResolver(t 
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	// Simulate initial registration before MarkSpawned persisted the branch (branches=null).
+	// Grant has no tracked branch binding (branches=null); an explicit valid
+	// same-repo head/base still succeeds under repository-scoped authorization.
 	token, err := broker.RegisterSession("session-1", "project-1", []string{"org/repo"})
 	if err != nil {
 		t.Fatalf("RegisterSession: %v", err)
 	}
 
-	// Without a durable resolver, missing branch binding fails closed with explicit stage/code.
+	// Missing head when no tracked binding exists fails with ErrInvalidRequest.
 	_, err = broker.CreatePullRequest(context.Background(), PullRequestCreateRequest{
 		SessionID: "session-1", BrokerToken: token, Host: "github.com", Repository: "org/repo",
-		Head: "ao/scheduled-intake/root", Base: "main", Title: "missing binding",
+		Base: "main", Title: "missing head",
 	})
-	var prErr *PRCreateError
-	if !errors.Is(err, ErrForbiddenBranch) || !errors.As(err, &prErr) {
-		t.Fatalf("missing binding err = %v, want PRCreateError wrapping ErrForbiddenBranch", err)
-	}
-	if prErr.Stage != "branch_binding" || prErr.Code != "GITHUB_BROKER_BRANCH_BINDING_MISSING" {
-		t.Fatalf("missing binding stage=%q code=%q, want branch_binding / GITHUB_BROKER_BRANCH_BINDING_MISSING", prErr.Stage, prErr.Code)
+	if !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("missing head err = %v, want ErrInvalidRequest", err)
 	}
 
-	// Once durable facts are available, CreatePullRequest recovers automatically.
-	broker.SetSessionBranchResolver(func(context.Context, domain.SessionID) (map[string]RepositoryBranch, error) {
-		return map[string]RepositoryBranch{"org/repo": {Head: "ao/scheduled-intake/root", Base: "main"}}, nil
-	})
+	// Explicit same-repo head/base succeeds and verifies Worker App actor.
 	resp, err := broker.CreatePullRequest(context.Background(), PullRequestCreateRequest{
 		SessionID: "session-1", BrokerToken: token, Host: "github.com", Repository: "org/repo",
-		Head: "ao/scheduled-intake/root", Title: "recovered binding",
+		Head: "ao/scheduled-intake/issue-115", Base: "main", Title: "sibling without tracked binding",
 	})
 	if err != nil {
-		t.Fatalf("CreatePullRequest after durable recovery: %v", err)
+		t.Fatalf("CreatePullRequest without tracked binding: %v", err)
 	}
-	if resp.Head != "ao/scheduled-intake/root" || resp.Base != "main" || resp.Author != "yu-ao-worker[bot]" {
-		t.Fatalf("unexpected recovered response: %+v", resp)
+	if resp.Head != "ao/scheduled-intake/issue-115" || resp.Base != "main" || resp.Author != "yu-ao-worker[bot]" {
+		t.Fatalf("unexpected response: %+v", resp)
 	}
 }
 
-func TestBroker_CreatePullRequestRejectsUnallocatedSameNamespaceAndStaleBinding(t *testing.T) {
+func TestBroker_CreatePullRequestWarnsOnTrackedMismatchAndDefaultsToPinnedBase(t *testing.T) {
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&logBuf, nil))
 	state := &prTestState{}
 	srv := httptest.NewServer(http.HandlerFunc(state.serveHTTP))
 	t.Cleanup(srv.Close)
 	provider := &prTestProvider{actor: "yu-ao-worker[bot]"}
 	broker, err := New(Config{
 		Provider: provider, AllowedRepos: []string{"org/repo"}, APIBaseURL: srv.URL,
-		PullRequestCreationEnabled: true,
+		PullRequestCreationEnabled: true, Logger: logger,
 	})
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -565,42 +561,20 @@ func TestBroker_CreatePullRequestRejectsUnallocatedSameNamespaceAndStaleBinding(
 		t.Fatalf("RegisterSessionWithBranches: %v", err)
 	}
 
-	// Unallocated same-namespace branch is rejected (checkout is not authorization).
-	_, err = broker.CreatePullRequest(context.Background(), PullRequestCreateRequest{
-		SessionID: "session-1", BrokerToken: token, Host: "github.com", Repository: "org/repo",
-		Head: "ao/scheduled-intake/issue-115", Title: "unallocated sibling",
-	})
-	if !errors.Is(err, ErrForbiddenBranch) {
-		t.Fatalf("unallocated sibling err = %v, want ErrForbiddenBranch", err)
-	}
-
-	// Simulate an AO-controlled durable rename: resolver now returns the new branch.
-	broker.SetSessionBranchResolver(func(context.Context, domain.SessionID) (map[string]RepositoryBranch, error) {
-		return map[string]RepositoryBranch{"org/repo": {Head: "ao/scheduled-intake/renamed", Base: "dep/base"}}, nil
-	})
-
-	// Requesting the old stale head fails closed because CreatePullRequest always refreshes durably.
-	_, err = broker.CreatePullRequest(context.Background(), PullRequestCreateRequest{
-		SessionID: "session-1", BrokerToken: token, Host: "github.com", Repository: "org/repo",
-		Head: "ao/scheduled-intake/root", Title: "stale head",
-	})
-	if !errors.Is(err, ErrForbiddenBranch) {
-		t.Fatalf("stale head after rename err = %v, want ErrForbiddenBranch", err)
-	}
-	if state.posts != 0 || len(provider.mints) != 0 {
-		t.Fatalf("stale head should not mint or post: posts=%d mints=%d", state.posts, len(provider.mints))
-	}
-
-	// Exact match against the current AO-owned durable branch succeeds and preserves pinned base.
+	// Sibling head with omitted base defaults to AO's pinned base and logs a
+	// structured warning without failing authorization.
 	resp, err := broker.CreatePullRequest(context.Background(), PullRequestCreateRequest{
 		SessionID: "session-1", BrokerToken: token, Host: "github.com", Repository: "org/repo",
-		Head: "ao/scheduled-intake/renamed", Title: "exact durable branch",
+		Head: "ao/scheduled-intake/issue-115", Title: "sibling PR",
 	})
 	if err != nil {
-		t.Fatalf("exact durable branch CreatePullRequest: %v", err)
+		t.Fatalf("sibling CreatePullRequest: %v", err)
 	}
-	if resp.Head != "ao/scheduled-intake/renamed" || resp.Base != "dep/base" || resp.Author != "yu-ao-worker[bot]" {
+	if resp.Head != "ao/scheduled-intake/issue-115" || resp.Base != "dep/base" || resp.Author != "yu-ao-worker[bot]" {
 		t.Fatalf("unexpected response: %+v", resp)
+	}
+	if !strings.Contains(logBuf.String(), "github worker pull request head differs from tracked session branch") {
+		t.Fatalf("expected structured mismatch warning in logs, got: %s", logBuf.String())
 	}
 }
 
@@ -625,10 +599,10 @@ func TestBroker_CreatePullRequestDistinguishesLocalVsUpstreamRejectionLogs(t *te
 		t.Fatalf("RegisterSessionWithBranches: %v", err)
 	}
 
-	// 1. Local branch rejection: stage=branch_binding, expected_actor empty.
+	// 1. Local cross-repo head rejection: stage=branch_binding, expected_actor empty.
 	_, err = broker.CreatePullRequest(context.Background(), PullRequestCreateRequest{
 		SessionID: "session-1", BrokerToken: token, Host: "github.com", Repository: "org/repo",
-		Head: "ao/wrong/branch", Title: "wrong head",
+		Head: "other-owner:feature", Title: "cross-repo head",
 	})
 	var localErr *PRCreateError
 	if !errors.As(err, &localErr) || localErr.Stage != "branch_binding" || localErr.Code != "GITHUB_BROKER_BRANCH_FORBIDDEN" {
@@ -657,77 +631,7 @@ func TestBroker_CreatePullRequestDistinguishesLocalVsUpstreamRejectionLogs(t *te
 	}
 }
 
-func TestBroker_CreatePullRequestFailsClosedOnRefreshErrorRemovalAndBaseMismatch(t *testing.T) {
-	state := &prTestState{}
-	srv := httptest.NewServer(http.HandlerFunc(state.serveHTTP))
-	t.Cleanup(srv.Close)
-	provider := &prTestProvider{actor: "yu-ao-worker[bot]"}
-	broker, err := New(Config{
-		Provider: provider, AllowedRepos: []string{"org/repo"}, APIBaseURL: srv.URL,
-		PullRequestCreationEnabled: true,
-	})
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-	token, err := broker.RegisterSessionWithBranches("session-1", "project-1", []string{"org/repo"}, map[string]RepositoryBranch{
-		"org/repo": {Head: "ao/scheduled-intake/root", Base: "dep/base"},
-	})
-	if err != nil {
-		t.Fatalf("RegisterSessionWithBranches: %v", err)
-	}
-
-	// 1. Pinned base mismatch on root branch fails closed.
-	_, err = broker.CreatePullRequest(context.Background(), PullRequestCreateRequest{
-		SessionID: "session-1", BrokerToken: token, Host: "github.com", Repository: "org/repo",
-		Head: "ao/scheduled-intake/root", Base: "main", Title: "override base on root",
-	})
-	var baseErr *PRCreateError
-	if !errors.Is(err, ErrForbiddenBranch) || !errors.As(err, &baseErr) || baseErr.Code != "GITHUB_BROKER_BASE_FORBIDDEN" {
-		t.Fatalf("pinned base mismatch on root = %v (%+v), want GITHUB_BROKER_BASE_FORBIDDEN", err, baseErr)
-	}
-
-	// 2. Explicit base when no durable base is pinned also fails closed.
-	broker.SetSessionBranchResolver(func(context.Context, domain.SessionID) (map[string]RepositoryBranch, error) {
-		return map[string]RepositoryBranch{"org/repo": {Head: "ao/scheduled-intake/root", Base: ""}}, nil
-	})
-	_, err = broker.CreatePullRequest(context.Background(), PullRequestCreateRequest{
-		SessionID: "session-1", BrokerToken: token, Host: "github.com", Repository: "org/repo",
-		Head: "ao/scheduled-intake/root", Base: "main", Title: "explicit base without pinned base",
-	})
-	if !errors.Is(err, ErrForbiddenBranch) || !errors.As(err, &baseErr) || baseErr.Code != "GITHUB_BROKER_BASE_FORBIDDEN" {
-		t.Fatalf("explicit base without pinned base = %v (%+v), want GITHUB_BROKER_BASE_FORBIDDEN", err, baseErr)
-	}
-
-	// 3. Resolver error during refresh fails closed without minting or posting.
-	broker.SetSessionBranchResolver(func(context.Context, domain.SessionID) (map[string]RepositoryBranch, error) {
-		return nil, errors.New("sqlite unavailable")
-	})
-	_, err = broker.CreatePullRequest(context.Background(), PullRequestCreateRequest{
-		SessionID: "session-1", BrokerToken: token, Host: "github.com", Repository: "org/repo",
-		Head: "ao/scheduled-intake/issue-115", Title: "refresh error",
-	})
-	if !errors.Is(err, ErrForbiddenBranch) {
-		t.Fatalf("refresh error = %v, want ErrForbiddenBranch", err)
-	}
-
-	// 4. Resolver returning empty (binding removed) fails closed without retaining stale head.
-	broker.SetSessionBranchResolver(func(context.Context, domain.SessionID) (map[string]RepositoryBranch, error) {
-		return map[string]RepositoryBranch{}, nil
-	})
-	_, err = broker.CreatePullRequest(context.Background(), PullRequestCreateRequest{
-		SessionID: "session-1", BrokerToken: token, Host: "github.com", Repository: "org/repo",
-		Head: "ao/scheduled-intake/issue-115", Title: "refresh removed",
-	})
-	var missingErr *PRCreateError
-	if !errors.Is(err, ErrForbiddenBranch) || !errors.As(err, &missingErr) || missingErr.Code != "GITHUB_BROKER_BRANCH_BINDING_MISSING" {
-		t.Fatalf("refresh removed = %v (%+v), want GITHUB_BROKER_BRANCH_BINDING_MISSING", err, missingErr)
-	}
-	if state.posts != 0 || len(provider.mints) != 0 {
-		t.Fatalf("rejected requests should not mint or post: posts=%d mints=%d", state.posts, len(provider.mints))
-	}
-}
-
-func TestBroker_CreatePullRequestRevalidatesBeforePostAgainstRevokeAndRename(t *testing.T) {
+func TestBroker_CreatePullRequestRevalidatesSessionBeforePostAgainstRevoke(t *testing.T) {
 	var onGet func()
 	state := &prTestState{}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -755,32 +659,13 @@ func TestBroker_CreatePullRequestRevalidatesBeforePostAgainstRevokeAndRename(t *
 		t.Fatalf("RegisterSessionWithBranches: %v", err)
 	}
 
-	// 1. Durable rename during upstream GET lookup blocks POST.
-	currentHead := "ao/session-1"
-	broker.SetSessionBranchResolver(func(context.Context, domain.SessionID) (map[string]RepositoryBranch, error) {
-		return map[string]RepositoryBranch{"org/repo": {Head: currentHead, Base: "main"}}, nil
-	})
-	onGet = func() {
-		currentHead = "ao/session-1-renamed"
-	}
-	_, err = broker.CreatePullRequest(context.Background(), PullRequestCreateRequest{
-		SessionID: "session-1", BrokerToken: token, Host: "github.com", Repository: "org/repo",
-		Head: "ao/session-1", Title: "renamed mid-flight",
-	})
-	if !errors.Is(err, ErrForbiddenBranch) {
-		t.Fatalf("mid-flight rename err = %v, want ErrForbiddenBranch", err)
-	}
-	if state.posts != 0 {
-		t.Fatalf("mid-flight rename should not POST, got %d posts", state.posts)
-	}
-
-	// 2. Session revocation during upstream GET lookup blocks POST.
+	// Session revocation during upstream GET lookup blocks POST.
 	onGet = func() {
 		broker.RevokeSession("session-1")
 	}
 	_, err = broker.CreatePullRequest(context.Background(), PullRequestCreateRequest{
 		SessionID: "session-1", BrokerToken: token, Host: "github.com", Repository: "org/repo",
-		Head: "ao/session-1-renamed", Title: "revoked mid-flight",
+		Head: "ao/session-1", Title: "revoked mid-flight",
 	})
 	if !errors.Is(err, ErrUnauthorized) {
 		t.Fatalf("mid-flight revoke err = %v, want ErrUnauthorized", err)

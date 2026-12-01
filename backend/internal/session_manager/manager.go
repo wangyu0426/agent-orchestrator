@@ -1698,7 +1698,6 @@ func (m *Manager) Spawn(ctx context.Context, cfg ports.SpawnConfig) (result doma
 			}
 		}
 		namingHandedOff = true
-		m.syncGitHubBrokerBranches(ctx, id)
 		m.nameTaskBranchLater(ctx, rec, ws, workspaceProject, taskName, cancelNaming)
 		return rec, promptBytes, systemPromptBytes, nil
 	}
@@ -1891,7 +1890,6 @@ func (m *Manager) Spawn(ctx context.Context, cfg ports.SpawnConfig) (result doma
 		m.markSpawnFailedTerminatedAfterFailure(ctx, id, false)
 		return domain.SessionRecord{}, 0, 0, wrapSpawnStage(id, ErrSpawnCommit, err)
 	}
-	m.syncGitHubBrokerBranches(ctx, id)
 	if delivery == ports.PromptDeliveryAfterStart {
 		if err := m.deliverAfterStartPrompt(ctx, agent, launchCfg, handle, id, afterStartPrompt); err != nil {
 			runtimeDestroyed := m.destroySpawnRuntimeAfterFailure(ctx, handle)
@@ -7650,15 +7648,6 @@ func (m *Manager) revokeGitHubBrokerSession(id domain.SessionID) {
 	if m.dataDir != "" {
 		_ = os.RemoveAll(filepath.Join(m.dataDir, "runtime", "github-broker-bin", string(id)))
 		_ = os.RemoveAll(filepath.Join(m.dataDir, "runtime", "github-broker-gh", string(id)))
-	}
-}
-
-func (m *Manager) syncGitHubBrokerBranches(ctx context.Context, id domain.SessionID) {
-	if m.githubBroker == nil || id == "" {
-		return
-	}
-	if err := m.githubBroker.SyncSessionBranches(ctx, id); err != nil && m.logger != nil {
-		m.logger.Warn("sync github broker branch bindings", "sessionID", id, "error", err)
 	}
 }
 

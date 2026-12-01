@@ -138,7 +138,6 @@ type sessionGrant struct {
 	// canonicalFull maps normalized lowercase "owner/repo" -> original "owner/repo".
 	canonicalFull map[string]string
 	branches      map[string]RepositoryBranch
-	generation    uint64
 	revoked       bool
 }
 
@@ -307,10 +306,9 @@ func (b *Broker) SetSessionActiveChecker(fn func(ctx context.Context, id domain.
 	b.mu.Unlock()
 }
 
-// SetSessionBranchResolver installs the durable lookup used to restore branch
-// bindings for surviving workers after a daemon replacement or late spawn
-// commit. It updates only the grant's repository branch data and never rotates
-// the worker capability.
+// SetSessionBranchResolver installs the durable lookup used to restore tracked
+// branch metadata for surviving workers after a daemon replacement. It updates
+// only the grant's repository branch data and never rotates the worker capability.
 func (b *Broker) SetSessionBranchResolver(fn func(ctx context.Context, id domain.SessionID) (map[string]RepositoryBranch, error)) {
 	if b == nil {
 		return
@@ -318,43 +316,6 @@ func (b *Broker) SetSessionBranchResolver(fn func(ctx context.Context, id domain
 	b.mu.Lock()
 	b.branchResolver = fn
 	b.mu.Unlock()
-}
-
-var errGrantGenerationConflict = errors.New("githubbroker: concurrent session grant update")
-
-// SyncSessionBranches refreshes the persisted branch bindings for sessionID
-// from the configured durable branch resolver without rotating the session's
-// broker capability token. If a concurrent grant update changes the generation
-// during lookup, it retries and fails closed if the conflict persists.
-func (b *Broker) SyncSessionBranches(ctx context.Context, sessionID domain.SessionID) error {
-	if b == nil || sessionID == "" {
-		return nil
-	}
-	const maxAttempts = 3
-	for range maxAttempts {
-		b.mu.RLock()
-		resolver := b.branchResolver
-		grant := b.grants[sessionID]
-		var expectedGen uint64
-		exists := grant != nil
-		if exists {
-			expectedGen = grant.generation
-		}
-		b.mu.RUnlock()
-		if resolver == nil || !exists {
-			return nil
-		}
-		branches, err := resolver(ctx, sessionID)
-		if err != nil {
-			return err
-		}
-		err = b.updateSessionBranchesIfGeneration(sessionID, expectedGen, branches)
-		if errors.Is(err, errGrantGenerationConflict) {
-			continue
-		}
-		return err
-	}
-	return errGrantGenerationConflict
 }
 
 // SetWorkerPermissionScopeResolver installs the durable session/project/repository
@@ -414,14 +375,6 @@ func (b *Broker) ReconcileSessions(ctx context.Context) {
 }
 
 func (b *Broker) updateSessionBranches(sessionID domain.SessionID, branches map[string]RepositoryBranch) error {
-	return b.updateSessionBranchesLockedCheck(sessionID, 0, false, branches)
-}
-
-func (b *Broker) updateSessionBranchesIfGeneration(sessionID domain.SessionID, expectedGen uint64, branches map[string]RepositoryBranch) error {
-	return b.updateSessionBranchesLockedCheck(sessionID, expectedGen, true, branches)
-}
-
-func (b *Broker) updateSessionBranchesLockedCheck(sessionID domain.SessionID, expectedGen uint64, checkGen bool, branches map[string]RepositoryBranch) error {
 	branchMap := make(map[string]RepositoryBranch, len(branches))
 	for raw, binding := range branches {
 		full, _, err := parseOwnerRepo(raw)
@@ -436,21 +389,15 @@ func (b *Broker) updateSessionBranchesLockedCheck(sessionID domain.SessionID, ex
 	if grant == nil {
 		return nil
 	}
-	if checkGen && grant.generation != expectedGen {
-		return errGrantGenerationConflict
-	}
 	for repo := range branchMap {
 		if _, ok := grant.allowedRepos[repo]; !ok {
 			delete(branchMap, repo)
 		}
 	}
 	previous := grant.branches
-	previousGen := grant.generation
 	grant.branches = branchMap
-	grant.generation++
 	if err := b.persistGrantsLocked(); err != nil {
 		grant.branches = previous
-		grant.generation = previousGen
 		return err
 	}
 	return nil
@@ -515,10 +462,6 @@ func (b *Broker) RegisterSessionWithBranches(sessionID domain.SessionID, project
 
 	b.mu.Lock()
 	prev, hadPrev := b.grants[sessionID]
-	var nextGen uint64 = 1
-	if hadPrev && prev != nil {
-		nextGen = prev.generation + 1
-	}
 	b.grants[sessionID] = &sessionGrant{
 		sessionID:     sessionID,
 		projectID:     projectID,
@@ -526,7 +469,6 @@ func (b *Broker) RegisterSessionWithBranches(sessionID domain.SessionID, project
 		allowedRepos:  allowedMap,
 		canonicalFull: canonicalMap,
 		branches:      branchMap,
-		generation:    nextGen,
 	}
 	if persistErr := b.persistGrantsLocked(); persistErr != nil {
 		if hadPrev {

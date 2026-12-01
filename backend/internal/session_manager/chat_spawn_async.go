@@ -311,7 +311,6 @@ func (m *Manager) completeAsyncChatSpawn(ctx context.Context, in asyncChatSpawn)
 	progress.complete(ctx, domain.SessionProvisionStepAgent)
 	// Only a start that succeeded gets a generated branch name.
 	namingHandedOff = true
-	m.syncGitHubBrokerBranches(ctx, record.ID)
 	m.nameTaskBranchLater(ctx, record, ws, workspaceProject, taskName, cancelNaming)
 	m.logAsyncChatSpawnStage(id, "total", totalStarted)
 }
