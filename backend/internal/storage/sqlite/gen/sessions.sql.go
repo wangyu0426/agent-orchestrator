@@ -89,6 +89,31 @@ func (q *Queries) ClearSessionBranchNaming(ctx context.Context) error {
 	return err
 }
 
+const clearSessionPublicationBlockedIfMatches = `-- name: ClearSessionPublicationBlockedIfMatches :execrows
+UPDATE sessions SET
+    publication_blocked = '',
+    updated_at = ?1
+WHERE id = ?2
+  AND publication_blocked = ?3
+`
+
+type ClearSessionPublicationBlockedIfMatchesParams struct {
+	UpdatedAt                  time.Time
+	ID                         domain.SessionID
+	ExpectedPublicationBlocked string
+}
+
+// Atomic conditional clear: only clears publication_blocked when the stored
+// JSON still matches the expected snapshot, so stale recovery cannot erase a
+// concurrent newer publication failure.
+func (q *Queries) ClearSessionPublicationBlockedIfMatches(ctx context.Context, arg ClearSessionPublicationBlockedIfMatchesParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, clearSessionPublicationBlockedIfMatches, arg.UpdatedAt, arg.ID, arg.ExpectedPublicationBlocked)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
 const commitClientRequestSession = `-- name: CommitClientRequestSession :execrows
 UPDATE sessions SET client_request_committed = 1 WHERE id = ? AND client_request_id <> ''
 `

@@ -300,9 +300,21 @@ func TestCreatePullRequest_AmbiguousResponseRecoversWithoutDuplicateAndClearsBlo
 		t.Fatalf("New: %v", err)
 	}
 
-	persisted := &domain.SessionPublicationBlocked{Stage: "github_api", Code: "PRIOR"}
+	persisted := &domain.SessionPublicationBlocked{
+		Stage:      "github_api",
+		Code:       "PRIOR",
+		Repository: "acme/repo",
+		Head:       "ao/feature",
+		Base:       "main",
+	}
 	broker.SetPublicationStateRecorder(func(_ context.Context, _ domain.SessionID, state *domain.SessionPublicationBlocked) error {
 		persisted = state
+		return nil
+	})
+	broker.SetPublicationStateClearer(func(_ context.Context, _ domain.SessionID, repo, head, base, headSHA string) error {
+		if persisted != nil && persisted.MatchesRecovery(repo, head, base, headSHA) {
+			persisted = nil
+		}
 		return nil
 	})
 
@@ -390,5 +402,177 @@ func TestCreatePullRequest_MissingBaseFailsClosedWhenRepoLookupFails(t *testing.
 	}
 	if recorded == nil || recorded.Stage != "request_validation" || !strings.Contains(recorded.NextAction, "--base") {
 		t.Fatalf("expected persisted missing-base handoff, got %+v", recorded)
+	}
+}
+
+func TestCreatePullRequest_UnrelatedSameRepoPRRetainsBlockedState(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/repo/pulls":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`[]`))
+		case r.Method == http.MethodPost && r.URL.Path == "/repos/acme/repo/pulls":
+			var payload githubPullRequestCreatePayload
+			_ = json.NewDecoder(r.Body).Decode(&payload)
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"number":   101,
+				"html_url": "https://github.com/acme/repo/pull/101",
+				"state":    "open",
+				"user":     map[string]any{"login": "ao-worker[bot]"},
+				"head":     map[string]any{"ref": payload.Head, "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "repo": map[string]any{"full_name": "acme/repo"}},
+				"base":     map[string]any{"ref": payload.Base, "repo": map[string]any{"full_name": "acme/repo"}},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	broker, err := New(Config{
+		Provider: &fakePRProvider{
+			actor: "ao-worker[bot]",
+			token: githubapp.ScopedToken{Token: "ghs_worker_token", FullNames: []string{"acme/repo"}},
+		},
+		AllowedRepos:               []string{"acme/repo"},
+		APIBaseURL:                 server.URL,
+		HTTPClient:                 server.Client(),
+		PullRequestCreationEnabled: true,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	persisted := &domain.SessionPublicationBlocked{
+		Stage:      "github_api",
+		Code:       "GITHUB_BROKER_GITHUB_API_FAILED",
+		Repository: "acme/repo",
+		Head:       "ao/original-work",
+		Base:       "main",
+		CommitSHA:  "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+	}
+	broker.SetPublicationStateClearer(func(_ context.Context, _ domain.SessionID, repo, head, base, headSHA string) error {
+		if persisted != nil && persisted.MatchesRecovery(repo, head, base, headSHA) {
+			persisted = nil
+		}
+		return nil
+	})
+
+	tok, err := broker.RegisterSessionWithBranches("sess-unrelated", "proj-1", []string{"acme/repo"}, map[string]RepositoryBranch{
+		"acme/repo": {Head: "ao/original-work", Base: "main"},
+	})
+	if err != nil {
+		t.Fatalf("RegisterSessionWithBranches: %v", err)
+	}
+
+	// Creating an unrelated PR in the same repo must NOT clear the original blocked publication.
+	if _, err := broker.CreatePullRequest(context.Background(), PullRequestCreateRequest{
+		SessionID:   "sess-unrelated",
+		BrokerToken: tok,
+		Repository:  "acme/repo",
+		Head:        "ao/other-branch",
+		Base:        "main",
+		Title:       "Unrelated PR",
+	}); err != nil {
+		t.Fatalf("CreatePullRequest(unrelated): %v", err)
+	}
+	if persisted == nil {
+		t.Fatalf("expected unrelated same-repo PR to retain PublicationBlocked")
+	}
+
+	// Creating the matching PR clears it.
+	persisted.CommitSHA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	if _, err := broker.CreatePullRequest(context.Background(), PullRequestCreateRequest{
+		SessionID:   "sess-unrelated",
+		BrokerToken: tok,
+		Repository:  "acme/repo",
+		Head:        "ao/original-work",
+		Base:        "main",
+		Title:       "Original PR",
+	}); err != nil {
+		t.Fatalf("CreatePullRequest(matching): %v", err)
+	}
+	if persisted != nil {
+		t.Fatalf("expected matching PR to clear PublicationBlocked, got %+v", persisted)
+	}
+}
+
+func TestCreatePullRequest_CancelledContextStillPersistsBlockedState(t *testing.T) {
+	const localSHA = "3333333333333333333333333333333333333333"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/repo/pulls":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`[]`))
+		case r.Method == http.MethodPost && r.URL.Path == "/repos/acme/repo/pulls":
+			w.WriteHeader(http.StatusGatewayTimeout)
+			_, _ = w.Write([]byte(`{"message":"timeout"}`))
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/repos/acme/repo/git/ref/heads/"):
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"message":"remote verify failed"}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	broker, err := New(Config{
+		Provider: &fakePRProvider{
+			actor: "ao-worker[bot]",
+			token: githubapp.ScopedToken{Token: "ghs_worker_token", FullNames: []string{"acme/repo"}},
+		},
+		AllowedRepos:               []string{"acme/repo"},
+		APIBaseURL:                 server.URL,
+		HTTPClient:                 server.Client(),
+		PullRequestCreationEnabled: true,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	var recorded *domain.SessionPublicationBlocked
+	broker.SetPublicationStateRecorder(func(recCtx context.Context, _ domain.SessionID, state *domain.SessionPublicationBlocked) error {
+		if recCtx.Err() != nil {
+			return recCtx.Err()
+		}
+		recorded = state
+		return nil
+	})
+	broker.SetLocalCommitResolver(func(resCtx context.Context, _ domain.SessionID, _, _ string) (string, error) {
+		if resCtx.Err() != nil {
+			return "", resCtx.Err()
+		}
+		return localSHA, nil
+	})
+
+	tok, err := broker.RegisterSessionWithBranches("sess-cancel", "proj-1", []string{"acme/repo"}, map[string]RepositoryBranch{
+		"acme/repo": {Head: "ao/feature", Base: "main"},
+	})
+	if err != nil {
+		t.Fatalf("RegisterSessionWithBranches: %v", err)
+	}
+
+	reqCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	_, err = broker.CreatePullRequest(reqCtx, PullRequestCreateRequest{
+		SessionID:   "sess-cancel",
+		BrokerToken: tok,
+		Repository:  "acme/repo",
+		Head:        "ao/feature",
+		Base:        "main",
+		Title:       "Cancelled request",
+	})
+	if err == nil {
+		t.Fatalf("expected CreatePullRequest error on cancelled context")
+	}
+	if recorded == nil {
+		t.Fatalf("expected PublicationBlocked to be persisted despite cancelled request context")
+	}
+	if recorded.CommitProvenance == domain.PublicationProvenanceVerifiedPushed {
+		t.Fatalf("must not claim verified_pushed when remote verification failed: %+v", recorded)
+	}
+	if recorded.CommitSHA != localSHA || recorded.CommitProvenance != domain.PublicationProvenanceLocalCommit {
+		t.Fatalf("expected local_commit fallback with %s, got sha=%q provenance=%q", localSHA, recorded.CommitSHA, recorded.CommitProvenance)
 	}
 }

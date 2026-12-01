@@ -17,7 +17,11 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/service/githubapp"
 )
 
-const maxPRCreateBodyBytes = 64 << 10
+const (
+	maxPRCreateBodyBytes      = 64 << 10
+	publicationVerifyTimeout  = 3 * time.Second
+	publicationPersistTimeout = 5 * time.Second
+)
 
 // PRCreateError carries structured, redacted rejection metadata so HTTP and CLI
 // layers can distinguish local branch/session rejections from token mint and
@@ -72,6 +76,7 @@ type githubPullRequest struct {
 	} `json:"user"`
 	Head struct {
 		Ref  string `json:"ref"`
+		SHA  string `json:"sha"`
 		Repo *struct {
 			FullName string `json:"full_name"`
 		} `json:"repo"`
@@ -129,12 +134,12 @@ func (b *Broker) CreatePullRequest(ctx context.Context, req PullRequestCreateReq
 			Err:            err,
 		}
 	}
-	succeed := func(result string, resp PullRequestCreateResponse) (PullRequestCreateResponse, error) {
+	succeed := func(result string, resp PullRequestCreateResponse, headSHA string) (PullRequestCreateResponse, error) {
 		logFields.stage = "complete"
 		logFields.result = result
 		logFields.actualActor = resp.Author
 		b.logPRCreate(logFields)
-		b.clearPublicationBlocked(ctx, req.SessionID)
+		b.clearPublicationBlocked(ctx, req.SessionID, resp.Repository, resp.Head, resp.Base, headSHA)
 		return resp, nil
 	}
 
@@ -278,7 +283,7 @@ func (b *Broker) CreatePullRequest(ctx context.Context, req PullRequestCreateReq
 			logFields.actualActor = response.Author
 			return reject("pr_verification", "GITHUB_BROKER_PULL_REQUEST_CONFLICT", fmt.Errorf("%w: %s", ErrPullRequestConflict, response.State))
 		}
-		return succeed("existing", response)
+		return succeed("existing", response, pullRequestHeadSHA(prs))
 	}
 
 	// Revalidate current capability and session liveness immediately before POST
@@ -302,7 +307,7 @@ func (b *Broker) CreatePullRequest(ctx context.Context, req PullRequestCreateReq
 		if err == nil && len(prs) > 0 {
 			response, verifyErr := b.verifyPR(prs, fullRepo, head, base, expectedActor, true)
 			if verifyErr == nil && strings.EqualFold(response.State, "open") {
-				return succeed("recovered_after_auth_refresh", response)
+				return succeed("recovered_after_auth_refresh", response, pullRequestHeadSHA(prs))
 			}
 			logFields.actualActor = pullRequestActor(prs)
 			if verifyErr != nil {
@@ -329,7 +334,7 @@ func (b *Broker) CreatePullRequest(ctx context.Context, req PullRequestCreateReq
 				return reject("pr_verification", prVerifyErrorCode(verifyErr), verifyErr)
 			}
 			if strings.EqualFold(response.State, "open") {
-				return succeed("recovered", response)
+				return succeed("recovered", response, pullRequestHeadSHA(prs))
 			}
 		}
 		if postErr != nil {
@@ -348,7 +353,7 @@ func (b *Broker) CreatePullRequest(ctx context.Context, req PullRequestCreateReq
 		if lookupErr == nil && len(prs) > 0 {
 			response, verifyErr := b.verifyPR(prs, fullRepo, head, base, expectedActor, true)
 			if verifyErr == nil && strings.EqualFold(response.State, "open") {
-				return succeed("recovered", response)
+				return succeed("recovered", response, pullRequestHeadSHA(prs))
 			}
 			logFields.actualActor = pullRequestActor(prs)
 			if verifyErr != nil {
@@ -362,7 +367,7 @@ func (b *Broker) CreatePullRequest(ctx context.Context, req PullRequestCreateReq
 	if err != nil {
 		return reject("pr_verification", prVerifyErrorCode(err), err)
 	}
-	return succeed("created", response)
+	return succeed("created", response, strings.TrimSpace(created.Head.SHA))
 }
 
 func (b *Broker) mintPRToken(ctx context.Context, req githubapp.ScopedTokenRequest, fullRepo string) (string, error) {
@@ -686,15 +691,16 @@ func validateAPIBaseURL(raw string) error {
 
 func (b *Broker) snapshotPublicationHooks() (
 	recorder func(context.Context, domain.SessionID, *domain.SessionPublicationBlocked) error,
+	clearer func(context.Context, domain.SessionID, string, string, string, string) error,
 	localResolver func(context.Context, domain.SessionID, string, string) (string, error),
 ) {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
-	return b.publicationStateRecorder, b.localCommitResolver
+	return b.publicationStateRecorder, b.publicationStateClearer, b.localCommitResolver
 }
 
 func (b *Broker) recordPublicationBlocked(ctx context.Context, sessionID domain.SessionID, stage, code string, err error, fullRepo, head, base, token string) {
-	recorder, localResolver := b.snapshotPublicationHooks()
+	recorder, _, localResolver := b.snapshotPublicationHooks()
 	if recorder == nil || sessionID == "" {
 		return
 	}
@@ -702,7 +708,10 @@ func (b *Broker) recordPublicationBlocked(ctx context.Context, sessionID domain.
 	if err != nil {
 		reason = githubapp.Redact(err.Error())
 	}
-	commitSHA, provenance := b.resolvePublicationCommit(ctx, sessionID, localResolver, token, fullRepo, head)
+	verifyCtx, cancelVerify := context.WithTimeout(context.WithoutCancel(ctx), publicationVerifyTimeout)
+	commitSHA, provenance := b.resolvePublicationCommit(verifyCtx, sessionID, localResolver, token, fullRepo, head)
+	cancelVerify()
+
 	state := &domain.SessionPublicationBlocked{
 		Stage:            stage,
 		Code:             code,
@@ -715,7 +724,9 @@ func (b *Broker) recordPublicationBlocked(ctx context.Context, sessionID domain.
 		NextAction:       buildPublicationNextAction(sessionID, fullRepo, head, base, commitSHA, provenance),
 		BlockedAt:        time.Now().UTC(),
 	}
-	if recErr := recorder(ctx, sessionID, state); recErr != nil {
+	persistCtx, cancelPersist := context.WithTimeout(context.WithoutCancel(ctx), publicationPersistTimeout)
+	defer cancelPersist()
+	if recErr := recorder(persistCtx, sessionID, state); recErr != nil {
 		b.logger.Warn("failed to persist publication-blocked state",
 			"session", sessionID,
 			"stage", stage,
@@ -725,17 +736,26 @@ func (b *Broker) recordPublicationBlocked(ctx context.Context, sessionID domain.
 	}
 }
 
-func (b *Broker) clearPublicationBlocked(ctx context.Context, sessionID domain.SessionID) {
-	recorder, _ := b.snapshotPublicationHooks()
-	if recorder == nil || sessionID == "" {
+func (b *Broker) clearPublicationBlocked(ctx context.Context, sessionID domain.SessionID, fullRepo, head, base, headSHA string) {
+	_, clearer, _ := b.snapshotPublicationHooks()
+	if clearer == nil || sessionID == "" {
 		return
 	}
-	if recErr := recorder(ctx, sessionID, nil); recErr != nil {
+	clearCtx, cancelClear := context.WithTimeout(context.WithoutCancel(ctx), publicationPersistTimeout)
+	defer cancelClear()
+	if clearErr := clearer(clearCtx, sessionID, fullRepo, head, base, headSHA); clearErr != nil {
 		b.logger.Warn("failed to clear publication-blocked state",
 			"session", sessionID,
-			"err", githubapp.Redact(recErr.Error()),
+			"err", githubapp.Redact(clearErr.Error()),
 		)
 	}
+}
+
+func pullRequestHeadSHA(prs []githubPullRequest) string {
+	if len(prs) == 1 {
+		return strings.TrimSpace(prs[0].Head.SHA)
+	}
+	return ""
 }
 
 func (b *Broker) resolvePublicationCommit(

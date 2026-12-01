@@ -643,6 +643,33 @@ type SessionPublicationBlocked struct {
 	BlockedAt        time.Time                    `json:"blockedAt"`
 }
 
+// MatchesRecovery reports whether a verified PR (by repository, head, base,
+// and optional head commit SHA) matches this blocked publication closely enough
+// to clear it automatically. Missing persisted identity is handled
+// conservatively (returns false) so unrelated PRs cannot clear a block.
+func (b *SessionPublicationBlocked) MatchesRecovery(repository, head, base, headSHA string) bool {
+	if b == nil {
+		return false
+	}
+	if strings.TrimSpace(b.Repository) == "" || strings.TrimSpace(b.Head) == "" {
+		return false
+	}
+	if !strings.EqualFold(strings.TrimSpace(b.Repository), strings.TrimSpace(repository)) {
+		return false
+	}
+	if strings.TrimSpace(head) != strings.TrimSpace(b.Head) {
+		return false
+	}
+	if strings.TrimSpace(b.Base) != "" && strings.TrimSpace(base) != strings.TrimSpace(b.Base) {
+		return false
+	}
+	if strings.TrimSpace(b.CommitSHA) != "" && strings.TrimSpace(headSHA) != "" &&
+		!strings.EqualFold(strings.TrimSpace(b.CommitSHA), strings.TrimSpace(headSHA)) {
+		return false
+	}
+	return true
+}
+
 // SessionProvisionStepID names one stage of an asynchronous Chat start.
 type SessionProvisionStepID string
 

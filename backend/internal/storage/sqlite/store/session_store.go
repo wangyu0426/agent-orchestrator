@@ -356,6 +356,33 @@ func (s *Store) SetSessionPublicationBlocked(ctx context.Context, id domain.Sess
 	return rows > 0, nil
 }
 
+// ClearSessionPublicationBlockedIfMatches atomically clears publication_blocked
+// only when the stored JSON still matches expected, preventing stale recovery
+// from erasing a concurrent newer publication failure.
+func (s *Store) ClearSessionPublicationBlockedIfMatches(ctx context.Context, id domain.SessionID, expected *domain.SessionPublicationBlocked, now time.Time) (bool, error) {
+	if expected == nil {
+		return false, nil
+	}
+	raw, err := json.Marshal(expected)
+	if err != nil {
+		return false, fmt.Errorf("encode expected publication blocked state for %s: %w", id, err)
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	rows, err := s.qw.ClearSessionPublicationBlockedIfMatches(ctx, gen.ClearSessionPublicationBlockedIfMatchesParams{
+		UpdatedAt:                  now.UTC(),
+		ID:                         id,
+		ExpectedPublicationBlocked: string(raw),
+	})
+	if err != nil {
+		return false, fmt.Errorf("clear publication blocked state for %s: %w", id, err)
+	}
+	return rows > 0, nil
+}
+
 // PromoteTaskPreparation makes a hidden speculative row visible without
 // touching workspace facts that may be published by the preparation goroutine.
 func (s *Store) PromoteTaskPreparation(ctx context.Context, id domain.SessionID, rec domain.SessionRecord) (bool, error) {

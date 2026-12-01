@@ -580,6 +580,16 @@ UPDATE sessions SET
     updated_at = sqlc.arg(updated_at)
 WHERE id = sqlc.arg(id);
 
+-- name: ClearSessionPublicationBlockedIfMatches :execrows
+-- Atomic conditional clear: only clears publication_blocked when the stored
+-- JSON still matches the expected snapshot, so stale recovery cannot erase a
+-- concurrent newer publication failure.
+UPDATE sessions SET
+    publication_blocked = '',
+    updated_at = sqlc.arg(updated_at)
+WHERE id = sqlc.arg(id)
+  AND publication_blocked = sqlc.arg(expected_publication_blocked);
+
 -- name: SessionIsSeed :one
 -- SessionIsSeed reports whether the session id matches a row still in seed
 -- state (see DeleteSeedSession for the conditions). Callers probe with this

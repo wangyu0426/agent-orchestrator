@@ -81,10 +81,30 @@ func TestSessionPublicationBlocked_SurvivesRestartAndClearsOnlyExplicitly(t *tes
 		t.Fatalf("unexpected PublicationBlocked after restart: %+v", got.PublicationBlocked)
 	}
 
-	// Clearing explicitly removes the blocked state.
-	ok, err = s2.SetSessionPublicationBlocked(ctx, sessID, nil, now.Add(time.Minute))
+	// Stale recovery must not clear a newer concurrent publication block.
+	newer := *blocked
+	newer.Reason = "HTTP 503: newer failure"
+	newer.BlockedAt = now.Add(30 * time.Second)
+	ok, err = s2.SetSessionPublicationBlocked(ctx, sessID, &newer, newer.BlockedAt)
 	if err != nil || !ok {
-		t.Fatalf("clear SetSessionPublicationBlocked: ok=%v err=%v", ok, err)
+		t.Fatalf("SetSessionPublicationBlocked(newer): ok=%v err=%v", ok, err)
+	}
+	cleared, err := s2.ClearSessionPublicationBlockedIfMatches(ctx, sessID, blocked, now.Add(40*time.Second))
+	if err != nil {
+		t.Fatalf("ClearSessionPublicationBlockedIfMatches(stale): %v", err)
+	}
+	if cleared {
+		t.Fatalf("expected stale recovery NOT to clear newer publication block")
+	}
+	got, found, err = s2.GetSession(ctx, sessID)
+	if err != nil || !found || got.PublicationBlocked == nil || got.PublicationBlocked.Reason != newer.Reason {
+		t.Fatalf("expected newer block to remain intact, got %+v", got.PublicationBlocked)
+	}
+
+	// Matching snapshot clears atomically.
+	cleared, err = s2.ClearSessionPublicationBlockedIfMatches(ctx, sessID, &newer, now.Add(time.Minute))
+	if err != nil || !cleared {
+		t.Fatalf("ClearSessionPublicationBlockedIfMatches(matching): cleared=%v err=%v", cleared, err)
 	}
 	got, found, err = s2.GetSession(ctx, sessID)
 	if err != nil || !found {

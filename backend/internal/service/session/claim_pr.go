@@ -136,13 +136,15 @@ func (s *Service) ClaimPR(ctx context.Context, id domain.SessionID, ref string, 
 		return ClaimPRResult{}, err
 	}
 	s.recordClaimed(ctx, id, pr, domain.ActivityStatusCompleted, nil)
-	if rec.PublicationBlocked != nil {
-		if setter, ok := s.store.(interface {
-			SetSessionPublicationBlocked(context.Context, domain.SessionID, *domain.SessionPublicationBlocked, time.Time) (bool, error)
+	if rec.PublicationBlocked != nil && rec.PublicationBlocked.MatchesRecovery(repo.Owner+"/"+repo.Name, obs.PR.SourceBranch, obs.PR.TargetBranch, obs.PR.HeadSHA) {
+		if clearer, ok := s.store.(interface {
+			ClearSessionPublicationBlockedIfMatches(context.Context, domain.SessionID, *domain.SessionPublicationBlocked, time.Time) (bool, error)
 		}); ok {
-			if _, clearErr := setter.SetSessionPublicationBlocked(ctx, id, nil, now); clearErr != nil && s.logger != nil {
+			clearCtx, cancelClear := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			if _, clearErr := clearer.ClearSessionPublicationBlockedIfMatches(clearCtx, id, rec.PublicationBlocked, now); clearErr != nil && s.logger != nil {
 				s.logger.Warn("claim: clear publication-blocked state failed", "session", id, "err", clearErr)
 			}
+			cancelClear()
 		}
 	}
 	// The PR has changed hands: tell the previous owner now, so a later read
