@@ -217,9 +217,9 @@ func TestScheduledIntakeCancelReconciliationLaunchEvidenceAndStaleDeferral(t *te
 		t.Fatalf("expected stale deferral cleared on schedule create, got %+v", deferrals)
 	}
 
-	// [P1] Retained failed/terminated seed session (ClientRequestCommitted=false) must NOT block Cancel.
+	// [P1] Terminated uncommitted scheduled attempt (ClientRequestCommitted=false)
+	// MUST remain ambiguous and return an explicit conflict on Cancel.
 	if _, err := st.CreateSession(ctx, domain.SessionRecord{
-		ID:                     "demo-failed-seed",
 		ProjectID:              "demo",
 		IssueID:                "github:acme/demo#201",
 		Kind:                   domain.KindWorker,
@@ -231,14 +231,12 @@ func TestScheduledIntakeCancelReconciliationLaunchEvidenceAndStaleDeferral(t *te
 		CreatedAt:              now.Add(time.Second),
 		UpdatedAt:              now.Add(time.Second),
 	}); err != nil {
-		t.Fatalf("CreateSession failed seed: %v", err)
+		t.Fatalf("CreateSession terminated uncommitted: %v", err)
 	}
-	cancelled, err := svc.Cancel(ctx, "demo", entry.ID, "abort after failed spawn")
-	if err != nil {
-		t.Fatalf("Cancel with failed seed session err = %v, want nil", err)
-	}
-	if cancelled.Status != domain.TrackerScheduledIntakeCancelled {
-		t.Fatalf("status = %s, want cancelled", cancelled.Status)
+	var apiErr *apierr.Error
+	_, err = svc.Cancel(ctx, "demo", entry.ID, "abort after terminated uncommitted attempt")
+	if !errors.As(err, &apiErr) || apiErr.Code != "SCHEDULED_INTAKE_AMBIGUOUS_LAUNCH" {
+		t.Fatalf("Cancel with terminated uncommitted session err = %v, want SCHEDULED_INTAKE_AMBIGUOUS_LAUNCH", err)
 	}
 
 	// [P1] Successful completed session (IsTerminated=true, ClientRequestCommitted=true) MUST block Cancel.
@@ -269,13 +267,12 @@ func TestScheduledIntakeCancelReconciliationLaunchEvidenceAndStaleDeferral(t *te
 		t.Fatalf("CommitClientRequestSession completed: %v", err)
 	}
 	_, err = svc.Cancel(ctx, "demo", entry2.ID, "too late")
-	var apiErr *apierr.Error
 	if !errors.As(err, &apiErr) || apiErr.Code != "SCHEDULED_INTAKE_ALREADY_DISPATCHED" {
 		t.Fatalf("Cancel with completed session err = %v, want SCHEDULED_INTAKE_ALREADY_DISPATCHED", err)
 	}
 
-	// [P1] Ambiguous uncommitted live session (IsTerminated=false, ClientRequestCommitted=false)
-	// allows explicit operator recovery via Cancel rather than falsely claiming dispatch.
+	// [P1] Live uncommitted session (IsTerminated=false, ClientRequestCommitted=false)
+	// MUST also return an explicit SCHEDULED_INTAKE_AMBIGUOUS_LAUNCH conflict on Cancel.
 	entry3, err := svc.Create(ctx, "demo", scheduledintake.CreateRequest{
 		Issue:     "203",
 		NotBefore: now.Format(time.RFC3339),
@@ -298,11 +295,8 @@ func TestScheduledIntakeCancelReconciliationLaunchEvidenceAndStaleDeferral(t *te
 	}); err != nil {
 		t.Fatalf("CreateSession live ambiguous: %v", err)
 	}
-	recoveredCancel, err := svc.Cancel(ctx, "demo", entry3.ID, "operator inspected ambiguous session")
-	if err != nil {
-		t.Fatalf("Cancel ambiguous live session err = %v, want explicit operator recovery", err)
-	}
-	if recoveredCancel.Status != domain.TrackerScheduledIntakeCancelled {
-		t.Fatalf("status = %s, want cancelled", recoveredCancel.Status)
+	_, err = svc.Cancel(ctx, "demo", entry3.ID, "operator attempted cancel on ambiguous live session")
+	if !errors.As(err, &apiErr) || apiErr.Code != "SCHEDULED_INTAKE_AMBIGUOUS_LAUNCH" {
+		t.Fatalf("Cancel ambiguous live session err = %v, want SCHEDULED_INTAKE_AMBIGUOUS_LAUNCH", err)
 	}
 }

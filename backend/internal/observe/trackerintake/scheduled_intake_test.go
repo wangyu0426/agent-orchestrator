@@ -409,8 +409,8 @@ func TestScheduledIntakeReconciliationIgnoresFailedSeedAndHonorsCompletedLaunch(
 		},
 	}
 
-	// Case 1: Retained failed/terminated seed session (LaunchCompleted=false) must NOT be treated as dispatched;
-	// next poll retries and spawns.
+	// Case 1: Terminated uncommitted scheduled attempt (ClientRequestCommitted=false)
+	// MUST remain ambiguous and fail closed across restart without dispatching a duplicate worker.
 	schedFailed := domain.TrackerScheduledIntake{
 		ID:        "sched_failed_seed",
 		ProjectID: "demo",
@@ -433,17 +433,28 @@ func TestScheduledIntakeReconciliationIgnoresFailedSeedAndHonorsCompletedLaunch(
 	}}
 	tracker := &fakeTracker{issues: []domain.Issue{{
 		ID:        domain.TrackerID{Provider: domain.TrackerProviderGitHub, Native: "acme/demo#301"},
-		Title:     "Retry after failed seed",
+		Title:     "Terminated uncommitted attempt",
 		State:     domain.IssueOpen,
 		Assignees: []string{"owner"},
 	}}}
 	spawner := &scheduledFakeSpawner{}
 	obs := New(SingleTrackerResolver{Adapter: tracker}, st, spawner, Config{Clock: func() time.Time { return now }})
 	if err := obs.Poll(context.Background()); err != nil {
-		t.Fatalf("Poll failed seed: %v", err)
+		t.Fatalf("Poll terminated uncommitted: %v", err)
 	}
-	if len(spawner.calls) != 1 || spawner.calls[0].ClientRequestID == "" {
-		t.Fatalf("expected 1 retry spawn with ClientRequestID, got %+v", spawner.calls)
+	if len(spawner.calls) != 0 {
+		t.Fatalf("expected 0 spawns for terminated uncommitted attempt (fail closed), got %d", len(spawner.calls))
+	}
+	if got := st.getSchedule(schedFailed.ID); got.Status != domain.TrackerScheduledIntakeScheduled || got.StatusReason == "" {
+		t.Fatalf("terminated uncommitted schedule = %+v, want scheduled with ambiguous reason", got)
+	}
+	// Simulate daemon restart: new Observer must still hold the ambiguous attempt and never spawn a duplicate.
+	obsRestart := New(SingleTrackerResolver{Adapter: tracker}, st, spawner, Config{Clock: func() time.Time { return now.Add(time.Minute) }})
+	if err := obsRestart.Poll(context.Background()); err != nil {
+		t.Fatalf("Poll after restart: %v", err)
+	}
+	if len(spawner.calls) != 0 {
+		t.Fatalf("expected 0 spawns after restart on ambiguous attempt, got %d", len(spawner.calls))
 	}
 
 	// Case 2: Successful completed session (IsTerminated=true, ClientRequestCommitted=true) reconciles to dispatched

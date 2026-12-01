@@ -208,21 +208,39 @@ func (s *Service) Cancel(ctx context.Context, projectID domain.ProjectID, schedu
 	if err != nil {
 		return domain.TrackerScheduledIntake{}, fmt.Errorf("reconcile sessions before cancel: %w", err)
 	}
+	var ambiguousSessionID domain.SessionID
 	for _, session := range sessions {
-		if trackerintake.ClassifyScheduledSession(session, entry) != trackerintake.ScheduledSessionConfirmedDispatch {
-			continue
+		switch trackerintake.ClassifyScheduledSession(session, entry) {
+		case trackerintake.ScheduledSessionConfirmedDispatch:
+			entry.Status = domain.TrackerScheduledIntakeDispatched
+			entry.StatusReason = "recovered existing session"
+			entry.SessionID = session.ID
+			entry.DispatchedAt = session.CreatedAt
+			entry.LastEvaluatedAt = now
+			entry.UpdatedAt = now
+			if err := s.store.UpdateTrackerScheduledIntakeState(ctx, entry); err != nil {
+				return domain.TrackerScheduledIntake{}, fmt.Errorf("reconcile scheduled session: %w", err)
+			}
+			return domain.TrackerScheduledIntake{}, apierr.Conflict("SCHEDULED_INTAKE_ALREADY_DISPATCHED",
+				fmt.Sprintf("scheduled intake %s was already dispatched as session %s", entry.ID, session.ID), nil)
+		case trackerintake.ScheduledSessionAmbiguousLaunch:
+			if ambiguousSessionID == "" {
+				ambiguousSessionID = session.ID
+			}
 		}
-		entry.Status = domain.TrackerScheduledIntakeDispatched
-		entry.StatusReason = "recovered existing session"
-		entry.SessionID = session.ID
-		entry.DispatchedAt = session.CreatedAt
+	}
+	if ambiguousSessionID != "" {
+		entry.StatusReason = fmt.Sprintf("ambiguous launch: uncommitted session %s requires deliberate operator reconciliation", ambiguousSessionID)
 		entry.LastEvaluatedAt = now
 		entry.UpdatedAt = now
 		if err := s.store.UpdateTrackerScheduledIntakeState(ctx, entry); err != nil {
-			return domain.TrackerScheduledIntake{}, fmt.Errorf("reconcile scheduled session: %w", err)
+			return domain.TrackerScheduledIntake{}, fmt.Errorf("record ambiguous scheduled session: %w", err)
 		}
-		return domain.TrackerScheduledIntake{}, apierr.Conflict("SCHEDULED_INTAKE_ALREADY_DISPATCHED",
-			fmt.Sprintf("scheduled intake %s was already dispatched as session %s", entry.ID, session.ID), nil)
+		return domain.TrackerScheduledIntake{}, apierr.Conflict(
+			"SCHEDULED_INTAKE_AMBIGUOUS_LAUNCH",
+			fmt.Sprintf("scheduled intake %s has an ambiguous uncommitted session %s; inspect and reconcile before cancelling", entry.ID, ambiguousSessionID),
+			nil,
+		)
 	}
 	reason = strings.TrimSpace(reason)
 	if reason == "" {

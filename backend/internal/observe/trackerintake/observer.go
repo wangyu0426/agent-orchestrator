@@ -805,10 +805,9 @@ func ClassifyScheduledSession(session domain.SessionRecord, entry domain.Tracker
 		if session.ClientRequestCommitted {
 			return ScheduledSessionConfirmedDispatch
 		}
-		if !session.IsTerminated {
-			return ScheduledSessionAmbiguousLaunch
-		}
-		return ScheduledSessionNone
+		// Termination alone is not durable proof that execution never started.
+		// Any matching uncommitted scheduled attempt remains ambiguous and fails closed.
+		return ScheduledSessionAmbiguousLaunch
 	}
 	if !session.IsTerminated && !session.CreatedAt.IsZero() && !session.CreatedAt.Before(entry.CreatedAt) && !session.CreatedAt.Before(entry.NotBefore) {
 		return ScheduledSessionAmbiguousLaunch
