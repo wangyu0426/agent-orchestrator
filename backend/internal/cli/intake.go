@@ -3,7 +3,9 @@ package cli
 import (
 	"errors"
 	"fmt"
+	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"text/tabwriter"
 	"time"
@@ -91,7 +93,7 @@ func newIntakeScheduleCommand(ctx *commandContext) *cobra.Command {
 				AllowFallback: allowFallback,
 			}
 			var response scheduledIntakeDTO
-			if err := ctx.postJSON(cmd.Context(), "projects/"+url.PathEscape(resolved.ID)+"/scheduled-intakes", body, &response); err != nil {
+			if err := postScheduledIntake(ctx, cmd, "projects/"+url.PathEscape(resolved.ID)+"/scheduled-intakes", body, &response); err != nil {
 				return err
 			}
 			if jsonOutput {
@@ -182,7 +184,7 @@ func newIntakeCancelCommand(ctx *commandContext) *cobra.Command {
 			}
 			var response scheduledIntakeDTO
 			path := "projects/" + url.PathEscape(resolved.ID) + "/scheduled-intakes/" + url.PathEscape(scheduleID) + "/cancel"
-			if err := ctx.postJSON(cmd.Context(), path, cancelScheduledIntakeDTO{Reason: strings.TrimSpace(reason)}, &response); err != nil {
+			if err := postScheduledIntake(ctx, cmd, path, cancelScheduledIntakeDTO{Reason: strings.TrimSpace(reason)}, &response); err != nil {
 				return err
 			}
 			if jsonOutput {
@@ -217,4 +219,13 @@ func formatScheduledRoute(item scheduledIntakeDTO) string {
 		route += " (no-fallback)"
 	}
 	return route
+}
+
+func postScheduledIntake(ctx *commandContext, cmd *cobra.Command, path string, body, out any) error {
+	token := strings.TrimSpace(os.Getenv("AO_SCHEDULED_INTAKE_OWNER_TOKEN"))
+	if token == "" {
+		return usageError{errors.New("set AO_SCHEDULED_INTAKE_OWNER_TOKEN in the operator shell")}
+	}
+	return ctx.doJSONPathWithHeaders(cmd.Context(), http.MethodPost, "/api/v1/"+path, body, out,
+		map[string]string{"Authorization": "Bearer " + token})
 }

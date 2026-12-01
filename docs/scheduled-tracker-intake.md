@@ -12,6 +12,10 @@ One-shot scheduled tracker intake lets the project owner pre-authorize a specifi
 - **Persistence**: Schedules are persisted in SQLite (`tracker_scheduled_intakes`) and survive daemon restarts. A terminal cancelled/dispatched schedule remains a durable hold against ordinary intake, even if the issue stays assigned. An explicit new schedule supersedes that hold; use a new not-before time to reauthorize.
 - **Operator workflow**: Create the schedule before assigning the issue; then assign it to the configured intake assignee immediately, not at the deadline. Schedule creation alone does not change tracker assignment. Unassignment still prevents dispatch. Do not assign first because ordinary intake may already have admitted the issue.
 
+## Operator authorization
+
+Schedule create/cancel require an explicit operator capability. Configure a high-entropy secret (at least 32 characters) in `AO_SCHEDULED_INTAKE_OWNER_TOKEN` for the daemon at startup and supply the same value only in the trusted operator CLI shell. Use a protected secret configuration or environment file; never put the value in an issue, a prompt, a project environment, logs, or command arguments. The daemon removes it from the environment before launching workers and retains a SHA-256 digest. Mutations fail closed when the capability is unset or wrong. List remains read-only. This is an application capability, not an OS security sandbox: same-UID untrusted workers may inspect daemon state or operator credentials unless isolated externally. Do not expose the mutation endpoints through a remote gateway.
+
 ## CLI commands
 
 ### Schedule a one-shot intake

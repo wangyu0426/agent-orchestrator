@@ -2,10 +2,13 @@ package controllers
 
 import (
 	"context"
+	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
+	"strings"
 
 	"github.com/go-chi/chi/v5"
 
@@ -23,9 +26,25 @@ type ScheduledIntakeService interface {
 	Cancel(ctx context.Context, projectID domain.ProjectID, scheduleID, reason string) (domain.TrackerScheduledIntake, error)
 }
 
+// authorizeScheduledIntakeMutation requires a separate operator capability.
+// The loopback listener and a caller-session header are not authentication.
+func (c *ProjectsController) authorizeScheduledIntakeMutation(w http.ResponseWriter, r *http.Request) bool {
+	token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+	digest := sha256.Sum256([]byte(token))
+	if !ok || token == "" || c.ScheduledIntakeOwnerDigest == ([32]byte{}) ||
+		subtle.ConstantTimeCompare(digest[:], c.ScheduledIntakeOwnerDigest[:]) != 1 {
+		envelope.WriteError(w, r, apierr.Forbidden("SCHEDULED_INTAKE_OWNER_REQUIRED", "scheduled intake mutations require the configured operator capability"))
+		return false
+	}
+	return true
+}
+
 func (c *ProjectsController) createScheduledIntake(w http.ResponseWriter, r *http.Request) {
 	if c.ScheduledIntakes == nil {
 		apispec.NotImplemented(w, r, "POST", "/api/v1/projects/{id}/scheduled-intakes")
+		return
+	}
+	if !c.authorizeScheduledIntakeMutation(w, r) {
 		return
 	}
 	var req CreateScheduledIntakeRequest
@@ -82,6 +101,9 @@ func (c *ProjectsController) listScheduledIntakes(w http.ResponseWriter, r *http
 func (c *ProjectsController) cancelScheduledIntake(w http.ResponseWriter, r *http.Request) {
 	if c.ScheduledIntakes == nil {
 		apispec.NotImplemented(w, r, "POST", "/api/v1/projects/{id}/scheduled-intakes/{scheduleID}/cancel")
+		return
+	}
+	if !c.authorizeScheduledIntakeMutation(w, r) {
 		return
 	}
 	var req CancelScheduledIntakeRequest

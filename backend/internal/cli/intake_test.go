@@ -57,6 +57,7 @@ func TestIntakeCLIValidation(t *testing.T) {
 func TestIntakeCLIScheduleListCancel(t *testing.T) {
 	cfg := setConfigEnv(t)
 	t.Setenv("AO_PROJECT_ID", "demo")
+	t.Setenv("AO_SCHEDULED_INTAKE_OWNER_TOKEN", "test-operator-capability-not-a-real-secret")
 	t.Setenv("AO_SESSION_ID", "")
 
 	var gotCreate createScheduledIntakeDTO
@@ -69,6 +70,9 @@ func TestIntakeCLIScheduleListCancel(t *testing.T) {
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/projects/demo":
 			_, _ = io.WriteString(w, `{"project":{"id":"demo","kind":"single_repo"}}`)
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/projects/demo/scheduled-intakes":
+			if r.Header.Get("Authorization") != "Bearer test-operator-capability-not-a-real-secret" {
+				t.Error("missing operator capability")
+			}
 			if err := json.NewDecoder(r.Body).Decode(&gotCreate); err != nil {
 				t.Errorf("decode create: %v", err)
 			}
@@ -97,6 +101,9 @@ func TestIntakeCLIScheduleListCancel(t *testing.T) {
 				}},
 			})
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/projects/demo/scheduled-intakes/sched_abc/cancel":
+			if r.Header.Get("Authorization") != "Bearer test-operator-capability-not-a-real-secret" {
+				t.Error("missing operator capability")
+			}
 			if err := json.NewDecoder(r.Body).Decode(&gotCancel); err != nil {
 				t.Errorf("decode cancel: %v", err)
 			}

@@ -3336,6 +3336,7 @@ func projectOperations() []operation {
 			resps: []respUnit{
 				{http.StatusCreated, domain.TrackerScheduledIntake{}},
 				{http.StatusBadRequest, envelope.APIError{}},
+				{http.StatusForbidden, envelope.APIError{}},
 				{http.StatusNotFound, envelope.APIError{}},
 				{http.StatusConflict, envelope.APIError{}},
 				{http.StatusInternalServerError, envelope.APIError{}},
@@ -3348,6 +3349,7 @@ func projectOperations() []operation {
 			resps: []respUnit{
 				{http.StatusOK, domain.TrackerScheduledIntake{}},
 				{http.StatusBadRequest, envelope.APIError{}},
+				{http.StatusForbidden, envelope.APIError{}},
 				{http.StatusNotFound, envelope.APIError{}},
 				{http.StatusConflict, envelope.APIError{}},
 				{http.StatusInternalServerError, envelope.APIError{}},

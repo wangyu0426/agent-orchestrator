@@ -6,6 +6,7 @@ package daemon
 import (
 	"cmp"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -173,6 +174,20 @@ func Run(buildVersion string) (retErr error) {
 	// Children inherit os.Environ(); the export settings stay in cfg only.
 	config.ScrubTelemetryEnv()
 	config.ScrubGitHubAppEnv()
+	// A schedule mutates future admission. Keep its operator capability in
+	// the daemon only, never in the environment inherited by launched agents.
+	var scheduledIntakeOwnerDigest [32]byte
+	ownerToken := strings.TrimSpace(os.Getenv("AO_SCHEDULED_INTAKE_OWNER_TOKEN"))
+	if err := os.Unsetenv("AO_SCHEDULED_INTAKE_OWNER_TOKEN"); err != nil {
+		return fmt.Errorf("scrub scheduled intake operator capability: %w", err)
+	}
+	if ownerToken != "" {
+		if len(ownerToken) < 32 {
+			return errors.New("AO_SCHEDULED_INTAKE_OWNER_TOKEN must contain at least 32 characters")
+		}
+		scheduledIntakeOwnerDigest = sha256.Sum256([]byte(ownerToken))
+	}
+	ownerToken = ""
 	// A daemon started from an AO shell tab must not pass that tab's marker to
 	// the agents it launches, or none of them would name itself to the daemon.
 	// Shell tabs set it again explicitly.
@@ -1371,7 +1386,8 @@ func Run(buildVersion string) (retErr error) {
 		Projects:             projectSvc,
 		DependencyGraphs:     dependencyGraphSvc,
 		DependencyGraphPlans: dependencyGraphPlanner,
-		ScheduledIntakes:     scheduledintakesvc.New(store, cfg.ProjectDefaults, nil),
+		ScheduledIntakes:           scheduledintakesvc.New(store, cfg.ProjectDefaults, nil),
+		ScheduledIntakeOwnerDigest: scheduledIntakeOwnerDigest,
 		ArtifactVersions:     lcStack.ArtifactVersions,
 		HostID:               hostIdentity.HostID,
 		Endpoints:            bs,
