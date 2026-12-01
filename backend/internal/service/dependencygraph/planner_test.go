@@ -959,6 +959,121 @@ func TestRecoverCrashBeforeCreateRequiresExplicitNoWriteAttestationAndReleasesSl
 	}
 }
 
+func TestRecoverRejectsNoWriteAttestationAfterNewIssueWasMapped(t *testing.T) {
+	planner, store, writer, plan := graphPlannerFixture(t)
+	preview, err := planner.Preview(context.Background(), "demo", plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writer.afterParentWrite = func() {
+		store.project.Config.TrackerIntake.Disabled = true
+	}
+	result, err := planner.Apply(context.Background(), "demo", approvedApply("demo", plan, preview))
+	if err != nil || result.State != "needs_repair" {
+		t.Fatalf("partial apply = %#v err=%v, want a recoverable partial operation", result, err)
+	}
+	operation := store.operation[preview.IdempotencyKey]
+	if operation.IssueNumbers["a"] <= 0 || operation.IssueNumbers["b"] <= 0 || !store.active {
+		t.Fatalf("apply did not persist successful new issue mappings and retain its fence: operation=%#v active=%t", operation, store.active)
+	}
+	request := domain.TrackerDependencyGraphRecoveryRequest{
+		Action: domain.TrackerDependencyGraphRecoveryConfirmNoWrites, ConfirmNoWrites: true,
+		ExpectedPlanHash: preview.PlanHash, IdempotencyKey: preview.IdempotencyKey,
+		Reason: "operator attempted no-write recovery after checking GitHub",
+	}
+	_, err = planner.Recover(context.Background(), "demo", result.OperationID, request)
+	var apiError *apierr.Error
+	if !errors.As(err, &apiError) || apiError.Code != "DEPENDENCY_GRAPH_RECOVERY_WRITES_CONFIRMED" {
+		t.Fatalf("no-write recovery error = %v, want durable-write conflict", err)
+	}
+	operation = store.operation[preview.IdempotencyKey]
+	if !store.active || operation.State != "needs_repair" || operation.Recovery != nil {
+		t.Fatalf("rejected no-write recovery changed operation or released fence: operation=%#v active=%t", operation, store.active)
+	}
+
+	store.project.Config.TrackerIntake.Disabled = false
+	request.Action = domain.TrackerDependencyGraphRecoveryQuarantine
+	request.ConfirmNoWrites = false
+	request.Reason = "quarantine issues after confirmed create writes"
+	recovered, err := planner.Recover(context.Background(), "demo", result.OperationID, request)
+	if err != nil || recovered.State != "quarantined" || store.active {
+		t.Fatalf("quarantine after rejected no-write attestation = %#v err=%v active=%t", recovered, err, store.active)
+	}
+	for _, key := range []string{"a", "b"} {
+		if !containsNumber(recovered.QuarantinedIssueNumbers, recovered.IssueNumbers[key]) {
+			t.Fatalf("quarantine issues %v omit confirmed created node %q #%d", recovered.QuarantinedIssueNumbers, key, recovered.IssueNumbers[key])
+		}
+	}
+}
+
+func TestHasDurableSuccessfulWriteEvidenceDistinguishesAttemptsFromWrites(t *testing.T) {
+	newIssueNode := domain.TrackerDependencyGraphPlanNode{
+		Key: "task", NewIssue: &domain.TrackerDependencyGraphNewIssue{Title: "Task"},
+	}
+	existingIssueNode := domain.TrackerDependencyGraphPlanNode{Key: "root", Issue: "#100"}
+	edgeKey := "blocked_by:task:root"
+	tests := []struct {
+		name      string
+		operation domain.TrackerDependencyGraphOperation
+		want      bool
+	}{
+		{
+			name: "mapped new issue proves a successful create",
+			operation: domain.TrackerDependencyGraphOperation{
+				Plan:         domain.TrackerDependencyGraphPlanRequest{Nodes: []domain.TrackerDependencyGraphPlanNode{newIssueNode}},
+				IssueNumbers: map[string]int{"task": 200},
+			},
+			want: true,
+		},
+		{
+			name: "attempted create alone remains ambiguous",
+			operation: domain.TrackerDependencyGraphOperation{
+				Plan:                 domain.TrackerDependencyGraphPlanRequest{Nodes: []domain.TrackerDependencyGraphPlanNode{newIssueNode}},
+				IssueCreateAttempted: map[string]bool{"task": true},
+			},
+			want: false,
+		},
+		{
+			name: "attempted edge alone remains ambiguous",
+			operation: domain.TrackerDependencyGraphOperation{
+				EdgeMutationAttempted: []string{edgeKey},
+			},
+			want: false,
+		},
+		{
+			name: "verified pre-existing edge alone is not this operation's write",
+			operation: domain.TrackerDependencyGraphOperation{
+				VerifiedMutations: []string{edgeKey},
+			},
+			want: false,
+		},
+		{
+			name: "attempted and subsequently verified edge proves a successful write",
+			operation: domain.TrackerDependencyGraphOperation{
+				EdgeMutationAttempted: []string{edgeKey},
+				VerifiedMutations:     []string{edgeKey},
+			},
+			want: true,
+		},
+		{
+			name: "mapped existing issue is not a create by this operation",
+			operation: domain.TrackerDependencyGraphOperation{
+				Plan:         domain.TrackerDependencyGraphPlanRequest{Nodes: []domain.TrackerDependencyGraphPlanNode{existingIssueNode}},
+				IssueNumbers: map[string]int{"root": 100},
+			},
+			want: false,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if got := hasDurableSuccessfulWriteEvidence(test.operation); got != test.want {
+				t.Fatalf("hasDurableSuccessfulWriteEvidence() = %t, want %t", got, test.want)
+			}
+		})
+	}
+}
+
 func TestRecoverLostCreateResponseQuarantinesIssueAndAllowsNewOperation(t *testing.T) {
 	planner, store, writer, plan := graphPlannerFixture(t)
 	writer.ambiguousCreate = true

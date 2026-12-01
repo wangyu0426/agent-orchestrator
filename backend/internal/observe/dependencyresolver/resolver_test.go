@@ -95,6 +95,15 @@ func (s *markerRootFenceResolverStore) IsTrackerDependencyGraphRootFenced(_ cont
 	return rootIssue == s.rootIssue && strings.Contains(issueBody, s.marker), nil
 }
 
+type issueFenceResolverStore struct {
+	*resolverFakeStore
+	fencedIssues map[int]bool
+}
+
+func (s *issueFenceResolverStore) IsTrackerDependencyGraphIssueFenced(_ context.Context, _ string, issue int, _ string) (bool, error) {
+	return s.fencedIssues[issue], nil
+}
+
 func TestResolverFencesUnresolvedCreateMarkerRootAndDoesNotPublishItsChildren(t *testing.T) {
 	tracker := newResolverFakeTracker()
 	marker := domain.TrackerDependencyGraphIssueCreationMarker("legacy-operation", "root")
@@ -192,6 +201,53 @@ func TestPollKeepsRootBlockedWhenItsDependencyGraphOverlapsFencedRoot(t *testing
 	observation := store.observations["demo"]
 	if observation.Snapshot != nil || observation.LastScanError == "" {
 		t.Fatalf("fenced project snapshot = %#v, want no incomplete complete-snapshot publication", observation)
+	}
+}
+
+func TestPollPropagatesUnsafeRootOverlapToFixedPoint(t *testing.T) {
+	project := dependencyProject()
+	project.Config.TrackerIntake.DependencyRoots = []domain.TrackerDependencyRoot{
+		{Issue: 100, ReleaseAssignee: "alice"},
+		{Issue: 200, ReleaseAssignee: "alice"},
+		{Issue: 300, ReleaseAssignee: "alice"},
+	}
+	tracker := newResolverFakeTracker()
+	tracker.issues[100] = ports.GitHubDependencyIssue{Number: 100, Title: "Unsafe root A", State: "open"}
+	tracker.issues[101] = ports.GitHubDependencyIssue{Number: 101, Title: "Fenced child A", State: "open"}
+	tracker.issues[102] = ports.GitHubDependencyIssue{Number: 102, Title: "Shared completed prerequisite", State: "closed", StateReason: "completed"}
+	tracker.issues[200] = ports.GitHubDependencyIssue{Number: 200, Title: "Overlapping root B", State: "open"}
+	tracker.issues[300] = ports.GitHubDependencyIssue{Number: 300, Title: "Independent root C", State: "open"}
+	tracker.children[100] = []ports.GitHubIssueReference{ref(101), ref(102)}
+	tracker.children[200] = []ports.GitHubIssueReference{ref(201)}
+	tracker.children[300] = []ports.GitHubIssueReference{ref(301)}
+	tracker.observations[101] = openObservation(101)
+	tracker.observations[102] = ports.GitHubDependencyObservation{
+		Issue:      tracker.issues[102],
+		Completion: ports.GitHubCompletionEvidence{Completed: true, Reason: "closed as completed"},
+	}
+	tracker.observations[201] = openObservation(201, ref(102))
+	tracker.observations[301] = openObservation(301)
+	lastGood := &domain.TrackerDependencyGraphSnapshot{SnapshotID: "last-good"}
+	store := &issueFenceResolverStore{
+		resolverFakeStore: &resolverFakeStore{
+			projects: []domain.ProjectRecord{project},
+			observations: map[string]domain.TrackerDependencyGraphObservation{
+				"demo": {Snapshot: lastGood},
+			},
+		},
+		fencedIssues: map[int]bool{101: true},
+	}
+	observer := New(resolverFake{tracker: tracker}, store, Config{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+
+	if err := observer.Poll(context.Background()); err != nil {
+		t.Fatalf("Poll: %v", err)
+	}
+	if got := tracker.assignedNumbers(); !equalInts(got, []int{301}) {
+		t.Fatalf("assignments = %v, want only independent root C child #301; A/B must be unsafe after overlap propagation", got)
+	}
+	observation := store.observations["demo"]
+	if observation.Snapshot == nil || observation.Snapshot.SnapshotID != "last-good" || observation.LastScanError == "" {
+		t.Fatalf("overlapping fenced roots replaced the last-good snapshot or were reported complete: %#v", observation)
 	}
 }
 

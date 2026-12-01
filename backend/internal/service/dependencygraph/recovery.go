@@ -97,6 +97,13 @@ func (p *Planner) Recover(ctx context.Context, projectID domain.ProjectID, opera
 	if operation.State != "applying" && operation.State != "needs_repair" {
 		return domain.TrackerDependencyGraphOperation{}, apierr.Conflict("DEPENDENCY_GRAPH_OPERATION_STATE", "Dependency graph operation is not recoverable", nil)
 	}
+	if request.Action == domain.TrackerDependencyGraphRecoveryConfirmNoWrites && hasDurableSuccessfulWriteEvidence(operation) {
+		return domain.TrackerDependencyGraphOperation{}, apierr.Conflict(
+			"DEPENDENCY_GRAPH_RECOVERY_WRITES_CONFIRMED",
+			"Durable operation evidence confirms a provider write; quarantine affected issues instead of confirming no writes",
+			nil,
+		)
+	}
 
 	identityCreates := attemptedIssueCreateKeys(operation)
 	affectedIssues := []int{}
@@ -183,6 +190,30 @@ func attemptedIssueCreateKeys(operation domain.TrackerDependencyGraphOperation) 
 	}
 	sort.Strings(keys)
 	return keys
+}
+
+func hasDurableSuccessfulWriteEvidence(operation domain.TrackerDependencyGraphOperation) bool {
+	for _, node := range operation.Plan.Nodes {
+		if node.NewIssue != nil && operation.IssueNumbers[node.Key] > 0 {
+			// IssueNumbers is persisted only after a create response or unique
+			// marker reconciliation confirms the newly created issue.
+			return true
+		}
+	}
+
+	// VerifiedMutations also records correct edges found before this operation
+	// wrote them. Only the intersection with the durable attempt journal proves
+	// that this operation attempted and subsequently verified an edge.
+	attempted := make(map[string]struct{}, len(operation.EdgeMutationAttempted))
+	for _, key := range operation.EdgeMutationAttempted {
+		attempted[key] = struct{}{}
+	}
+	for _, key := range operation.VerifiedMutations {
+		if _, wasAttempted := attempted[key]; wasAttempted {
+			return true
+		}
+	}
+	return false
 }
 
 func addAttemptedEdgeIssues(operation domain.TrackerDependencyGraphOperation, affected map[int]bool) {

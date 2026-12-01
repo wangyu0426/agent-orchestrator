@@ -310,7 +310,10 @@ func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord
 		for _, snapshot := range snapshots {
 			if unsafeRoots[snapshot.root] {
 				for _, issue := range rootSnapshotIssueNumbers(snapshot) {
-					fencedIssues[issue] = true
+					if !fencedIssues[issue] {
+						fencedIssues[issue] = true
+						changed = true
+					}
 				}
 			}
 		}
