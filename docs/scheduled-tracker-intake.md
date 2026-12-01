@@ -66,14 +66,17 @@ Reconciliation records the session ID on the cancelled schedule and leaves the s
 
 ## Local smoke test (mocked worker, future timestamp)
 
-Run the fake-clock end-to-end tests that verify the `notBefore` gate, timezone conversion (`+11:00` -> UTC), single dispatch, restart persistence, `#110` quota deferral/recovery, Codex-only no-AGY spillover, stale quota safety, and cancellation:
+The mocked-worker smoke is `TestScheduledIntakeNotBeforeGateAndSingleDispatch`: it holds the tracker issue open and assigned, polls at 19:00 UTC and 19:59:59 UTC with zero worker calls, restarts the observer, then polls at the 20:00 UTC deadline and records exactly one worker call. The deadline is `2026-12-02T07:00:00+11:00` in Australia/Sydney, stored and compared as `2026-12-01T20:00:00Z`. The service lifecycle test verifies that conversion; the CLI lifecycle test verifies schedule, list status, and cancellation.
+
+Run the fake-clock and CLI tests for the `notBefore` gate, timezone conversion, single dispatch, restart persistence, `#110` quota deferral/recovery, Codex-only no-AGY spillover, stale quota safety, status, and cancellation:
 
 ```bash
 cd backend
-go test -v ./internal/service/scheduledintake/...
-go test -v ./internal/observe/trackerintake -run TestScheduledIntake
-go test -v ./internal/session_manager -run TestScheduledQuota
-go test -v ./internal/cli -run TestIntakeCLI
+go test -v ./internal/observe/trackerintake -run '^TestScheduledIntakeNotBeforeGateAndSingleDispatch$'
+go test -v ./internal/service/scheduledintake -run '^TestScheduledIntakeServiceLifecycleAndValidation$'
+go test -v ./internal/observe/trackerintake -run '^TestScheduledIntake'
+go test -v ./internal/session_manager -run '^TestScheduledQuota'
+go test -v ./internal/cli -run '^TestIntakeCLI'
 ```
 
 For a live local daemon smoke test against an isolated data directory (without touching `~/.ao`):

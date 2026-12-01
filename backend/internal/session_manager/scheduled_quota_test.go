@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"slices"
 	"testing"
 	"time"
 
@@ -83,6 +84,90 @@ func TestScheduledQuotaCodexOnlyNoAGYSpilloverAndStaleFailsSafely(t *testing.T) 
 	}
 	if defErr.Reason != "quota observation is stale or unavailable" {
 		t.Fatalf("stale reason = %q, want %q", defErr.Reason, "quota observation is stale or unavailable")
+	}
+}
+
+func TestScheduledQuotaPartialOverridesUseConfiguredPrimary(t *testing.T) {
+	now := time.Date(2026, 12, 1, 20, 0, 0, 0, time.UTC)
+	configuredPrimary := workerquota.Target{
+		Harness: domain.HarnessCodex,
+		Model:   "quota-primary-model",
+		Effort:  "medium",
+	}
+	fallback := workerquota.Target{Harness: domain.HarnessAgy, Model: "agy-fallback-model"}
+
+	tests := []struct {
+		name           string
+		model          string
+		effort         string
+		effortOverride bool
+		wantPrimary    workerquota.Target
+	}{
+		{
+			name:        "model override",
+			model:       "scheduled-model",
+			wantPrimary: workerquota.Target{Harness: domain.HarnessCodex, Model: "scheduled-model", Effort: "medium"},
+		},
+		{
+			name:           "effort override",
+			effort:         "high",
+			effortOverride: true,
+			wantPrimary:    workerquota.Target{Harness: domain.HarnessCodex, Model: "quota-primary-model", Effort: "high"},
+		},
+	}
+	for _, tt := range tests {
+		for _, allowFallback := range []bool{false, true} {
+			t.Run(tt.name+"/fallback="+map[bool]string{false: "off", true: "on"}[allowFallback], func(t *testing.T) {
+				wantRoutes := []workerquota.Target{tt.wantPrimary}
+				if allowFallback {
+					wantRoutes = append(wantRoutes, fallback)
+				}
+				windows := make(map[workerquota.Target][]workerquota.Window, len(wantRoutes))
+				for _, target := range wantRoutes {
+					windows[target] = []workerquota.Window{{
+						ObservedAt: now.Add(-time.Minute),
+						ValidUntil: now.Add(time.Hour),
+						ResetAt:    now.Add(30 * time.Minute),
+						Exhausted:  true,
+					}}
+				}
+				m := &Manager{
+					clock:  func() time.Time { return now },
+					logger: slog.Default(),
+					workerQuota: &workerquota.Policy{
+						Role:      workerquota.RoleWorker,
+						Primary:   &configuredPrimary,
+						Fallbacks: []workerquota.Target{fallback},
+						Source:    scheduledQuotaSource{windows: windows},
+					},
+				}
+				project := domain.ProjectRecord{
+					ID: "demo",
+					Config: domain.ProjectConfig{Worker: domain.RoleOverride{
+						Harness:     domain.HarnessClaudeCode,
+						AgentConfig: domain.AgentConfig{Model: "project-model", Effort: "low"},
+					}},
+				}
+				cfg := ports.SpawnConfig{
+					ProjectID:          "demo",
+					Kind:               domain.KindWorker,
+					CreatedBy:          domain.SessionCreatedByAutomation,
+					AgentConfig:        ports.AgentConfig{Model: tt.model, Effort: tt.effort},
+					EffortOverride:     tt.effortOverride,
+					EnforceWorkerQuota: true,
+					AllowQuotaFallback: &allowFallback,
+					RequireFreshQuota:  true,
+				}
+				_, err := m.selectWorkerQuota(context.Background(), &cfg, &project)
+				var deferred *workerquota.DeferredError
+				if !errors.As(err, &deferred) {
+					t.Fatalf("expected quota deferral, got %v", err)
+				}
+				if !slices.Equal(deferred.RouteConstraints, wantRoutes) {
+					t.Fatalf("route constraints = %+v, want configured primary and allowed fallbacks %+v", deferred.RouteConstraints, wantRoutes)
+				}
+			})
+		}
 	}
 }
 

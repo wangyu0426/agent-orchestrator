@@ -103,17 +103,31 @@ func (m *Manager) selectWorkerQuota(ctx context.Context, cfg *ports.SpawnConfig,
 		effort = base.Effort
 	}
 	primary := workerquota.Target{Harness: harness, Model: model, Effort: effort}
+	configuredPrimary := primary
+	if cfg.EnforceWorkerQuota && cfg.Harness == "" && policy != nil && policy.Primary != nil {
+		configuredPrimary = *policy.Primary
+		if cfg.AgentConfig.Model != "" {
+			configuredPrimary.Model = cfg.AgentConfig.Model
+		}
+		if cfg.AgentConfig.Effort != "" {
+			configuredPrimary.Effort = cfg.AgentConfig.Effort
+		}
+	}
 	var targets []workerquota.Target
 	if cfg.EnforceWorkerQuota && cfg.AllowQuotaFallback != nil && !*cfg.AllowQuotaFallback {
-		if policy != nil && policy.Primary != nil && cfg.Harness == "" && cfg.AgentConfig.Model == "" && cfg.AgentConfig.Effort == "" {
-			targets = []workerquota.Target{*policy.Primary}
+		if policy != nil && policy.Primary != nil && cfg.Harness == "" {
+			targets = []workerquota.Target{configuredPrimary}
 		} else if primary.Harness != "" {
 			targets = []workerquota.Target{primary}
 		}
 	} else if policy != nil {
 		if cfg.EnforceWorkerQuota && (cfg.Harness != "" || cfg.AgentConfig.Model != "" || cfg.AgentConfig.Effort != "") {
-			seen := map[workerquota.Target]bool{primary: true}
-			targets = append(targets, primary)
+			routePrimary := primary
+			if cfg.Harness == "" && policy.Primary != nil {
+				routePrimary = configuredPrimary
+			}
+			seen := map[workerquota.Target]bool{routePrimary: true}
+			targets = append(targets, routePrimary)
 			for _, fb := range policy.Fallbacks {
 				if fb.Harness != "" && !seen[fb] {
 					seen[fb] = true
