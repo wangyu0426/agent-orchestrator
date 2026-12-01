@@ -9,9 +9,30 @@ import (
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/config"
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+	"github.com/aoagents/agent-orchestrator/backend/internal/service/githubapp"
 	"github.com/aoagents/agent-orchestrator/backend/internal/service/githubbroker"
 	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite"
 )
+
+type githubBrokerPermissionCapture struct {
+	permissions map[string]string
+}
+
+func (m *githubBrokerPermissionCapture) MintScopedToken(_ context.Context, req githubapp.ScopedTokenRequest) (githubapp.ScopedToken, error) {
+	m.permissions = make(map[string]string, len(req.Permissions))
+	for permission, access := range req.Permissions {
+		m.permissions[permission] = access
+	}
+	return githubapp.ScopedToken{
+		Token:        "ghs_orchestrator_baseline_token",
+		ExpiresAt:    time.Now().Add(time.Hour),
+		Repositories: req.Repositories,
+		FullNames:    []string{"org/repo"},
+		Permissions:  req.Permissions,
+	}, nil
+}
+
+func (*githubBrokerPermissionCapture) InvalidateScopedToken(githubapp.ScopedTokenRequest) {}
 
 func TestGitHubBrokerSessionBranchesUsesDurableWorktreeAndMetadata(t *testing.T) {
 	ctx := context.Background()
@@ -111,8 +132,40 @@ func TestGitHubBrokerWorkerWorkflowWriteUsesDurableProjectAndRepoBindings(t *tes
 	if err != nil {
 		t.Fatalf("CreateSession orchestrator: %v", err)
 	}
-	if enabled, err := githubBrokerWorkerWorkflowWrite(ctx, store, "github.com", orchestratorSession.ID, "enabled", "org/repo", allowedBindings); !errors.Is(err, githubbroker.ErrForbiddenRepo) || enabled {
-		t.Fatalf("orchestrator workflow policy = %v, %v; want false and ErrForbiddenRepo", enabled, err)
+	if enabled, err := githubBrokerWorkerWorkflowWrite(ctx, store, "github.com", orchestratorSession.ID, "enabled", "org/repo", allowedBindings); err != nil || enabled {
+		t.Fatalf("orchestrator workflow policy = %v, %v; want false without blocking baseline scope", enabled, err)
+	}
+	minter := &githubBrokerPermissionCapture{}
+	broker, err := githubbroker.New(githubbroker.Config{Provider: minter, AllowedRepos: []string{"org/repo"}})
+	if err != nil {
+		t.Fatalf("githubbroker.New: %v", err)
+	}
+	broker.SetWorkerWorkflowWriteResolver(func(resolveCtx context.Context, sessionID domain.SessionID, projectID domain.ProjectID, repository string) (bool, error) {
+		return githubBrokerWorkerWorkflowWrite(resolveCtx, store, "github.com", sessionID, projectID, repository, allowedBindings)
+	})
+	orchestratorCapability, err := broker.RegisterSession(orchestratorSession.ID, orchestratorSession.ProjectID, []string{"org/repo"})
+	if err != nil {
+		t.Fatalf("RegisterSession orchestrator: %v", err)
+	}
+	orchestratorToken, err := broker.IssueToken(ctx, githubbroker.IssueRequest{
+		SessionID: orchestratorSession.ID, BrokerToken: orchestratorCapability, Repository: "org/repo",
+	})
+	if err != nil {
+		t.Fatalf("IssueToken for authorized orchestrator session: %v", err)
+	}
+	if orchestratorToken.Token != "ghs_orchestrator_baseline_token" {
+		t.Fatalf("orchestrator token = %q; baseline token was not issued", orchestratorToken.Token)
+	}
+	if len(minter.permissions) != len(githubbroker.DefaultWorkerPermissions) {
+		t.Fatalf("orchestrator permissions = %v; want baseline scope %v", minter.permissions, githubbroker.DefaultWorkerPermissions)
+	}
+	for permission, access := range githubbroker.DefaultWorkerPermissions {
+		if minter.permissions[permission] != access {
+			t.Fatalf("orchestrator permission %q = %q; want baseline %q", permission, minter.permissions[permission], access)
+		}
+	}
+	if _, hasWorkflowWrite := minter.permissions["workflows"]; hasWorkflowWrite {
+		t.Fatalf("orchestrator received workflows permission: %v", minter.permissions)
 	}
 
 	if err := store.UpsertWorkspaceProject(ctx, domain.ProjectRecord{
