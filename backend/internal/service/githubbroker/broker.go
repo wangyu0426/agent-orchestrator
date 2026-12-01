@@ -297,6 +297,13 @@ func (b *Broker) GitHubHost() string {
 	return b.githubHost
 }
 
+// AllowsRepository reports whether a host and owner/repo are in the broker's
+// configured scope. It does not grant a session permission to publish.
+func (b *Broker) AllowsRepository(host, repository string) bool {
+	_, allowed := b.allowedRepos[strings.ToLower(repository)]
+	return allowed && strings.EqualFold(host, b.githubHost)
+}
+
 // SetSessionActiveChecker installs a durable session-liveness check used both
 // to reconcile persisted grants on startup and to fail closed on IssueToken
 // when a session has been terminated out-of-band (for example by tracker facts).

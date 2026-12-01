@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
@@ -117,6 +118,25 @@ func TestGitHubAppWiring_RoutesWorkerBrokerThroughDistinctWorkerApp(t *testing.T
 	var installPath string
 	var permissions map[string]string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/app" {
+			parts := strings.Split(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "), ".")
+			if len(parts) != 3 {
+				t.Error("expected an App JWT for actor lookup")
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			payload, err := base64.RawURLEncoding.DecodeString(parts[1])
+			var claims struct {
+				Issuer string `json:"iss"`
+			}
+			if err != nil || json.Unmarshal(payload, &claims) != nil || claims.Issuer != "303" {
+				t.Error("actor lookup did not use the Worker App identity")
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			_, _ = io.WriteString(w, `{"slug":"yu-ao-worker"}`)
+			return
+		}
 		if r.Method != http.MethodPost {
 			http.NotFound(w, r)
 			return
@@ -150,6 +170,20 @@ func TestGitHubAppWiring_RoutesWorkerBrokerThroughDistinctWorkerApp(t *testing.T
 	}
 	if auth.appProvider == auth.workerAppProvider || auth.workerBroker == nil || auth.nativeReviewer == nil {
 		t.Fatalf("auth wiring did not retain separate worker and reviewer paths: %+v", auth)
+	}
+	for _, tc := range []struct {
+		provider, host, owner, name, want string
+	}{
+		{"github", "github.com", "Org", "Repo", "yu-ao-worker[bot]"},
+		{"gitlab", "github.com", "org", "repo", ""},
+		{"github", "github.example.com", "org", "repo", ""},
+		{"github", "github.com", "other", "repo", ""},
+		{"github", "github.com", "org", "other", ""},
+	} {
+		repo := ports.SCMRepo{Provider: tc.provider, Host: tc.host, Owner: tc.owner, Name: tc.name}
+		if actor, err := auth.workerAppActor(context.Background(), repo); err != nil || actor != tc.want {
+			t.Errorf("workerAppActor(%+v) = %q, %v, want %q", repo, actor, err, tc.want)
+		}
 	}
 	capability, err := auth.workerBroker.RegisterSession("worker-session", "project", []string{"org/repo"})
 	if err != nil {
