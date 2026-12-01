@@ -54,11 +54,15 @@ func TestProjectsDependencyGraphGETIsReadOnlyAndProjectScoped(t *testing.T) {
 }
 
 type dependencyGraphPlannerFake struct {
-	preview domain.TrackerDependencyGraphPreview
-	result  domain.TrackerDependencyGraphOperationResult
-	request domain.TrackerDependencyGraphPlanRequest
-	apply   domain.TrackerDependencyGraphApplyRequest
-	project domain.ProjectID
+	preview        domain.TrackerDependencyGraphPreview
+	result         domain.TrackerDependencyGraphOperationResult
+	operation      domain.TrackerDependencyGraphOperation
+	request        domain.TrackerDependencyGraphPlanRequest
+	apply          domain.TrackerDependencyGraphApplyRequest
+	recovery       domain.TrackerDependencyGraphRecoveryRequest
+	project        domain.ProjectID
+	operationID    string
+	idempotencyKey string
 }
 
 func (f *dependencyGraphPlannerFake) Preview(_ context.Context, project domain.ProjectID, request domain.TrackerDependencyGraphPlanRequest) (domain.TrackerDependencyGraphPreview, error) {
@@ -69,6 +73,21 @@ func (f *dependencyGraphPlannerFake) Preview(_ context.Context, project domain.P
 func (f *dependencyGraphPlannerFake) Apply(_ context.Context, project domain.ProjectID, request domain.TrackerDependencyGraphApplyRequest) (domain.TrackerDependencyGraphOperationResult, error) {
 	f.project, f.apply = project, request
 	return f.result, nil
+}
+
+func (f *dependencyGraphPlannerFake) GetOperation(_ context.Context, project domain.ProjectID, operationID string) (domain.TrackerDependencyGraphOperation, error) {
+	f.project, f.operationID = project, operationID
+	return f.operation, nil
+}
+
+func (f *dependencyGraphPlannerFake) GetOperationByKey(_ context.Context, project domain.ProjectID, idempotencyKey string) (domain.TrackerDependencyGraphOperation, error) {
+	f.project, f.idempotencyKey = project, idempotencyKey
+	return f.operation, nil
+}
+
+func (f *dependencyGraphPlannerFake) Recover(_ context.Context, project domain.ProjectID, operationID string, request domain.TrackerDependencyGraphRecoveryRequest) (domain.TrackerDependencyGraphOperation, error) {
+	f.project, f.operationID, f.recovery = project, operationID, request
+	return f.operation, nil
 }
 
 func TestProjectsDependencyGraphPreviewAndApplyAreProjectScoped(t *testing.T) {
@@ -95,6 +114,30 @@ func TestProjectsDependencyGraphPreviewAndApplyAreProjectScoped(t *testing.T) {
 	router.ServeHTTP(apply, httptest.NewRequest(http.MethodPost, "/projects/demo/dependency-graph/apply", strings.NewReader(applyBody)))
 	if apply.Code != http.StatusAccepted || planner.project != "demo" || planner.apply.ApprovedPlanHash != "hash" || planner.apply.IdempotencyKey != "dag-key-00000001" {
 		t.Fatalf("apply status=%d project=%q request=%#v body=%s", apply.Code, planner.project, planner.apply, apply.Body.String())
+	}
+}
+
+func TestProjectsDependencyGraphOperationInspectionAndRecoveryAreExact(t *testing.T) {
+	planner := &dependencyGraphPlannerFake{operation: domain.TrackerDependencyGraphOperation{ID: "op-1", ProjectID: "demo", State: "quarantined"}}
+	router := chi.NewRouter()
+	(&controllers.ProjectsController{DependencyGraphPlans: planner}).Register(router)
+
+	byKey := httptest.NewRecorder()
+	router.ServeHTTP(byKey, httptest.NewRequest(http.MethodGet, "/projects/demo/dependency-graph/operations/by-key/dag-key-00000001", nil))
+	if byKey.Code != http.StatusOK || planner.project != "demo" || planner.idempotencyKey != "dag-key-00000001" {
+		t.Fatalf("by-key status=%d project=%q key=%q body=%s", byKey.Code, planner.project, planner.idempotencyKey, byKey.Body.String())
+	}
+
+	byID := httptest.NewRecorder()
+	router.ServeHTTP(byID, httptest.NewRequest(http.MethodGet, "/projects/demo/dependency-graph/operations/op-1", nil))
+	if byID.Code != http.StatusOK || planner.operationID != "op-1" {
+		t.Fatalf("by-id status=%d id=%q body=%s", byID.Code, planner.operationID, byID.Body.String())
+	}
+
+	recoveryResponse := httptest.NewRecorder()
+	router.ServeHTTP(recoveryResponse, httptest.NewRequest(http.MethodPost, "/projects/demo/dependency-graph/operations/op-1/recover", strings.NewReader(`{"action":"confirm_no_writes","confirmNoWrites":true,"expectedPlanHash":"hash","idempotencyKey":"dag-key-00000001","reason":"verified no issue or edge writes"}`)))
+	if recoveryResponse.Code != http.StatusOK || planner.project != "demo" || planner.operationID != "op-1" || planner.recovery.Action != domain.TrackerDependencyGraphRecoveryConfirmNoWrites || !planner.recovery.ConfirmNoWrites {
+		t.Fatalf("recover status=%d project=%q id=%q request=%#v body=%s", recoveryResponse.Code, planner.project, planner.operationID, planner.recovery, recoveryResponse.Body.String())
 	}
 }
 

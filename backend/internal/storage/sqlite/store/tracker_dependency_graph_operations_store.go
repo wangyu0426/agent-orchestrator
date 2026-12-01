@@ -110,6 +110,19 @@ func (s *Store) GetTrackerDependencyGraphOperationByKey(ctx context.Context, pro
 	return operation, err == nil, err
 }
 
+// GetTrackerDependencyGraphOperationByID returns one exact durable operation.
+func (s *Store) GetTrackerDependencyGraphOperationByID(ctx context.Context, operationID string) (domain.TrackerDependencyGraphOperation, bool, error) {
+	row, err := s.qr.GetTrackerDependencyGraphOperationByID(ctx, operationID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return domain.TrackerDependencyGraphOperation{}, false, nil
+	}
+	if err != nil {
+		return domain.TrackerDependencyGraphOperation{}, false, fmt.Errorf("read tracker dependency graph operation: %w", err)
+	}
+	operation, err := decodeDependencyGraphOperation(row.OperationJson)
+	return operation, err == nil, err
+}
+
 // UpdateTrackerDependencyGraphOperation persists bounded provider progress or
 // a safe failure description. It cannot transition a published operation back
 // into an active state.
@@ -135,51 +148,141 @@ func (s *Store) UpdateTrackerDependencyGraphOperation(ctx context.Context, opera
 	return nil
 }
 
+// TerminateTrackerDependencyGraphOperation atomically records an explicit
+// operator recovery and changes the operation to a terminal state. The project
+// gate makes no-write cancellation serialize with intake/resolver actions;
+// quarantined operations remain in their issue-fence query after this write.
+func (s *Store) TerminateTrackerDependencyGraphOperation(ctx context.Context, operation domain.TrackerDependencyGraphOperation) error {
+	if operation.ID == "" || operation.ProjectID == "" || operation.Recovery == nil || operation.State != "cancelled" && operation.State != "quarantined" {
+		return errors.New("tracker dependency graph recovery is incomplete")
+	}
+	if strings.TrimSpace(operation.Recovery.Operator) == "" || strings.TrimSpace(operation.Recovery.Reason) == "" || operation.Recovery.At.IsZero() {
+		return errors.New("tracker dependency graph recovery audit is incomplete")
+	}
+	switch operation.State {
+	case "cancelled":
+		if operation.Recovery.Action != domain.TrackerDependencyGraphRecoveryConfirmNoWrites || !operation.Recovery.ConfirmedNoWrites || len(operation.QuarantinedIssueNumbers) != 0 {
+			return errors.New("cancelled dependency graph operation must have a no-write attestation without quarantined issues")
+		}
+	case "quarantined":
+		if operation.Recovery.Action != domain.TrackerDependencyGraphRecoveryQuarantine || operation.Recovery.ConfirmedNoWrites || !sameIssueNumbers(operation.QuarantinedIssueNumbers, operation.Recovery.AffectedIssueNumbers) {
+			return errors.New("quarantined dependency graph operation must persist its matching issue quarantine audit")
+		}
+	}
+	encoded, err := encodeDependencyGraphOperation(operation)
+	if err != nil {
+		return err
+	}
+	gate := s.dependencyGraphGate(string(operation.ProjectID))
+	gate.Lock()
+	defer gate.Unlock()
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	return s.inTx(ctx, "terminate tracker dependency graph operation", func(q *gen.Queries) error {
+		rows, err := q.TerminateTrackerDependencyGraphOperation(ctx, gen.TerminateTrackerDependencyGraphOperationParams{
+			State: operation.State, OperationJson: encoded, UpdatedAt: operation.UpdatedAt, OperationID: operation.ID,
+		})
+		if err != nil {
+			return err
+		}
+		if rows != 1 {
+			return errors.New("tracker dependency graph operation is no longer active")
+		}
+		return nil
+	})
+}
+
+func sameIssueNumbers(left, right []int) bool {
+	if len(left) != len(right) {
+		return false
+	}
+	for i := range left {
+		if left[i] != right[i] {
+			return false
+		}
+	}
+	return true
+}
+
 // IsTrackerDependencyGraphIssueFenced is an optional intake gate. It returns
-// true for issues mapped to an active apply and issues carrying the marker of
-// an attempted create that has not yet been reconciled.
+// true for issues mapped to an active apply, issues with a durable quarantine,
+// and issues carrying an attempted-create marker that may still be unresolved.
 func (s *Store) IsTrackerDependencyGraphIssueFenced(ctx context.Context, projectID string, issue int, issueBody string) (bool, error) {
-	operations, err := s.activeDependencyGraphOperations(ctx, projectID)
+	operations, err := s.fencedDependencyGraphOperations(ctx, projectID)
 	if err != nil {
 		return false, err
 	}
 	for _, operation := range operations {
+		if operation.State == "quarantined" {
+			for _, number := range operation.QuarantinedIssueNumbers {
+				if number == issue {
+					return true, nil
+				}
+			}
+			if issueHasAttemptedCreateMarker(operation, issueBody) {
+				return true, nil
+			}
+			continue
+		}
+		for _, number := range operation.QuarantinedIssueNumbers {
+			if number == issue {
+				return true, nil
+			}
+		}
 		for _, number := range operation.IssueNumbers {
 			if number == issue {
 				return true, nil
 			}
 		}
-		for _, node := range operation.Plan.Nodes {
-			if node.NewIssue == nil || !operation.IssueCreateAttempted[node.Key] || operation.IssueNumbers[node.Key] > 0 {
-				continue
-			}
-			if strings.Contains(issueBody, domain.TrackerDependencyGraphIssueCreationMarker(operation.ID, node.Key)) {
-				return true, nil
-			}
-		}
-	}
-	return false, nil
-}
-
-// IsTrackerDependencyGraphRootFenced protects a root if a local config edit
-// registers it while a provider publication is still incomplete.
-func (s *Store) IsTrackerDependencyGraphRootFenced(ctx context.Context, projectID string, rootIssue int) (bool, error) {
-	operations, err := s.activeDependencyGraphOperations(ctx, projectID)
-	if err != nil {
-		return false, err
-	}
-	for _, operation := range operations {
-		if operation.IssueNumbers[operation.Plan.RootKey] == rootIssue {
+		if issueHasAttemptedCreateMarker(operation, issueBody) {
 			return true, nil
 		}
 	}
 	return false, nil
 }
 
-func (s *Store) activeDependencyGraphOperations(ctx context.Context, projectID string) ([]domain.TrackerDependencyGraphOperation, error) {
-	rows, err := s.qr.ListActiveTrackerDependencyGraphOperations(ctx, projectID)
+// IsTrackerDependencyGraphRootFenced protects an active operation's root and
+// any quarantined root issue or unresolved attempted-create marker.
+func (s *Store) IsTrackerDependencyGraphRootFenced(ctx context.Context, projectID string, rootIssue int, issueBody string) (bool, error) {
+	operations, err := s.fencedDependencyGraphOperations(ctx, projectID)
 	if err != nil {
-		return nil, fmt.Errorf("list active tracker dependency graph operations: %w", err)
+		return false, err
+	}
+	for _, operation := range operations {
+		if operation.State == "quarantined" {
+			for _, number := range operation.QuarantinedIssueNumbers {
+				if number == rootIssue {
+					return true, nil
+				}
+			}
+			if issueHasAttemptedCreateMarker(operation, issueBody) {
+				return true, nil
+			}
+			continue
+		}
+		if operation.IssueNumbers[operation.Plan.RootKey] == rootIssue {
+			return true, nil
+		}
+		if issueHasAttemptedCreateMarker(operation, issueBody) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func issueHasAttemptedCreateMarker(operation domain.TrackerDependencyGraphOperation, issueBody string) bool {
+	for _, node := range operation.Plan.Nodes {
+		if node.NewIssue != nil && operation.IssueCreateAttempted[node.Key] && strings.Contains(issueBody, domain.TrackerDependencyGraphIssueCreationMarker(operation.ID, node.Key)) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Store) fencedDependencyGraphOperations(ctx context.Context, projectID string) ([]domain.TrackerDependencyGraphOperation, error) {
+	rows, err := s.qr.ListFencedTrackerDependencyGraphOperations(ctx, projectID)
+	if err != nil {
+		return nil, fmt.Errorf("list fenced tracker dependency graph operations: %w", err)
 	}
 	out := make([]domain.TrackerDependencyGraphOperation, 0, len(rows))
 	for _, encoded := range rows {

@@ -59,7 +59,7 @@ func (p *Planner) Apply(ctx context.Context, projectID domain.ProjectID, request
 		if err := p.authorizeWrite(ctx, op.Repository, identity); err != nil {
 			return domain.TrackerDependencyGraphOperationResult{}, err
 		}
-		if op.State == "published" {
+		if op.State == "published" || op.State == "cancelled" || op.State == "quarantined" {
 			return operationResult(op), nil
 		}
 		return p.resumeOperation(ctx, op)
@@ -89,6 +89,7 @@ func (p *Planner) Apply(ctx context.Context, projectID domain.ProjectID, request
 		PlanHash: validated.preview.PlanHash, IdempotencyKey: request.IdempotencyKey, State: "applying",
 		Plan: validated.plan, DefaultBranchSetting: validated.defaultBranch, ExpectedBase: validated.preview.ExpectedBase,
 		Preconditions: validated.preconditions, BlockerGraph: validated.blockerGraph, IssueNumbers: issueNumbers, IssueCreateAttempted: map[string]bool{},
+		EdgeMutationAttempted: []string{}, EdgeMutationHistoryComplete: true, VerifiedMutations: []string{},
 		CreatedAt: now, UpdatedAt: now,
 	}
 	if err := p.store.CreateTrackerDependencyGraphOperation(ctx, op); err != nil {
@@ -324,6 +325,9 @@ func (p *Planner) addPlannedEdges(ctx context.Context, repo domain.TrackerRepo, 
 				if getErr != nil || childIssue.DatabaseID <= 0 {
 					return fmt.Errorf("read planned child issue: %w", getErr)
 				}
+				if err := p.recordEdgeMutationAttempt(ctx, operation, "parent:"+node.Key+":"+node.ParentKey); err != nil {
+					return err
+				}
 				writeErr := p.tracker.AddSubIssue(ctx, repo, parentNumber, childIssue.DatabaseID)
 				verified, verifyErr := p.tracker.GetParentIssue(ctx, repo, issueNumber)
 				if verifyErr != nil {
@@ -363,6 +367,9 @@ func (p *Planner) addPlannedEdges(ctx context.Context, repo domain.TrackerRepo, 
 			blocker, getErr := p.tracker.GetDependencyIssue(ctx, repo, blockerNumber)
 			if getErr != nil || blocker.DatabaseID <= 0 {
 				return fmt.Errorf("read planned prerequisite issue: %w", getErr)
+			}
+			if err := p.recordEdgeMutationAttempt(ctx, operation, "blocked_by:"+node.Key+":"+prerequisiteKey); err != nil {
+				return err
 			}
 			writeErr := p.tracker.AddBlockedBy(ctx, repo, issueNumber, blocker.DatabaseID)
 			verified, verifyErr := p.tracker.ListNativeBlockedBy(ctx, repo, issueNumber)
@@ -741,6 +748,17 @@ func (p *Planner) saveOperation(ctx context.Context, operation *domain.TrackerDe
 		return apierr.InternalCause("DEPENDENCY_GRAPH_OPERATION_WRITE", "Could not save dependency graph operation progress", err)
 	}
 	return nil
+}
+
+func (p *Planner) recordEdgeMutationAttempt(ctx context.Context, operation *domain.TrackerDependencyGraphOperation, key string) error {
+	for _, current := range operation.EdgeMutationAttempted {
+		if current == key {
+			return nil
+		}
+	}
+	operation.EdgeMutationAttempted = append(operation.EdgeMutationAttempted, key)
+	sort.Strings(operation.EdgeMutationAttempted)
+	return p.saveOperation(ctx, operation)
 }
 
 func (p *Planner) persistFailure(ctx context.Context, operation domain.TrackerDependencyGraphOperation, message string, repair bool) (domain.TrackerDependencyGraphOperationResult, error) {

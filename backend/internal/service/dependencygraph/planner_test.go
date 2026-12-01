@@ -34,6 +34,22 @@ type plannerStoreAfterCreate struct {
 	afterCreate func()
 }
 
+type plannerStoreFailAfterCreateAttempt struct {
+	*plannerStoreFake
+	failed bool
+}
+
+func (s *plannerStoreFailAfterCreateAttempt) UpdateTrackerDependencyGraphOperation(ctx context.Context, operation domain.TrackerDependencyGraphOperation) error {
+	if !s.failed && len(attemptedIssueCreateKeys(operation)) > 0 {
+		s.failed = true
+		if err := s.plannerStoreFake.UpdateTrackerDependencyGraphOperation(ctx, operation); err != nil {
+			return err
+		}
+		return errors.New("simulated daemon loss after create attempt was persisted")
+	}
+	return s.plannerStoreFake.UpdateTrackerDependencyGraphOperation(ctx, operation)
+}
+
 func (s *plannerStoreAfterCreate) CreateTrackerDependencyGraphOperation(ctx context.Context, operation domain.TrackerDependencyGraphOperation) error {
 	if err := s.plannerStoreFake.CreateTrackerDependencyGraphOperation(ctx, operation); err != nil {
 		return err
@@ -133,6 +149,17 @@ func (s *plannerStoreFake) GetTrackerDependencyGraphOperationByKey(_ context.Con
 	return cloneOperation(op), true, nil
 }
 
+func (s *plannerStoreFake) GetTrackerDependencyGraphOperationByID(_ context.Context, id string) (domain.TrackerDependencyGraphOperation, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, operation := range s.operation {
+		if operation.ID == id {
+			return cloneOperation(operation), true, nil
+		}
+	}
+	return domain.TrackerDependencyGraphOperation{}, false, nil
+}
+
 func (s *plannerStoreFake) UpdateTrackerDependencyGraphOperation(_ context.Context, operation domain.TrackerDependencyGraphOperation) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -140,9 +167,21 @@ func (s *plannerStoreFake) UpdateTrackerDependencyGraphOperation(_ context.Conte
 		return errors.New("operation not found")
 	}
 	s.operation[operation.IdempotencyKey] = cloneOperation(operation)
-	if operation.State == "published" {
+	if operation.State == "published" || operation.State == "cancelled" || operation.State == "quarantined" {
 		s.active = false
 	}
+	return nil
+}
+
+func (s *plannerStoreFake) TerminateTrackerDependencyGraphOperation(_ context.Context, operation domain.TrackerDependencyGraphOperation) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	current, ok := s.operation[operation.IdempotencyKey]
+	if !ok || current.ID != operation.ID || current.State != "applying" && current.State != "needs_repair" {
+		return errors.New("operation not found or already terminal")
+	}
+	s.operation[operation.IdempotencyKey] = cloneOperation(operation)
+	s.active = false
 	return nil
 }
 
@@ -184,24 +223,26 @@ func cloneOperation(operation domain.TrackerDependencyGraphOperation) domain.Tra
 }
 
 type graphWriterFake struct {
-	mu                   sync.Mutex
-	issues               map[int]ports.GitHubDependencyIssue
-	parents              map[int]int
-	blockedBy            map[int][]int
-	children             map[int][]int
-	nextIssue            int
-	createIssueNumbers   []int
-	createCalls          int
-	parentWrites         int
-	blockedWrites        int
-	loginChecks          int
-	writeAccess          bool
-	assigneeValid        bool
-	assigneeValidations  int
-	ambiguousCreate      bool
-	rootTitleAfterCreate string
-	afterBlockedWrite    func()
-	defaultBranch        string
+	mu                    sync.Mutex
+	issues                map[int]ports.GitHubDependencyIssue
+	parents               map[int]int
+	blockedBy             map[int][]int
+	children              map[int][]int
+	nextIssue             int
+	createIssueNumbers    []int
+	createCalls           int
+	parentWrites          int
+	blockedWrites         int
+	afterParentWrite      func()
+	loginChecks           int
+	writeAccess           bool
+	assigneeValid         bool
+	assigneeValidations   int
+	ambiguousCreate       bool
+	markerSearchErrorOnce bool
+	rootTitleAfterCreate  string
+	afterBlockedWrite     func()
+	defaultBranch         string
 }
 
 func newGraphWriterFake() *graphWriterFake {
@@ -389,6 +430,10 @@ func (w *graphWriterFake) CreateDependencyIssue(_ context.Context, _ domain.Trac
 func (w *graphWriterFake) FindDependencyIssuesByMarker(_ context.Context, _ domain.TrackerRepo, marker string) ([]ports.GitHubDependencyIssue, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if w.markerSearchErrorOnce {
+		w.markerSearchErrorOnce = false
+		return nil, errors.New("temporary marker search failure")
+	}
 	var matches []ports.GitHubDependencyIssue
 	for _, issue := range w.issues {
 		if strings.Contains(issue.Body, marker) {
@@ -410,6 +455,11 @@ func (w *graphWriterFake) AddSubIssue(_ context.Context, _ domain.TrackerRepo, p
 	w.parents[child] = parent
 	w.children[parent] = appendUniqueNumber(w.children[parent], child)
 	w.parentWrites++
+	if w.afterParentWrite != nil {
+		afterWrite := w.afterParentWrite
+		w.afterParentWrite = nil
+		afterWrite()
+	}
 	return nil
 }
 func (w *graphWriterFake) AddBlockedBy(_ context.Context, _ domain.TrackerRepo, issue int, blockerDatabaseID int64) error {
@@ -858,6 +908,369 @@ func TestApplyReconcilesAmbiguousIssueCreateByUniqueMarker(t *testing.T) {
 	result, err := planner.Apply(context.Background(), "demo", approvedApply("demo", plan, preview))
 	if err != nil || result.State != "published" || writer.createCalls != 2 || len(result.IssueNumbers) != 3 {
 		t.Fatalf("ambiguous create result = %#v err=%v createCalls=%d", result, err, writer.createCalls)
+	}
+}
+
+func TestRecoverCrashBeforeCreateRequiresExplicitNoWriteAttestationAndReleasesSlot(t *testing.T) {
+	planner, store, writer, plan := graphPlannerFixture(t)
+	preview, err := planner.Preview(context.Background(), "demo", plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	planner.store = &plannerStoreFailAfterCreateAttempt{plannerStoreFake: store}
+	result, err := planner.Apply(context.Background(), "demo", approvedApply("demo", plan, preview))
+	if err != nil || result.State != "applying" || writer.createCalls != 0 {
+		t.Fatalf("simulated crash-before-create result=%#v err=%v createCalls=%d", result, err, writer.createCalls)
+	}
+	operation := store.operation[preview.IdempotencyKey]
+	if !operation.IssueCreateAttempted["a"] {
+		t.Fatalf("crash did not preserve pre-call create attempt: %#v", operation.IssueCreateAttempted)
+	}
+
+	request := domain.TrackerDependencyGraphRecoveryRequest{
+		Action: domain.TrackerDependencyGraphRecoveryConfirmNoWrites, ConfirmNoWrites: true,
+		ExpectedPlanHash: preview.PlanHash, IdempotencyKey: preview.IdempotencyKey,
+		Reason: "checked the repository and confirmed no issue or edge was written",
+	}
+	wrongIdentity := request
+	wrongIdentity.ExpectedPlanHash = "a-different-plan-hash"
+	if _, err := planner.Recover(context.Background(), "demo", result.OperationID, wrongIdentity); err == nil || !store.active {
+		t.Fatalf("recovery accepted mismatched operation identity: err=%v active=%t", err, store.active)
+	}
+	recovered, err := planner.Recover(context.Background(), "demo", result.OperationID, request)
+	if err != nil || recovered.State != "cancelled" || recovered.Recovery == nil || !recovered.Recovery.ConfirmedNoWrites || len(recovered.Recovery.AttemptedIssueCreateKeys) != 1 || store.active {
+		t.Fatalf("no-write recovery=%#v err=%v active=%t", recovered, err, store.active)
+	}
+	if _, err := planner.Recover(context.Background(), "demo", result.OperationID, domain.TrackerDependencyGraphRecoveryRequest{
+		Action: domain.TrackerDependencyGraphRecoveryConfirmNoWrites, ExpectedPlanHash: preview.PlanHash,
+		IdempotencyKey: preview.IdempotencyKey, Reason: "missing confirmation",
+	}); err == nil {
+		t.Fatal("no-write recovery succeeded without confirmNoWrites")
+	}
+
+	newPlan := domain.TrackerDependencyGraphPlanRequest{RootKey: "root", ReleaseAssignee: "alice", CompletionPolicy: domain.TrackerNoPRCompletionClosedCompleted, Nodes: []domain.TrackerDependencyGraphPlanNode{{Key: "root", Issue: "#100"}}}
+	newPreview, err := planner.Preview(context.Background(), "demo", newPlan)
+	if err != nil {
+		t.Fatalf("preview after safe cancellation: %v", err)
+	}
+	newOperation, err := planner.Apply(context.Background(), "demo", approvedApply("demo", newPlan, newPreview))
+	if err != nil || newOperation.State != "published" {
+		t.Fatalf("new operation after safe cancellation=%#v err=%v", newOperation, err)
+	}
+}
+
+func TestRecoverRejectsNoWriteAttestationAfterNewIssueWasMapped(t *testing.T) {
+	planner, store, writer, plan := graphPlannerFixture(t)
+	preview, err := planner.Preview(context.Background(), "demo", plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writer.afterParentWrite = func() {
+		store.project.Config.TrackerIntake.Disabled = true
+	}
+	result, err := planner.Apply(context.Background(), "demo", approvedApply("demo", plan, preview))
+	if err != nil || result.State != "needs_repair" {
+		t.Fatalf("partial apply = %#v err=%v, want a recoverable partial operation", result, err)
+	}
+	operation := store.operation[preview.IdempotencyKey]
+	if operation.IssueNumbers["a"] <= 0 || operation.IssueNumbers["b"] <= 0 || !store.active {
+		t.Fatalf("apply did not persist successful new issue mappings and retain its fence: operation=%#v active=%t", operation, store.active)
+	}
+	request := domain.TrackerDependencyGraphRecoveryRequest{
+		Action: domain.TrackerDependencyGraphRecoveryConfirmNoWrites, ConfirmNoWrites: true,
+		ExpectedPlanHash: preview.PlanHash, IdempotencyKey: preview.IdempotencyKey,
+		Reason: "operator attempted no-write recovery after checking GitHub",
+	}
+	_, err = planner.Recover(context.Background(), "demo", result.OperationID, request)
+	var apiError *apierr.Error
+	if !errors.As(err, &apiError) || apiError.Code != "DEPENDENCY_GRAPH_RECOVERY_WRITES_CONFIRMED" {
+		t.Fatalf("no-write recovery error = %v, want durable-write conflict", err)
+	}
+	operation = store.operation[preview.IdempotencyKey]
+	if !store.active || operation.State != "needs_repair" || operation.Recovery != nil {
+		t.Fatalf("rejected no-write recovery changed operation or released fence: operation=%#v active=%t", operation, store.active)
+	}
+
+	store.project.Config.TrackerIntake.Disabled = false
+	request.Action = domain.TrackerDependencyGraphRecoveryQuarantine
+	request.ConfirmNoWrites = false
+	request.Reason = "quarantine issues after confirmed create writes"
+	recovered, err := planner.Recover(context.Background(), "demo", result.OperationID, request)
+	if err != nil || recovered.State != "quarantined" || store.active {
+		t.Fatalf("quarantine after rejected no-write attestation = %#v err=%v active=%t", recovered, err, store.active)
+	}
+	for _, key := range []string{"a", "b"} {
+		if !containsNumber(recovered.QuarantinedIssueNumbers, recovered.IssueNumbers[key]) {
+			t.Fatalf("quarantine issues %v omit confirmed created node %q #%d", recovered.QuarantinedIssueNumbers, key, recovered.IssueNumbers[key])
+		}
+	}
+}
+
+func TestHasDurableSuccessfulWriteEvidenceDistinguishesAttemptsFromWrites(t *testing.T) {
+	newIssueNode := domain.TrackerDependencyGraphPlanNode{
+		Key: "task", NewIssue: &domain.TrackerDependencyGraphNewIssue{Title: "Task"},
+	}
+	existingIssueNode := domain.TrackerDependencyGraphPlanNode{Key: "root", Issue: "#100"}
+	edgeKey := "blocked_by:task:root"
+	tests := []struct {
+		name      string
+		operation domain.TrackerDependencyGraphOperation
+		want      bool
+	}{
+		{
+			name: "mapped new issue proves a successful create",
+			operation: domain.TrackerDependencyGraphOperation{
+				Plan:         domain.TrackerDependencyGraphPlanRequest{Nodes: []domain.TrackerDependencyGraphPlanNode{newIssueNode}},
+				IssueNumbers: map[string]int{"task": 200},
+			},
+			want: true,
+		},
+		{
+			name: "attempted create alone remains ambiguous",
+			operation: domain.TrackerDependencyGraphOperation{
+				Plan:                 domain.TrackerDependencyGraphPlanRequest{Nodes: []domain.TrackerDependencyGraphPlanNode{newIssueNode}},
+				IssueCreateAttempted: map[string]bool{"task": true},
+			},
+			want: false,
+		},
+		{
+			name: "attempted edge alone remains ambiguous",
+			operation: domain.TrackerDependencyGraphOperation{
+				EdgeMutationAttempted: []string{edgeKey},
+			},
+			want: false,
+		},
+		{
+			name: "verified pre-existing edge alone is not this operation's write",
+			operation: domain.TrackerDependencyGraphOperation{
+				VerifiedMutations: []string{edgeKey},
+			},
+			want: false,
+		},
+		{
+			name: "attempted and subsequently verified edge proves a successful write",
+			operation: domain.TrackerDependencyGraphOperation{
+				EdgeMutationAttempted: []string{edgeKey},
+				VerifiedMutations:     []string{edgeKey},
+			},
+			want: true,
+		},
+		{
+			name: "mapped existing issue is not a create by this operation",
+			operation: domain.TrackerDependencyGraphOperation{
+				Plan:         domain.TrackerDependencyGraphPlanRequest{Nodes: []domain.TrackerDependencyGraphPlanNode{existingIssueNode}},
+				IssueNumbers: map[string]int{"root": 100},
+			},
+			want: false,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if got := hasDurableSuccessfulWriteEvidence(test.operation); got != test.want {
+				t.Fatalf("hasDurableSuccessfulWriteEvidence() = %t, want %t", got, test.want)
+			}
+		})
+	}
+}
+
+func TestRecoverLostCreateResponseQuarantinesIssueAndAllowsNewOperation(t *testing.T) {
+	planner, store, writer, plan := graphPlannerFixture(t)
+	writer.ambiguousCreate = true
+	writer.markerSearchErrorOnce = true
+	preview, err := planner.Preview(context.Background(), "demo", plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := planner.Apply(context.Background(), "demo", approvedApply("demo", plan, preview))
+	if err != nil || result.State != "needs_repair" || writer.createCalls != 1 {
+		t.Fatalf("lost-create-response result=%#v err=%v createCalls=%d", result, err, writer.createCalls)
+	}
+	request := domain.TrackerDependencyGraphRecoveryRequest{
+		Action:           domain.TrackerDependencyGraphRecoveryQuarantine,
+		ExpectedPlanHash: preview.PlanHash, IdempotencyKey: preview.IdempotencyKey,
+		Reason: "create response was lost; keep the marked issue out of intake",
+	}
+	recovered, err := planner.Recover(context.Background(), "demo", result.OperationID, request)
+	if err != nil || recovered.State != "quarantined" || recovered.IssueNumbers["a"] != 200 || len(recovered.QuarantinedIssueNumbers) != 1 || recovered.QuarantinedIssueNumbers[0] != 200 || store.active {
+		t.Fatalf("quarantine recovery=%#v err=%v active=%t", recovered, err, store.active)
+	}
+	if len(writer.issues) != 2 || writer.issues[200].Number != 200 {
+		t.Fatalf("quarantine deleted or changed provider issues: %#v", writer.issues)
+	}
+	if got, err := planner.GetOperationByKey(context.Background(), "demo", preview.IdempotencyKey); err != nil || got.Recovery == nil || got.ID != result.OperationID {
+		t.Fatalf("operation lookup after lost response=%#v err=%v", got, err)
+	}
+	createdAfterRecovery := writer.createCalls
+	terminalRetry, err := planner.Apply(context.Background(), "demo", approvedApply("demo", plan, preview))
+	if err != nil || terminalRetry.State != "quarantined" || writer.createCalls != createdAfterRecovery {
+		t.Fatalf("apply retried a terminal quarantined operation: result=%#v err=%v createCalls=%d/%d", terminalRetry, err, writer.createCalls, createdAfterRecovery)
+	}
+
+	newPlan := domain.TrackerDependencyGraphPlanRequest{RootKey: "root", ReleaseAssignee: "alice", CompletionPolicy: domain.TrackerNoPRCompletionClosedCompleted, Nodes: []domain.TrackerDependencyGraphPlanNode{{Key: "root", Issue: "#100"}}}
+	newPreview, err := planner.Preview(context.Background(), "demo", newPlan)
+	if err != nil {
+		t.Fatalf("preview after quarantine: %v", err)
+	}
+	newOperation, err := planner.Apply(context.Background(), "demo", approvedApply("demo", newPlan, newPreview))
+	if err != nil || newOperation.State != "published" {
+		t.Fatalf("new operation after quarantine=%#v err=%v", newOperation, err)
+	}
+}
+
+func TestRecoverPartialEdgePublicationQuarantinesOnlyEndpoints(t *testing.T) {
+	planner, store, writer, _ := graphPlannerFixture(t)
+	plan := domain.TrackerDependencyGraphPlanRequest{
+		RootKey: "root", ReleaseAssignee: "alice", CompletionPolicy: domain.TrackerNoPRCompletionClosedCompleted,
+		Nodes: []domain.TrackerDependencyGraphPlanNode{
+			{Key: "root", NewIssue: &domain.TrackerDependencyGraphNewIssue{Title: "Root"}},
+			{Key: "task", NewIssue: &domain.TrackerDependencyGraphNewIssue{Title: "Task"}, ParentKey: "root", PrerequisiteKeys: []string{"root"}},
+		},
+	}
+	preview, err := planner.Preview(context.Background(), "demo", plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writer.afterBlockedWrite = func() {
+		store.project.Config.TrackerIntake.Disabled = true
+	}
+	result, err := planner.Apply(context.Background(), "demo", approvedApply("demo", plan, preview))
+	if err != nil || result.State != "needs_repair" || writer.blockedWrites != 1 {
+		t.Fatalf("partial-edge apply=%#v err=%v blockedWrites=%d", result, err, writer.blockedWrites)
+	}
+	before := append([]int(nil), writer.blockedBy[201]...)
+	beforeParent := writer.parents[201]
+	recovered, err := planner.Recover(context.Background(), "demo", result.OperationID, domain.TrackerDependencyGraphRecoveryRequest{
+		Action: domain.TrackerDependencyGraphRecoveryQuarantine, ExpectedPlanHash: preview.PlanHash,
+		IdempotencyKey: preview.IdempotencyKey, Reason: "partial blocked-by edge is retained and both endpoints quarantined",
+	})
+	if err != nil || recovered.State != "quarantined" || len(recovered.Recovery.AttemptedEdgeMutationKeys) != 2 ||
+		recovered.Recovery.AttemptedEdgeMutationKeys[0] != "blocked_by:task:root" || recovered.Recovery.AttemptedEdgeMutationKeys[1] != "parent:task:root" {
+		t.Fatalf("partial-edge recovery=%#v err=%v", recovered, err)
+	}
+	if len(recovered.QuarantinedIssueNumbers) != 2 || !containsNumber(recovered.QuarantinedIssueNumbers, 200) || !containsNumber(recovered.QuarantinedIssueNumbers, 201) {
+		t.Fatalf("quarantined issues = %v, want edge endpoints 200 and 201 only", recovered.QuarantinedIssueNumbers)
+	}
+	if len(writer.blockedBy[201]) != len(before) || len(before) != 1 || writer.blockedBy[201][0] != before[0] {
+		t.Fatalf("recovery removed or changed provider edge: before=%v after=%v", before, writer.blockedBy[201])
+	}
+	if beforeParent != 200 || writer.parents[201] != beforeParent {
+		t.Fatalf("recovery removed or changed provider parent edge: before=%d after=%d", beforeParent, writer.parents[201])
+	}
+	if store.active {
+		t.Fatal("quarantined operation retained the project active-operation slot")
+	}
+
+	store.project.Config.TrackerIntake.Disabled = false
+	writer.issues[300] = ports.GitHubDependencyIssue{Number: 300, DatabaseID: 3000, Title: "Independent root", State: "open"}
+	newPlan := domain.TrackerDependencyGraphPlanRequest{RootKey: "root", ReleaseAssignee: "alice", CompletionPolicy: domain.TrackerNoPRCompletionClosedCompleted, Nodes: []domain.TrackerDependencyGraphPlanNode{{Key: "root", Issue: "#300"}}}
+	newPreview, err := planner.Preview(context.Background(), "demo", newPlan)
+	if err != nil {
+		t.Fatalf("preview independent operation after quarantine: %v", err)
+	}
+	newOperation, err := planner.Apply(context.Background(), "demo", approvedApply("demo", newPlan, newPreview))
+	if err != nil || newOperation.State != "published" {
+		t.Fatalf("independent operation after quarantine=%#v err=%v", newOperation, err)
+	}
+}
+
+func TestRecoverLegacyOperationWithoutEdgeAttemptHistoryQuarantinesAllMappedIssues(t *testing.T) {
+	planner, store, writer, _ := graphPlannerFixture(t)
+	writer.issues[101] = ports.GitHubDependencyIssue{Number: 101, DatabaseID: 1010, Title: "Task", State: "open"}
+	writer.blockedBy[101] = []int{100} // provider edge from a partially completed legacy apply
+	plan := domain.TrackerDependencyGraphPlanRequest{
+		RootKey: "root", ReleaseAssignee: "alice", CompletionPolicy: domain.TrackerNoPRCompletionClosedCompleted,
+		Nodes: []domain.TrackerDependencyGraphPlanNode{
+			{Key: "root", Issue: "#100"},
+			{Key: "task", Issue: "#101", PrerequisiteKeys: []string{"root"}},
+		},
+	}
+	const idempotencyKey = "dag-key-legacy-existing-issues"
+	const planHash = "legacy-existing-issues-plan-hash"
+	operation := domain.TrackerDependencyGraphOperation{
+		ID: "legacy-partial-graph", ProjectID: "demo", Repository: "acme/demo", Identity: "alice",
+		PlanHash: planHash, IdempotencyKey: idempotencyKey, State: "needs_repair", Plan: plan,
+		IssueNumbers:         map[string]int{"root": 100, "task": 101},
+		IssueCreateAttempted: map[string]bool{},
+		// Older persisted operations omit edgeMutationAttempted entirely. A nil
+		// slice models that missing history after loading the migrated row.
+		EdgeMutationAttempted: nil,
+	}
+	store.active = true
+	store.operation = map[string]domain.TrackerDependencyGraphOperation{idempotencyKey: cloneOperation(operation)}
+
+	recovered, err := planner.Recover(context.Background(), "demo", operation.ID, domain.TrackerDependencyGraphRecoveryRequest{
+		Action: domain.TrackerDependencyGraphRecoveryQuarantine, ExpectedPlanHash: planHash,
+		IdempotencyKey: idempotencyKey, Reason: "legacy edge attempt history is unavailable; quarantine all mapped plan issues",
+	})
+	if err != nil || recovered.State != "quarantined" || len(recovered.Recovery.AttemptedEdgeMutationKeys) != 0 {
+		t.Fatalf("legacy recovery=%#v err=%v", recovered, err)
+	}
+	if len(recovered.QuarantinedIssueNumbers) != 2 || !containsNumber(recovered.QuarantinedIssueNumbers, 100) || !containsNumber(recovered.QuarantinedIssueNumbers, 101) {
+		t.Fatalf("quarantined issues = %v, want every mapped plan issue [100 101]", recovered.QuarantinedIssueNumbers)
+	}
+	if !containsNumber(recovered.Recovery.AffectedIssueNumbers, 100) || !containsNumber(recovered.Recovery.AffectedIssueNumbers, 101) {
+		t.Fatalf("recovery audit affected issues = %v, want every mapped plan issue [100 101]", recovered.Recovery.AffectedIssueNumbers)
+	}
+	if store.active {
+		t.Fatal("quarantined legacy operation retained the project active-operation slot")
+	}
+	if len(writer.blockedBy[101]) != 1 || writer.blockedBy[101][0] != 100 {
+		t.Fatalf("recovery removed or changed legacy provider edge: blockedBy[101]=%v", writer.blockedBy[101])
+	}
+}
+
+func TestRecoverLegacyOperationKeepsMissingHistoryAcrossRetry(t *testing.T) {
+	planner, store, writer, plan := graphPlannerFixture(t)
+	plan.Nodes = append(plan.Nodes, domain.TrackerDependencyGraphPlanNode{
+		Key: "c", NewIssue: &domain.TrackerDependencyGraphNewIssue{Title: "Task C", Body: "third"}, ParentKey: "root",
+	})
+	preview, err := planner.Preview(context.Background(), "demo", plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := approvedApply("demo", plan, preview)
+	first, err := planner.Apply(context.Background(), "demo", request)
+	if err != nil || first.State != "published" {
+		t.Fatalf("initial apply = %#v err=%v", first, err)
+	}
+
+	operation := store.operation[preview.IdempotencyKey]
+	operation.State = "needs_repair"
+	operation.RepairRequired = true
+	operation.GraphVerified = false
+	operation.EdgeMutationAttempted = nil
+	operation.EdgeMutationHistoryComplete = false
+	store.operation[preview.IdempotencyKey] = cloneOperation(operation)
+	store.active = true
+	// The strand is before the atomic root-registration phase; the current
+	// project config therefore has no published root for this operation.
+	store.project.Config.TrackerIntake.DependencyRoots = nil
+	delete(writer.parents, operation.IssueNumbers["c"])
+	writer.children[100] = withoutNumber(writer.children[100], operation.IssueNumbers["c"])
+
+	writer.afterParentWrite = func() { store.project.Config.TrackerIntake.Disabled = true }
+	retried, err := planner.Apply(context.Background(), "demo", request)
+	if err != nil || retried.State != "needs_repair" {
+		t.Fatalf("legacy retry = %#v err=%v; want another incomplete publication", retried, err)
+	}
+	operation = store.operation[preview.IdempotencyKey]
+	if operation.EdgeMutationHistoryComplete || len(operation.EdgeMutationAttempted) != 1 || operation.EdgeMutationAttempted[0] != "parent:c:root" {
+		t.Fatalf("retry rewrote legacy attempt history metadata: result=%#v operation=%#v complete=%t attempts=%v", retried, operation, operation.EdgeMutationHistoryComplete, operation.EdgeMutationAttempted)
+	}
+
+	store.project.Config.TrackerIntake.Disabled = false
+	recovered, err := planner.Recover(context.Background(), "demo", operation.ID, domain.TrackerDependencyGraphRecoveryRequest{
+		Action: domain.TrackerDependencyGraphRecoveryQuarantine, ExpectedPlanHash: preview.PlanHash,
+		IdempotencyKey: preview.IdempotencyKey, Reason: "legacy history remains incomplete after retry; quarantine every mapped plan issue",
+	})
+	if err != nil || recovered.State != "quarantined" {
+		t.Fatalf("legacy retry recovery = %#v err=%v", recovered, err)
+	}
+	for _, key := range []string{"root", "a", "b", "c"} {
+		if !containsNumber(recovered.QuarantinedIssueNumbers, recovered.IssueNumbers[key]) {
+			t.Fatalf("quarantined issues %v omit plan node %q #%d", recovered.QuarantinedIssueNumbers, key, recovered.IssueNumbers[key])
+		}
 	}
 }
 

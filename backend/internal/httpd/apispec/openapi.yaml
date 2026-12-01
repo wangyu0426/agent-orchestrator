@@ -5404,6 +5404,188 @@ paths:
         plan
       tags:
       - projects
+  /api/v1/projects/{id}/dependency-graph/operations/{operationID}:
+    get:
+      operationId: getProjectDependencyGraphOperation
+      parameters:
+      - description: Project identifier (registry key).
+        in: path
+        name: id
+        required: true
+        schema:
+          description: Project identifier (registry key).
+          type: string
+      - description: Exact durable dependency graph operation ID.
+        in: path
+        name: operationID
+        required: true
+        schema:
+          description: Exact durable dependency graph operation ID.
+          type: string
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TrackerDependencyGraphOperation'
+          description: OK
+        "403":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Forbidden
+        "404":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Found
+        "500":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Internal Server Error
+        "503":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Service Unavailable
+      summary: Read one durable dependency graph operation by exact operation ID
+      tags:
+      - projects
+  /api/v1/projects/{id}/dependency-graph/operations/{operationID}/recover:
+    post:
+      operationId: recoverProjectDependencyGraphOperation
+      parameters:
+      - description: Project identifier (registry key).
+        in: path
+        name: id
+        required: true
+        schema:
+          description: Project identifier (registry key).
+          type: string
+      - description: Exact durable dependency graph operation ID.
+        in: path
+        name: operationID
+        required: true
+        schema:
+          description: Exact durable dependency graph operation ID.
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TrackerDependencyGraphRecoveryRequest'
+        required: true
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TrackerDependencyGraphOperation'
+          description: OK
+        "400":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Bad Request
+        "403":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Forbidden
+        "404":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Found
+        "409":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Conflict
+        "500":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Internal Server Error
+        "501":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Implemented
+        "503":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Service Unavailable
+      summary: Explicitly cancel a no-write operation or quarantine partial dependency
+        graph publication
+      tags:
+      - projects
+  /api/v1/projects/{id}/dependency-graph/operations/by-key/{idempotencyKey}:
+    get:
+      operationId: getProjectDependencyGraphOperationByKey
+      parameters:
+      - description: Project identifier (registry key).
+        in: path
+        name: id
+        required: true
+        schema:
+          description: Project identifier (registry key).
+          type: string
+      - description: Exact idempotency key returned by dependency graph preview.
+        in: path
+        name: idempotencyKey
+        required: true
+        schema:
+          description: Exact idempotency key returned by dependency graph preview.
+          type: string
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TrackerDependencyGraphOperation'
+          description: OK
+        "403":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Forbidden
+        "404":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Found
+        "500":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Internal Server Error
+        "503":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Service Unavailable
+      summary: Read a durable dependency graph operation by its preview idempotency
+        key
+      tags:
+      - projects
   /api/v1/projects/{id}/dependency-graph/preview:
     post:
       operationId: previewProjectDependencyGraph
@@ -26789,6 +26971,150 @@ components:
       required:
       - title
       type: object
+    TrackerDependencyGraphNodePrecondition:
+      properties:
+        assignees:
+          items:
+            type: string
+          type: array
+        blockedBy:
+          items:
+            type: integer
+          type: array
+        bodySha256:
+          type: string
+        children:
+          items:
+            type: integer
+          type: array
+        databaseId:
+          format: int64
+          type: integer
+        number:
+          type: integer
+        parentIssue:
+          type: integer
+        state:
+          type: string
+        stateReason:
+          type: string
+        title:
+          type: string
+      required:
+      - number
+      - databaseId
+      - title
+      - bodySha256
+      - state
+      - assignees
+      - blockedBy
+      - children
+      type: object
+    TrackerDependencyGraphOperation:
+      properties:
+        blockerGraph:
+          additionalProperties:
+            items:
+              type: integer
+            type: array
+          type:
+          - object
+          - "null"
+        createdAt:
+          format: date-time
+          type: string
+        defaultBranchSetting:
+          type: string
+        edgeMutationAttempted:
+          items:
+            type: string
+          type: array
+        edgeMutationHistoryComplete:
+          type: boolean
+        expectedBase:
+          type: string
+        graphVerified:
+          type: boolean
+        id:
+          type: string
+        idempotencyKey:
+          type: string
+        identity:
+          type: string
+        issueCreateAttempted:
+          additionalProperties:
+            type: boolean
+          type:
+          - object
+          - "null"
+        issueNumbers:
+          additionalProperties:
+            type: integer
+          type:
+          - object
+          - "null"
+        lastError:
+          type: string
+        plan:
+          $ref: '#/components/schemas/TrackerDependencyGraphPlanRequest'
+        planHash:
+          type: string
+        preconditions:
+          additionalProperties:
+            $ref: '#/components/schemas/TrackerDependencyGraphNodePrecondition'
+          type:
+          - object
+          - "null"
+        projectId:
+          type: string
+        quarantinedIssueNumbers:
+          items:
+            type: integer
+          type: array
+        recovery:
+          $ref: '#/components/schemas/TrackerDependencyGraphRecoveryAudit'
+        repairRequired:
+          type: boolean
+        repository:
+          type: string
+        state:
+          enum:
+          - applying
+          - needs_repair
+          - published
+          - cancelled
+          - quarantined
+          type: string
+        updatedAt:
+          format: date-time
+          type: string
+        verifiedMutations:
+          items:
+            type: string
+          type: array
+      required:
+      - id
+      - projectId
+      - repository
+      - identity
+      - planHash
+      - idempotencyKey
+      - state
+      - plan
+      - defaultBranchSetting
+      - expectedBase
+      - preconditions
+      - blockerGraph
+      - issueNumbers
+      - issueCreateAttempted
+      - edgeMutationAttempted
+      - edgeMutationHistoryComplete
+      - verifiedMutations
+      - graphVerified
+      - repairRequired
+      - createdAt
+      - updatedAt
+      type: object
     TrackerDependencyGraphOperationResult:
       properties:
         idempotencyKey:
@@ -26818,6 +27144,8 @@ components:
           - applying
           - needs_repair
           - published
+          - cancelled
+          - quarantined
           type: string
         updatedAt:
           format: date-time
@@ -26995,6 +27323,76 @@ components:
       - creationOrder
       - nodes
       - mutations
+      type: object
+    TrackerDependencyGraphRecoveryAudit:
+      properties:
+        action:
+          enum:
+          - confirm_no_writes
+          - quarantine
+          type: string
+        affectedIssueNumbers:
+          items:
+            type: integer
+          type: array
+        at:
+          format: date-time
+          type: string
+        attemptedEdgeMutationKeys:
+          items:
+            type: string
+          type: array
+        attemptedIssueCreateKeys:
+          items:
+            type: string
+          type: array
+        confirmedNoWrites:
+          type: boolean
+        operator:
+          type: string
+        reason:
+          type: string
+        unresolvedCreateKeys:
+          items:
+            type: string
+          type: array
+      required:
+      - action
+      - operator
+      - reason
+      - confirmedNoWrites
+      - attemptedIssueCreateKeys
+      - attemptedEdgeMutationKeys
+      - affectedIssueNumbers
+      - unresolvedCreateKeys
+      - at
+      type: object
+    TrackerDependencyGraphRecoveryRequest:
+      properties:
+        action:
+          enum:
+          - confirm_no_writes
+          - quarantine
+          type: string
+        confirmNoWrites:
+          type: boolean
+        expectedPlanHash:
+          maxLength: 128
+          minLength: 1
+          type: string
+        idempotencyKey:
+          maxLength: 128
+          minLength: 16
+          type: string
+        reason:
+          maxLength: 1000
+          minLength: 1
+          type: string
+      required:
+      - action
+      - expectedPlanHash
+      - idempotencyKey
+      - reason
       type: object
     TrackerDependencyGraphRoot:
       properties:

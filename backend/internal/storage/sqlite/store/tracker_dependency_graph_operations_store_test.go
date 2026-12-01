@@ -145,7 +145,7 @@ func TestTrackerDependencyGraphOperationFencesUntilAtomicRootPublication(t *test
 	if fenced, err := store.IsTrackerDependencyGraphIssueFenced(ctx, "demo", 100, ""); err != nil || !fenced {
 		t.Fatalf("issue fence before publication = %v, %v", fenced, err)
 	}
-	if fenced, err := store.IsTrackerDependencyGraphRootFenced(ctx, "demo", 100); err != nil || !fenced {
+	if fenced, err := store.IsTrackerDependencyGraphRootFenced(ctx, "demo", 100, ""); err != nil || !fenced {
 		t.Fatalf("root fence before publication = %v, %v", fenced, err)
 	}
 	if err := store.PublishTrackerDependencyGraphOperation(ctx, operation.ID, now.Add(time.Second), domain.ProjectDefaults{}); err == nil {
@@ -173,7 +173,7 @@ func TestTrackerDependencyGraphOperationFencesUntilAtomicRootPublication(t *test
 		call func() (bool, error)
 	}{
 		{"issue", func() (bool, error) { return store.IsTrackerDependencyGraphIssueFenced(ctx, "demo", 100, "") }},
-		{"root", func() (bool, error) { return store.IsTrackerDependencyGraphRootFenced(ctx, "demo", 100) }},
+		{"root", func() (bool, error) { return store.IsTrackerDependencyGraphRootFenced(ctx, "demo", 100, "") }},
 	} {
 		if fenced, err := check.call(); err != nil || fenced {
 			t.Fatalf("%s fence after publication = %v, %v", check.name, fenced, err)
@@ -276,6 +276,82 @@ func TestTrackerDependencyGraphOperationFencesAttemptedCreateByMarker(t *testing
 	}
 	if fenced, err := store.IsTrackerDependencyGraphIssueFenced(ctx, "demo", 202, "unrelated issue"); err != nil || fenced {
 		t.Fatalf("unrelated issue fence = %v, %v", fenced, err)
+	}
+}
+
+func TestQuarantinedOperationReleasesProjectSlotAndKeepsScopedFences(t *testing.T) {
+	store := sqlitetest.MustOpen(t)
+	ctx := context.Background()
+	seedProject(t, store, "demo")
+	now := time.Now().UTC()
+	operation := domain.TrackerDependencyGraphOperation{
+		ID: "operation-quarantine", ProjectID: "demo", Repository: "acme/demo", Identity: "alice",
+		PlanHash: "quarantine-plan-hash", IdempotencyKey: "dag-quarantine-operation-01", State: "applying",
+		Plan: domain.TrackerDependencyGraphPlanRequest{
+			RootKey: "root", ReleaseAssignee: "alice", CompletionPolicy: domain.TrackerNoPRCompletionClosedCompleted,
+			Nodes: []domain.TrackerDependencyGraphPlanNode{
+				{Key: "root", Issue: "acme/demo#100"},
+				{Key: "child", NewIssue: &domain.TrackerDependencyGraphNewIssue{Title: "Prepared"}, ParentKey: "root"},
+			},
+		},
+		IssueNumbers: map[string]int{"root": 100}, IssueCreateAttempted: map[string]bool{"child": true},
+		CreatedAt: now, UpdatedAt: now,
+	}
+	if err := store.CreateTrackerDependencyGraphOperation(ctx, operation); err != nil {
+		t.Fatalf("create operation: %v", err)
+	}
+	operation.State = "quarantined"
+	operation.QuarantinedIssueNumbers = []int{201}
+	operation.Recovery = &domain.TrackerDependencyGraphRecoveryAudit{
+		Action: domain.TrackerDependencyGraphRecoveryQuarantine, Operator: "alice", Reason: "ambiguous create response",
+		AttemptedIssueCreateKeys: []string{"child"}, AffectedIssueNumbers: []int{201},
+		UnresolvedCreateKeys: []string{"child"}, At: now.Add(time.Second),
+	}
+	operation.UpdatedAt = now.Add(time.Second)
+	if err := store.TerminateTrackerDependencyGraphOperation(ctx, operation); err != nil {
+		t.Fatalf("quarantine operation: %v", err)
+	}
+	got, found, err := store.GetTrackerDependencyGraphOperationByID(ctx, operation.ID)
+	if err != nil || !found || got.State != "quarantined" || got.Recovery == nil || got.Recovery.Reason != "ambiguous create response" {
+		t.Fatalf("durable recovery record = %#v found=%v err=%v", got, found, err)
+	}
+	checks := []struct {
+		name string
+		call func() (bool, error)
+		want bool
+	}{
+		{name: "affected issue", call: func() (bool, error) { return store.IsTrackerDependencyGraphIssueFenced(ctx, "demo", 201, "") }, want: true},
+		{name: "unresolved marker", call: func() (bool, error) {
+			marker := domain.TrackerDependencyGraphIssueCreationMarker(operation.ID, "child")
+			return store.IsTrackerDependencyGraphIssueFenced(ctx, "demo", 202, marker)
+		}, want: true},
+		{name: "unresolved marker used as root", call: func() (bool, error) {
+			marker := domain.TrackerDependencyGraphIssueCreationMarker(operation.ID, "child")
+			return store.IsTrackerDependencyGraphRootFenced(ctx, "demo", 202, marker)
+		}, want: true},
+		{name: "unrelated issue", call: func() (bool, error) {
+			return store.IsTrackerDependencyGraphIssueFenced(ctx, "demo", 203, "ordinary issue")
+		}, want: false},
+		{name: "unaffected root", call: func() (bool, error) { return store.IsTrackerDependencyGraphIssueFenced(ctx, "demo", 100, "") }, want: false},
+		{name: "unaffected root registration", call: func() (bool, error) { return store.IsTrackerDependencyGraphRootFenced(ctx, "demo", 100, "") }, want: false},
+	}
+	for _, check := range checks {
+		if got, err := check.call(); err != nil || got != check.want {
+			t.Errorf("%s fence = %v, %v; want %v", check.name, got, err, check.want)
+		}
+	}
+
+	newOperation := operation
+	newOperation.ID = "operation-after-quarantine"
+	newOperation.IdempotencyKey = "dag-quarantine-operation-02"
+	newOperation.PlanHash = "new-plan-hash"
+	newOperation.State = "applying"
+	newOperation.Recovery = nil
+	newOperation.QuarantinedIssueNumbers = nil
+	newOperation.CreatedAt = now.Add(2 * time.Second)
+	newOperation.UpdatedAt = newOperation.CreatedAt
+	if err := store.CreateTrackerDependencyGraphOperation(ctx, newOperation); err != nil {
+		t.Fatalf("new operation did not acquire the released project slot: %v", err)
 	}
 }
 

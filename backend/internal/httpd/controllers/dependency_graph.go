@@ -17,4 +17,7 @@ type DependencyGraphService interface {
 type DependencyGraphPlannerService interface {
 	Preview(context.Context, domain.ProjectID, domain.TrackerDependencyGraphPlanRequest) (domain.TrackerDependencyGraphPreview, error)
 	Apply(context.Context, domain.ProjectID, domain.TrackerDependencyGraphApplyRequest) (domain.TrackerDependencyGraphOperationResult, error)
+	GetOperation(context.Context, domain.ProjectID, string) (domain.TrackerDependencyGraphOperation, error)
+	GetOperationByKey(context.Context, domain.ProjectID, string) (domain.TrackerDependencyGraphOperation, error)
+	Recover(context.Context, domain.ProjectID, string, domain.TrackerDependencyGraphRecoveryRequest) (domain.TrackerDependencyGraphOperation, error)
 }

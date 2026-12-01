@@ -40,6 +40,9 @@ func (c *ProjectsController) Register(r chi.Router) {
 	r.Get("/projects/{id}/dependency-graph", c.dependencyGraph)
 	r.Post("/projects/{id}/dependency-graph/preview", c.previewDependencyGraph)
 	r.Post("/projects/{id}/dependency-graph/apply", c.applyDependencyGraph)
+	r.Get("/projects/{id}/dependency-graph/operations/by-key/{idempotencyKey}", c.dependencyGraphOperationByKey)
+	r.Get("/projects/{id}/dependency-graph/operations/{operationID}", c.dependencyGraphOperation)
+	r.Post("/projects/{id}/dependency-graph/operations/{operationID}/recover", c.recoverDependencyGraphOperation)
 	r.Get("/projects/{id}", c.get)
 	r.Put("/projects/{id}", c.updateSettings)
 	r.Put("/projects/{id}/config", c.setConfig)
@@ -88,6 +91,51 @@ func (c *ProjectsController) applyDependencyGraph(w http.ResponseWriter, r *http
 		status = http.StatusAccepted
 	}
 	envelope.WriteJSON(w, status, result)
+}
+
+func (c *ProjectsController) dependencyGraphOperation(w http.ResponseWriter, r *http.Request) {
+	if c.DependencyGraphPlans == nil {
+		apispec.NotImplemented(w, r, "GET", "/api/v1/projects/{id}/dependency-graph/operations/{operationID}")
+		return
+	}
+	operation, err := c.DependencyGraphPlans.GetOperation(r.Context(), projectID(r), chi.URLParam(r, "operationID"))
+	if err != nil {
+		envelope.WriteError(w, r, err)
+		return
+	}
+	envelope.WriteJSON(w, http.StatusOK, operation)
+}
+
+func (c *ProjectsController) dependencyGraphOperationByKey(w http.ResponseWriter, r *http.Request) {
+	if c.DependencyGraphPlans == nil {
+		apispec.NotImplemented(w, r, "GET", "/api/v1/projects/{id}/dependency-graph/operations/by-key/{idempotencyKey}")
+		return
+	}
+	operation, err := c.DependencyGraphPlans.GetOperationByKey(r.Context(), projectID(r), chi.URLParam(r, "idempotencyKey"))
+	if err != nil {
+		envelope.WriteError(w, r, err)
+		return
+	}
+	envelope.WriteJSON(w, http.StatusOK, operation)
+}
+
+func (c *ProjectsController) recoverDependencyGraphOperation(w http.ResponseWriter, r *http.Request) {
+	if c.DependencyGraphPlans == nil {
+		apispec.NotImplemented(w, r, "POST", "/api/v1/projects/{id}/dependency-graph/operations/{operationID}/recover")
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 8192)
+	var in domain.TrackerDependencyGraphRecoveryRequest
+	if err := decodeJSONStrict(r, &in); err != nil {
+		envelope.WriteAPIError(w, r, http.StatusBadRequest, "bad_request", "INVALID_JSON", "Invalid or oversized JSON body", nil)
+		return
+	}
+	operation, err := c.DependencyGraphPlans.Recover(r.Context(), projectID(r), chi.URLParam(r, "operationID"), in)
+	if err != nil {
+		envelope.WriteError(w, r, err)
+		return
+	}
+	envelope.WriteJSON(w, http.StatusOK, operation)
 }
 
 func (c *ProjectsController) dependencyGraph(w http.ResponseWriter, r *http.Request) {

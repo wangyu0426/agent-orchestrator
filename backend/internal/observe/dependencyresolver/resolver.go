@@ -196,48 +196,64 @@ func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord
 		return fmt.Errorf("project %s has no valid expected target branch", project.ID)
 	}
 
-	for _, root := range cfg.DependencyRoots {
-		if until, ok := o.backoffUntil[rootKey(project.ID, root.Issue)]; ok && now.Before(until) {
-			o.logger.Debug("tracker dependency resolver: project root is in failure backoff", "project", project.ID, "root", root.Issue, "until", until)
-			return nil
-		}
+	type configuredRootObservation struct {
+		config domain.TrackerDependencyRoot
+		issue  ports.GitHubDependencyIssue
+		fenced bool
 	}
+	rootObservations := make([]configuredRootObservation, 0, len(cfg.DependencyRoots))
 	for _, root := range cfg.DependencyRoots {
-		key := rootKey(project.ID, root.Issue)
-		if err := dependencyTracker.ValidateAssignee(scanCtx, repo, root.ReleaseAssignee); err != nil {
+		rootIssue, err := dependencyTracker.GetDependencyIssue(scanCtx, repo, root.Issue)
+		if err != nil {
+			key := rootKey(project.ID, root.Issue)
 			o.backoffUntil[key] = now.Add(o.failureBackoff)
-			return fmt.Errorf("root #%d release assignee validation failed: %w", root.Issue, err)
+			return fmt.Errorf("root #%d observation failed: read root issue: %w", root.Issue, err)
 		}
+		rootFenced := false
+		if fence, ok := o.store.(interface {
+			IsTrackerDependencyGraphRootFenced(context.Context, string, int, string) (bool, error)
+		}); ok {
+			rootFenced, err = fence.IsTrackerDependencyGraphRootFenced(ctx, project.ID, root.Issue, rootIssue.Body)
+			if err != nil {
+				return fmt.Errorf("root #%d publication fence unavailable: %w", root.Issue, err)
+			}
+		}
+		if !rootFenced {
+			key := rootKey(project.ID, root.Issue)
+			if until, ok := o.backoffUntil[key]; ok && now.Before(until) {
+				o.logger.Debug("tracker dependency resolver: project root is in failure backoff", "project", project.ID, "root", root.Issue, "until", until)
+				return nil
+			}
+			if err := dependencyTracker.ValidateAssignee(scanCtx, repo, root.ReleaseAssignee); err != nil {
+				o.backoffUntil[key] = now.Add(o.failureBackoff)
+				return fmt.Errorf("root #%d release assignee validation failed: %w", root.Issue, err)
+			}
+		}
+		rootObservations = append(rootObservations, configuredRootObservation{config: root, issue: rootIssue, fenced: rootFenced})
 	}
 
 	snapshotID := now.Format(time.RFC3339Nano)
 	snapshots := make([]rootSnapshot, 0, len(cfg.DependencyRoots))
+	fencedSnapshots := make([]rootSnapshot, 0, len(cfg.DependencyRoots))
 	projectIssueCount := 0
 	projectEdgeCount := 0
-	for _, root := range cfg.DependencyRoots {
-		key := rootKey(project.ID, root.Issue)
-		if fence, ok := o.store.(interface {
-			IsTrackerDependencyGraphRootFenced(context.Context, string, int) (bool, error)
-		}); ok {
-			fenced, err := fence.IsTrackerDependencyGraphRootFenced(ctx, project.ID, root.Issue)
-			if err != nil {
-				return fmt.Errorf("root #%d publication fence unavailable: %w", root.Issue, err)
-			}
-			if fenced {
-				o.logger.Info("tracker dependency resolver: root fenced during graph publication", "project", project.ID, "root", root.Issue)
-				// A project snapshot is complete only when every configured root
-				// was observed. Leave the last-good graph in place while this
-				// root's publication is incomplete.
-				return nil
-			}
-		}
-		if until, ok := o.backoffUntil[key]; ok && now.Before(until) {
-			return fmt.Errorf("root #%d is in failure backoff until %s", root.Issue, until)
-		}
-		snapshot, err := buildRootSnapshot(scanCtx, dependencyTracker, repo, root.Issue, expectedBase, snapshotID)
+	for _, root := range rootObservations {
+		key := rootKey(project.ID, root.config.Issue)
+		snapshot, err := buildRootSnapshot(scanCtx, dependencyTracker, repo, root.config.Issue, root.issue, expectedBase, snapshotID)
 		if err != nil {
-			o.backoffUntil[key] = now.Add(o.failureBackoff)
-			return fmt.Errorf("root #%d observation failed: %w", root.Issue, err)
+			if !root.fenced {
+				o.backoffUntil[key] = now.Add(o.failureBackoff)
+			}
+			return fmt.Errorf("root #%d observation failed: %w", root.config.Issue, err)
+		}
+		if root.fenced {
+			// Reading a fenced root's current children and their blocker closure
+			// lets us rule out overlapping roots. The fenced root is never
+			// classified, published, or used to release its own children.
+			o.logger.Info("tracker dependency resolver: root fenced during graph publication", "project", project.ID, "root", root.config.Issue)
+			fencedSnapshots = append(fencedSnapshots, snapshot)
+		} else {
+			snapshots = append(snapshots, snapshot)
 		}
 		projectIssueCount += len(snapshot.graph) + 1
 		if projectIssueCount > domain.MaxTrackerDependencyIssuesPerProject {
@@ -252,8 +268,66 @@ func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord
 			o.backoffUntil[key] = now.Add(o.failureBackoff)
 			return fmt.Errorf("configured roots exceed maximum of %d dependency edges per project", domain.MaxTrackerDependencyEdgesPerProject)
 		}
-		snapshots = append(snapshots, snapshot)
 	}
+
+	fencedIssues := make(map[int]bool)
+	for _, snapshot := range fencedSnapshots {
+		for _, issue := range rootSnapshotIssueNumbers(snapshot) {
+			fencedIssues[issue] = true
+		}
+	}
+	unsafeRoots := make(map[int]bool)
+	if fence, ok := o.store.(interface {
+		IsTrackerDependencyGraphIssueFenced(context.Context, string, int, string) (bool, error)
+	}); ok {
+		for _, snapshot := range snapshots {
+			for _, issue := range rootSnapshotIssueNumbers(snapshot) {
+				fenced, err := fence.IsTrackerDependencyGraphIssueFenced(scanCtx, project.ID, issue, rootSnapshotIssueBody(snapshot, issue))
+				if err != nil {
+					return fmt.Errorf("issue #%d publication fence unavailable: %w", issue, err)
+				}
+				if fenced {
+					unsafeRoots[snapshot.root] = true
+					break
+				}
+			}
+		}
+	}
+	for changed := true; changed; {
+		changed = false
+		for _, snapshot := range snapshots {
+			if unsafeRoots[snapshot.root] {
+				continue
+			}
+			for _, issue := range rootSnapshotIssueNumbers(snapshot) {
+				if fencedIssues[issue] {
+					unsafeRoots[snapshot.root] = true
+					changed = true
+					break
+				}
+			}
+		}
+		for _, snapshot := range snapshots {
+			if unsafeRoots[snapshot.root] {
+				for _, issue := range rootSnapshotIssueNumbers(snapshot) {
+					if !fencedIssues[issue] {
+						fencedIssues[issue] = true
+						changed = true
+					}
+				}
+			}
+		}
+	}
+	if len(unsafeRoots) > 0 {
+		filtered := make([]rootSnapshot, 0, len(snapshots)-len(unsafeRoots))
+		for _, snapshot := range snapshots {
+			if !unsafeRoots[snapshot.root] {
+				filtered = append(filtered, snapshot)
+			}
+		}
+		snapshots = filtered
+	}
+	hasFencedRoot := len(fencedSnapshots) > 0 || len(unsafeRoots) > 0
 
 	rootIDs := make(map[int]bool, len(cfg.DependencyRoots))
 	for _, root := range cfg.DependencyRoots {
@@ -287,7 +361,7 @@ func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord
 			"observedAt", now,
 		)
 	}
-	if snapshotStore, ok := o.store.(SnapshotStore); ok {
+	if snapshotStore, ok := o.store.(SnapshotStore); ok && !hasFencedRoot {
 		defaultBranch := strings.TrimSpace(project.Config.WithDefaults().DefaultBranch)
 		if strings.EqualFold(defaultBranch, domain.DefaultBranchAuto) {
 			defaultBranch = domain.DefaultBranchAuto
@@ -339,6 +413,9 @@ func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord
 			delete(o.backoffUntil, rootKey(project.ID, root.Issue))
 		}
 	}
+	if hasFencedRoot {
+		return errors.New("one or more configured roots overlap a fenced dependency graph; project snapshot is incomplete")
+	}
 	return nil
 }
 
@@ -356,11 +433,7 @@ type treeParent struct {
 	depth int
 }
 
-func buildRootSnapshot(ctx context.Context, dependencies ports.GitHubDependencyTracker, repo domain.TrackerRepo, root int, expectedBase, snapshot string) (rootSnapshot, error) {
-	rootIssue, err := dependencies.GetDependencyIssue(ctx, repo, root)
-	if err != nil {
-		return rootSnapshot{}, fmt.Errorf("read root issue: %w", err)
-	}
+func buildRootSnapshot(ctx context.Context, dependencies ports.GitHubDependencyTracker, repo domain.TrackerRepo, root int, rootIssue ports.GitHubDependencyIssue, expectedBase, snapshot string) (rootSnapshot, error) {
 	if rootIssue.IsPullRequest {
 		return rootSnapshot{}, fmt.Errorf("configured root #%d is a pull request", root)
 	}
@@ -414,6 +487,34 @@ func sortedIssueNumbers(issues map[int]bool) []int {
 	}
 	sort.Ints(numbers)
 	return numbers
+}
+
+func rootSnapshotIssueNumbers(snapshot rootSnapshot) []int {
+	issues := make(map[int]bool, len(snapshot.children)+len(snapshot.graph)+1)
+	if snapshot.root > 0 {
+		issues[snapshot.root] = true
+	}
+	for issue := range snapshot.children {
+		if issue > 0 {
+			issues[issue] = true
+		}
+	}
+	for issue := range snapshot.graph {
+		if issue > 0 {
+			issues[issue] = true
+		}
+	}
+	return sortedIssueNumbers(issues)
+}
+
+func rootSnapshotIssueBody(snapshot rootSnapshot, issue int) string {
+	if issue == snapshot.root {
+		return snapshot.rootIssue.Body
+	}
+	if observation, ok := snapshot.graph[issue]; ok {
+		return observation.Issue.Body
+	}
+	return ""
 }
 
 func loadGraph(ctx context.Context, dependencies ports.GitHubDependencyTracker, repo domain.TrackerRepo, starts []int, expectedBase string) (map[int]ports.GitHubDependencyObservation, error) {

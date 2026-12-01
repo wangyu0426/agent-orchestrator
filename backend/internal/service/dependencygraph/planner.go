@@ -41,7 +41,9 @@ type PlannerStore interface {
 	Store
 	CreateTrackerDependencyGraphOperation(context.Context, domain.TrackerDependencyGraphOperation) error
 	GetTrackerDependencyGraphOperationByKey(context.Context, string, string) (domain.TrackerDependencyGraphOperation, bool, error)
+	GetTrackerDependencyGraphOperationByID(context.Context, string) (domain.TrackerDependencyGraphOperation, bool, error)
 	UpdateTrackerDependencyGraphOperation(context.Context, domain.TrackerDependencyGraphOperation) error
+	TerminateTrackerDependencyGraphOperation(context.Context, domain.TrackerDependencyGraphOperation) error
 	PublishTrackerDependencyGraphOperation(context.Context, string, time.Time, domain.ProjectDefaults) error
 }
 

@@ -87,6 +87,8 @@ See the [command reference](../../backend/internal/skillassets/using-ao/commands
 | `ao project dependency-graph <id>`  | `GET /api/v1/projects/{id}/dependency-graph`   |
 | `ao project dependency-graph preview <id>` | `POST /api/v1/projects/{id}/dependency-graph/preview` (read-only plan validation) |
 | `ao project dependency-graph apply <id>` | `POST /api/v1/projects/{id}/dependency-graph/apply` (explicit approved plan, resumable by idempotency key) |
+| `ao project dependency-graph operation <id>` | `GET /api/v1/projects/{id}/dependency-graph/operations/{operationID}` or `GET /api/v1/projects/{id}/dependency-graph/operations/by-key/{idempotencyKey}` (inspect a durable operation by exact ID or preview key) |
+| `ao project dependency-graph recover <id>` | `POST /api/v1/projects/{id}/dependency-graph/operations/{operationID}/recover` (explicit no-write cancellation or quarantine) |
 | `ao project set-config <id>`        | `PUT /api/v1/projects/{id}/config`             |
 | `ao project rm <id>`                | `DELETE /api/v1/projects/{id}`                 |
 | `ao agent ls`                       | `POST /api/v1/agents/readiness/ensure` (`display`) |
@@ -110,9 +112,16 @@ For declarative graph planning, put the `nodes`, `rootKey`, and
 preview <id> --plan-file plan.json` and retain its `planHash`, `identity`,
 `idempotencyKey`, and `approvalToken`. After approving that exact plan, pass
 those values and the returned `--idempotency-key` to the matching `apply` command. The same key and
-body resume a partial operation safely. See
+body resume a partial operation safely. Use `operation` to recover the exact
+operation by key if the apply response was lost, or inspect directly by operation
+ID when apply returned it. Use `recover` only after
+inspecting the operation: confirm no writes if you verified GitHub stayed
+unchanged, or quarantine ambiguous/partial changes. Quarantine preserves
+issues and edges while fencing affected issue IDs and unresolved create markers.
+See
 [the dependency graph API contract](../dependency-graph-api.md#declarative-preview-and-publication)
-for request examples, recovery states, and the narrow gateway contract.
+for request examples, recovery states, operator cancellation, and the narrow
+gateway contract.
 | `ao session rename <id> <name>`     | `PATCH /api/v1/sessions/{id}`                  |
 | `ao session cleanup`                | `POST /api/v1/sessions/cleanup`                |
 | `ao session archive-merged`          | `POST /api/v1/sessions/archive-merged/preview`, then `POST /api/v1/sessions/archive-merged/apply` with `--apply` |

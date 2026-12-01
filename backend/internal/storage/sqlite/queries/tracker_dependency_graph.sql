@@ -41,10 +41,15 @@ UPDATE tracker_dependency_graph_operations
 SET state = ?, operation_json = ?, updated_at = ?
 WHERE operation_id = ? AND state IN ('applying', 'needs_repair');
 
--- name: ListActiveTrackerDependencyGraphOperations :many
+-- name: TerminateTrackerDependencyGraphOperation :execrows
+UPDATE tracker_dependency_graph_operations
+SET state = ?, operation_json = ?, updated_at = ?
+WHERE operation_id = ? AND state IN ('applying', 'needs_repair');
+
+-- name: ListFencedTrackerDependencyGraphOperations :many
 SELECT operation_json
 FROM tracker_dependency_graph_operations
-WHERE project_id = ? AND state IN ('applying', 'needs_repair');
+WHERE project_id = ? AND state IN ('applying', 'needs_repair', 'quarantined');
 
 -- name: TrimPublishedTrackerDependencyGraphOperations :exec
 DELETE FROM tracker_dependency_graph_operations AS operations
