@@ -329,6 +329,33 @@ func (s *Store) SetSessionBranchState(ctx context.Context, id domain.SessionID, 
 	return rows > 0, nil
 }
 
+// SetSessionPublicationBlocked persists or clears (when state is nil) the
+// redacted PR publication-blocked state on a session.
+func (s *Store) SetSessionPublicationBlocked(ctx context.Context, id domain.SessionID, state *domain.SessionPublicationBlocked, now time.Time) (bool, error) {
+	encoded := ""
+	if state != nil {
+		raw, err := json.Marshal(state)
+		if err != nil {
+			return false, fmt.Errorf("encode publication blocked state for %s: %w", id, err)
+		}
+		encoded = string(raw)
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	rows, err := s.qw.SetSessionPublicationBlocked(ctx, gen.SetSessionPublicationBlockedParams{
+		PublicationBlocked: encoded,
+		UpdatedAt:          now.UTC(),
+		ID:                 id,
+	})
+	if err != nil {
+		return false, fmt.Errorf("set publication blocked state for %s: %w", id, err)
+	}
+	return rows > 0, nil
+}
+
 // PromoteTaskPreparation makes a hidden speculative row visible without
 // touching workspace facts that may be published by the preparation goroutine.
 func (s *Store) PromoteTaskPreparation(ctx context.Context, id domain.SessionID, rec domain.SessionRecord) (bool, error) {
@@ -1327,7 +1354,8 @@ func rowToRecord(row gen.GetSessionRow) domain.SessionRecord {
 		ProvisionState:    row.ProvisionState.WithDefault(),
 		ProvisionError:    row.ProvisionError,
 		ProvisionSteps:    decodeProvisionSteps(row.ProvisionSteps),
-		BranchState:       decodeBranchState(row.BranchState),
+		BranchState:        decodeBranchState(row.BranchState),
+		PublicationBlocked: decodePublicationBlocked(row.PublicationBlocked),
 		BranchNaming:      row.BranchNaming,
 		TemporaryBranch:   row.TemporaryBranch,
 		IsTaskPreparation: row.IsTaskPreparation,
@@ -1375,6 +1403,17 @@ func decodeBranchState(raw string) *domain.SessionBranchState {
 		return nil
 	}
 	var state domain.SessionBranchState
+	if err := json.Unmarshal([]byte(raw), &state); err != nil {
+		return nil
+	}
+	return &state
+}
+
+func decodePublicationBlocked(raw string) *domain.SessionPublicationBlocked {
+	if raw == "" {
+		return nil
+	}
+	var state domain.SessionPublicationBlocked
 	if err := json.Unmarshal([]byte(raw), &state); err != nil {
 		return nil
 	}

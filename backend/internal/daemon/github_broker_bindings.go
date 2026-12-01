@@ -7,6 +7,7 @@ import (
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/config"
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+	"github.com/aoagents/agent-orchestrator/backend/internal/process"
 	"github.com/aoagents/agent-orchestrator/backend/internal/service/githubbroker"
 	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite"
 )
@@ -145,4 +146,59 @@ func githubBrokerSessionBranches(ctx context.Context, store *sqlite.Store, host 
 		}
 	}
 	return branches, nil
+}
+
+// githubBrokerSessionLocalCommit resolves the full 40-char commit SHA for
+// refs/heads/<branch> in the session's registered worktree for repository.
+// It deliberately never falls back to HEAD so an unrelated checked-out commit
+// is never substituted.
+func githubBrokerSessionLocalCommit(ctx context.Context, store *sqlite.Store, host string, id domain.SessionID, repository, branch string) (string, error) {
+	if store == nil || id == "" || strings.TrimSpace(repository) == "" || strings.TrimSpace(branch) == "" {
+		return "", nil
+	}
+	rec, found, err := store.GetSession(ctx, id)
+	if err != nil || !found || rec.ProjectID == "" {
+		return "", err
+	}
+	project, found, err := store.GetProject(ctx, string(rec.ProjectID))
+	if err != nil || !found {
+		return "", err
+	}
+	repoByName := make(map[string]string)
+	if rootRepo, isGitHub, parseErr := githubbroker.ParseOwnerRepoFromOriginURL(project.RepoOriginURL, host); parseErr == nil && isGitHub {
+		repoByName[domain.RootWorkspaceRepoName] = rootRepo
+	}
+	if project.Kind == domain.ProjectKindWorkspace {
+		if repos, listErr := store.ListWorkspaceRepos(ctx, project.ID); listErr == nil {
+			for _, child := range repos {
+				if full, isGitHub, parseErr := githubbroker.ParseOwnerRepoFromOriginURL(child.RepoOriginURL, host); parseErr == nil && isGitHub {
+					repoByName[child.Name] = full
+				}
+			}
+		}
+	}
+	worktreePath := ""
+	if worktrees, listErr := store.ListSessionWorktrees(ctx, id); listErr == nil {
+		for _, wt := range worktrees {
+			repoName := wt.RepoName
+			if repoName == "" {
+				repoName = domain.RootWorkspaceRepoName
+			}
+			if strings.EqualFold(repoByName[repoName], repository) && strings.TrimSpace(wt.WorktreePath) != "" {
+				worktreePath = wt.WorktreePath
+				break
+			}
+		}
+	}
+	if worktreePath == "" && strings.EqualFold(repoByName[domain.RootWorkspaceRepoName], repository) {
+		worktreePath = strings.TrimSpace(rec.Metadata.WorkspacePath)
+	}
+	if worktreePath == "" {
+		return "", nil
+	}
+	out, err := process.CommandContext(ctx, "git", "-C", worktreePath, "rev-parse", "--verify", "--quiet", "refs/heads/"+branch+"^{commit}").Output()
+	if err != nil {
+		return "", nil
+	}
+	return strings.TrimSpace(string(out)), nil
 }

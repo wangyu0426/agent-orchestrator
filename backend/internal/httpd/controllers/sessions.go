@@ -272,6 +272,7 @@ func (c *SessionsController) Register(r chi.Router) {
 	r.Get("/sessions/{sessionId}/pr/{prNumber}/file/revision", c.getPRFileRevision)
 	r.Get("/sessions/{sessionId}/pr", c.listPRs)
 	r.Post("/sessions/{sessionId}/pr/claim", c.claimPR)
+	r.Post("/sessions/{sessionId}/publication/resolve", c.resolvePublicationBlocked)
 	r.Patch("/sessions/{sessionId}", c.rename)
 	r.Delete("/sessions/{sessionId}", c.deleteSession)
 	r.Patch("/sessions/{sessionId}/merge-policy", c.setMergePolicy)
@@ -1934,6 +1935,24 @@ func (c *SessionsController) claimPR(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	envelope.WriteJSON(w, http.StatusOK, ClaimPRResponse{OK: true, SessionID: sessionID(r), PRs: sessionPRFacts(res.PRs), BranchChanged: res.BranchChanged, TakenOverFrom: nonNilSessionIDs(res.TakenOverFrom)})
+}
+
+type publicationBlockedResolver interface {
+	ResolvePublicationBlocked(ctx context.Context, id domain.SessionID) (domain.Session, error)
+}
+
+func (c *SessionsController) resolvePublicationBlocked(w http.ResponseWriter, r *http.Request) {
+	resolver, ok := c.Svc.(publicationBlockedResolver)
+	if !ok {
+		apispec.NotImplemented(w, r, "POST", "/api/v1/sessions/{sessionId}/publication/resolve")
+		return
+	}
+	sess, err := resolver.ResolvePublicationBlocked(r.Context(), sessionID(r))
+	if err != nil {
+		writeSessionPRError(w, r, err)
+		return
+	}
+	envelope.WriteJSON(w, http.StatusOK, SessionResponse{Session: sessionView(r, sess)})
 }
 
 func (c *SessionsController) rename(w http.ResponseWriter, r *http.Request) {

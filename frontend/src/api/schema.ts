@@ -4268,6 +4268,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/sessions/{sessionId}/publication/resolve": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Explicitly clear a persisted publication-blocked state on a session */
+        post: operations["resolveSessionPublicationBlocked"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/sessions/{sessionId}/renders": {
         parameters: {
             query?: never;
@@ -6769,6 +6786,7 @@ export interface components {
             provisionState?: "provisioning" | "ready" | "failed";
             provisionSteps?: components["schemas"]["SessionProvisionStep"][];
             prs: components["schemas"]["SessionPRFacts"][];
+            publicationBlocked?: components["schemas"]["SessionPublicationBlocked"];
             /** @enum {string} */
             requestedOutput?: "artifact";
             reviewerConfig?: components["schemas"]["AgentConfig"];
@@ -8841,6 +8859,20 @@ export interface components {
             startedAt?: null | string;
             /** @enum {string} */
             status: "pending" | "running" | "done";
+        };
+        SessionPublicationBlocked: {
+            base?: string;
+            /** Format: date-time */
+            blockedAt: string;
+            code: string;
+            /** @enum {string} */
+            commitProvenance: "unresolved" | "local_commit" | "unpushed_local" | "verified_pushed";
+            commitSha?: string;
+            head?: string;
+            nextAction: string;
+            reason: string;
+            repository?: string;
+            stage: string;
         };
         SessionResponse: {
             session: components["schemas"]["ControllersSessionView"];
@@ -26346,6 +26378,47 @@ export interface operations {
             };
             /** @description Service Unavailable */
             503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+        };
+    };
+    resolveSessionPublicationBlocked: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Session identifier, e.g. project-1. */
+                sessionId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SessionResponse"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Not Implemented */
+            501: {
                 headers: {
                     [name: string]: unknown;
                 };

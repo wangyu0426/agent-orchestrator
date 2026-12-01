@@ -3,6 +3,7 @@ package report
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sort"
 	"time"
 
@@ -112,6 +113,18 @@ func (s *Service) Create(ctx context.Context, input CreateInput) (domain.ReportR
 	}
 	if session.Kind != domain.KindWorker {
 		return domain.ReportRecord{}, apierr.Invalid("REPORT_WORKER_REQUIRED", "Reports can only be created by worker sessions", nil)
+	}
+	if input.State == domain.ReportDone && session.PublicationBlocked != nil {
+		return domain.ReportRecord{}, apierr.Conflict("PUBLICATION_BLOCKED", fmt.Sprintf(
+			"Cannot report done while PR publication is blocked (%s): %s. Next action: %s",
+			session.PublicationBlocked.Code,
+			session.PublicationBlocked.Reason,
+			session.PublicationBlocked.NextAction,
+		), map[string]any{
+			"stage":      session.PublicationBlocked.Stage,
+			"code":       session.PublicationBlocked.Code,
+			"nextAction": session.PublicationBlocked.NextAction,
+		})
 	}
 
 	now := s.now().UTC()

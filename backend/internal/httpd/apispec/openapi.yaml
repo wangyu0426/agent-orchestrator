@@ -12952,6 +12952,39 @@ paths:
       summary: Switch an idle Chat session to another provider
       tags:
       - conversations
+  /api/v1/sessions/{sessionId}/publication/resolve:
+    post:
+      operationId: resolveSessionPublicationBlocked
+      parameters:
+      - description: Session identifier, e.g. project-1.
+        in: path
+        name: sessionId
+        required: true
+        schema:
+          description: Session identifier, e.g. project-1.
+          type: string
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SessionResponse'
+          description: OK
+        "404":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Found
+        "501":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Implemented
+      summary: Explicitly clear a persisted publication-blocked state on a session
+      tags:
+      - sessions
   /api/v1/sessions/{sessionId}/renders:
     post:
       operationId: publishSessionRender
@@ -19806,6 +19839,8 @@ components:
           items:
             $ref: '#/components/schemas/SessionPRFacts'
           type: array
+        publicationBlocked:
+          $ref: '#/components/schemas/SessionPublicationBlocked'
         requestedOutput:
           enum:
           - artifact
@@ -25271,6 +25306,42 @@ components:
       required:
       - id
       - status
+      type: object
+    SessionPublicationBlocked:
+      properties:
+        base:
+          type: string
+        blockedAt:
+          format: date-time
+          type: string
+        code:
+          type: string
+        commitProvenance:
+          enum:
+          - unresolved
+          - local_commit
+          - unpushed_local
+          - verified_pushed
+          type: string
+        commitSha:
+          type: string
+        head:
+          type: string
+        nextAction:
+          type: string
+        reason:
+          type: string
+        repository:
+          type: string
+        stage:
+          type: string
+      required:
+      - stage
+      - code
+      - reason
+      - commitProvenance
+      - nextAction
+      - blockedAt
       type: object
     SessionResponse:
       properties:

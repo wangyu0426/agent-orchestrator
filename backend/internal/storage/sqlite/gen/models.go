@@ -841,6 +841,7 @@ type Session struct {
 	SessionSandbox                   string
 	ControllerReleasedGeneration     string
 	RuntimeTreeReleasedLaunchID      string
+	PublicationBlocked               string
 }
 
 type SessionAgentAccount struct {

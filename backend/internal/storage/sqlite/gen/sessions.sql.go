@@ -223,7 +223,7 @@ SELECT id, project_id, num, issue_id, kind, harness,
     conversation_checkpoint_unsettled, conversation_checkpoint_turn_id, native_checkpoint_evidence,
     native_transcript_path, auto_inject_review, auto_inject_ci, auto_review_enabled, model, effort, session_permissions, session_sandbox,
     requested_output,
-    provision_state, provision_error, provision_steps, branch_state, branch_naming, temporary_branch, is_task_preparation, automation_run_id, automation_launch_completed,
+    provision_state, provision_error, provision_steps, branch_state, publication_blocked, branch_naming, temporary_branch, is_task_preparation, automation_run_id, automation_launch_completed,
     claude_activity_facts, codex_activity_facts,
     hibernated_at, stale_binary_since, stale_binary_version, stale_binary_launch, stale_binary_switch_failed_at,
     client_request_id, client_request_hash, client_request_committed,
@@ -296,6 +296,7 @@ type GetSessionRow struct {
 	ProvisionError                   string
 	ProvisionSteps                   string
 	BranchState                      string
+	PublicationBlocked               string
 	BranchNaming                     bool
 	TemporaryBranch                  string
 	IsTaskPreparation                bool
@@ -385,6 +386,7 @@ func (q *Queries) GetSession(ctx context.Context, id domain.SessionID) (GetSessi
 		&i.ProvisionError,
 		&i.ProvisionSteps,
 		&i.BranchState,
+		&i.PublicationBlocked,
 		&i.BranchNaming,
 		&i.TemporaryBranch,
 		&i.IsTaskPreparation,
@@ -423,7 +425,7 @@ SELECT id, project_id, num, issue_id, kind, harness,
     conversation_checkpoint_unsettled, conversation_checkpoint_turn_id, native_checkpoint_evidence,
     native_transcript_path, auto_inject_review, auto_inject_ci, auto_review_enabled, model, effort, session_permissions, session_sandbox,
     requested_output,
-    provision_state, provision_error, provision_steps, branch_state, branch_naming, temporary_branch, is_task_preparation, automation_run_id, automation_launch_completed,
+    provision_state, provision_error, provision_steps, branch_state, publication_blocked, branch_naming, temporary_branch, is_task_preparation, automation_run_id, automation_launch_completed,
     claude_activity_facts, codex_activity_facts,
     hibernated_at, stale_binary_since, stale_binary_version, stale_binary_launch, stale_binary_switch_failed_at,
     client_request_id, client_request_hash, client_request_committed,
@@ -496,6 +498,7 @@ type GetSessionByAutomationRunIDRow struct {
 	ProvisionError                   string
 	ProvisionSteps                   string
 	BranchState                      string
+	PublicationBlocked               string
 	BranchNaming                     bool
 	TemporaryBranch                  string
 	IsTaskPreparation                bool
@@ -585,6 +588,7 @@ func (q *Queries) GetSessionByAutomationRunID(ctx context.Context, automationRun
 		&i.ProvisionError,
 		&i.ProvisionSteps,
 		&i.BranchState,
+		&i.PublicationBlocked,
 		&i.BranchNaming,
 		&i.TemporaryBranch,
 		&i.IsTaskPreparation,
@@ -803,7 +807,7 @@ SELECT id, project_id, num, issue_id, kind, harness,
     conversation_checkpoint_unsettled, conversation_checkpoint_turn_id, native_checkpoint_evidence,
     native_transcript_path, auto_inject_review, auto_inject_ci, auto_review_enabled, model, effort, session_permissions, session_sandbox,
     requested_output,
-    provision_state, provision_error, provision_steps, branch_state, branch_naming, temporary_branch, is_task_preparation, automation_run_id, automation_launch_completed,
+    provision_state, provision_error, provision_steps, branch_state, publication_blocked, branch_naming, temporary_branch, is_task_preparation, automation_run_id, automation_launch_completed,
     claude_activity_facts, codex_activity_facts,
     hibernated_at, stale_binary_since, stale_binary_version, stale_binary_launch, stale_binary_switch_failed_at,
     client_request_id, client_request_hash, client_request_committed,
@@ -876,6 +880,7 @@ type ListAllSessionsRow struct {
 	ProvisionError                   string
 	ProvisionSteps                   string
 	BranchState                      string
+	PublicationBlocked               string
 	BranchNaming                     bool
 	TemporaryBranch                  string
 	IsTaskPreparation                bool
@@ -971,6 +976,7 @@ func (q *Queries) ListAllSessions(ctx context.Context) ([]ListAllSessionsRow, er
 			&i.ProvisionError,
 			&i.ProvisionSteps,
 			&i.BranchState,
+			&i.PublicationBlocked,
 			&i.BranchNaming,
 			&i.TemporaryBranch,
 			&i.IsTaskPreparation,
@@ -1107,7 +1113,7 @@ SELECT id, project_id, num, issue_id, kind, harness,
     conversation_checkpoint_unsettled, conversation_checkpoint_turn_id, native_checkpoint_evidence,
     native_transcript_path, auto_inject_review, auto_inject_ci, auto_review_enabled, model, effort, session_permissions, session_sandbox,
     requested_output,
-    provision_state, provision_error, provision_steps, branch_state, branch_naming, temporary_branch, is_task_preparation, automation_run_id, automation_launch_completed,
+    provision_state, provision_error, provision_steps, branch_state, publication_blocked, branch_naming, temporary_branch, is_task_preparation, automation_run_id, automation_launch_completed,
     claude_activity_facts, codex_activity_facts,
     hibernated_at, stale_binary_since, stale_binary_version, stale_binary_launch, stale_binary_switch_failed_at,
     client_request_id, client_request_hash, client_request_committed,
@@ -1180,6 +1186,7 @@ type ListSessionsByProjectRow struct {
 	ProvisionError                   string
 	ProvisionSteps                   string
 	BranchState                      string
+	PublicationBlocked               string
 	BranchNaming                     bool
 	TemporaryBranch                  string
 	IsTaskPreparation                bool
@@ -1275,6 +1282,7 @@ func (q *Queries) ListSessionsByProject(ctx context.Context, projectID *domain.P
 			&i.ProvisionError,
 			&i.ProvisionSteps,
 			&i.BranchState,
+			&i.PublicationBlocked,
 			&i.BranchNaming,
 			&i.TemporaryBranch,
 			&i.IsTaskPreparation,
@@ -2059,6 +2067,30 @@ func (q *Queries) SetSessionProvisionedWorkspace(ctx context.Context, arg SetSes
 		arg.UpdatedAt,
 		arg.ID,
 	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
+const setSessionPublicationBlocked = `-- name: SetSessionPublicationBlocked :execrows
+UPDATE sessions SET
+    publication_blocked = ?1,
+    updated_at = ?2
+WHERE id = ?3
+`
+
+type SetSessionPublicationBlockedParams struct {
+	PublicationBlocked string
+	UpdatedAt          time.Time
+	ID                 domain.SessionID
+}
+
+// Narrow write for PR publication-blocked state: it names only
+// publication_blocked and updated_at, so it never replays other session
+// columns and survives daemon restart/adoption.
+func (q *Queries) SetSessionPublicationBlocked(ctx context.Context, arg SetSessionPublicationBlockedParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, setSessionPublicationBlocked, arg.PublicationBlocked, arg.UpdatedAt, arg.ID)
 	if err != nil {
 		return 0, err
 	}
