@@ -17,6 +17,7 @@ import (
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/adapters/agent/binaryutil"
 	acpdriver "github.com/aoagents/agent-orchestrator/backend/internal/adapters/chatdriver/acp"
+	"github.com/aoagents/agent-orchestrator/backend/internal/adapters/chatdriver/processenv"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 )
 
@@ -390,6 +391,58 @@ func TestProbeRespectsAnUnauthorizedPlugin(t *testing.T) {
 	cfg = buildConfig(fakePlugin{status: ports.AgentAuthStatusAuthorized}, r, nil)
 	if err := cfg.Probe(context.Background()); err != nil {
 		t.Fatalf("Probe = %v", err)
+	}
+}
+
+func TestAGYLaunchEnvPreservesBrokerGHShimAndScrubsGitHubTokens(t *testing.T) {
+	t.Setenv("GH_TOKEN", "ghp_personal_host")
+	t.Setenv("GITHUB_TOKEN", "ghp_personal_host_2")
+	t.Setenv("GITHUB_PERSONAL_ACCESS_TOKEN", "ghp_mcp_host")
+	t.Setenv("GITHUB_PAT", "ghp_pat_host")
+	t.Setenv("AO_GITHUB_TOKEN", "ghp_ao_host")
+
+	server := writeExecutable(t, filepath.Join(t.TempDir(), "agy_acp_server"))
+	dataDir := t.TempDir()
+	ghShimDir := filepath.Join(dataDir, "runtime", "github-broker-bin", "sess-agy-1")
+	ghConfigDir := filepath.Join(dataDir, "runtime", "github-broker-gh", "sess-agy-1")
+	for _, dir := range []string{ghShimDir, ghConfigDir} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	cfg := buildConfig(nil, testResolver(t, map[string]string{serverPathEnvVar: server}), nil)
+	launch, err := cfg.Launch(context.Background(), acpdriver.LaunchConfig{
+		Env: map[string]string{
+			"PATH":                         ghShimDir + string(os.PathListSeparator) + "/usr/bin",
+			"GH_CONFIG_DIR":                ghConfigDir,
+			"GH_TOKEN":                     "",
+			"GITHUB_TOKEN":                 "",
+			"GITHUB_PERSONAL_ACCESS_TOKEN": "",
+			"GITHUB_PAT":                   "",
+			"AO_GITHUB_TOKEN":              "",
+		},
+	})
+	if err != nil {
+		t.Fatalf("Launch: %v", err)
+	}
+
+	got := map[string]string{}
+	for _, entry := range processenv.Merge(launch.Env) {
+		key, value, _ := strings.Cut(entry, "=")
+		got[key] = value
+	}
+	for _, key := range []string{"GH_TOKEN", "GITHUB_TOKEN", "GITHUB_PERSONAL_ACCESS_TOKEN", "GITHUB_PAT", "AO_GITHUB_TOKEN"} {
+		if got[key] != "" {
+			t.Fatalf("expected %s to be scrubbed in AGY launch env, got %q", key, got[key])
+		}
+	}
+	if got["GH_CONFIG_DIR"] != ghConfigDir {
+		t.Fatalf("GH_CONFIG_DIR = %q, want %q", got["GH_CONFIG_DIR"], ghConfigDir)
+	}
+	parts := strings.Split(got["PATH"], string(os.PathListSeparator))
+	if len(parts) == 0 || parts[0] != ghShimDir {
+		t.Fatalf("expected broker gh shim dir %q first in AGY PATH, got %v", ghShimDir, parts)
 	}
 }
 

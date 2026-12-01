@@ -307,3 +307,62 @@ func TestManager_GitHubBrokerRebindsCodexAGYResumeAndFailoverLaunches(t *testing
 		t.Fatalf("persisted branch binding = %+v", persisted)
 	}
 }
+
+func TestLaunchRuntimeEnvCodexAndAGYScrubAlternateGitHubTokensAndIsolateGH(t *testing.T) {
+	broker, err := githubbroker.New(githubbroker.Config{
+		Provider:     stubBrokerMinter{},
+		AllowedRepos: []string{"wangyu0426/agent-orchestrator"},
+	})
+	if err != nil {
+		t.Fatalf("githubbroker.New: %v", err)
+	}
+	store := newFakeStore()
+	store.projects["proj-1"] = domain.ProjectRecord{
+		ID:            "proj-1",
+		RepoOriginURL: "https://github.com/wangyu0426/agent-orchestrator.git",
+	}
+	dataDir := t.TempDir()
+	mgr := &Manager{
+		store: store, dataDir: dataDir, githubBroker: broker,
+		executable: func() (string, error) { return "/usr/local/bin/ao", nil },
+	}
+
+	projectEnv := map[string]string{
+		"GH_TOKEN":                     "ghp_personal",
+		"GITHUB_TOKEN":                 "ghp_personal_2",
+		"AO_GITHUB_TOKEN":              "ghp_ao",
+		"GITHUB_PERSONAL_ACCESS_TOKEN": "ghp_mcp",
+		"GITHUB_PAT":                   "ghp_pat",
+		"GH_ENTERPRISE_TOKEN":          "ghp_ghe",
+		"GITHUB_ENTERPRISE_TOKEN":      "ghp_ghe_2",
+		"UNRELATED_MCP_TOKEN":          "keep-me",
+	}
+
+	for _, harness := range []domain.AgentHarness{"codex", "agy"} {
+		sessID := domain.SessionID("sess-" + string(harness))
+		env, _, err := mgr.launchRuntimeEnvForHarness(context.Background(), sessID, "proj-1", "", projectEnv, harness)
+		if err != nil {
+			t.Fatalf("launchRuntimeEnvForHarness(%s): %v", harness, err)
+		}
+		for _, key := range []string{
+			"GH_TOKEN", "GITHUB_TOKEN", "AO_GITHUB_TOKEN",
+			"GITHUB_PERSONAL_ACCESS_TOKEN", "GITHUB_PAT",
+			"GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN",
+		} {
+			if env[key] != "" {
+				t.Fatalf("%s: expected %s to be scrubbed, got %q", harness, key, env[key])
+			}
+		}
+		if env["UNRELATED_MCP_TOKEN"] != "keep-me" {
+			t.Fatalf("%s: expected unrelated MCP env to be preserved, got %q", harness, env["UNRELATED_MCP_TOKEN"])
+		}
+		wantShimDir := filepath.Join(dataDir, "runtime", "github-broker-bin", string(sessID))
+		if !strings.HasPrefix(env["PATH"], wantShimDir+string(os.PathListSeparator)) && env["PATH"] != wantShimDir {
+			t.Fatalf("%s: expected PATH to start with %q, got %q", harness, wantShimDir, env["PATH"])
+		}
+		wantGHConfigDir := filepath.Join(dataDir, "runtime", "github-broker-gh", string(sessID))
+		if env["GH_CONFIG_DIR"] != wantGHConfigDir {
+			t.Fatalf("%s: expected GH_CONFIG_DIR=%q, got %q", harness, wantGHConfigDir, env["GH_CONFIG_DIR"])
+		}
+	}
+}
