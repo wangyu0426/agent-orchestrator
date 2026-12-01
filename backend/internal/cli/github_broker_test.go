@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -234,6 +235,78 @@ func TestGitHubBrokerGHRejectsDirectPRCreationAPI(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "use `gh pr create") {
 			t.Errorf("direct PR API %q error = %v, want explicit broker-route rejection", args, err)
 		}
+	}
+}
+
+func TestGitHubBrokerGHPassesActionsLogAndArtifactReadsToGH(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses a shell fake for the gh executable")
+	}
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{name: "failed run logs", args: []string{"run", "view", "123", "--log-failed", "--repo", "org/repo"}},
+		{name: "run artifacts", args: []string{"run", "download", "123", "--repo", "org/repo"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := setConfigEnv(t)
+			var request brokerTokenRequestDTO
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/internal/github/broker/token" || r.Method != http.MethodPost {
+					http.NotFound(w, r)
+					return
+				}
+				if r.Header.Get("Authorization") != "Bearer cap-secret-123" {
+					http.Error(w, "bad capability", http.StatusUnauthorized)
+					return
+				}
+				if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+					http.Error(w, "bad request", http.StatusBadRequest)
+					return
+				}
+				_ = json.NewEncoder(w).Encode(brokerTokenResponseDTO{
+					Token: "ghs_actions_read_token_1234567890", ExpiresAt: time.Now().Add(time.Hour),
+					Host: "github.com", Repository: "org/repo",
+				})
+			}))
+			t.Cleanup(srv.Close)
+			writeRunFileFor(t, cfg, srv)
+			t.Setenv(githubbroker.EnvBrokerHost, "github.com")
+			t.Setenv("AO_SESSION_ID", "sess-42")
+			t.Setenv(githubbroker.EnvBrokerToken, "cap-secret-123")
+
+			fakeBin := t.TempDir()
+			argsPath := filepath.Join(t.TempDir(), "gh-args.txt")
+			tokenPath := filepath.Join(t.TempDir(), "gh-token.txt")
+			fakeGH := "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$AO_TEST_GH_ARGS\"\nprintf '%s' \"$GH_TOKEN\" > \"$AO_TEST_GH_TOKEN\"\n"
+			if err := os.WriteFile(filepath.Join(fakeBin, "gh"), []byte(fakeGH), 0o700); err != nil {
+				t.Fatalf("write fake gh: %v", err)
+			}
+			t.Setenv("AO_TEST_GH_ARGS", argsPath)
+			t.Setenv("AO_TEST_GH_TOKEN", tokenPath)
+			t.Setenv("PATH", fakeBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+			if _, _, err := executeCLI(t, Deps{ProcessAlive: func(int) bool { return true }}, append([]string{"github-broker", "gh"}, tc.args...)...); err != nil {
+				t.Fatalf("broker gh %v: %v", tc.args, err)
+			}
+			if request.SessionID != "sess-42" || request.Repository != "org/repo" || request.Host != "github.com" {
+				t.Fatalf("token request = %+v, want the authorized run repository", request)
+			}
+			argsBody, err := os.ReadFile(argsPath)
+			if err != nil {
+				t.Fatalf("read fake gh args: %v", err)
+			}
+			if got, want := string(argsBody), strings.Join(tc.args, "\n")+"\n"; got != want {
+				t.Fatalf("gh args = %q, want %q", got, want)
+			}
+			tokenBody, err := os.ReadFile(tokenPath)
+			if err != nil {
+				t.Fatalf("read fake gh token: %v", err)
+			}
+			if string(tokenBody) != "ghs_actions_read_token_1234567890" {
+				t.Fatalf("GH_TOKEN = %q, want brokered token", tokenBody)
+			}
+		})
 	}
 }
 

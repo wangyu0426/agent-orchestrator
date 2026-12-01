@@ -182,6 +182,8 @@ func writeBrokerError(w http.ResponseWriter, err error) {
 		status = http.StatusUnauthorized
 	case errors.Is(err, githubbroker.ErrForbiddenRepo):
 		status = http.StatusForbidden
+	case errors.Is(err, githubbroker.ErrPermissionGrantRequired):
+		status = http.StatusForbidden
 	case errors.Is(err, githubbroker.ErrInvalidRequest):
 		status = http.StatusBadRequest
 	case errors.Is(err, githubbroker.ErrDisabled):
@@ -203,6 +205,8 @@ func brokerErrorCode(err error) string {
 		return "GITHUB_BROKER_UNAUTHORIZED"
 	case errors.Is(err, githubbroker.ErrForbiddenRepo):
 		return "GITHUB_BROKER_REPOSITORY_FORBIDDEN"
+	case errors.Is(err, githubbroker.ErrPermissionGrantRequired):
+		return "GITHUB_BROKER_PERMISSION_GRANT_REQUIRED"
 	case errors.Is(err, githubbroker.ErrForbiddenBranch):
 		return "GITHUB_BROKER_BRANCH_FORBIDDEN"
 	case errors.Is(err, githubbroker.ErrActorMismatch):

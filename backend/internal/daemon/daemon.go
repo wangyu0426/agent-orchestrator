@@ -646,6 +646,9 @@ func Run(buildVersion string) (retErr error) {
 		ghAuth.workerBroker.SetSessionBranchResolver(func(checkCtx context.Context, id domain.SessionID) (map[string]githubbroker.RepositoryBranch, error) {
 			return githubBrokerSessionBranches(checkCtx, store, ghAuth.workerBroker.GitHubHost(), id)
 		})
+		ghAuth.workerBroker.SetWorkerPermissionScopeResolver(func(checkCtx context.Context, sessionID domain.SessionID, projectID domain.ProjectID, repository string) (githubbroker.WorkerPermissionScope, error) {
+			return githubBrokerWorkerPermissionScope(checkCtx, store, ghAuth.workerBroker.GitHubHost(), sessionID, projectID, repository, cfg.GitHubApp.WorkerWorkflowWriteBindings)
+		})
 		ghAuth.workerBroker.ReconcileSessions(ctx)
 	}
 	tracker := newMultiTrackerWithAuth(ghAuth, cfg.GitLab, log)

@@ -437,6 +437,17 @@ func TestProjectsAPI_RejectsUnknownConfigKeys(t *testing.T) {
 	body, status, _ = doRequest(t, srv, "PUT", "/api/v1/projects/rej", `{"displayName":"Rejects unknown","config":{"tracker":{"plugin":"github"}}}`)
 	assertErrorCode(t, body, status, http.StatusBadRequest, "INVALID_JSON")
 
+	// Worker workflow-write authority is daemon-owned, not writable through the
+	// unauthenticated loopback project config APIs. This also rejects an
+	// attempted worker self-enable sent directly to the daemon.
+	body, status, _ = doRequest(t, srv, "PUT", "/api/v1/projects/rej", `{"displayName":"Rejects unknown","config":{"workerWorkflowWrite":true}}`)
+	assertErrorCode(t, body, status, http.StatusBadRequest, "INVALID_JSON")
+	body, status, _ = doRequest(t, srv, "PUT", "/api/v1/projects/rej/config", `{"config":{"workerWorkflowWrite":true}}`)
+	assertErrorCode(t, body, status, http.StatusBadRequest, "INVALID_JSON")
+	otherWorkflowRepo := gitRepo(t, "rejects-workflow-write-add")
+	body, status, _ = doRequest(t, srv, "POST", "/api/v1/projects", `{"path":`+quote(otherWorkflowRepo)+`,"projectId":"rej-workflow","config":{"workerWorkflowWrite":true}}`)
+	assertErrorCode(t, body, status, http.StatusBadRequest, "INVALID_JSON")
+
 	// POST /projects gets the same gate, so add-time config rides the same rail.
 	otherRepo := gitRepo(t, "rejects-unknown-add")
 	body, status, _ = doRequest(t, srv, "POST", "/api/v1/projects", `{"path":`+quote(otherRepo)+`,"projectId":"rej2","config":{"orchestratorRules":"x"}}`)

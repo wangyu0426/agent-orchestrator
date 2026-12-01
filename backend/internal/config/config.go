@@ -133,6 +133,12 @@ type GitHubAppConfig struct {
 	WorkerBrokerEnabled bool
 	WorkerIsolationMode string
 	GrantsPath          string
+	// WorkerWorkflowWriteBindings is a daemon-start allowlist of durable project
+	// ID and canonical repository pairs whose Worker sessions may receive
+	// workflows:write. Binding the repository prevents a worker from recycling
+	// an approved project ID for a different repository through the unauthenticated
+	// loopback API.
+	WorkerWorkflowWriteBindings []WorkerWorkflowWriteBinding
 	// WorkerAppEnabled selects a distinct GitHub App installation identity for
 	// worker credentials issued by the repo-scoped broker. When disabled, the
 	// broker retains its legacy behavior and uses the daemon App installation.
@@ -141,6 +147,13 @@ type GitHubAppConfig struct {
 	WorkerInstallationID int64
 	WorkerPrivateKeyPath string
 	WorkerAPIBaseURL     string
+}
+
+// WorkerWorkflowWriteBinding ties workflow-write approval to both a project ID
+// and one canonical GitHub owner/repository identity.
+type WorkerWorkflowWriteBinding struct {
+	ProjectID  string
+	Repository string
 }
 
 // GitLabConfig carries the self-managed GitLab host allowlist and per-host
@@ -612,6 +625,11 @@ func Load() (Config, error) {
 			return Config{}, fmt.Errorf("AO_GITHUB_APP_INSTALLATION_OWNER is required when AO_GITHUB_APP_WORKER_BROKER_ENABLED is on")
 		}
 		cfg.GitHubApp.InstallationOwner = owner
+		workflowBindings, err := parseWorkerWorkflowWriteBindings(os.Getenv("AO_GITHUB_APP_WORKER_WORKFLOW_WRITE_BINDINGS"))
+		if err != nil {
+			return Config{}, fmt.Errorf("AO_GITHUB_APP_WORKER_WORKFLOW_WRITE_BINDINGS %w", err)
+		}
+		cfg.GitHubApp.WorkerWorkflowWriteBindings = workflowBindings
 		isoMode := strings.ToLower(strings.TrimSpace(os.Getenv("AO_GITHUB_APP_WORKER_ISOLATION")))
 		switch isoMode {
 		case "", "strict":
@@ -838,6 +856,7 @@ var githubAppEnvKeys = []string{
 	"AO_GITHUB_APP_INSTALLATION_OWNER",
 	"AO_GITHUB_APP_OPERATOR_LOGIN",
 	"AO_GITHUB_APP_WORKER_BROKER_ENABLED",
+	"AO_GITHUB_APP_WORKER_WORKFLOW_WRITE_BINDINGS",
 	"AO_GITHUB_APP_WORKER_ISOLATION",
 	"AO_GITHUB_APP_WORKER_APP_ENABLED",
 	"AO_GITHUB_APP_WORKER_APP_ID",
@@ -864,6 +883,30 @@ func parseToggleEnv(name, raw string) (bool, error) {
 	default:
 		return false, fmt.Errorf("%s must be off|on", name)
 	}
+}
+
+func parseWorkerWorkflowWriteBindings(raw string) ([]WorkerWorkflowWriteBinding, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil, nil
+	}
+
+	entries := strings.Split(raw, ",")
+	bindings := make([]WorkerWorkflowWriteBinding, 0, len(entries))
+	for i, entry := range entries {
+		projectID, repository, ok := strings.Cut(strings.TrimSpace(entry), "=")
+		projectID = strings.TrimSpace(projectID)
+		repository = strings.TrimSpace(repository)
+		parts := strings.Split(repository, "/")
+		if !ok || projectID == "" || strings.ContainsAny(projectID, " \t\r\n,=") || len(parts) != 2 || parts[0] == "" || parts[1] == "" || strings.ContainsAny(repository, " \t\r\n") || strings.HasSuffix(strings.ToLower(repository), ".git") {
+			return nil, fmt.Errorf("entry %d must be project-id=owner/repo", i+1)
+		}
+		bindings = append(bindings, WorkerWorkflowWriteBinding{
+			ProjectID:  projectID,
+			Repository: strings.ToLower(repository),
+		})
+	}
+	return bindings, nil
 }
 
 func parseTelemetryRemote(raw string) (TelemetryRemote, error) {

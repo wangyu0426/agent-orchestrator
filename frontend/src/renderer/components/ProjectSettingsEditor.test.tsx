@@ -46,6 +46,11 @@ describe.each([false, true])("shared settings page, Cloud=%s", (cloud) => {
 		expect(save).toHaveBeenLastCalledWith(expect.objectContaining({ displayName: "Renamed project", defaultBranch: "develop" }));
 	});
 
+	it("does not expose workflow-write permission in project settings", () => {
+		setup(cloud);
+		expect(screen.queryByRole("switch", { name: "Allow workers to edit GitHub Actions workflows" })).not.toBeInTheDocument();
+	});
+
 	it("validates a blank name and recovers after editing without a write", async () => {
 		const { save, onSaveState } = setup(cloud);
 		await edit("Project name", "   ");

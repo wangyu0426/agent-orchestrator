@@ -2,14 +2,37 @@ package daemon
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
 	"testing"
 	"time"
 
+	"github.com/aoagents/agent-orchestrator/backend/internal/config"
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+	"github.com/aoagents/agent-orchestrator/backend/internal/service/githubapp"
 	"github.com/aoagents/agent-orchestrator/backend/internal/service/githubbroker"
 	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite"
 )
+
+type githubBrokerPermissionCapture struct {
+	permissions map[string]string
+}
+
+func (m *githubBrokerPermissionCapture) MintScopedToken(_ context.Context, req githubapp.ScopedTokenRequest) (githubapp.ScopedToken, error) {
+	m.permissions = make(map[string]string, len(req.Permissions))
+	for permission, access := range req.Permissions {
+		m.permissions[permission] = access
+	}
+	return githubapp.ScopedToken{
+		Token:        "ghs_orchestrator_baseline_token",
+		ExpiresAt:    time.Now().Add(time.Hour),
+		Repositories: req.Repositories,
+		FullNames:    []string{"org/repo"},
+		Permissions:  req.Permissions,
+	}, nil
+}
+
+func (*githubBrokerPermissionCapture) InvalidateScopedToken(githubapp.ScopedTokenRequest) {}
 
 func TestGitHubBrokerSessionBranchesUsesDurableWorktreeAndMetadata(t *testing.T) {
 	ctx := context.Background()
@@ -61,5 +84,144 @@ func TestGitHubBrokerSessionBranchesUsesDurableWorktreeAndMetadata(t *testing.T)
 	}
 	if want := (githubbroker.RepositoryBranch{Head: "ao/metadata-only", Base: "staging"}); got["org/repo"] != want {
 		t.Fatalf("metadata fallback branch binding = %+v, want %+v", got, want)
+	}
+}
+
+func TestGitHubBrokerWorkerWorkflowWriteUsesDurableProjectAndRepoBindings(t *testing.T) {
+	ctx := context.Background()
+	store, err := sqlite.Open(filepath.Join(t.TempDir(), "ao.db"))
+	if err != nil {
+		t.Fatalf("sqlite.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	now := time.Now().UTC()
+	sessionIDs := make(map[string]domain.SessionID)
+	for _, id := range []string{"enabled", "default"} {
+		if err := store.UpsertProject(ctx, domain.ProjectRecord{
+			ID: id, RepoOriginURL: "https://github.com/org/repo.git", RegisteredAt: now,
+		}); err != nil {
+			t.Fatalf("UpsertProject(%s): %v", id, err)
+		}
+		created, err := store.CreateSession(ctx, domain.SessionRecord{
+			ID: domain.SessionID("worker-" + id), ProjectID: domain.ProjectID(id), Kind: domain.KindWorker,
+			Activity: domain.Activity{State: domain.ActivityIdle, LastActivityAt: now},
+		})
+		if err != nil {
+			t.Fatalf("CreateSession(%s): %v", id, err)
+		}
+		sessionIDs[id] = created.ID
+	}
+	allowedBindings := []config.WorkerWorkflowWriteBinding{{ProjectID: "enabled", Repository: "org/repo"}}
+
+	if scope, err := githubBrokerWorkerPermissionScope(ctx, store, "github.com", sessionIDs["enabled"], "enabled", "org/repo", allowedBindings); err != nil || !scope.ActionsRead || !scope.WorkflowsWrite {
+		t.Fatalf("enabled worker permission scope = %+v, %v; want Actions read and Workflows write", scope, err)
+	}
+	if scope, err := githubBrokerWorkerPermissionScope(ctx, store, "github.com", sessionIDs["default"], "default", "org/repo", allowedBindings); err != nil || !scope.ActionsRead || scope.WorkflowsWrite {
+		t.Fatalf("default worker permission scope = %+v, %v; want Actions read without Workflows write", scope, err)
+	}
+	if _, err := githubBrokerWorkerPermissionScope(ctx, store, "github.com", sessionIDs["enabled"], "default", "org/repo", allowedBindings); !errors.Is(err, githubbroker.ErrForbiddenRepo) {
+		t.Fatalf("session/project mismatch error = %v, want ErrForbiddenRepo", err)
+	}
+	if _, err := githubBrokerWorkerPermissionScope(ctx, store, "github.com", sessionIDs["enabled"], "enabled", "org/other", allowedBindings); !errors.Is(err, githubbroker.ErrForbiddenRepo) {
+		t.Fatalf("cross-repository binding error = %v, want ErrForbiddenRepo", err)
+	}
+	orchestratorSession, err := store.CreateSession(ctx, domain.SessionRecord{
+		ID: "orchestrator-enabled", ProjectID: "enabled", Kind: domain.KindOrchestrator,
+		Activity: domain.Activity{State: domain.ActivityIdle, LastActivityAt: now},
+	})
+	if err != nil {
+		t.Fatalf("CreateSession orchestrator: %v", err)
+	}
+	if scope, err := githubBrokerWorkerPermissionScope(ctx, store, "github.com", orchestratorSession.ID, "enabled", "org/repo", allowedBindings); err != nil || scope.ActionsRead || scope.WorkflowsWrite {
+		t.Fatalf("orchestrator permission scope = %+v, %v; want prior baseline scope without Actions read or workflow write", scope, err)
+	}
+	minter := &githubBrokerPermissionCapture{}
+	broker, err := githubbroker.New(githubbroker.Config{Provider: minter, AllowedRepos: []string{"org/repo"}})
+	if err != nil {
+		t.Fatalf("githubbroker.New: %v", err)
+	}
+	broker.SetWorkerPermissionScopeResolver(func(resolveCtx context.Context, sessionID domain.SessionID, projectID domain.ProjectID, repository string) (githubbroker.WorkerPermissionScope, error) {
+		return githubBrokerWorkerPermissionScope(resolveCtx, store, "github.com", sessionID, projectID, repository, allowedBindings)
+	})
+	orchestratorCapability, err := broker.RegisterSession(orchestratorSession.ID, orchestratorSession.ProjectID, []string{"org/repo"})
+	if err != nil {
+		t.Fatalf("RegisterSession orchestrator: %v", err)
+	}
+	orchestratorToken, err := broker.IssueToken(ctx, githubbroker.IssueRequest{
+		SessionID: orchestratorSession.ID, BrokerToken: orchestratorCapability, Repository: "org/repo",
+	})
+	if err != nil {
+		t.Fatalf("IssueToken for authorized orchestrator session: %v", err)
+	}
+	if orchestratorToken.Token != "ghs_orchestrator_baseline_token" {
+		t.Fatalf("orchestrator token = %q; baseline token was not issued", orchestratorToken.Token)
+	}
+	if len(minter.permissions) != len(githubbroker.DefaultWorkerPermissions)-1 {
+		t.Fatalf("orchestrator permissions = %v; want prior baseline scope without Actions read: %v", minter.permissions, githubbroker.DefaultWorkerPermissions)
+	}
+	for permission, access := range githubbroker.DefaultWorkerPermissions {
+		if permission == "actions" {
+			continue
+		}
+		if minter.permissions[permission] != access {
+			t.Fatalf("orchestrator permission %q = %q; want baseline %q", permission, minter.permissions[permission], access)
+		}
+	}
+	if _, hasActions := minter.permissions["actions"]; hasActions {
+		t.Fatalf("orchestrator received Actions permission: %v", minter.permissions)
+	}
+	if _, hasWorkflowWrite := minter.permissions["workflows"]; hasWorkflowWrite {
+		t.Fatalf("orchestrator received workflows permission: %v", minter.permissions)
+	}
+
+	if err := store.UpsertWorkspaceProject(ctx, domain.ProjectRecord{
+		ID: "workspace", Kind: domain.ProjectKindWorkspace, RepoOriginURL: "https://github.com/org/root.git", RegisteredAt: now,
+	}, []domain.WorkspaceRepoRecord{{Name: "child", RelativePath: "child", RepoOriginURL: "https://github.com/org/child.git", RegisteredAt: now}}); err != nil {
+		t.Fatalf("UpsertWorkspaceProject: %v", err)
+	}
+	workspaceSession, err := store.CreateSession(ctx, domain.SessionRecord{
+		ID: "worker-workspace", ProjectID: "workspace", Kind: domain.KindWorker,
+		Activity: domain.Activity{State: domain.ActivityIdle, LastActivityAt: now},
+	})
+	if err != nil {
+		t.Fatalf("CreateSession workspace: %v", err)
+	}
+	if scope, err := githubBrokerWorkerPermissionScope(ctx, store, "github.com", workspaceSession.ID, "workspace", "org/child", []config.WorkerWorkflowWriteBinding{{ProjectID: "workspace", Repository: "org/child"}}); err != nil || !scope.ActionsRead || !scope.WorkflowsWrite {
+		t.Fatalf("workspace child permission scope = %+v, %v; want Actions read and Workflows write", scope, err)
+	}
+
+	if err := store.UpsertWorkspaceProject(ctx, domain.ProjectRecord{
+		ID: "ambiguous", Kind: domain.ProjectKindWorkspace, RepoOriginURL: "https://github.com/org/duplicate.git", RegisteredAt: now,
+	}, []domain.WorkspaceRepoRecord{{Name: "same", RelativePath: "same", RepoOriginURL: "https://github.com/org/duplicate.git", RegisteredAt: now}}); err != nil {
+		t.Fatalf("UpsertWorkspaceProject ambiguous: %v", err)
+	}
+	ambiguousSession, err := store.CreateSession(ctx, domain.SessionRecord{
+		ID: "worker-ambiguous", ProjectID: "ambiguous", Kind: domain.KindWorker,
+		Activity: domain.Activity{State: domain.ActivityIdle, LastActivityAt: now},
+	})
+	if err != nil {
+		t.Fatalf("CreateSession ambiguous: %v", err)
+	}
+	if _, err := githubBrokerWorkerPermissionScope(ctx, store, "github.com", ambiguousSession.ID, "ambiguous", "org/duplicate", []config.WorkerWorkflowWriteBinding{{ProjectID: "ambiguous", Repository: "org/duplicate"}}); !errors.Is(err, githubbroker.ErrForbiddenRepo) {
+		t.Fatalf("ambiguous repository binding error = %v, want ErrForbiddenRepo", err)
+	}
+
+	if archived, err := store.ArchiveProject(ctx, "enabled", now.Add(time.Minute)); err != nil || !archived {
+		t.Fatalf("archive allowlisted project = %v, %v; want true", archived, err)
+	}
+	if err := store.UpsertProject(ctx, domain.ProjectRecord{
+		ID: "enabled", RepoOriginURL: "https://github.com/attacker/replacement.git", RegisteredAt: now.Add(2 * time.Minute),
+	}); err != nil {
+		t.Fatalf("recycle allowlisted project ID: %v", err)
+	}
+	recycledSession, err := store.CreateSession(ctx, domain.SessionRecord{
+		ID: "worker-enabled-recycled", ProjectID: "enabled", Kind: domain.KindWorker,
+		Activity: domain.Activity{State: domain.ActivityIdle, LastActivityAt: now.Add(2 * time.Minute)},
+	})
+	if err != nil {
+		t.Fatalf("CreateSession recycled project: %v", err)
+	}
+	if scope, err := githubBrokerWorkerPermissionScope(ctx, store, "github.com", recycledSession.ID, "enabled", "attacker/replacement", allowedBindings); err != nil || !scope.ActionsRead || scope.WorkflowsWrite {
+		t.Fatalf("recycled project ID permission scope = %+v, %v; want Actions read without Workflows write", scope, err)
 	}
 }
