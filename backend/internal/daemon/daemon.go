@@ -187,7 +187,6 @@ func Run(buildVersion string) (retErr error) {
 		}
 		scheduledIntakeOwnerDigest = sha256.Sum256([]byte(ownerToken))
 	}
-	ownerToken = ""
 	// A daemon started from an AO shell tab must not pass that tab's marker to
 	// the agents it launches, or none of them would name itself to the daemon.
 	// Shell tabs set it again explicitly.
@@ -1386,8 +1385,8 @@ func Run(buildVersion string) (retErr error) {
 		Projects:             projectSvc,
 		DependencyGraphs:     dependencyGraphSvc,
 		DependencyGraphPlans: dependencyGraphPlanner,
-		ScheduledIntakes:           scheduledintakesvc.New(store, cfg.ProjectDefaults, nil),
-		ScheduledIntakeOwnerDigest: scheduledIntakeOwnerDigest,
+		ScheduledIntakes:     scheduledintakesvc.New(store, cfg.ProjectDefaults, nil),
+		IntakeOwnerDigest:    scheduledIntakeOwnerDigest,
 		ArtifactVersions:     lcStack.ArtifactVersions,
 		HostID:               hostIdentity.HostID,
 		Endpoints:            bs,

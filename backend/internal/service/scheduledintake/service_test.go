@@ -96,12 +96,12 @@ func TestScheduledIntakeGateAndIssueNormalization(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	blocked, cancel := context.WithCancel(ctx)
-	cancel()
+	blocked, cancel := context.WithTimeout(ctx, 25*time.Millisecond)
 	_, err = svc.Create(blocked, "demo", req)
+	cancel()
 	release()
-	if !errors.Is(err, context.Canceled) {
-		t.Fatalf("create under cancelled admission context: %v", err)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("create bypassed held admission gate: %v", err)
 	}
 	entry, err := svc.Create(ctx, "demo", req)
 	if err != nil || entry.IssueID != "github:acme/demo#115" {
@@ -112,6 +112,17 @@ func TestScheduledIntakeGateAndIssueNormalization(t *testing.T) {
 		if _, err := svc.Create(ctx, "demo", req); err == nil {
 			t.Fatalf("accepted foreign or malformed issue %s", issue)
 		}
+	}
+	release, err = trackerintake.AcquireScheduledAdmissionGate(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	blocked, cancel = context.WithTimeout(ctx, 25*time.Millisecond)
+	_, err = svc.Cancel(blocked, "demo", entry.ID, "cancel")
+	cancel()
+	release()
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("cancel bypassed held admission gate: %v", err)
 	}
 	if _, err := svc.Cancel(ctx, "demo", entry.ID, "cancel"); err != nil {
 		t.Fatal(err)

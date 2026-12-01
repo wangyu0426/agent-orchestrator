@@ -31,8 +31,8 @@ type ScheduledIntakeService interface {
 func (c *ProjectsController) authorizeScheduledIntakeMutation(w http.ResponseWriter, r *http.Request) bool {
 	token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
 	digest := sha256.Sum256([]byte(token))
-	if !ok || token == "" || c.ScheduledIntakeOwnerDigest == ([32]byte{}) ||
-		subtle.ConstantTimeCompare(digest[:], c.ScheduledIntakeOwnerDigest[:]) != 1 {
+	if !ok || token == "" || c.IntakeOwnerDigest == ([32]byte{}) ||
+		subtle.ConstantTimeCompare(digest[:], c.IntakeOwnerDigest[:]) != 1 {
 		envelope.WriteError(w, r, apierr.Forbidden("SCHEDULED_INTAKE_OWNER_REQUIRED", "scheduled intake mutations require the configured operator capability"))
 		return false
 	}

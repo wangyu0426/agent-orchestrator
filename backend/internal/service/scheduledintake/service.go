@@ -178,6 +178,29 @@ func (s *Service) Cancel(ctx context.Context, projectID domain.ProjectID, schedu
 		return entry, nil
 	}
 	now := s.clock().UTC()
+	// A previous spawn may have persisted a session but failed before updating
+	// its schedule. Do not acknowledge cancellation of an admitted task.
+	sessions, err := s.store.ListAllSessions(ctx)
+	if err != nil {
+		return domain.TrackerScheduledIntake{}, fmt.Errorf("reconcile sessions before cancel: %w", err)
+	}
+	for _, session := range sessions {
+		if session.ProjectID != entry.ProjectID || trackerintake.ScheduledIssueKey(session.IssueID) != trackerintake.ScheduledIssueKey(entry.IssueID) ||
+			session.CreatedAt.IsZero() || session.CreatedAt.Before(entry.CreatedAt) || session.CreatedAt.Before(entry.NotBefore) {
+			continue
+		}
+		entry.Status = domain.TrackerScheduledIntakeDispatched
+		entry.StatusReason = "recovered existing session"
+		entry.SessionID = session.ID
+		entry.DispatchedAt = session.CreatedAt
+		entry.LastEvaluatedAt = now
+		entry.UpdatedAt = now
+		if err := s.store.UpdateTrackerScheduledIntakeState(ctx, entry); err != nil {
+			return domain.TrackerScheduledIntake{}, fmt.Errorf("reconcile scheduled session: %w", err)
+		}
+		return domain.TrackerScheduledIntake{}, apierr.Conflict("SCHEDULED_INTAKE_ALREADY_DISPATCHED",
+			fmt.Sprintf("scheduled intake %s was already dispatched as session %s", entry.ID, session.ID), nil)
+	}
 	reason = strings.TrimSpace(reason)
 	if reason == "" {
 		reason = "cancelled by owner"

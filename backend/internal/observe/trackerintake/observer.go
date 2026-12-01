@@ -352,10 +352,10 @@ func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord
 		}
 		scheduleKey := ScheduledIssueKey(issueID)
 		authorized[scheduleKey] = true
-		if processed[issueID] {
+		if processed[scheduleKey] {
 			continue
 		}
-		processed[issueID] = true
+		processed[scheduleKey] = true
 		sched, hasSched := scheduledByIssue[scheduleKey]
 		if hasSched && !sched.Status.IsActive() {
 			o.clearQuotaDeferral(ctx, project.ID, issueID, deferrals, "schedule terminal hold")
@@ -365,7 +365,8 @@ func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord
 			o.clearQuotaDeferral(ctx, project.ID, issueID, deferrals, "session already exists")
 			if hasSched {
 				o.cancelScheduledIntake(ctx, schedStore, sched, "session already exists", now)
-				delete(scheduledByIssue, scheduleKey)
+				sched.Status = domain.TrackerScheduledIntakeCancelled
+				scheduledByIssue[scheduleKey] = sched
 			}
 			continue
 		}
@@ -567,7 +568,8 @@ func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord
 		o.clearQuotaDeferral(ctx, project.ID, issueID, deferrals, "session dispatched")
 		if hasSched {
 			o.markScheduledIntakeDispatched(ctx, schedStore, sched, session.ID, now)
-			delete(scheduledByIssue, scheduleKey)
+			sched.Status = domain.TrackerScheduledIntakeDispatched
+			scheduledByIssue[scheduleKey] = sched
 		}
 		o.logger.Info("tracker intake: issue dispatched",
 			"project", project.ID, "issue", issueID, "session", session.ID,

@@ -10,9 +10,9 @@ import (
 func TestScheduledIntakeOwnerCapability(t *testing.T) {
 	const token = "test-operator-capability-not-a-real-secret"
 	for _, tc := range []struct {
-		name string
-		digest [32]byte
-		header string
+		name    string
+		digest  [32]byte
+		header  string
 		allowed bool
 	}{
 		{name: "unset", header: "Bearer " + token},
@@ -21,7 +21,7 @@ func TestScheduledIntakeOwnerCapability(t *testing.T) {
 		{name: "operator", digest: sha256.Sum256([]byte(token)), header: "Bearer " + token, allowed: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			c := ProjectsController{ScheduledIntakeOwnerDigest: tc.digest}
+			c := ProjectsController{IntakeOwnerDigest: tc.digest}
 			req := httptest.NewRequest(http.MethodPost, "/api/v1/projects/demo/scheduled-intakes", nil)
 			req.Header.Set("Authorization", tc.header)
 			req.Header.Set("X-AO-Caller-Session", "worker-1")

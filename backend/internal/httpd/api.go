@@ -39,7 +39,7 @@ type APIDeps struct {
 	DependencyGraphs     controllers.DependencyGraphService
 	DependencyGraphPlans controllers.DependencyGraphPlannerService
 	ScheduledIntakes     controllers.ScheduledIntakeService
-	ScheduledIntakeOwnerDigest [32]byte
+	IntakeOwnerDigest    [32]byte
 	Sessions             controllers.SessionService
 	ArtifactVersions     controllers.ArtifactVersionService
 	Automations          controllers.AutomationService
@@ -223,7 +223,7 @@ func newAPIWithLogger(cfg config.Config, deps APIDeps, log *slog.Logger) *API {
 			DependencyGraphs:     deps.DependencyGraphs,
 			DependencyGraphPlans: deps.DependencyGraphPlans,
 			ScheduledIntakes:     deps.ScheduledIntakes,
-			ScheduledIntakeOwnerDigest: deps.ScheduledIntakeOwnerDigest,
+			IntakeOwnerDigest:    deps.IntakeOwnerDigest,
 		},
 		sessionForks: &controllers.SessionForksController{Svc: deps.SessionForks},
 		sessions: &controllers.SessionsController{

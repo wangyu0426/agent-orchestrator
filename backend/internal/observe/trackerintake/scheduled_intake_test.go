@@ -322,7 +322,8 @@ func TestScheduledIntakeIssueUnassignedAndClosed(t *testing.T) {
 func TestScheduledIntakeCancelledAndDispatchedHoldOrdinaryIntake(t *testing.T) {
 	now := time.Date(2026, 12, 1, 20, 0, 0, 0, time.UTC)
 	project := domain.ProjectRecord{
-		ID: "demo", RepoOriginURL: "https://github.com/acme/demo.git",
+		ID:            "demo",
+		RepoOriginURL: "https://github.com/acme/demo.git",
 		Config: domain.ProjectConfig{TrackerIntake: domain.TrackerIntakeConfig{
 			Enabled: true, Provider: domain.TrackerProviderGitHub, Assignee: "owner",
 		}},
@@ -353,5 +354,41 @@ func TestScheduledIntakeCancelledAndDispatchedHoldOrdinaryIntake(t *testing.T) {
 				t.Fatal("terminal schedule released ordinary intake after deadline")
 			}
 		})
+	}
+}
+
+func TestScheduledIntakeRecoversPersistedTerminatedSession(t *testing.T) {
+	now := time.Date(2026, 12, 1, 20, 0, 0, 0, time.UTC)
+	project := domain.ProjectRecord{
+		ID:            "demo",
+		RepoOriginURL: "https://github.com/acme/demo.git",
+		Config: domain.ProjectConfig{TrackerIntake: domain.TrackerIntakeConfig{
+			Enabled: true, Provider: domain.TrackerProviderGitHub, Assignee: "owner",
+		}},
+	}
+	st := newScheduledFakeStore([]domain.ProjectRecord{project}, domain.TrackerScheduledIntake{
+		ID: "recover", ProjectID: "demo", IssueID: "github:acme/demo#117",
+		NotBefore: now.Add(-time.Minute), CreatedAt: now.Add(-time.Hour),
+		Status: domain.TrackerScheduledIntakePendingQuota,
+	})
+	st.sessions = []domain.SessionRecord{{
+		ID: "demo-1", ProjectID: "demo", IssueID: "github:Acme/Demo#117",
+		CreatedAt: now.Add(-time.Second), IsTerminated: true,
+	}}
+	tracker := &fakeTracker{issues: []domain.Issue{{
+		ID: domain.TrackerID{Provider: domain.TrackerProviderGitHub, Native: "acme/demo#117"},
+		State: domain.IssueOpen, Assignees: []string{"owner"},
+	}}}
+	spawner := &scheduledFakeSpawner{}
+	obs := New(SingleTrackerResolver{Adapter: tracker}, st, spawner, Config{Clock: func() time.Time { return now }})
+	if err := obs.Poll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(spawner.calls) != 0 {
+		t.Fatal("redispatched an already persisted scheduled session")
+	}
+	got := st.getSchedule("recover")
+	if got.Status != domain.TrackerScheduledIntakeDispatched || got.SessionID != "demo-1" {
+		t.Fatalf("recovered schedule = %+v", got)
 	}
 }

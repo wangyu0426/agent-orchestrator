@@ -25,7 +25,7 @@ type ProjectsController struct {
 	DependencyGraphs     DependencyGraphService
 	DependencyGraphPlans DependencyGraphPlannerService
 	ScheduledIntakes     ScheduledIntakeService
-	ScheduledIntakeOwnerDigest [32]byte
+	IntakeOwnerDigest    [32]byte
 }
 
 // Register mounts the project routes on the supplied router.
