@@ -14,6 +14,7 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/deliverytelemetry"
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
+	"github.com/aoagents/agent-orchestrator/backend/internal/service/githubreview"
 	"github.com/aoagents/agent-orchestrator/backend/internal/sessionguard"
 	"github.com/aoagents/agent-orchestrator/backend/internal/structuredreview"
 )
@@ -207,6 +208,7 @@ func (m *Manager) ApplyPRObservation(ctx context.Context, id domain.SessionID, o
 	var nudges []pendingNudge
 	var ciPolicyErr error
 	var conversationFeedbackErr error
+	var nativeFeedbackErr error
 
 	if !needsInput {
 		reviews, err := m.store.ListPRReviews(ctx, o.URL)
@@ -226,6 +228,8 @@ func (m *Manager) ApplyPRObservation(ctx context.Context, id domain.SessionID, o
 			prHeadSHA = pr.HeadSHA
 		}
 		o.Comments = prCommentObservations(withoutPRAuthorReplies(comments, prAuthor))
+
+		reviews, o.Comments, nativeFeedbackErr = m.withoutNativeReviewFeedback(ctx, o.URL, reviews, o.Comments)
 
 		if o.CI == domain.CIFailing {
 			pr, ok, err := m.store.GetPR(ctx, o.URL)
@@ -418,6 +422,9 @@ func (m *Manager) ApplyPRObservation(ctx context.Context, id domain.SessionID, o
 	}
 	// Surface deferred policy/parent-stack read errors only after independent
 	// nudges have been sent, so one failed lookup cannot hide another reaction.
+	if nativeFeedbackErr != nil {
+		return fmt.Errorf("check native review feedback ownership: %w", nativeFeedbackErr)
+	}
 	if conversationFeedbackErr != nil {
 		return conversationFeedbackErr
 	}
@@ -1457,4 +1464,57 @@ func reactionKeyTargetsPR(key, prURL string) bool {
 	}
 	rest := parts[1]
 	return rest == prURL || strings.HasPrefix(rest, prURL+":")
+}
+
+// Native review feedback has a run-bound worker delivery. Keep the provider
+// observations for display and merge policy, but prevent a second worker turn
+// from the same GitHub review, including a POST whose response was lost.
+func (m *Manager) withoutNativeReviewFeedback(ctx context.Context, prURL string, reviews []domain.PullRequestReview, comments []ports.PRCommentObservation) ([]domain.PullRequestReview, []ports.PRCommentObservation, error) {
+	store, ok := m.store.(interface {
+		ListNativeReviewRunsForPR(context.Context, string) ([]domain.ReviewRun, error)
+	})
+	if !ok || (len(reviews) == 0 && len(comments) == 0) {
+		return reviews, comments, nil
+	}
+	runs, err := store.ListNativeReviewRunsForPR(ctx, prURL)
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(runs) == 0 {
+		return reviews, comments, nil
+	}
+	nativeIDs := make(map[string]bool)
+	for _, run := range runs {
+		if run.GithubReviewID != "" {
+			nativeIDs[run.GithubReviewID] = true
+		}
+		for _, review := range reviews {
+			// GitHub review summaries use GraphQL node IDs, while inline
+			// comments and native creation use the REST database ID.
+			_, databaseID, _ := strings.Cut(review.URL, "#pullrequestreview-")
+			actor := run.GithubReviewExpectedActor
+			verifiedMarker := actor != "" && review.IsBot && strings.EqualFold(review.TargetSHA, run.TargetSHA) &&
+				(strings.EqualFold(review.Author, actor) || strings.EqualFold(review.Author, strings.TrimSuffix(actor, "[bot]"))) &&
+				githubreview.HasRunMarker(run.ID, review.Body)
+			if verifiedMarker || (databaseID != "" && databaseID == run.GithubReviewID) {
+				nativeIDs[review.ID] = true
+				if databaseID != "" {
+					nativeIDs[databaseID] = true
+				}
+			}
+		}
+	}
+	feedbackReviews := make([]domain.PullRequestReview, 0, len(reviews))
+	for _, review := range reviews {
+		if !nativeIDs[review.ID] {
+			feedbackReviews = append(feedbackReviews, review)
+		}
+	}
+	feedbackComments := make([]ports.PRCommentObservation, 0, len(comments))
+	for _, comment := range comments {
+		if !nativeIDs[comment.ReviewID] {
+			feedbackComments = append(feedbackComments, comment)
+		}
+	}
+	return feedbackReviews, feedbackComments, nil
 }

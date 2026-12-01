@@ -1271,6 +1271,9 @@ func Run(buildVersion string) (retErr error) {
 		},
 	})
 	lcStack.autoReviewDone = autoReview.Start(ctx)
+	if ghAuth.nativeReviewer != nil {
+		lcStack.nativeReviewDone = startNativeReviewRecovery(ctx, reviewSvc, reviewerChatsRecovered, log)
+	}
 	// Push-device registry: persisted phones that receive OS push notifications.
 	// A load failure must not block boot — degrade to no push rather than refusing
 	// to start the daemon. pushRegistry (interface) is assigned only when load

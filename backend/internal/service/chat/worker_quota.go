@@ -11,6 +11,17 @@ import (
 // A failure on a prior native branch or a user-armed recovery belongs to that
 // branch's original provider and must not trigger an automatic switch.
 func (s *Service) QuotaFailure(ctx context.Context, rec domain.SessionRecord) (domain.ConversationTurn, error) {
+	return s.currentQuotaFailure(ctx, rec, false)
+}
+
+// ReviewFeedbackQuotaPaused keeps review feedback behind the existing worker
+// quota pause, including a provider retry the user has already scheduled.
+func (s *Service) ReviewFeedbackQuotaPaused(ctx context.Context, rec domain.SessionRecord) (bool, error) {
+	turn, err := s.currentQuotaFailure(ctx, rec, true)
+	return turn.ID != "", err
+}
+
+func (s *Service) currentQuotaFailure(ctx context.Context, rec domain.SessionRecord, includeScheduledResume bool) (domain.ConversationTurn, error) {
 	store, ok := s.store.(usageLimitStore)
 	if !ok {
 		return domain.ConversationTurn{}, nil
@@ -31,7 +42,7 @@ func (s *Service) QuotaFailure(ctx context.Context, rec domain.SessionRecord) (d
 	}
 	if turn.State != domain.TurnStateFailed || turn.FailureCode != domain.ConversationFailureQuotaExhausted ||
 		turn.BranchID != conversation.ActiveBranchID || turn.HandledBySessionID != rec.ID ||
-		turn.RolledBackAt != nil || turn.CompletedAt == nil || (turn.UsageLimit != nil && turn.UsageLimit.AutoResume) {
+		turn.RolledBackAt != nil || turn.CompletedAt == nil || (!includeScheduledResume && turn.UsageLimit != nil && turn.UsageLimit.AutoResume) {
 		return domain.ConversationTurn{}, nil
 	}
 	return turn, nil

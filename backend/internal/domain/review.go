@@ -104,6 +104,11 @@ type ReviewRun struct {
 	// GithubReviewRequestFingerprint is an internal idempotency key for the
 	// exact native event, body, and inline comments submitted for this run.
 	GithubReviewRequestFingerprint string     `json:"-"`
+	GithubReviewEvent              string     `json:"-"`
+	GithubReviewComments           string     `json:"-"`
+	GithubReviewExpectedActor      string     `json:"-"`
+	GithubReviewPRAuthor           string     `json:"-"`
+	WorkerHandoff                  string     `json:"workerHandoff,omitempty"`
 	CreatedAt                      time.Time  `json:"createdAt"`
 	CompletedAt                    *time.Time `json:"completedAt,omitempty"`
 	DeliveredAt                    *time.Time `json:"deliveredAt,omitempty"`
@@ -119,6 +124,8 @@ const (
 	GithubReviewStateChangesRequested = "CHANGES_REQUESTED"
 	GithubReviewStateCommented        = "COMMENTED"
 	GithubReviewStateDegraded         = "DEGRADED"
+	GithubReviewStatePending          = "PENDING"
+	GithubReviewStateBlocked          = "BLOCKED"
 	GithubReviewStateLegacyUnverified = "LEGACY_UNVERIFIED"
 	GithubReviewStateNotPosted        = "NOT_POSTED"
 )

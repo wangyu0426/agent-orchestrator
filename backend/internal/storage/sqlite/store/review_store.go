@@ -563,6 +563,11 @@ func reviewRunFromRow(r gen.ReviewRun) domain.ReviewRun {
 		GithubReviewCommitSHA:          r.GithubReviewCommitSha,
 		GithubReviewError:              r.GithubReviewError,
 		GithubReviewRequestFingerprint: r.GithubReviewRequestFingerprint,
+		GithubReviewEvent:              r.GithubReviewEvent,
+		GithubReviewComments:           r.GithubReviewComments,
+		GithubReviewExpectedActor:      r.GithubReviewExpectedActor,
+		GithubReviewPRAuthor:           r.GithubReviewPRAuthor,
+		WorkerHandoff:                  r.WorkerHandoff,
 		CreatedAt:                      r.CreatedAt,
 		CompletedAt:                    completedAt,
 		DeliveredAt:                    deliveredAt,
@@ -648,4 +653,66 @@ func (s *Store) ArchiveReviewsBySession(ctx context.Context, workerID domain.Ses
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 	return s.qw.ArchiveReviewsBySession(ctx, gen.ArchiveReviewsBySessionParams{SessionID: workerID, UpdatedAt: now})
+}
+
+// CommitNativeReviewVerdict atomically records the verdict and its side effects
+// only while the reviewed head still belongs to this worker.
+func (s *Store) CommitNativeReviewVerdict(ctx context.Context, run domain.ReviewRun) (bool, error) {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	n, err := s.qw.CommitNativeReviewVerdict(ctx, gen.CommitNativeReviewVerdictParams{
+		ID: run.ID, Verdict: run.Verdict, Body: run.Body, Fingerprint: run.GithubReviewRequestFingerprint,
+		GithubReviewEvent: run.GithubReviewEvent, GithubReviewComments: run.GithubReviewComments,
+		GithubReviewExpectedActor: run.GithubReviewExpectedActor, GithubReviewPRAuthor: run.GithubReviewPRAuthor,
+		AutoInjectReview: run.AutoInjectReview, WorkerHandoff: run.WorkerHandoff,
+	})
+	return n > 0, err
+}
+
+// UpdateNativeReviewPublication records the provider outcome independently of delivery.
+func (s *Store) UpdateNativeReviewPublication(ctx context.Context, run domain.ReviewRun) error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	_, err := s.qw.UpdateNativeReviewPublication(ctx, gen.UpdateNativeReviewPublicationParams{
+		ID: run.ID, GithubReviewID: run.GithubReviewID, GithubReviewState: run.GithubReviewState,
+		GithubReviewAuthor: run.GithubReviewAuthor, GithubReviewCommitSha: run.GithubReviewCommitSHA,
+		GithubReviewError: run.GithubReviewError,
+	})
+	return err
+}
+
+// UpdateNativeReviewHandoff compares the prior handoff state and optionally fences PR ownership and head.
+func (s *Store) UpdateNativeReviewHandoff(ctx context.Context, id, previous, next string, requireCurrentHead bool) (bool, error) {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	n, err := s.qw.UpdateNativeReviewHandoff(ctx, gen.UpdateNativeReviewHandoffParams{
+		ID: id, PreviousState: previous, NextState: next, RequireCurrentHead: requireCurrentHead,
+	})
+	return n > 0, err
+}
+
+// ListPendingNativeReviewPublications returns verdicts whose provider effects can be retried.
+func (s *Store) ListPendingNativeReviewPublications(ctx context.Context) ([]domain.ReviewRun, error) {
+	rows, err := s.qr.ListPendingNativeReviewPublications(ctx)
+	return nativeReviewRuns(rows), err
+}
+
+// ListPendingNativeReviewHandoffs returns retryable worker deliveries and historical author mismatches.
+func (s *Store) ListPendingNativeReviewHandoffs(ctx context.Context) ([]domain.ReviewRun, error) {
+	rows, err := s.qr.ListPendingNativeReviewHandoffs(ctx)
+	return nativeReviewRuns(rows), err
+}
+
+// ListNativeReviewRunsForPR links provider review observations back to AO-controlled delivery.
+func (s *Store) ListNativeReviewRunsForPR(ctx context.Context, prURL string) ([]domain.ReviewRun, error) {
+	rows, err := s.qr.ListNativeReviewRunsForPR(ctx, prURL)
+	return nativeReviewRuns(rows), err
+}
+
+func nativeReviewRuns(rows []gen.ReviewRun) []domain.ReviewRun {
+	runs := make([]domain.ReviewRun, 0, len(rows))
+	for _, row := range rows {
+		runs = append(runs, reviewRunFromRow(row))
+	}
+	return runs
 }

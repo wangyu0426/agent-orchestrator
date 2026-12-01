@@ -742,6 +742,11 @@ type ReviewRun struct {
 	GithubReviewCommitSha          string
 	GithubReviewError              string
 	GithubReviewRequestFingerprint string
+	GithubReviewEvent              string
+	GithubReviewComments           string
+	GithubReviewExpectedActor      string
+	GithubReviewPRAuthor           string
+	WorkerHandoff                  string
 }
 
 type ReviewerQuotaDeferral struct {

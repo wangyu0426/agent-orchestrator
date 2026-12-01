@@ -98,6 +98,7 @@ type Service struct {
 	prRefresher        PRRefresher
 	reviewRefresher    ThreadRefresher
 	nativeReviewer     NativeReviewSubmitter
+	handoff            NativeReviewHandoff
 	submitLockMu       sync.Mutex
 	submitLocks        map[string]*sync.Mutex
 	// engineTrigger indirects the engine's source-tagged trigger so the
@@ -128,8 +129,6 @@ type Store interface {
 	SetSessionAutoInjectReview(ctx context.Context, id domain.SessionID, autoInject bool, updatedAt time.Time) (bool, error)
 	UpdateReviewRunResult(ctx context.Context, id string, status domain.ReviewRunStatus, verdict domain.ReviewVerdict, body, githubReviewID string, autoInjectReview bool) (bool, error)
 	UpdateReviewRunOutcome(ctx context.Context, id string, status domain.ReviewRunStatus, verdict domain.ReviewVerdict, body, githubReviewID, githubReviewState, githubReviewAuthor, githubReviewCommitSHA, githubReviewError, githubReviewRequestFingerprint string, autoInjectReview bool) (bool, error)
-	ClaimReviewRunForNativeSubmission(ctx context.Context, id, fingerprint string) (bool, error)
-	ReleaseReviewRunNativeSubmissionClaim(ctx context.Context, id, fingerprint string) (bool, error)
 	ListPRsBySession(ctx context.Context, id domain.SessionID) ([]domain.PullRequest, error)
 	ListPRReviews(ctx context.Context, prURL string) ([]domain.PullRequestReview, error)
 	ListPRComments(ctx context.Context, prURL string) ([]domain.PullRequestComment, error)
@@ -184,6 +183,7 @@ type ThreadRefresher interface {
 // NativeReviewSubmitter keeps GitHub App credentials in the daemon and accepts
 // only a run-bound structured review payload.
 type NativeReviewSubmitter interface {
+	Validate(context.Context, githubreview.Request) (githubreview.Target, error)
 	Submit(context.Context, githubreview.Request) (githubreview.Result, error)
 }
 
@@ -924,10 +924,6 @@ func (s *Service) SubmitMany(ctx context.Context, workerID domain.SessionID, rev
 		}
 		return nil, fmt.Errorf("%w: no submittable review runs in submission", ErrInvalid)
 	}
-	// The result reaches the worker through the PR itself: the reviewer posts
-	// its review on the provider, and the SCM observer forwards unresolved
-	// review comments to the worker like any other reviewer's. AO does not send
-	// a second, separate verdict message.
 	return runs, nil
 }
 
@@ -978,7 +974,7 @@ func (s *Service) submitOne(ctx context.Context, workerID domain.SessionID, revi
 			}
 		}
 	}
-	if verdict == domain.VerdictChangesRequested && body == "" {
+	if verdict == domain.VerdictChangesRequested && strings.TrimSpace(body) == "" {
 		return domain.ReviewRun{}, fmt.Errorf("%w: a changes_requested review requires a body", ErrInvalid)
 	}
 	run, ok, err := s.store.GetReviewRun(ctx, runID)
@@ -991,20 +987,12 @@ func (s *Service) submitOne(ctx context.Context, workerID domain.SessionID, revi
 	if run.SessionID != workerID {
 		return domain.ReviewRun{}, fmt.Errorf("%w: review run %q does not belong to worker %q", ErrInvalid, runID, workerID)
 	}
-	requestFingerprint := ""
 	if s.nativeReviewer != nil {
-		requestFingerprint = nativeReviewRequestFingerprint(run, verdict, providerEvent, body, review.Comments)
+		return s.submitNative(ctx, run, verdict, providerEvent, body, review.Comments)
 	}
 
 	switch run.Status {
 	case domain.ReviewRunRunning:
-		if s.nativeReviewer != nil && run.GithubReviewRequestFingerprint != "" && run.GithubReviewRequestFingerprint != requestFingerprint {
-			return domain.ReviewRun{}, fmt.Errorf("%w: review run %q already claimed a different native review request", ErrConflict, runID)
-		}
-		// A pre-existing same-fingerprint claim may represent an earlier POST
-		// whose delivery was ambiguous. Keep it until a retry reconciles that
-		// provider outcome; only release claims first acquired by this attempt.
-		claimAlreadyHeld := s.nativeReviewer != nil && run.GithubReviewRequestFingerprint == requestFingerprint
 		session, found, err := s.store.GetSession(ctx, workerID)
 		if err != nil {
 			return domain.ReviewRun{}, err
@@ -1012,152 +1000,50 @@ func (s *Service) submitOne(ctx context.Context, workerID domain.SessionID, revi
 		if !found {
 			return domain.ReviewRun{}, fmt.Errorf("%w: worker session %q", ErrNotFound, workerID)
 		}
-		githubReviewState := domain.GithubReviewStateNotPosted
-		githubReviewAuthor, githubReviewCommitSHA, githubReviewError := "", "", ""
-		if s.nativeReviewer != nil {
-			prs, listErr := s.store.ListPRsBySession(ctx, workerID)
-			if listErr != nil {
-				return domain.ReviewRun{}, listErr
-			}
-			var prAuthor string
-			foundPR := false
-			for _, pr := range prs {
-				if pr.URL == run.PRURL || pr.HTMLURL == run.PRURL {
-					prAuthor, foundPR = pr.Author, true
-					break
-				}
-			}
-			if !foundPR {
-				return domain.ReviewRun{}, fmt.Errorf("%w: review run %q PR is no longer tracked by worker %q", ErrNotFound, run.ID, workerID)
-			}
-			claimed, claimErr := s.store.ClaimReviewRunForNativeSubmission(ctx, run.ID, requestFingerprint)
-			if claimErr != nil {
-				return domain.ReviewRun{}, claimErr
-			}
-			if !claimed {
-				current, currentOK, getErr := s.store.GetReviewRun(ctx, run.ID)
-				if getErr != nil {
-					return domain.ReviewRun{}, getErr
-				}
-				if !currentOK {
-					return domain.ReviewRun{}, fmt.Errorf("%w: review run %q", ErrNotFound, run.ID)
-				}
-				if current.Status != domain.ReviewRunRunning {
-					return domain.ReviewRun{}, fmt.Errorf("%w: review run %q is no longer running", errRunSuperseded, run.ID)
-				}
-				return domain.ReviewRun{}, fmt.Errorf("%w: review run %q could not claim its native review request", ErrConflict, run.ID)
-			}
-			result, submitErr := s.nativeReviewer.Submit(ctx, githubreview.Request{
-				RunID: run.ID, PRURL: run.PRURL, PRAuthor: prAuthor,
-				ExpectedHeadSHA: run.TargetSHA, Event: providerEvent, Body: body, Comments: review.Comments,
-			})
-			if submitErr != nil {
-				if errors.Is(submitErr, githubreview.ErrInvalidRequest) {
-					return domain.ReviewRun{}, errors.Join(
-						fmt.Errorf("%w: %w", ErrInvalid, submitErr),
-						releaseNativeReviewClaim(ctx, s.store, run.ID, requestFingerprint),
-					)
-				}
-				if errors.Is(submitErr, githubreview.ErrConflictingRetry) {
-					return domain.ReviewRun{}, errors.Join(
-						fmt.Errorf("%w: %w", ErrConflict, submitErr),
-						releaseNativeReviewClaim(ctx, s.store, run.ID, requestFingerprint),
-					)
-				}
-				if errors.Is(submitErr, githubreview.ErrPrePostFailure) && !claimAlreadyHeld {
-					submitErr = errors.Join(submitErr, releaseNativeReviewClaim(ctx, s.store, run.ID, requestFingerprint))
-				}
-				if !degradedNativeReviewError(submitErr) {
-					return domain.ReviewRun{}, submitErr
-				}
-				githubReviewState = domain.GithubReviewStateDegraded
-				githubReviewError = safeNativeReviewError(submitErr)
-				githubReviewID = ""
-			} else {
-				githubReviewState = result.State
-				githubReviewID = result.ID
-				githubReviewAuthor = result.Author
-				githubReviewCommitSHA = result.CommitSHA
-			}
-		} else if githubReviewID != "" {
-			githubReviewState = domain.GithubReviewStateLegacyUnverified
+		state := domain.GithubReviewStateNotPosted
+		if githubReviewID != "" {
+			state = domain.GithubReviewStateLegacyUnverified
 		}
 		updated, err := s.store.UpdateReviewRunOutcome(ctx, run.ID, domain.ReviewRunComplete, verdict, body, githubReviewID,
-			githubReviewState, githubReviewAuthor, githubReviewCommitSHA, githubReviewError, requestFingerprint, session.AutoInjectReview)
+			state, "", "", "", "", session.AutoInjectReview)
 		if err != nil {
 			return domain.ReviewRun{}, err
 		}
 		if !updated {
 			return domain.ReviewRun{}, fmt.Errorf("%w: review run %q is not running", errRunSuperseded, runID)
 		}
-		run.Status = domain.ReviewRunComplete
-		run.Verdict = verdict
-		run.Body = body
-		run.GithubReviewID = githubReviewID
-		run.GithubReviewState = githubReviewState
-		run.GithubReviewAuthor = githubReviewAuthor
-		run.GithubReviewCommitSHA = githubReviewCommitSHA
-		run.GithubReviewError = githubReviewError
-		run.GithubReviewRequestFingerprint = requestFingerprint
+		run.Status, run.Verdict, run.Body = domain.ReviewRunComplete, verdict, body
+		run.GithubReviewID, run.GithubReviewState = githubReviewID, state
 		run.AutoInjectReview = session.AutoInjectReview
+		s.reviewCommitted(ctx, run)
 		if githubReviewID != "" && s.reviewRefresher != nil {
 			s.reviewRefresher.RequestReviewRefresh(run.PRURL)
 		}
-		// Only on the real running -> complete transition. Re-submitting an
-		// already-complete run returns early below, so telemetry stays idempotent
-		// the same way the store does.
-		s.emit(ctx, "ao.reviews.submitted", workerID, map[string]any{
-			"harness":            string(run.Harness),
-			"verdict":            string(verdict),
-			"duration_ms":        s.clock().Sub(run.CreatedAt).Milliseconds(),
-			"posted_to_provider": githubReviewID != "",
-			"provider_state":     githubReviewState,
-			// Which pass produced this verdict. A manual and an automatic review
-			// mean different things about how the feature is being used, and the
-			// verdict split between them is the whole question.
-			"trigger": string(run.TriggerSource),
-			// A size, never the text. Review depth is otherwise unobservable: a
-			// changes-requested verdict with a two-line body and one with a full
-			// findings list are the same event without it.
-			"body_bytes": len(body),
-			// Whether the session policy will let this result reach the worker at
-			// all, recorded at the moment it is snapshotted onto the run.
-			"auto_inject": session.AutoInjectReview,
-		})
 	case domain.ReviewRunComplete, domain.ReviewRunDelivered:
-		if run.Verdict != verdict {
-			return domain.ReviewRun{}, fmt.Errorf("%w: review run %q already recorded verdict %q", ErrInvalid, runID, run.Verdict)
-		}
-		if body != "" && body != run.Body {
-			return domain.ReviewRun{}, fmt.Errorf("%w: review run %q already recorded a different body", ErrInvalid, runID)
-		}
-		if githubReviewID != "" && githubReviewID != run.GithubReviewID {
-			return domain.ReviewRun{}, fmt.Errorf("%w: review run %q already recorded GitHub review id %q", ErrInvalid, runID, run.GithubReviewID)
-		}
-		if s.nativeReviewer != nil && run.GithubReviewRequestFingerprint == "" {
-			switch run.GithubReviewState {
-			case domain.GithubReviewStateApproved, domain.GithubReviewStateChangesRequested,
-				domain.GithubReviewStateCommented, domain.GithubReviewStateDegraded:
-				return domain.ReviewRun{}, fmt.Errorf("%w: review run %q has a native GitHub outcome but no stored request fingerprint; refusing to retry an unverifiable request", ErrInvalid, runID)
-			}
-		}
-		if s.nativeReviewer != nil && run.GithubReviewRequestFingerprint != "" && run.GithubReviewRequestFingerprint != requestFingerprint {
-			return domain.ReviewRun{}, fmt.Errorf("%w: review run %q already recorded a different native review request", ErrInvalid, runID)
-		}
-		if s.nativeReviewer != nil && run.GithubReviewState != "" && run.GithubReviewState != domain.GithubReviewStateDegraded {
-			wantState := map[string]string{githubreview.EventApprove: domain.GithubReviewStateApproved, githubreview.EventRequestChanges: domain.GithubReviewStateChangesRequested, githubreview.EventComment: domain.GithubReviewStateCommented}[providerEvent]
-			if wantState != "" && run.GithubReviewState != wantState {
-				return domain.ReviewRun{}, fmt.Errorf("%w: review run %q already recorded provider state %q", ErrInvalid, runID, run.GithubReviewState)
-			}
-		}
-		if run.Status == domain.ReviewRunDelivered {
-			return run, nil
+		if run.Verdict != verdict || (body != "" && body != run.Body) ||
+			(githubReviewID != "" && githubReviewID != run.GithubReviewID) {
+			return domain.ReviewRun{}, fmt.Errorf("%w: review run %q already recorded a different result", ErrInvalid, runID)
 		}
 	default:
 		return domain.ReviewRun{}, fmt.Errorf("%w: review run %q is not running", errRunSuperseded, runID)
 	}
-	s.emitReviewNotification(ctx, run)
+	if run.Status != domain.ReviewRunDelivered {
+		s.emitReviewNotification(ctx, run)
+	}
 	return run, nil
+}
+
+func (s *Service) reviewCommitted(ctx context.Context, run domain.ReviewRun) {
+	s.emit(ctx, "ao.reviews.submitted", run.SessionID, map[string]any{
+		"harness":            string(run.Harness),
+		"verdict":            string(run.Verdict),
+		"duration_ms":        s.clock().Sub(run.CreatedAt).Milliseconds(),
+		"posted_to_provider": run.GithubReviewID != "",
+		"provider_state":     run.GithubReviewState,
+		"trigger":            string(run.TriggerSource),
+		"body_bytes":         len(run.Body),
+		"auto_inject":        run.AutoInjectReview,
+	})
 }
 
 func (s *Service) lockSubmission(runID string) func() {
@@ -1170,32 +1056,6 @@ func (s *Service) lockSubmission(runID string) func() {
 	s.submitLockMu.Unlock()
 	mu.Lock()
 	return mu.Unlock
-}
-
-func releaseNativeReviewClaim(ctx context.Context, store Store, runID, fingerprint string) error {
-	if _, err := store.ReleaseReviewRunNativeSubmissionClaim(ctx, runID, fingerprint); err != nil {
-		return fmt.Errorf("release native review submission claim: %w", err)
-	}
-	return nil
-}
-
-func degradedNativeReviewError(err error) bool {
-	return errors.Is(err, githubreview.ErrSameActor) ||
-		errors.Is(err, githubreview.ErrRepositoryForbidden) ||
-		errors.Is(err, githubreview.ErrProviderRejected) ||
-		errors.Is(err, githubreview.ErrStaleHead) ||
-		errors.Is(err, githubreview.ErrUnverifiedReview)
-}
-
-func safeNativeReviewError(err error) string {
-	if err == nil {
-		return ""
-	}
-	message := strings.TrimSpace(err.Error())
-	if len(message) > 500 {
-		message = message[:500]
-	}
-	return message
 }
 
 func (s *Service) emitReviewNotification(ctx context.Context, run domain.ReviewRun) {

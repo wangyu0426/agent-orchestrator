@@ -2521,6 +2521,7 @@ function MergedReviewsSection({
 				harness: run.harness || "reviewer",
 				id: run.id,
 				inlineComments: agentComments.get(run.githubReviewId)?.inlineComments ?? [],
+				progress: nativeReviewProgress(run, t),
 				resolvedComments: agentComments.get(run.githubReviewId)?.resolvedComments ?? [],
 				status: run.status,
 				url: reviewUrl ?? (ao?.prUrl || null),
@@ -3184,7 +3185,7 @@ function githubVerdict(verdict: string, t: TFunction): { label: string; tone: "n
 function runsByPRFrom(openReviewStates: PRReviewState[], runs: ReviewRunFacts[]): Map<string, ReviewRunFacts[]> {
 	const byPR = new Map<string, ReviewRunFacts[]>();
 	for (const run of runs.filter(
-		(run) => (run.status === "complete" || run.status === "delivered") && Boolean(run.body?.trim()),
+		(run) => (run.status === "complete" || run.status === "delivered") && Boolean(run.body?.trim() || run.workerHandoff),
 	)) {
 		byPR.set(run.prUrl, [...(byPR.get(run.prUrl) ?? []), run]);
 	}
@@ -3194,12 +3195,39 @@ function runsByPRFrom(openReviewStates: PRReviewState[], runs: ReviewRunFacts[])
 				(run): run is ReviewRunFacts =>
 					Boolean(run) &&
 					(run!.status === "complete" || run!.status === "delivered") &&
-					Boolean(run!.body?.trim()),
+					Boolean(run!.body?.trim() || run!.workerHandoff),
 			);
 			if (fallback.length > 0) byPR.set(state.prUrl, fallback);
 		}
 	}
 	return byPR;
+}
+
+function nativeReviewProgress(run: ReviewRunFacts, t: TFunction): string[] {
+	const progress: string[] = [];
+	switch (run.githubReviewState) {
+		case "PENDING": progress.push(t("inspector.review.publicationPending")); break;
+		case "DEGRADED": progress.push(t("inspector.review.publicationDegraded")); break;
+		case "BLOCKED": progress.push(t("inspector.review.publicationBlocked")); break;
+		case "APPROVED":
+		case "CHANGES_REQUESTED":
+		case "COMMENTED": progress.push(t("inspector.review.publicationVerified")); break;
+	}
+	switch (run.workerHandoff) {
+		case "pending": progress.push(t("inspector.review.handoffPending")); break;
+		case "delivered": progress.push(t("inspector.review.handoffDelivered")); break;
+		case "worker_quota": progress.push(t("inspector.review.handoffQuota")); break;
+		case "worker_paused": progress.push(t("inspector.review.handoffPaused")); break;
+		case "worker_unavailable": progress.push(t("inspector.review.handoffUnavailable")); break;
+		case "auto_inject_paused":
+		case "disabled": progress.push(t("inspector.review.handoffDisabled")); break;
+		case "target_unverified": progress.push(t("inspector.review.handoffUnverified")); break;
+		case "target_changed":
+		case "invalid_target": progress.push(t("inspector.review.handoffBlocked")); break;
+		case "terminal_delivery_unconfirmed": progress.push(t("inspector.review.handoffUnconfirmed")); break;
+		case "delivery_deferred": progress.push(t("inspector.review.handoffDeferred")); break;
+	}
+	return progress;
 }
 
 function reviewRunHasOutcome(run: ReviewRunFacts | undefined): boolean {

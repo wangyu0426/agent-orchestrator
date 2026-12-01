@@ -8424,6 +8424,7 @@ export interface components {
             /** @enum {string} */
             triggerSource: "manual" | "agent" | "auto";
             verdict: string;
+            workerHandoff?: string;
         };
         ReviewRunResponse: {
             review: components["schemas"]["ReviewRun"];

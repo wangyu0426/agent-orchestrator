@@ -3994,6 +3994,30 @@ describe("SessionInspector summary reviews", () => {
     expect(summary).not.toHaveTextContent("**auth validation**");
   });
 
+  it("shows the AO verdict, failed GitHub publication and delivered worker findings independently", async () => {
+    mockCommonGets([], "reviewer-pane", [
+      {
+        ...reviewState(3, "changes_requested", "abc123"),
+        latestRun: {
+          ...approvedReview,
+          verdict: "changes_requested",
+          body: "Pause the impact animation.",
+          githubReviewState: "DEGRADED",
+          workerHandoff: "delivered",
+        },
+      },
+    ]);
+
+    renderWithQuery(<SessionInspector session={session([pr(3, "open")])} />);
+    await openReviewsSection();
+
+    const card = (await screen.findByTestId("review-run-summary")).closest("article")!;
+    expect(within(card).getByText("Changes requested")).toBeVisible();
+    expect(within(card).getByText("GitHub review publication failed")).toBeVisible();
+    expect(within(card).getByText("Findings delivered to worker")).toBeVisible();
+    expect(within(card).getByText("Pause the impact animation.")).toBeVisible();
+  });
+
   it("does not show a View on PR CTA for review summaries", async () => {
     mockCommonGets([], "reviewer-pane", [
       {
