@@ -276,6 +276,9 @@ func (b *Broker) CreatePullRequest(ctx context.Context, req PullRequestCreateReq
 		if err != nil {
 			return reject("github_api", githubAPIErrorCode(err), err)
 		}
+		if stage, code, revalErr := b.revalidatePRAuthorization(ctx, req, fullRepo, head, base); revalErr != nil {
+			return reject(stage, code, revalErr)
+		}
 		status, body, postErr = b.workerAPI(ctx, token, http.MethodPost, githubRepoPath(fullRepo)+"/pulls", payload)
 	}
 	if postErr != nil || status != http.StatusCreated {
@@ -478,7 +481,10 @@ func (b *Broker) revalidatePRAuthorization(ctx context.Context, req PullRequestC
 	if binding.Head != head {
 		return "branch_binding", "GITHUB_BROKER_BRANCH_FORBIDDEN", fmt.Errorf("%w: requested %q, expected %q", ErrForbiddenBranch, head, binding.Head)
 	}
-	if binding.Base != "" && binding.Base != base {
+	if binding.Base == "" {
+		return "branch_binding", "GITHUB_BROKER_BASE_FORBIDDEN", fmt.Errorf("%w: durable base branch is no longer pinned for %s", ErrForbiddenBranch, fullRepo)
+	}
+	if binding.Base != base {
 		return "branch_binding", "GITHUB_BROKER_BASE_FORBIDDEN", fmt.Errorf("%w: requested base %q does not match pinned base %q", ErrForbiddenBranch, base, binding.Base)
 	}
 	return "", "", nil
