@@ -166,7 +166,7 @@ func TestBroker_ScopedIssuanceExpiryRefreshAndConcurrency(t *testing.T) {
 	}
 }
 
-func TestBroker_WorkflowWriteIsProjectScopedAndUsesDistinctCacheScope(t *testing.T) {
+func TestBroker_PermissionScopeIsSessionScopedAndUsesDistinctCacheScope(t *testing.T) {
 	now := time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC)
 	var mu sync.Mutex
 	var requests []struct {
