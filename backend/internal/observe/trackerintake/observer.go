@@ -217,25 +217,20 @@ func (o *Observer) Poll(ctx context.Context) error {
 	}
 	schedStore, _ := o.store.(ScheduledIntakeStore)
 	schedulesByProject := make(map[domain.ProjectID][]domain.TrackerScheduledIntake)
-	assignmentHolds := make(map[domain.IssueID]domain.TrackerScheduledIntake)
+	scheduledHolds := make(map[domain.IssueID]domain.TrackerScheduledIntake)
 	if schedStore != nil {
 		schedules, err := schedStore.ListTrackerScheduledIntakes(ctx, "")
 		if err != nil {
 			return fmt.Errorf("list scheduled intakes: %w", err)
 		}
 		for _, entry := range schedules {
-			schedulesByProject[entry.ProjectID] = append(schedulesByProject[entry.ProjectID], entry)
-			if entry.AssignmentAssignee != "" {
-				assignmentHolds[ScheduledIssueKey(entry.IssueID)] = domain.TrackerScheduledIntake{}
+			key := ScheduledIssueKey(entry.IssueID)
+			if preferScheduledHold(entry, scheduledHolds[key]) {
+				scheduledHolds[key] = entry
 			}
 		}
-		// Assignment history keeps ordinary intake fenced across projects.
-		// Any explicit replacement, including one without --assign, can own it.
-		for _, entry := range schedules {
-			key := ScheduledIssueKey(entry.IssueID)
-			if current, scoped := assignmentHolds[key]; scoped && preferScheduledHold(entry, current) {
-				assignmentHolds[key] = entry
-			}
+		for _, entry := range scheduledHolds {
+			schedulesByProject[entry.ProjectID] = append(schedulesByProject[entry.ProjectID], entry)
 		}
 	}
 
@@ -249,7 +244,7 @@ func (o *Observer) Poll(ctx context.Context) error {
 			o.logger.Debug("tracker intake: project in failure backoff", "project", project.ID, "until", until)
 			continue
 		}
-		if failed := o.pollProject(ctx, project, seen, activeDependencies, now, schedStore, schedulesByProject[domain.ProjectID(project.ID)], assignmentHolds); failed {
+		if failed := o.pollProject(ctx, project, seen, activeDependencies, now, schedStore, schedulesByProject[domain.ProjectID(project.ID)], scheduledHolds); failed {
 			o.backoffUntil[project.ID] = now.Add(o.failureBackoff)
 		} else {
 			delete(o.backoffUntil, project.ID)
@@ -274,7 +269,7 @@ func preferScheduledHold(entry, current domain.TrackerScheduledIntake) bool {
 
 // pollProject returns failed=true for conditions that should be retried after a
 // backoff window rather than logged on every poll.
-func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord, seen map[domain.IssueID]bool, activeDependencies map[string]bool, now time.Time, schedStore ScheduledIntakeStore, schedules []domain.TrackerScheduledIntake, assignmentHolds map[domain.IssueID]domain.TrackerScheduledIntake) (failed bool) {
+func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord, seen map[domain.IssueID]bool, activeDependencies map[string]bool, now time.Time, schedStore ScheduledIntakeStore, schedules []domain.TrackerScheduledIntake, scheduledHolds map[domain.IssueID]domain.TrackerScheduledIntake) (failed bool) {
 	eff, _ := project.Config.EffectiveTrackerIntake(o.projectDefaults)
 	cfg := eff.WithDefaults()
 	if !cfg.Enabled {
@@ -340,10 +335,7 @@ func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord
 	scheduledByIssue := make(map[domain.IssueID]domain.TrackerScheduledIntake)
 	if len(schedules) > 0 {
 		for _, entry := range schedules {
-			key := ScheduledIssueKey(entry.IssueID)
-			if preferScheduledHold(entry, scheduledByIssue[key]) {
-				scheduledByIssue[key] = entry
-			}
+			scheduledByIssue[ScheduledIssueKey(entry.IssueID)] = entry
 		}
 		// A matching uncommitted launch holds admission even if the session
 		// terminated. Persist its ID so the hold survives loss of the session row.
@@ -395,7 +387,7 @@ func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord
 		}
 		processed[scheduleKey] = true
 		sched, hasSched := scheduledByIssue[scheduleKey]
-		if hold, held := assignmentHolds[scheduleKey]; held && hold.ProjectID != domain.ProjectID(project.ID) {
+		if hold, held := scheduledHolds[scheduleKey]; held && hold.ProjectID != domain.ProjectID(project.ID) {
 			o.clearQuotaDeferral(ctx, project.ID, issueID, deferrals, "scheduled hold belongs to another project")
 			continue
 		}
@@ -635,7 +627,7 @@ func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord
 		}
 	}
 	for issueID, sched := range scheduledByIssue {
-		if !sched.Status.IsActive() || sched.SessionID != "" || authorized[issueID] || (sched.AssignmentAssignee != "" && !sched.AssignmentConfirmed) {
+		if !sched.Status.IsActive() || sched.SessionID != "" || authorized[issueID] {
 			continue
 		}
 		if seen[issueID] {
@@ -650,6 +642,9 @@ func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord
 				o.cancelScheduledIntake(ctx, schedStore, sched, "issue closed", now)
 				continue
 			}
+		}
+		if sched.AssignmentAssignee != "" && !sched.AssignmentConfirmed {
+			continue // Preserve the recoverable assignment reason for open or unavailable issues.
 		}
 		o.updateScheduledIntakeStatus(ctx, schedStore, sched, domain.TrackerScheduledIntakeScheduled, "waiting for issue authorization", now)
 	}

@@ -17,13 +17,11 @@ import (
 // Match normalized requests even after dispatch or cancellation. For a new
 // schedule of the same issue the owner must choose a new deadline.
 func matchSchedule(schedules []domain.TrackerScheduledIntake, request domain.TrackerScheduledIntake) (domain.TrackerScheduledIntake, error) {
-	var match, activeConflict domain.TrackerScheduledIntake
-	assignmentScoped := request.AssignmentAssignee != ""
+	var match domain.TrackerScheduledIntake
 	for _, entry := range schedules {
 		if trackerintake.ScheduledIssueKey(entry.IssueID) != request.IssueID {
 			continue
 		}
-		assignmentScoped = assignmentScoped || entry.AssignmentAssignee != ""
 		sameProject := entry.ProjectID == request.ProjectID
 		if sameProject && entry.NotBefore.Equal(request.NotBefore) &&
 			entry.Harness == request.Harness && entry.Model == request.Model && entry.Effort == request.Effort &&
@@ -33,15 +31,10 @@ func matchSchedule(schedules []domain.TrackerScheduledIntake, request domain.Tra
 			}
 			continue
 		}
-		if entry.Status.IsActive() && (sameProject || activeConflict.ID == "") {
-			activeConflict = entry
+		if entry.Status.IsActive() {
+			return domain.TrackerScheduledIntake{}, apierr.Conflict("SCHEDULED_INTAKE_CONFLICT",
+				fmt.Sprintf("issue %s already has a conflicting hold %s in project %s", entry.IssueID, entry.ID, entry.ProjectID), nil)
 		}
-	}
-	// Assignment history keeps the hold cross-project, even when the current
-	// schedule was created without assignment.
-	if activeConflict.ID != "" && (assignmentScoped || activeConflict.ProjectID == request.ProjectID) {
-		return domain.TrackerScheduledIntake{}, apierr.Conflict("SCHEDULED_INTAKE_CONFLICT",
-			fmt.Sprintf("issue %s already has a conflicting hold %s in project %s", activeConflict.IssueID, activeConflict.ID, activeConflict.ProjectID), nil)
 	}
 	return match, nil
 }

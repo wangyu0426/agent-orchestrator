@@ -64,11 +64,10 @@ When assignment cannot be confirmed, the CLI prints the saved schedule ID and
 exits nonzero with a reason. Fix the issue reported and repeat the same command.
 AO reuses the schedule ID, checks GitHub’s current assignees before retrying the
 add, and holds admission while confirmation is pending, even past the deadline.
-Other registered projects tracking the same issue also respect the assignment
-hold. A completed or cancelled request stays terminal on retry. Use a new
-deadline to authorize a new run in the same project or a different one. The new
-schedule controls admission across those projects, including when you omit
-`--assign`.
+A hold governs admission in every registered project tracking that issue,
+including schedules created without `--assign`. A completed or cancelled request
+stays terminal on retry. Use a new deadline to authorize a new run in the same
+project or a different one.
 
 ### List scheduled intakes
 

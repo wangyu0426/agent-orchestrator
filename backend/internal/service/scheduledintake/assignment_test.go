@@ -152,7 +152,7 @@ func TestScheduledIntakeLocalTimeClockChanges(t *testing.T) {
 	}
 }
 
-func TestScheduleReauthorizesIssueAcrossProjectsAfterTerminalAssignmentHold(t *testing.T) {
+func TestScheduleReauthorizesIssueAcrossProjectsAfterTerminalHold(t *testing.T) {
 	ctx := context.Background()
 	st := sqlitetest.MustOpen(t)
 	project := domain.ProjectRecord{
@@ -172,18 +172,21 @@ func TestScheduleReauthorizesIssueAcrossProjectsAfterTerminalAssignmentHold(t *t
 	}, "")
 
 	for _, tc := range []struct {
-		issue  string
-		status domain.TrackerScheduledIntakeStatus
-		assign bool
+		name        string
+		issue       string
+		status      domain.TrackerScheduledIntakeStatus
+		oldAssignee string
+		assign      bool
 	}{
-		{"1", domain.TrackerScheduledIntakeCancelled, false},
-		{"2", domain.TrackerScheduledIntakeDispatched, true},
+		{"cancelled with assignment", "1", domain.TrackerScheduledIntakeCancelled, "owner", false},
+		{"dispatched with assignment", "2", domain.TrackerScheduledIntakeDispatched, "owner", true},
+		{"cancelled without assignment", "3", domain.TrackerScheduledIntakeCancelled, "", false},
 	} {
-		t.Run(string(tc.status), func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
 			old := domain.TrackerScheduledIntake{
 				ID: "old_" + tc.issue, ProjectID: "original", IssueID: domain.IssueID("github:acme/demo#" + tc.issue),
 				NotBefore: time.Date(2026, 12, 2, 7, 0, 0, 0, time.UTC),
-				Status:    tc.status, AssignmentAssignee: "owner", AssignmentConfirmed: true,
+				Status:    tc.status, AssignmentAssignee: tc.oldAssignee, AssignmentConfirmed: tc.oldAssignee != "",
 				CreatedAt: time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC),
 			}
 			if err := st.CreateTrackerScheduledIntake(ctx, old); err != nil {
