@@ -27,10 +27,25 @@ var ErrDeferred = errors.New("automatic worker deferred: all eligible providers 
 // ErrNoReadyRoute indicates that no configured provider could be launched.
 var ErrNoReadyRoute = errors.New("no configured worker quota route is ready to launch")
 
+// Decision is the admission result for a configured worker quota route.
+type Decision string
+
+const (
+	// DecisionAllowed means the route passes all current admission checks.
+	DecisionAllowed Decision = "admitted"
+	// DecisionQuotaExhausted means fresh quota evidence confirms a full bucket.
+	DecisionQuotaExhausted Decision = "quota_exhausted"
+	// DecisionQuotaReserved means a fresh bucket is at or below its reserve floor.
+	DecisionQuotaReserved Decision = "quota_reserved"
+	// DecisionEvidenceUnknown means the route lacks required fresh quota evidence.
+	DecisionEvidenceUnknown Decision = "quota_evidence_unavailable"
+)
+
 // DeferredError wraps ErrDeferred with role attribution and an optional
 // reset-aware retry deadline computed from the exhausted quota windows.
 type DeferredError struct {
 	Role             Role
+	Decision         Decision
 	RetryAt          time.Time
 	Reason           string
 	RouteConstraints []Target
@@ -56,10 +71,31 @@ type Target = domain.WorkerQuotaTarget
 
 // Window is one provider limit for the account and pool associated with a target.
 type Window struct {
+	// BucketID is the stable source-provided quota bucket/window identifier.
+	BucketID   string
 	ObservedAt time.Time
 	ValidUntil time.Time
 	ResetAt    time.Time
 	Exhausted  bool
+	// Remaining is expressed in the quota source's units. RemainingKnown
+	// distinguishes an observed zero from unavailable evidence.
+	Remaining      float64
+	RemainingKnown bool
+	// ReserveFloor is a worker-admission threshold configured for this exact
+	// bucket when HasReserveFloor is true. The boolean preserves a valid zero
+	// floor and keeps absent policy distinct from a zero threshold.
+	ReserveFloor    float64
+	HasReserveFloor bool
+	// Fresh and Decision are populated on a diagnostic copy by Assess.
+	Fresh    bool
+	Decision Decision
+}
+
+// Assessment describes one route's current worker-admission decision and the
+// per-window evidence used to reach it.
+type Assessment struct {
+	Decision Decision
+	Windows  []Window
 }
 
 // Source returns known applicable quota windows. An absent or unreadable
@@ -74,8 +110,7 @@ func Select(targets []Target, windows map[Target][]Window, now time.Time) (Targe
 	for _, target := range targets {
 		exhausted := false
 		for _, w := range windows[target] {
-			if w.Exhausted && !w.ObservedAt.IsZero() && !w.ObservedAt.After(now) &&
-				now.Before(w.ValidUntil) && (w.ResetAt.IsZero() || now.Before(w.ResetAt)) {
+			if w.Exhausted && Fresh(w, now) {
 				exhausted = true
 				break
 			}
@@ -87,16 +122,64 @@ func Select(targets []Target, windows map[Target][]Window, now time.Time) (Targe
 	return Target{}, false
 }
 
+// Fresh reports whether a quota observation is usable now. Resets expire old
+// evidence even when its normal freshness deadline is later.
+func Fresh(w Window, now time.Time) bool {
+	return !w.ObservedAt.IsZero() && !w.ObservedAt.After(now) && now.Before(w.ValidUntil) &&
+		(w.ResetAt.IsZero() || now.Before(w.ResetAt))
+}
+
+// Assess evaluates one route for a new automated worker admission. Existing
+// quota exhaustion keeps its old behavior. A configured reserve requires fresh
+// remaining-quota evidence; missing evidence never proves the floor is clear.
+// requireFresh preserves scheduled intake's stricter all-window freshness rule.
+func Assess(windows []Window, now time.Time, requireFresh bool) Assessment {
+	assessment := Assessment{Decision: DecisionAllowed, Windows: append([]Window(nil), windows...)}
+	if len(windows) == 0 && requireFresh {
+		assessment.Decision = DecisionEvidenceUnknown
+		return assessment
+	}
+	var exhausted, reserved, unknown bool
+	for i := range assessment.Windows {
+		window := &assessment.Windows[i]
+		window.Fresh = Fresh(*window, now)
+		switch {
+		case window.Exhausted && window.Fresh:
+			window.Decision = DecisionQuotaExhausted
+			exhausted = true
+		case window.HasReserveFloor && (!window.Fresh || !window.RemainingKnown):
+			window.Decision = DecisionEvidenceUnknown
+			unknown = true
+		case window.HasReserveFloor && window.Remaining <= window.ReserveFloor:
+			window.Decision = DecisionQuotaReserved
+			reserved = true
+		case requireFresh && !window.Fresh:
+			window.Decision = DecisionEvidenceUnknown
+			unknown = true
+		default:
+			window.Decision = DecisionAllowed
+		}
+	}
+	switch {
+	case exhausted:
+		assessment.Decision = DecisionQuotaExhausted
+	case reserved:
+		assessment.Decision = DecisionQuotaReserved
+	case unknown:
+		assessment.Decision = DecisionEvidenceUnknown
+	}
+	return assessment
+}
+
 // NextResetAt returns the earliest future reset (or validity expiry when reset
-// is unknown) among currently exhausted windows for the given targets. It is
-// used to compute a bounded, reset-aware retry deadline when all routes for a
-// role are exhausted.
+// is unknown) among currently exhausted or reserve-blocked windows for the
+// given targets. It is a retry hint; a new observation still decides admission.
 func NextResetAt(targets []Target, windows map[Target][]Window, now time.Time) (time.Time, bool) {
 	var earliest time.Time
 	for _, target := range targets {
 		for _, w := range windows[target] {
-			if !w.Exhausted || w.ObservedAt.IsZero() || w.ObservedAt.After(now) ||
-				!now.Before(w.ValidUntil) || (!w.ResetAt.IsZero() && !now.Before(w.ResetAt)) {
+			quotaBlocked := w.Exhausted || (w.HasReserveFloor && w.RemainingKnown && w.Remaining <= w.ReserveFloor)
+			if !quotaBlocked || !Fresh(w, now) {
 				continue
 			}
 			candidate := w.ResetAt
@@ -199,24 +282,28 @@ func (p *Policy) DefaultModels(ctx context.Context, project domain.ProjectRecord
 }
 
 // Windows reads the optional Quotum snapshot and durable native reset evidence.
-// Quotum bindings describe the computer login only. Saved accounts (non-empty
-// Target.Account) may use the same model name while consuming a different quota.
+// Quotum bindings scope evidence to the computer login or an explicitly
+// configured saved account; matching only the harness would mix account pools.
 func (p *Policy) Windows(ctx context.Context, targets []Target, failures []Failure, now time.Time, defaults map[domain.AgentHarness]string) (map[Target][]Window, error) {
-	computerBound := make([]Target, 0, len(targets))
+	sourceTargets := make([]Target, 0, len(targets))
 	for _, target := range targets {
 		if target.Account == "" && (p.ComputerLogin == nil || p.ComputerLogin(ctx, target.Harness)) {
-			computerBound = append(computerBound, target)
+			sourceTargets = append(sourceTargets, target)
+			continue
+		}
+		if target.Account != "" {
+			if source, ok := p.Source.(interface{ hasTargetBinding(Target) bool }); ok && source.hasTargetBinding(target) {
+				sourceTargets = append(sourceTargets, target)
+			}
 		}
 	}
 	windows := make(map[Target][]Window, len(targets))
 	var err error
-	if p.Source != nil && len(computerBound) != 0 {
-		snapshot, readErr := p.Source.Read(ctx, computerBound)
+	if p.Source != nil && len(sourceTargets) != 0 {
+		snapshot, readErr := p.Source.Read(ctx, sourceTargets)
 		err = readErr
-		if readErr == nil {
-			for _, target := range computerBound {
-				windows[target] = snapshot[target]
-			}
+		for _, target := range sourceTargets {
+			windows[target] = snapshot[target]
 		}
 	}
 	for _, target := range targets {

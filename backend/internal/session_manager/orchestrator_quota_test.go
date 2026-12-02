@@ -104,6 +104,31 @@ func TestOrchestratorQuotaFailoverIndependentOfWorkerPolicy(t *testing.T) {
 	}
 }
 
+func TestWorkerReserveFloorDoesNotBlockOrchestratorAdmission(t *testing.T) {
+	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+	floor := 20.0
+	codex := workerquota.Target{Harness: domain.HarnessCodex, Model: "codex-orchestrator"}
+	agy := workerquota.Target{Harness: domain.HarnessAgy, Model: "agy-orchestrator", Mode: domain.SessionModeTUI}
+	manager := &Manager{
+		clock: func() time.Time { return now }, logger: slog.New(slog.DiscardHandler), agents: fakeAgents{},
+		orchestratorQuota: &workerquota.Policy{
+			Role: workerquota.RoleOrchestrator, Fallbacks: []workerquota.Target{agy},
+			Source: staticQuotaWindows{codex: {{
+				ObservedAt: now, ValidUntil: now.Add(time.Hour), Remaining: 10,
+				RemainingKnown: true, ReserveFloor: floor, HasReserveFloor: true,
+			}}},
+		},
+	}
+	project := domain.ProjectRecord{ID: "project", Config: domain.ProjectConfig{
+		Orchestrator: domain.RoleOverride{Harness: codex.Harness, AgentConfig: domain.AgentConfig{Model: codex.Model}},
+	}}
+	cfg := ports.SpawnConfig{ProjectID: "project", Kind: domain.KindOrchestrator, CreatedBy: domain.SessionCreatedByAutomation}
+	remaining, err := manager.selectWorkerQuotaTarget(t.Context(), &cfg, &project)
+	if err != nil || cfg.Harness != "" || remaining == nil || len(remaining) != 1 || remaining[0] != agy {
+		t.Fatalf("orchestrator admission = cfg=%+v remaining=%+v err=%v; reserve must not change its primary route", cfg, remaining, err)
+	}
+}
+
 func TestOrchestratorQuotaAllExhaustedReturnsDeferredWithResetAt(t *testing.T) {
 	now := time.Date(2026, 11, 25, 12, 0, 0, 0, time.UTC)
 	resetAt := now.Add(45 * time.Minute)

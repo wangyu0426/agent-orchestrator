@@ -446,10 +446,10 @@ func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord
 		}
 		if deferral, deferred := deferrals[issueID]; deferred && now.Before(deferral.NextCheckAt) {
 			o.logger.Debug("tracker intake: issue waiting for quota recheck",
-				"project", project.ID, "issue", issueID, "reason", deferral.Reason,
+				"project", project.ID, "issue", issueID, "admission_decision", deferral.Decision, "reason", deferral.Reason,
 				"next_check_at", deferral.NextCheckAt, "reset_hint_at", deferral.ResetHintAt,
 				"last_quota_observation_at", deferral.LastQuotaObservationAt,
-				"route_constraints", deferral.RouteConstraints)
+				"route_constraints", deferral.RouteConstraints, "quota_windows", deferral.QuotaWindows)
 			continue
 		}
 		var releaseGraphGate func()
@@ -543,10 +543,10 @@ func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord
 					o.updateScheduledIntakeStatus(ctx, schedStore, sched, domain.TrackerScheduledIntakePendingQuota, deferral.Reason, now)
 				}
 				o.logger.Info("tracker intake: issue deferred for quota",
-					"project", project.ID, "issue", issueID, "reason", deferral.Reason,
+					"project", project.ID, "issue", issueID, "admission_decision", deferral.Decision, "reason", deferral.Reason,
 					"next_check_at", deferral.NextCheckAt, "reset_hint_at", deferral.ResetHintAt,
 					"last_quota_observation_at", deferral.LastQuotaObservationAt,
-					"route_constraints", deferral.RouteConstraints)
+					"route_constraints", deferral.RouteConstraints, "quota_windows", deferral.QuotaWindows)
 				continue
 			}
 			if _, deferred := deferrals[issueID]; deferred {
@@ -626,6 +626,10 @@ func quotaDeferralFromError(projectID string, issueID domain.IssueID, err error,
 	}
 	var quotaErr *workerquota.DeferredError
 	if errors.As(err, &quotaErr) {
+		deferred.Decision = string(quotaErr.Decision)
+		if deferred.Decision == "" {
+			deferred.Decision = string(workerquota.DecisionQuotaExhausted)
+		}
 		deferred.Reason = quotaErr.Reason
 		deferred.RouteConstraints = append([]workerquota.Target(nil), quotaErr.RouteConstraints...)
 		deferred.ResetHintAt = quotaErr.RetryAt
@@ -633,8 +637,12 @@ func quotaDeferralFromError(projectID string, issueID domain.IssueID, err error,
 		for _, target := range deferred.RouteConstraints {
 			for _, window := range quotaErr.Windows[target] {
 				deferred.QuotaWindows = append(deferred.QuotaWindows, domain.TrackerIntakeQuotaWindow{
-					Target: target, ObservedAt: window.ObservedAt, ValidUntil: window.ValidUntil,
-					ResetAt: window.ResetAt, Exhausted: window.Exhausted,
+					Target: target, BucketID: window.BucketID,
+					ObservedAt: window.ObservedAt, ValidUntil: window.ValidUntil,
+					ResetAt: window.ResetAt, Remaining: window.Remaining,
+					RemainingKnown: window.RemainingKnown, ReserveFloor: window.ReserveFloor,
+					HasReserveFloor: window.HasReserveFloor,
+					Fresh:           window.Fresh, Decision: string(window.Decision), Exhausted: window.Exhausted,
 				})
 			}
 		}

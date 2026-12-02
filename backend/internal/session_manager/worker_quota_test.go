@@ -92,6 +92,91 @@ func TestWorkerQuotaSpawnPreservesExplicitOverrides(t *testing.T) {
 	}
 }
 
+func TestWorkerAdmissionReserveUsesEligibleFallbackAndReportsReservedDeferral(t *testing.T) {
+	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+	shortFloor, weeklyFloor := 20.0, 35.0
+	codex := workerquota.Target{Harness: domain.HarnessCodex, Model: "codex-model"}
+	agy := workerquota.Target{Harness: domain.HarnessAgy, Model: "agy-model", Mode: domain.SessionModeTUI}
+	fresh := func(id string, remaining, floor float64, reset time.Time) workerquota.Window {
+		return workerquota.Window{
+			BucketID: id, ObservedAt: now.Add(-time.Minute), ValidUntil: now.Add(24 * time.Hour), ResetAt: reset,
+			Remaining: remaining, RemainingKnown: true, ReserveFloor: floor, HasReserveFloor: true,
+		}
+	}
+	source := staticQuotaWindows{
+		codex: {
+			fresh("session", 20, shortFloor, now.Add(5*time.Hour)),
+			fresh("weekly", 80, weeklyFloor, now.Add(7*24*time.Hour)),
+		},
+		agy: {{ObservedAt: now.Add(-time.Minute), ValidUntil: now.Add(time.Hour)}},
+	}
+	manager := &Manager{
+		clock: func() time.Time { return now }, logger: slog.New(slog.DiscardHandler),
+		agents: fakeAgents{}, agentReadiness: quotaTestReadiness{},
+		workerQuota: &workerquota.Policy{Role: workerquota.RoleWorker, Fallbacks: []workerquota.Target{agy}, Source: source},
+	}
+	project := domain.ProjectRecord{ID: "project", Config: domain.ProjectConfig{Worker: domain.RoleOverride{
+		Harness: codex.Harness, AgentConfig: domain.AgentConfig{Model: codex.Model},
+	}}}
+
+	// Ordinary tracker admission shares the same route policy and can use an
+	// authorized fallback whose own quota evidence is eligible.
+	ordinary := ports.SpawnConfig{ProjectID: "project", Kind: domain.KindWorker, CreatedBy: domain.SessionCreatedByAutomation}
+	if _, err := manager.selectWorkerQuotaTarget(t.Context(), &ordinary, &project); err != nil ||
+		ordinary.Harness != agy.Harness || ordinary.AgentConfig.Model != agy.Model {
+		t.Fatalf("ordinary admission = %+v, want authorized AGY fallback; err=%v", ordinary, err)
+	}
+
+	// Scheduled intake can explicitly prohibit fallbacks; then a fresh reserve
+	// restriction is durable quota_reserved evidence rather than exhaustion.
+	allowFallback := false
+	scheduled := ports.SpawnConfig{
+		ProjectID: "project", Kind: domain.KindWorker, CreatedBy: domain.SessionCreatedByAutomation,
+		Harness: codex.Harness, AgentConfig: ports.AgentConfig{Model: codex.Model},
+		EnforceWorkerQuota: true, AllowQuotaFallback: &allowFallback, RequireFreshQuota: true,
+	}
+	_, err := manager.selectWorkerQuotaTarget(t.Context(), &scheduled, &project)
+	var deferred *workerquota.DeferredError
+	if !errors.As(err, &deferred) || deferred.Decision != workerquota.DecisionQuotaReserved ||
+		deferred.Reason != "no otherwise-compatible worker route is admissible; at least one route is at or below its configured quota reserve floor" ||
+		len(deferred.RouteConstraints) != 1 || deferred.RouteConstraints[0] != codex {
+		t.Fatalf("scheduled deferral = %+v, err=%v", deferred, err)
+	}
+	if !deferred.RetryAt.Equal(now.Add(5*time.Hour)) || deferred.Windows[codex][0].Decision != workerquota.DecisionQuotaReserved ||
+		deferred.Windows[codex][1].Decision != workerquota.DecisionAllowed {
+		t.Fatalf("scheduled deferral evidence = %+v, want 5h blocker and reset hint", deferred)
+	}
+
+	// If one of the fallback's own shared windows is at its floor, it is also
+	// excluded even though the primary is already restricted.
+	agyFloor := 10.0
+	source[agy] = []workerquota.Window{
+		{BucketID: "provider-window", ObservedAt: now, ValidUntil: now.Add(time.Hour), Remaining: 10, RemainingKnown: true, ReserveFloor: agyFloor, HasReserveFloor: true},
+		{BucketID: "weekly", ObservedAt: now, ValidUntil: now.Add(time.Hour), Remaining: 80, RemainingKnown: true, ReserveFloor: weeklyFloor, HasReserveFloor: true},
+	}
+	project.Config.Worker.AgentConfig.Model = codex.Model
+	ordinary = ports.SpawnConfig{ProjectID: "project", Kind: domain.KindWorker, CreatedBy: domain.SessionCreatedByAutomation}
+	_, err = manager.selectWorkerQuotaTarget(t.Context(), &ordinary, &project)
+	var allReserved *workerquota.DeferredError
+	if !errors.As(err, &allReserved) || allReserved.Decision != workerquota.DecisionQuotaReserved || ordinary.Harness != "" {
+		t.Fatalf("all routes at reserve floors = cfg=%+v deferral=%+v err=%v", ordinary, deferred, err)
+	}
+
+	// A reserved route remains distinguishable when another configured route
+	// cannot be admitted because its own reserve evidence is unavailable.
+	source[agy] = []workerquota.Window{{
+		BucketID: "provider-window", ReserveFloor: agyFloor, HasReserveFloor: true,
+	}}
+	ordinary = ports.SpawnConfig{ProjectID: "project", Kind: domain.KindWorker, CreatedBy: domain.SessionCreatedByAutomation}
+	_, err = manager.selectWorkerQuotaTarget(t.Context(), &ordinary, &project)
+	var mixed *workerquota.DeferredError
+	if !errors.As(err, &mixed) || mixed.Decision != workerquota.DecisionQuotaReserved ||
+		mixed.Windows[agy][0].Decision != workerquota.DecisionEvidenceUnknown ||
+		mixed.Reason != "no otherwise-compatible worker route is admissible; at least one route is at or below its configured quota reserve floor" {
+		t.Fatalf("mixed reserve and unknown routes = deferral=%+v err=%v", mixed, err)
+	}
+}
+
 func TestWorkerQuotaDoesNotDeferForExhaustionWhenFallbackIsUnready(t *testing.T) {
 	now := time.Now()
 	source := &testQuotaSource{now: now, blocked: map[domain.AgentHarness]bool{domain.HarnessCodex: true}}

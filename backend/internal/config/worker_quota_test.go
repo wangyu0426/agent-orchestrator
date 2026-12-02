@@ -4,7 +4,22 @@ import (
 	"testing"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+	"github.com/aoagents/agent-orchestrator/backend/internal/workerquota"
 )
+
+func TestWorkerQuotaConfigParsesAccountScopedReserveFloors(t *testing.T) {
+	t.Setenv("AO_QUOTUM_BINDINGS", "{\"codex\":{\"sourceId\":\"computer-source\",\"reserveFloors\":{\"session\":20,\"weekly\":10},\"accounts\":{\"saved-account\":{\"sourceId\":\"saved-source\",\"reserveFloors\":{\"session\":30,\"weekly\":15}}}}}")
+	var bindings map[domain.AgentHarness]workerquota.Binding
+	if err := workerQuotaJSON("AO_QUOTUM_BINDINGS", &bindings); err != nil {
+		t.Fatalf("parse reserve config: %v", err)
+	}
+	computer := bindings[domain.HarnessCodex]
+	saved := computer.Accounts["saved-account"]
+	if computer.SourceID != "computer-source" || computer.ReserveFloors["session"] != 20 || computer.ReserveFloors["weekly"] != 10 ||
+		saved.SourceID != "saved-source" || saved.ReserveFloors["session"] != 30 || saved.ReserveFloors["weekly"] != 15 {
+		t.Fatalf("bindings = %+v, want independent computer and saved account floors", bindings)
+	}
+}
 
 func TestWorkerQuotaConfigIsOptIn(t *testing.T) {
 	t.Setenv("AO_WORKER_QUOTA_FAILOVER", "")
