@@ -185,6 +185,57 @@ func TestCodexEfficiencyRolloutReplayAndAttribution(t *testing.T) {
 	}
 }
 
+func TestCodexEfficiencyWaitsForIncompleteOlderSegment(t *testing.T) {
+	ctx := t.Context()
+	since := parseUsageTimestamp("2026-12-01T00:00:00Z")
+	store, _ := seedUsageTestSession(t, t.TempDir(), "segments", domain.HarnessCodex, domain.ActivityIdle, codexEfficiencyWorkerID, since)
+	home := t.TempDir()
+	sessions := filepath.Join(home, "sessions")
+	mustNoError(t, os.Mkdir(sessions, 0o700))
+	older := filepath.Join(sessions, "rollout-2026-12-01T02-00-00-"+codexEfficiencyWorkerID+".jsonl")
+	later := filepath.Join(sessions, "rollout-2026-12-01T02-00-06-"+codexEfficiencyWorkerID+".jsonl")
+
+	fixture, err := os.ReadFile(filepath.Join("testdata", "codex-efficiency.jsonl"))
+	mustNoError(t, err)
+	lines := strings.Split(string(fixture), "\n")
+	last := lines[5] // The last-only 15-token increment in the older segment.
+	cut := len(last) - 10
+	mustNoError(t, os.WriteFile(older, []byte(strings.Join(lines[:4], "\n")+"\n"+last[:cut]), 0o600))
+	mustNoError(t, os.WriteFile(later, []byte(lines[0]+"\n"+strings.Join(lines[8:12], "\n")+"\n"), 0o600))
+
+	collector := NewCodexEfficiencyCollector(store, []string{home})
+	reader := usagesvc.NewCodexEfficiencyReader(store)
+	poll := func() domain.CodexEfficiencyReport {
+		t.Helper()
+		mustNoError(t, collector.Poll(ctx))
+		report, err := reader.Efficiency(ctx, since, since.Add(24*time.Hour), "")
+		mustNoError(t, err)
+		return report
+	}
+
+	// The first poll advances to the partial line. The second makes no progress.
+	for i := range 2 {
+		report := poll()
+		if len(report.Groups) != 1 || report.Groups[0].Events != 1 {
+			t.Fatalf("poll %d collected the later segment before the older record was complete: %+v", i+1, report.Groups)
+		}
+		assertCodexEfficiencyCounter(t, report.Groups[0].Total, 120)
+	}
+
+	appendJSONLRecord(t, older, []byte(last[cut:]))
+	report := poll()
+	if len(report.Groups) != 2 {
+		t.Fatalf("expected usage from both segments after completing the record: %+v", report.Groups)
+	}
+	want := map[string]int64{"gpt-6-luna": 135, "gpt-6.1-terra": 53}
+	for _, group := range report.Groups {
+		assertCodexEfficiencyCounter(t, group.Total, want[group.Model])
+	}
+	if replay := poll(); !reflect.DeepEqual(replay, report) {
+		t.Fatalf("repeated poll changed segment totals: %+v", replay.Groups)
+	}
+}
+
 func assertCodexEfficiencyCounter(t *testing.T, got *int64, want int64) {
 	t.Helper()
 	if want < 0 && got == nil {

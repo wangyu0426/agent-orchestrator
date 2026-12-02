@@ -198,8 +198,13 @@ func (c *CodexEfficiencyCollector) pollFile(ctx context.Context, root *os.Root, 
 		return false, nil
 	}
 	chunk, err := readJSONLChunkFromSnapshot(ctx, file, stat.Size(), state.Offset, 2*defaultRecordBytes, defaultRecordBytes, state.Discarding)
-	if err != nil || chunk.nextOffset == state.Offset {
+	if err != nil {
 		return false, err
+	}
+	// A partial trailing record can leave unread bytes at the snapshot's EOF.
+	more := chunk.nextOffset < chunk.fileSize
+	if chunk.nextOffset == state.Offset {
+		return more, nil
 	}
 	watermark, err := c.store.GetCodexEfficiencyWatermark(ctx, nativeID)
 	if err != nil {
@@ -241,7 +246,7 @@ func (c *CodexEfficiencyCollector) pollFile(ctx context.Context, root *os.Root, 
 	if err != nil {
 		return false, err
 	}
-	return !chunk.readToEOF, c.store.ApplyCodexEfficiencyChunk(ctx, key, string(encoded), nativeID, string(encodedWatermark), batch.events, batch.snapshots)
+	return more, c.store.ApplyCodexEfficiencyChunk(ctx, key, string(encoded), nativeID, string(encodedWatermark), batch.events, batch.snapshots)
 }
 
 const codexEfficiencyAnchorBytes = 256
