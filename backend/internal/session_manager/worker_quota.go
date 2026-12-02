@@ -142,6 +142,7 @@ func (m *Manager) selectWorkerQuota(ctx context.Context, cfg *ports.SpawnConfig,
 		if cfg.RequireFreshQuota {
 			return quotaSelection{}, &workerquota.DeferredError{
 				Role:             role,
+				Decision:         workerquota.DecisionEvidenceUnknown,
 				Reason:           "quota observation is stale or unavailable",
 				RouteConstraints: append([]workerquota.Target(nil), targets...),
 			}
@@ -150,7 +151,10 @@ func (m *Manager) selectWorkerQuota(ctx context.Context, cfg *ports.SpawnConfig,
 	}
 	if len(targets) == 0 {
 		if cfg.RequireFreshQuota {
-			return quotaSelection{}, &workerquota.DeferredError{Role: role, Reason: "quota observation is stale or unavailable"}
+			return quotaSelection{}, &workerquota.DeferredError{
+				Role: role, Decision: workerquota.DecisionEvidenceUnknown,
+				Reason: "quota observation is stale or unavailable",
+			}
 		}
 		return quotaSelection{}, nil
 	}

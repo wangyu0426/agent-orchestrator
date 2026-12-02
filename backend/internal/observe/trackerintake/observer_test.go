@@ -1370,6 +1370,22 @@ func TestTrackerIntakeReserveDeferralRechecksEveryFreshWindow(t *testing.T) {
 	}
 }
 
+func TestQuotaDeferralPersistsUnknownEvidenceDecision(t *testing.T) {
+	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+	deferred := &workerquota.DeferredError{
+		Role: workerquota.RoleWorker, Decision: workerquota.DecisionEvidenceUnknown,
+		Reason: "quota observation is stale or unavailable",
+	}
+	err := fmt.Errorf("spawn: %w", deferred)
+	apiError := apierr.Unavailable("WORKER_QUOTA_DEFERRED", deferred.Error())
+	apiError.Cause = deferred
+
+	got := quotaDeferralFromError("demo", domain.IssueID("github:acme/demo#10"), err, apiError, now, time.Minute)
+	if got.Decision != string(workerquota.DecisionEvidenceUnknown) || got.Reason != deferred.Reason {
+		t.Fatalf("durable quota deferral = %+v; want evidence-unavailable decision", got)
+	}
+}
+
 func TestTrackerIntakeClearsQuotaDeferralWhenIssueIsUnassigned(t *testing.T) {
 	for _, tc := range []struct {
 		name   string

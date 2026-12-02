@@ -184,3 +184,33 @@ func TestScheduledQuotaRejectsMixedFreshAndUnknownWindows(t *testing.T) {
 		t.Fatal("rejected complete fresh windows")
 	}
 }
+
+func TestScheduledQuotaMissingPolicyOrRoutesReportsUnknownEvidence(t *testing.T) {
+	allowFallback := false
+	project := domain.ProjectRecord{ID: "demo"}
+	tests := []struct {
+		name   string
+		policy *workerquota.Policy
+	}{
+		{name: "missing policy"},
+		{name: "empty target set", policy: &workerquota.Policy{Role: workerquota.RoleWorker}},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			manager := &Manager{
+				logger:      slog.New(slog.DiscardHandler),
+				workerQuota: test.policy,
+			}
+			cfg := ports.SpawnConfig{
+				ProjectID: "demo", Kind: domain.KindWorker, CreatedBy: domain.SessionCreatedByAutomation,
+				EnforceWorkerQuota: true, AllowQuotaFallback: &allowFallback, RequireFreshQuota: true,
+			}
+			_, err := manager.selectWorkerQuota(context.Background(), &cfg, &project)
+			var deferred *workerquota.DeferredError
+			if !errors.As(err, &deferred) || deferred.Decision != workerquota.DecisionEvidenceUnknown ||
+				deferred.Reason != "quota observation is stale or unavailable" {
+				t.Fatalf("scheduled deferral = %+v, err=%v; want unavailable evidence", deferred, err)
+			}
+		})
+	}
+}

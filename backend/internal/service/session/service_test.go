@@ -4178,6 +4178,19 @@ func TestToSpawnAPIErrorRetainsQuotaDeferralDiagnostics(t *testing.T) {
 	}
 }
 
+func TestToSpawnAPIErrorPreservesUnknownQuotaDecision(t *testing.T) {
+	deferred := &workerquota.DeferredError{
+		Role: workerquota.RoleWorker, Decision: workerquota.DecisionEvidenceUnknown,
+		Reason: "quota observation is stale or unavailable",
+	}
+	mapped := toSpawnAPIError(deferred)
+	var apiError *apierr.Error
+	if !errors.As(mapped, &apiError) || apiError.Code != "WORKER_QUOTA_DEFERRED" ||
+		apiError.Details["admissionDecision"] != workerquota.DecisionEvidenceUnknown {
+		t.Fatalf("mapped error = %#v, want quota_evidence_unavailable details", mapped)
+	}
+}
+
 func TestToAPIErrorDefaultsUnownedErrorsToHTTP(t *testing.T) {
 	mapped := toAPIError(errors.New("pre-admission storage unavailable"))
 	if got := ownership.OwnerOf(mapped); got != ownership.OwnerHTTP {
