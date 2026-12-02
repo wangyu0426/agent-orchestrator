@@ -65,6 +65,7 @@ type lifecycleStack struct {
 	turnFailureDone  <-chan struct{}
 	artifactsDone    <-chan struct{}
 	autoReviewDone   <-chan struct{}
+	nativeReviewDone <-chan struct{}
 	scmDone          <-chan struct{}
 	trackerDone      <-chan struct{}
 	dependencyDone   <-chan struct{}
@@ -232,6 +233,9 @@ func (l *lifecycleStack) Stop() {
 	if l.autoReviewDone != nil {
 		<-l.autoReviewDone
 	}
+	if l.nativeReviewDone != nil {
+		<-l.nativeReviewDone
+	}
 	if l.scmDone != nil {
 		<-l.scmDone
 	}
@@ -349,7 +353,7 @@ func telemetryEmitsSpawned(cfg config.Config) bool {
 // (issue #2685). The returned service is mounted at httpd APIDeps.Sessions.
 // It also returns the manager so the caller can wire Reconcile into the boot
 // sequence.
-func startSession(ctx context.Context, cfg config.Config, ghAuth githubAuthWiring, runtime runtimeselect.Runtime, store *sqlite.Store, lcm *lifecycle.Manager, artifactVersions *artifactversions.Capturer, messenger ports.AgentMessenger, telemetry ports.EventSink, notifications notificationSink, agents ports.AgentResolver, agentReadiness ports.AgentReadinessProvider, previewLifecycle sessionmanager.PreviewLifecycle, browserLifecycle sessionmanager.BrowserLifecycle, browserCapabilities sessionmanager.BrowserCapabilityIssuer, chat sessionmanager.ChatLauncher, reviewerRecoveryDone <-chan struct{}, defaults sessionmanager.SessionModeDefaults, tracker ports.Tracker, codexOperationGate ports.CodexOperationGate, reviewers *reviewer.Resolver, reviewRefresher reviewsvc.ThreadRefresher, log *slog.Logger) (*sessionsvc.Service, reviewsvc.Manager, sessionLifecycle, error) {
+func startSession(ctx context.Context, cfg config.Config, ghAuth githubAuthWiring, runtime runtimeselect.Runtime, store *sqlite.Store, lcm *lifecycle.Manager, artifactVersions *artifactversions.Capturer, messenger ports.AgentMessenger, telemetry ports.EventSink, notifications notificationSink, agents ports.AgentResolver, agentReadiness ports.AgentReadinessProvider, previewLifecycle sessionmanager.PreviewLifecycle, browserLifecycle sessionmanager.BrowserLifecycle, browserCapabilities sessionmanager.BrowserCapabilityIssuer, chat sessionmanager.ChatLauncher, reviewerRecoveryDone <-chan struct{}, defaults sessionmanager.SessionModeDefaults, tracker ports.Tracker, codexOperationGate ports.CodexOperationGate, reviewers *reviewer.Resolver, reviewRefresher reviewsvc.ThreadRefresher, log *slog.Logger) (*sessionsvc.Service, *reviewsvc.Service, sessionLifecycle, error) {
 	gitWS, err := gitworktree.New(gitworktree.Options{
 		// Per-session worktrees live under the data dir, so a single AO_DATA_DIR
 		// override moves all durable per-user state together.
@@ -477,7 +481,29 @@ func startSession(ctx context.Context, cfg config.Config, ghAuth githubAuthWirin
 		reviewsvc.WithCodexAccountOperationGate(codexOperationGate),
 	}
 	if ghAuth.nativeReviewer != nil {
-		reviewOpts = append(reviewOpts, reviewsvc.WithNativeReviewSubmitter(ghAuth.nativeReviewer))
+		reviewOpts = append(reviewOpts, reviewsvc.WithNativeReviewSubmitter(ghAuth.nativeReviewer),
+			reviewsvc.WithNativeReviewHandoff(func(ctx context.Context, run domain.ReviewRun, message string, admit func(context.Context, bool) error) (string, error) {
+				rec, found, err := store.GetSession(ctx, run.SessionID)
+				if err != nil || !found {
+					return "worker_unavailable", err
+				}
+				var quotaPaused bool
+				if domain.NormalizeSessionMode(rec.Mode) == domain.SessionModeChat {
+					if launcher, ok := chat.(chatLauncher); ok && launcher.svc != nil {
+						quotaPaused, err = launcher.svc.ReviewFeedbackQuotaPaused(ctx, rec)
+					}
+				} else if agents != nil {
+					failure, _, probeErr := (workerQuotaSweep{agents: agents}).failure(ctx, rec)
+					quotaPaused, err = !failure.At.IsZero(), probeErr
+				}
+				if err != nil {
+					return "", err
+				}
+				if quotaPaused {
+					return "worker_quota", nil
+				}
+				return mgr.DeliverReviewFeedback(ctx, run, message, admit)
+			}))
 	}
 	if scmProvider != nil {
 		reviewOpts = append(reviewOpts,

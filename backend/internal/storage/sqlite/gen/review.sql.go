@@ -147,6 +147,52 @@ func (q *Queries) ClearReviewerHandleByHarness(ctx context.Context, arg ClearRev
 	return err
 }
 
+const commitNativeReviewVerdict = `-- name: CommitNativeReviewVerdict :execrows
+UPDATE review_run
+SET status = 'complete', verdict = ?1, body = ?2, completed_at = CURRENT_TIMESTAMP,
+    github_review_state = 'PENDING', github_review_request_fingerprint = ?3,
+    github_review_event = ?4, github_review_comments = ?5, github_review_expected_actor = ?6,
+    github_review_pr_author = ?7, auto_inject_review = ?8, worker_handoff = ?9
+WHERE id = ?10 AND status = 'running'
+  AND (github_review_request_fingerprint = '' OR github_review_request_fingerprint = ?3)
+  AND EXISTS (
+      SELECT 1 FROM pr WHERE pr.url = review_run.pr_url AND pr.session_id = review_run.session_id
+        AND pr.head_sha = review_run.target_sha COLLATE NOCASE AND pr.pr_state IN ('open', 'draft')
+  )
+`
+
+type CommitNativeReviewVerdictParams struct {
+	Verdict                   domain.ReviewVerdict
+	Body                      string
+	Fingerprint               string
+	GithubReviewEvent         string
+	GithubReviewComments      string
+	GithubReviewExpectedActor string
+	GithubReviewPRAuthor      string
+	AutoInjectReview          bool
+	WorkerHandoff             string
+	ID                        string
+}
+
+func (q *Queries) CommitNativeReviewVerdict(ctx context.Context, arg CommitNativeReviewVerdictParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, commitNativeReviewVerdict,
+		arg.Verdict,
+		arg.Body,
+		arg.Fingerprint,
+		arg.GithubReviewEvent,
+		arg.GithubReviewComments,
+		arg.GithubReviewExpectedActor,
+		arg.GithubReviewPRAuthor,
+		arg.AutoInjectReview,
+		arg.WorkerHandoff,
+		arg.ID,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
 const failUnsubmittedReviewBatchForChatTurn = `-- name: FailUnsubmittedReviewBatchForChatTurn :exec
 UPDATE review_run SET
   status = 'failed',
@@ -336,7 +382,7 @@ func (q *Queries) GetReviewBySessionAndHarness(ctx context.Context, arg GetRevie
 }
 
 const getReviewRun = `-- name: GetReviewRun :one
-SELECT id, review_id, session_id, harness, pr_url, target_sha, status, verdict, body, created_at, github_review_id, delivered_at, batch_id, auto_inject_review, trigger_source, completed_at, github_review_state, github_review_author, github_review_commit_sha, github_review_error, github_review_request_fingerprint
+SELECT id, review_id, session_id, harness, pr_url, target_sha, status, verdict, body, created_at, github_review_id, delivered_at, batch_id, auto_inject_review, trigger_source, completed_at, github_review_state, github_review_author, github_review_commit_sha, github_review_error, github_review_request_fingerprint, github_review_event, github_review_comments, github_review_expected_actor, github_review_pr_author, worker_handoff
 FROM review_run WHERE id = ?
 `
 
@@ -365,12 +411,17 @@ func (q *Queries) GetReviewRun(ctx context.Context, id string) (ReviewRun, error
 		&i.GithubReviewCommitSha,
 		&i.GithubReviewError,
 		&i.GithubReviewRequestFingerprint,
+		&i.GithubReviewEvent,
+		&i.GithubReviewComments,
+		&i.GithubReviewExpectedActor,
+		&i.GithubReviewPRAuthor,
+		&i.WorkerHandoff,
 	)
 	return i, err
 }
 
 const getReviewRunBySessionPRAndSHA = `-- name: GetReviewRunBySessionPRAndSHA :one
-SELECT id, review_id, session_id, harness, pr_url, target_sha, status, verdict, body, created_at, github_review_id, delivered_at, batch_id, auto_inject_review, trigger_source, completed_at, github_review_state, github_review_author, github_review_commit_sha, github_review_error, github_review_request_fingerprint
+SELECT id, review_id, session_id, harness, pr_url, target_sha, status, verdict, body, created_at, github_review_id, delivered_at, batch_id, auto_inject_review, trigger_source, completed_at, github_review_state, github_review_author, github_review_commit_sha, github_review_error, github_review_request_fingerprint, github_review_event, github_review_comments, github_review_expected_actor, github_review_pr_author, worker_handoff
 FROM review_run WHERE session_id = ? AND pr_url = ? AND target_sha = ? ORDER BY created_at DESC LIMIT 1
 `
 
@@ -405,12 +456,17 @@ func (q *Queries) GetReviewRunBySessionPRAndSHA(ctx context.Context, arg GetRevi
 		&i.GithubReviewCommitSha,
 		&i.GithubReviewError,
 		&i.GithubReviewRequestFingerprint,
+		&i.GithubReviewEvent,
+		&i.GithubReviewComments,
+		&i.GithubReviewExpectedActor,
+		&i.GithubReviewPRAuthor,
+		&i.WorkerHandoff,
 	)
 	return i, err
 }
 
 const getReviewRunBySessionPRSHAAndHarness = `-- name: GetReviewRunBySessionPRSHAAndHarness :one
-SELECT id, review_id, session_id, harness, pr_url, target_sha, status, verdict, body, created_at, github_review_id, delivered_at, batch_id, auto_inject_review, trigger_source, completed_at, github_review_state, github_review_author, github_review_commit_sha, github_review_error, github_review_request_fingerprint
+SELECT id, review_id, session_id, harness, pr_url, target_sha, status, verdict, body, created_at, github_review_id, delivered_at, batch_id, auto_inject_review, trigger_source, completed_at, github_review_state, github_review_author, github_review_commit_sha, github_review_error, github_review_request_fingerprint, github_review_event, github_review_comments, github_review_expected_actor, github_review_pr_author, worker_handoff
 FROM review_run WHERE session_id = ? AND pr_url = ? AND target_sha = ? AND harness = ? ORDER BY created_at DESC LIMIT 1
 `
 
@@ -451,6 +507,11 @@ func (q *Queries) GetReviewRunBySessionPRSHAAndHarness(ctx context.Context, arg 
 		&i.GithubReviewCommitSha,
 		&i.GithubReviewError,
 		&i.GithubReviewRequestFingerprint,
+		&i.GithubReviewEvent,
+		&i.GithubReviewComments,
+		&i.GithubReviewExpectedActor,
+		&i.GithubReviewPRAuthor,
+		&i.WorkerHandoff,
 	)
 	return i, err
 }
@@ -759,6 +820,177 @@ func (q *Queries) ListLiveReviewerHandles(ctx context.Context) ([]ListLiveReview
 	return items, nil
 }
 
+const listNativeReviewRunsForPR = `-- name: ListNativeReviewRunsForPR :many
+SELECT id, review_id, session_id, harness, pr_url, target_sha, status, verdict, body, created_at, github_review_id, delivered_at, batch_id, auto_inject_review, trigger_source, completed_at, github_review_state, github_review_author, github_review_commit_sha, github_review_error, github_review_request_fingerprint, github_review_event, github_review_comments, github_review_expected_actor, github_review_pr_author, worker_handoff FROM review_run WHERE pr_url = ? AND github_review_event != ''
+`
+
+func (q *Queries) ListNativeReviewRunsForPR(ctx context.Context, prUrl string) ([]ReviewRun, error) {
+	rows, err := q.db.QueryContext(ctx, listNativeReviewRunsForPR, prUrl)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ReviewRun{}
+	for rows.Next() {
+		var i ReviewRun
+		if err := rows.Scan(
+			&i.ID,
+			&i.ReviewID,
+			&i.SessionID,
+			&i.Harness,
+			&i.PRURL,
+			&i.TargetSha,
+			&i.Status,
+			&i.Verdict,
+			&i.Body,
+			&i.CreatedAt,
+			&i.GithubReviewID,
+			&i.DeliveredAt,
+			&i.BatchID,
+			&i.AutoInjectReview,
+			&i.TriggerSource,
+			&i.CompletedAt,
+			&i.GithubReviewState,
+			&i.GithubReviewAuthor,
+			&i.GithubReviewCommitSha,
+			&i.GithubReviewError,
+			&i.GithubReviewRequestFingerprint,
+			&i.GithubReviewEvent,
+			&i.GithubReviewComments,
+			&i.GithubReviewExpectedActor,
+			&i.GithubReviewPRAuthor,
+			&i.WorkerHandoff,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listPendingNativeReviewHandoffs = `-- name: ListPendingNativeReviewHandoffs :many
+SELECT id, review_id, session_id, harness, pr_url, target_sha, status, verdict, body, created_at, github_review_id, delivered_at, batch_id, auto_inject_review, trigger_source, completed_at, github_review_state, github_review_author, github_review_commit_sha, github_review_error, github_review_request_fingerprint, github_review_event, github_review_comments, github_review_expected_actor, github_review_pr_author, worker_handoff FROM review_run
+WHERE worker_handoff IN ('pending', 'worker_paused', 'worker_quota',
+                         'worker_unavailable', 'delivery_deferred', 'target_unverified', 'auto_inject_paused')
+   OR (worker_handoff = '' AND verdict = 'changes_requested' AND auto_inject_review
+       AND github_review_state = 'DEGRADED' AND github_review_id = ''
+       AND github_review_request_fingerprint != ''
+       AND github_review_error LIKE 'github review: provider response did not match the requested review: stored PR author % no longer matches provider author %')
+ORDER BY completed_at, id
+`
+
+func (q *Queries) ListPendingNativeReviewHandoffs(ctx context.Context) ([]ReviewRun, error) {
+	rows, err := q.db.QueryContext(ctx, listPendingNativeReviewHandoffs)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ReviewRun{}
+	for rows.Next() {
+		var i ReviewRun
+		if err := rows.Scan(
+			&i.ID,
+			&i.ReviewID,
+			&i.SessionID,
+			&i.Harness,
+			&i.PRURL,
+			&i.TargetSha,
+			&i.Status,
+			&i.Verdict,
+			&i.Body,
+			&i.CreatedAt,
+			&i.GithubReviewID,
+			&i.DeliveredAt,
+			&i.BatchID,
+			&i.AutoInjectReview,
+			&i.TriggerSource,
+			&i.CompletedAt,
+			&i.GithubReviewState,
+			&i.GithubReviewAuthor,
+			&i.GithubReviewCommitSha,
+			&i.GithubReviewError,
+			&i.GithubReviewRequestFingerprint,
+			&i.GithubReviewEvent,
+			&i.GithubReviewComments,
+			&i.GithubReviewExpectedActor,
+			&i.GithubReviewPRAuthor,
+			&i.WorkerHandoff,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listPendingNativeReviewPublications = `-- name: ListPendingNativeReviewPublications :many
+SELECT id, review_id, session_id, harness, pr_url, target_sha, status, verdict, body, created_at, github_review_id, delivered_at, batch_id, auto_inject_review, trigger_source, completed_at, github_review_state, github_review_author, github_review_commit_sha, github_review_error, github_review_request_fingerprint, github_review_event, github_review_comments, github_review_expected_actor, github_review_pr_author, worker_handoff FROM review_run
+WHERE github_review_event != '' AND github_review_state IN ('PENDING', 'DEGRADED')
+ORDER BY completed_at, id
+`
+
+func (q *Queries) ListPendingNativeReviewPublications(ctx context.Context) ([]ReviewRun, error) {
+	rows, err := q.db.QueryContext(ctx, listPendingNativeReviewPublications)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ReviewRun{}
+	for rows.Next() {
+		var i ReviewRun
+		if err := rows.Scan(
+			&i.ID,
+			&i.ReviewID,
+			&i.SessionID,
+			&i.Harness,
+			&i.PRURL,
+			&i.TargetSha,
+			&i.Status,
+			&i.Verdict,
+			&i.Body,
+			&i.CreatedAt,
+			&i.GithubReviewID,
+			&i.DeliveredAt,
+			&i.BatchID,
+			&i.AutoInjectReview,
+			&i.TriggerSource,
+			&i.CompletedAt,
+			&i.GithubReviewState,
+			&i.GithubReviewAuthor,
+			&i.GithubReviewCommitSha,
+			&i.GithubReviewError,
+			&i.GithubReviewRequestFingerprint,
+			&i.GithubReviewEvent,
+			&i.GithubReviewComments,
+			&i.GithubReviewExpectedActor,
+			&i.GithubReviewPRAuthor,
+			&i.WorkerHandoff,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listRecoverableChatReviews = `-- name: ListRecoverableChatReviews :many
 SELECT id, session_id, project_id, harness, pr_url, reviewer_handle_id, agent_session_id, reviewer_activity_state, reviewer_launch_id, interface_mode, provider_conversation_id, controller_generation, controller_error, is_archived, created_at, updated_at
 FROM review WHERE interface_mode = 'chat' AND is_archived = FALSE AND provider_conversation_id != '' ORDER BY updated_at, id
@@ -824,7 +1056,7 @@ func (q *Queries) ListRecoverableChatReviews(ctx context.Context) ([]ListRecover
 }
 
 const listReviewRunsByBatch = `-- name: ListReviewRunsByBatch :many
-SELECT id, review_id, session_id, harness, pr_url, target_sha, status, verdict, body, created_at, github_review_id, delivered_at, batch_id, auto_inject_review, trigger_source, completed_at, github_review_state, github_review_author, github_review_commit_sha, github_review_error, github_review_request_fingerprint
+SELECT id, review_id, session_id, harness, pr_url, target_sha, status, verdict, body, created_at, github_review_id, delivered_at, batch_id, auto_inject_review, trigger_source, completed_at, github_review_state, github_review_author, github_review_commit_sha, github_review_error, github_review_request_fingerprint, github_review_event, github_review_comments, github_review_expected_actor, github_review_pr_author, worker_handoff
 FROM review_run WHERE session_id = ? AND batch_id = ? ORDER BY created_at ASC, id ASC
 `
 
@@ -864,6 +1096,11 @@ func (q *Queries) ListReviewRunsByBatch(ctx context.Context, arg ListReviewRunsB
 			&i.GithubReviewCommitSha,
 			&i.GithubReviewError,
 			&i.GithubReviewRequestFingerprint,
+			&i.GithubReviewEvent,
+			&i.GithubReviewComments,
+			&i.GithubReviewExpectedActor,
+			&i.GithubReviewPRAuthor,
+			&i.WorkerHandoff,
 		); err != nil {
 			return nil, err
 		}
@@ -879,7 +1116,7 @@ func (q *Queries) ListReviewRunsByBatch(ctx context.Context, arg ListReviewRunsB
 }
 
 const listReviewRunsBySession = `-- name: ListReviewRunsBySession :many
-SELECT id, review_id, session_id, harness, pr_url, target_sha, status, verdict, body, created_at, github_review_id, delivered_at, batch_id, auto_inject_review, trigger_source, completed_at, github_review_state, github_review_author, github_review_commit_sha, github_review_error, github_review_request_fingerprint
+SELECT id, review_id, session_id, harness, pr_url, target_sha, status, verdict, body, created_at, github_review_id, delivered_at, batch_id, auto_inject_review, trigger_source, completed_at, github_review_state, github_review_author, github_review_commit_sha, github_review_error, github_review_request_fingerprint, github_review_event, github_review_comments, github_review_expected_actor, github_review_pr_author, worker_handoff
 FROM review_run WHERE session_id = ? ORDER BY created_at DESC
 `
 
@@ -914,6 +1151,11 @@ func (q *Queries) ListReviewRunsBySession(ctx context.Context, sessionID domain.
 			&i.GithubReviewCommitSha,
 			&i.GithubReviewError,
 			&i.GithubReviewRequestFingerprint,
+			&i.GithubReviewEvent,
+			&i.GithubReviewComments,
+			&i.GithubReviewExpectedActor,
+			&i.GithubReviewPRAuthor,
+			&i.WorkerHandoff,
 		); err != nil {
 			return nil, err
 		}
@@ -993,7 +1235,7 @@ func (q *Queries) ListReviewsBySession(ctx context.Context, sessionID domain.Ses
 }
 
 const listRunningReviewRunsBySession = `-- name: ListRunningReviewRunsBySession :many
-SELECT id, review_id, session_id, harness, pr_url, target_sha, status, verdict, body, created_at, github_review_id, delivered_at, batch_id, auto_inject_review, trigger_source, completed_at, github_review_state, github_review_author, github_review_commit_sha, github_review_error, github_review_request_fingerprint
+SELECT id, review_id, session_id, harness, pr_url, target_sha, status, verdict, body, created_at, github_review_id, delivered_at, batch_id, auto_inject_review, trigger_source, completed_at, github_review_state, github_review_author, github_review_commit_sha, github_review_error, github_review_request_fingerprint, github_review_event, github_review_comments, github_review_expected_actor, github_review_pr_author, worker_handoff
 FROM review_run WHERE session_id = ? AND status = 'running' AND verdict = '' ORDER BY created_at DESC
 `
 
@@ -1028,6 +1270,11 @@ func (q *Queries) ListRunningReviewRunsBySession(ctx context.Context, sessionID 
 			&i.GithubReviewCommitSha,
 			&i.GithubReviewError,
 			&i.GithubReviewRequestFingerprint,
+			&i.GithubReviewEvent,
+			&i.GithubReviewComments,
+			&i.GithubReviewExpectedActor,
+			&i.GithubReviewPRAuthor,
+			&i.WorkerHandoff,
 		); err != nil {
 			return nil, err
 		}
@@ -1168,6 +1415,68 @@ func (q *Queries) SupersedeStaleRunningReviewRuns(ctx context.Context, arg Super
 		arg.SessionID,
 		arg.PRURL,
 		arg.TargetSha,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
+const updateNativeReviewHandoff = `-- name: UpdateNativeReviewHandoff :execrows
+UPDATE review_run
+SET worker_handoff = ?1,
+    delivered_at = CASE WHEN ?1 = 'delivered' THEN CURRENT_TIMESTAMP ELSE delivered_at END
+WHERE id = ?2 AND worker_handoff = ?3 AND status = 'complete'
+AND (NOT CAST(?4 AS BOOLEAN) OR EXISTS (
+      SELECT 1 FROM pr WHERE pr.url = review_run.pr_url AND pr.session_id = review_run.session_id
+        AND pr.head_sha = review_run.target_sha COLLATE NOCASE AND pr.pr_state IN ('open', 'draft')
+))
+`
+
+type UpdateNativeReviewHandoffParams struct {
+	NextState          string
+	ID                 string
+	PreviousState      string
+	RequireCurrentHead bool
+}
+
+func (q *Queries) UpdateNativeReviewHandoff(ctx context.Context, arg UpdateNativeReviewHandoffParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, updateNativeReviewHandoff,
+		arg.NextState,
+		arg.ID,
+		arg.PreviousState,
+		arg.RequireCurrentHead,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
+const updateNativeReviewPublication = `-- name: UpdateNativeReviewPublication :execrows
+UPDATE review_run
+SET github_review_id = ?, github_review_state = ?, github_review_author = ?,
+    github_review_commit_sha = ?, github_review_error = ?
+WHERE id = ? AND github_review_event != '' AND github_review_state IN ('PENDING', 'DEGRADED')
+`
+
+type UpdateNativeReviewPublicationParams struct {
+	GithubReviewID        string
+	GithubReviewState     string
+	GithubReviewAuthor    string
+	GithubReviewCommitSha string
+	GithubReviewError     string
+	ID                    string
+}
+
+func (q *Queries) UpdateNativeReviewPublication(ctx context.Context, arg UpdateNativeReviewPublicationParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, updateNativeReviewPublication,
+		arg.GithubReviewID,
+		arg.GithubReviewState,
+		arg.GithubReviewAuthor,
+		arg.GithubReviewCommitSha,
+		arg.GithubReviewError,
+		arg.ID,
 	)
 	if err != nil {
 		return 0, err

@@ -226,7 +226,7 @@ func (g *Guard) DeliverWithComposerCheck(
 	composerBusy func(context.Context, domain.SessionRecord) (bool, func()),
 	after func(context.Context) error,
 ) (Outcome, error) {
-	return g.sendThenChecked(ctx, id, msg, g.refuseDeliver, composerBusy, after)
+	return g.sendThenChecked(ctx, id, msg, g.refuseDeliver, composerBusy, nil, after)
 }
 
 // DeliverUnderMutation applies the same just-in-time session safety checks as
@@ -320,6 +320,20 @@ func (g *Guard) Nudge(ctx context.Context, id domain.SessionID, msg string) (Out
 	return g.send(ctx, id, msg, g.refuseNudge)
 }
 
+// NudgeTerminalWhenIdle protects the composer and makes the caller's durable
+// write reservation only after the terminal has passed admission.
+func (g *Guard) NudgeTerminalWhenIdle(ctx context.Context, id domain.SessionID, msg string, composerBusy func(context.Context, domain.SessionRecord) (bool, func()), preWrite func(context.Context, domain.SessionRecord) error) (Outcome, error) {
+	return g.sendThenChecked(ctx, id, msg, func(rec domain.SessionRecord) (Outcome, bool) {
+		if outcome, denied := g.refuseNudge(rec); denied {
+			return outcome, true
+		}
+		if domain.NormalizeSessionMode(rec.Mode) != domain.SessionModeTUI || rec.Metadata.RuntimeHandleID == "" {
+			return SuppressedUnknown, true
+		}
+		return SuppressedBusy, rec.Activity.State != domain.ActivityIdle
+	}, composerBusy, preWrite, nil)
+}
+
 // NudgeUrgent writes an AO-initiated message that must reach the agent even
 // while the session sits idle at a needs-input prompt (waiting_input) —
 // reserved for alerts where a human parked at that prompt may be exactly who
@@ -384,10 +398,10 @@ func (g *Guard) NudgeCoordination(ctx context.Context, id domain.SessionID, msg 
 // available without scraping the terminal. Fail closed: a store error
 // suppresses the write rather than pressing Enter on an unknown state.
 func (g *Guard) send(ctx context.Context, id domain.SessionID, msg string, refuse func(domain.SessionRecord) (Outcome, bool)) (Outcome, error) {
-	return g.sendThenChecked(ctx, id, msg, refuse, nil, nil)
+	return g.sendThenChecked(ctx, id, msg, refuse, nil, nil, nil)
 }
 
-func (g *Guard) sendThenChecked(ctx context.Context, id domain.SessionID, msg string, refuse func(domain.SessionRecord) (Outcome, bool), composerBusy func(context.Context, domain.SessionRecord) (bool, func()), after func(context.Context) error) (Outcome, error) {
+func (g *Guard) sendThenChecked(ctx context.Context, id domain.SessionID, msg string, refuse func(domain.SessionRecord) (Outcome, bool), composerBusy func(context.Context, domain.SessionRecord) (bool, func()), preWrite func(context.Context, domain.SessionRecord) error, after func(context.Context) error) (Outcome, error) {
 	g.leaseMu.RLock()
 	lease := g.lease
 	g.leaseMu.RUnlock()
@@ -399,7 +413,7 @@ func (g *Guard) sendThenChecked(ctx context.Context, id domain.SessionID, msg st
 		}
 		defer release()
 	}
-	outcome, err := g.sendAdmitted(ctx, id, msg, refuse, composerBusy)
+	outcome, err := g.sendAdmittedChecked(ctx, id, msg, refuse, preWrite, composerBusy)
 	if err == nil && outcome == Sent && after != nil {
 		if afterErr := after(ctx); afterErr != nil {
 			return outcome, afterErr
@@ -439,11 +453,6 @@ func (g *Guard) sendAdmittedChecked(ctx context.Context, id domain.SessionID, ms
 		g.logger.Info("sessionguard: write suppressed", "sessionID", id, "reason", outcome.String(), "state", string(rec.Activity.State))
 		return outcome, nil
 	}
-	if preWrite != nil {
-		if err := preWrite(ctx, rec); err != nil {
-			return SuppressedUnknown, fmt.Errorf("guard %s: pre-write check: %w", id, err)
-		}
-	}
 	// Composer-occupancy check runs last, under the held input lease and on the
 	// just-read record: an unsent human draft here must not be concatenated with
 	// the delivered message (#5711). It refuses only on a positively proven draft.
@@ -457,6 +466,11 @@ func (g *Guard) sendAdmittedChecked(ctx context.Context, id domain.SessionID, ms
 		if busy {
 			g.logger.Info("sessionguard: write suppressed", "sessionID", id, "reason", SuppressedComposerBusy.String(), "state", string(rec.Activity.State))
 			return SuppressedComposerBusy, nil
+		}
+	}
+	if preWrite != nil {
+		if err := preWrite(ctx, rec); err != nil {
+			return SuppressedUnknown, fmt.Errorf("guard %s: pre-write check: %w", id, err)
 		}
 	}
 	// A cancelled probe reports "no draft" so it fails open, but its caller is

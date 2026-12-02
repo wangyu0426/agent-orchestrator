@@ -51,6 +51,10 @@ type testReview struct {
 
 type reviewServer struct {
 	headSHA               string
+	pullAuthor            string
+	pullAuthorType        string
+	pullState             string
+	merged                bool
 	actor                 string
 	reviewerActor         string
 	reviews               []testReview
@@ -79,9 +83,20 @@ func (s *reviewServer) handler(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, `{"message":"temporary head lookup failure"}`, http.StatusInternalServerError)
 			return
 		}
+		author, actorType, state := s.pullAuthor, s.pullAuthorType, s.pullState
+		if author == "" {
+			author = "worker[bot]"
+		}
+		if actorType == "" {
+			actorType = "Bot"
+		}
+		if state == "" {
+			state = "open"
+		}
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"head": map[string]string{"sha": s.headSHA},
-			"user": map[string]string{"login": "worker[bot]"},
+			"head":  map[string]string{"sha": s.headSHA},
+			"user":  map[string]any{"login": author, "type": actorType, "id": 128},
+			"state": state, "merged": s.merged,
 		})
 	case r.Method == http.MethodGet && r.URL.Path == "/repos/org/repo/pulls/7/reviews":
 		s.reviewLookups++
@@ -177,7 +192,7 @@ func TestSubmitUsesNativeEventActorHeadAndVerifiesState(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.event, func(t *testing.T) {
 			server := &reviewServer{headSHA: testHead, actor: "reviewer-app[bot]"}
-			submitter, app := makeSubmitter(t, server, "worker-app[bot]")
+			submitter, app := makeSubmitter(t, server, "worker[bot]")
 			result, err := submitter.Submit(context.Background(), submitRequest(tt.event))
 			if err != nil {
 				t.Fatalf("Submit: %v", err)
@@ -220,7 +235,7 @@ func TestSubmitRejectsSameEffectiveActorAndUnauthorizedRepository(t *testing.T) 
 	})
 	t.Run("repository outside allowlist", func(t *testing.T) {
 		server := &reviewServer{headSHA: testHead, actor: "reviewer-app[bot]"}
-		submitter, app := makeSubmitter(t, server, "worker-app[bot]")
+		submitter, app := makeSubmitter(t, server, "worker[bot]")
 		request := submitRequest(EventApprove)
 		request.PRURL = "https://github.com/other/repo/pull/7"
 		_, err := submitter.Submit(context.Background(), request)
@@ -233,7 +248,7 @@ func TestSubmitRejectsSameEffectiveActorAndUnauthorizedRepository(t *testing.T) 
 func TestSubmitRejectsStaleHeadAndProviderPermissionFailure(t *testing.T) {
 	t.Run("stale head", func(t *testing.T) {
 		server := &reviewServer{headSHA: strings.Repeat("b", 40), actor: "reviewer-app[bot]"}
-		submitter, _ := makeSubmitter(t, server, "worker-app[bot]")
+		submitter, _ := makeSubmitter(t, server, "worker[bot]")
 		_, err := submitter.Submit(context.Background(), submitRequest(EventApprove))
 		if !errors.Is(err, ErrStaleHead) || server.posts != 0 {
 			t.Fatalf("Submit err=%v posts=%d; want stale-head error without POST", err, server.posts)
@@ -241,7 +256,7 @@ func TestSubmitRejectsStaleHeadAndProviderPermissionFailure(t *testing.T) {
 	})
 	t.Run("provider rejects review", func(t *testing.T) {
 		server := &reviewServer{headSHA: testHead, actor: "reviewer-app[bot]", rejectPost: true}
-		submitter, _ := makeSubmitter(t, server, "worker-app[bot]")
+		submitter, _ := makeSubmitter(t, server, "worker[bot]")
 		_, err := submitter.Submit(context.Background(), submitRequest(EventRequestChanges))
 		if !errors.Is(err, ErrProviderRejected) || server.posts != 1 {
 			t.Fatalf("Submit err=%v posts=%d; want explicit provider rejection", err, server.posts)
@@ -282,7 +297,7 @@ func TestSubmitMarksPrePostFailures(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			server := &reviewServer{headSHA: testHead, actor: "reviewer-app[bot]"}
-			submitter, app := makeSubmitter(t, server, "worker-app[bot]")
+			submitter, app := makeSubmitter(t, server, "worker[bot]")
 			tc.configure(server, app)
 			_, err := submitter.Submit(context.Background(), submitRequest(EventRequestChanges))
 			if !errors.Is(err, ErrPrePostFailure) || server.posts != 0 {
@@ -294,7 +309,7 @@ func TestSubmitMarksPrePostFailures(t *testing.T) {
 
 func TestSubmitTreatsUnauthorizedPostAsKnownNotPosted(t *testing.T) {
 	server := &reviewServer{headSHA: testHead, actor: "reviewer-app[bot]", unauthorizedPost: true}
-	submitter, app := makeSubmitter(t, server, "worker-app[bot]")
+	submitter, app := makeSubmitter(t, server, "worker[bot]")
 	_, err := submitter.Submit(context.Background(), submitRequest(EventRequestChanges))
 	if !errors.Is(err, ErrPrePostFailure) || errors.Is(err, ErrReviewLookupUncertain) {
 		t.Fatalf("Submit err=%v; want known not-posted error without ambiguous lookup", err)
@@ -306,7 +321,7 @@ func TestSubmitTreatsUnauthorizedPostAsKnownNotPosted(t *testing.T) {
 
 func TestSubmitRecoversAmbiguousDeliveryAndRejectsContradictoryRetry(t *testing.T) {
 	server := &reviewServer{headSHA: testHead, actor: "reviewer-app[bot]", losePostResponse: true}
-	submitter, _ := makeSubmitter(t, server, "worker-app[bot]")
+	submitter, _ := makeSubmitter(t, server, "worker[bot]")
 	first, err := submitter.Submit(context.Background(), submitRequest(EventRequestChanges))
 	if err != nil || first.State != "CHANGES_REQUESTED" {
 		t.Fatalf("ambiguous delivery recovery = %+v err=%v", first, err)
@@ -323,7 +338,7 @@ func TestSubmitRecoversAmbiguousDeliveryAndRejectsContradictoryRetry(t *testing.
 
 func TestSubmitAmbiguousDeliveryWithFailedLookupRemainsRetryable(t *testing.T) {
 	server := &reviewServer{headSHA: testHead, actor: "reviewer-app[bot]", losePostResponse: true, rejectLookupAfterPost: true}
-	submitter, _ := makeSubmitter(t, server, "worker-app[bot]")
+	submitter, _ := makeSubmitter(t, server, "worker[bot]")
 	if _, err := submitter.Submit(context.Background(), submitRequest(EventRequestChanges)); !errors.Is(err, ErrReviewLookupUncertain) || errors.Is(err, ErrProviderRejected) || errors.Is(err, ErrPrePostFailure) {
 		t.Fatalf("ambiguous result err=%v, want lookup-uncertain without permanent provider rejection", err)
 	}
@@ -337,7 +352,7 @@ func TestSubmitAmbiguousDeliveryWithFailedLookupRemainsRetryable(t *testing.T) {
 
 func TestSubmitRejectsUnverifiedProviderResponse(t *testing.T) {
 	server := &reviewServer{headSHA: testHead, actor: "someone-else[bot]", reviewerActor: "reviewer-app[bot]"}
-	submitter, _ := makeSubmitter(t, server, "worker-app[bot]")
+	submitter, _ := makeSubmitter(t, server, "worker[bot]")
 	_, err := submitter.Submit(context.Background(), submitRequest(EventApprove))
 	if !errors.Is(err, ErrUnverifiedReview) || server.posts != 1 {
 		t.Fatalf("Submit err=%v posts=%d; want unverified actor rejection", err, server.posts)
@@ -358,5 +373,55 @@ func TestNewRejectsInsecureRemoteAPIBase(t *testing.T) {
 	_, err := New(Config{ReviewerApp: &testApp{}, Repositories: []string{"org/repo"}, APIBaseURL: "http://api.example.test"})
 	if !errors.Is(err, ErrInvalidRequest) {
 		t.Fatalf("New remote HTTP API base err=%v, want ErrInvalidRequest", err)
+	}
+}
+
+func TestWorkerAppActorProjectionIsProviderScoped(t *testing.T) {
+	for _, tc := range []struct {
+		name, configured, observed, kind, stored string
+		err                                      error
+	}{
+		{name: "PoR GraphQL to REST", configured: "yu-ao-worker[bot]", observed: "yu-ao-worker[bot]", kind: "Bot", stored: "yu-ao-worker"},
+		{name: "canonical bot", configured: "yu-ao-worker[bot]", observed: "yu-ao-worker[bot]", kind: "Bot", stored: "yu-ao-worker[bot]"},
+		{name: "exact human login", configured: "yu-ao-worker[bot]", observed: "yu-ao-worker", kind: "User", stored: "yu-ao-worker"},
+		{name: "unconfigured bot", observed: "yu-ao-worker[bot]", kind: "Bot", stored: "yu-ao-worker", err: ErrUnverifiedActor},
+		{name: "other bot", configured: "another[bot]", observed: "yu-ao-worker[bot]", kind: "Bot", stored: "yu-ao-worker", err: ErrUnverifiedActor},
+		{name: "other canonical bot", configured: "another[bot]", observed: "yu-ao-worker[bot]", kind: "Bot", stored: "yu-ao-worker[bot]", err: ErrUnverifiedActor},
+		{name: "lookalike", configured: "yu-ao-worker[bot]", observed: "yu-ao-worker[bot]", kind: "User", stored: "yu-ao-worker", err: ErrUnverifiedActor},
+		{name: "different stored actor", configured: "yu-ao-worker[bot]", observed: "yu-ao-worker[bot]", kind: "Bot", stored: "someone", err: ErrUnverifiedActor},
+		{name: "self review despite projected author", configured: "yu-ao-worker[bot]", observed: "reviewer-app[bot]", kind: "Bot", stored: "reviewer-app", err: ErrSameActor},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := &reviewServer{headSHA: testHead, actor: "reviewer-app[bot]", pullAuthor: tc.observed, pullAuthorType: tc.kind}
+			submitter, _ := makeSubmitter(t, server, tc.configured)
+			request := submitRequest(EventRequestChanges)
+			request.PRAuthor = tc.stored
+			target, err := submitter.Validate(context.Background(), request)
+			if !errors.Is(err, tc.err) || (err == nil && target.Author != tc.observed) || server.posts != 0 {
+				t.Fatalf("preflight target=%+v err=%v posts=%d, want %v", target, err, server.posts, tc.err)
+			}
+		})
+	}
+}
+
+func TestSubmitChecksOpenHeadAndLocalAdmissionBeforePosting(t *testing.T) {
+	for _, tc := range []struct {
+		name, state string
+		merged      bool
+		err         error
+	}{
+		{name: "closed", state: "closed", err: ErrClosedPR},
+		{name: "merged", state: "closed", merged: true, err: ErrClosedPR},
+		{name: "ownership moved", state: "open", err: ErrRepositoryForbidden},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := &reviewServer{headSHA: testHead, actor: "reviewer-app[bot]", pullState: tc.state, merged: tc.merged}
+			submitter, _ := makeSubmitter(t, server, "worker[bot]")
+			req := submitRequest(EventRequestChanges)
+			req.BeforePost = func(context.Context) error { return ErrRepositoryForbidden }
+			if _, err := submitter.Submit(context.Background(), req); !errors.Is(err, tc.err) || server.posts != 0 {
+				t.Fatalf("Submit err=%v posts=%d, want %v without POST", err, server.posts, tc.err)
+			}
+		})
 	}
 }

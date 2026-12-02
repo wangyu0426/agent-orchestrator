@@ -24135,6 +24135,8 @@ components:
           type: string
         verdict:
           type: string
+        workerHandoff:
+          type: string
       required:
       - id
       - reviewId

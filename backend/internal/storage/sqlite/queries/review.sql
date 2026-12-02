@@ -112,27 +112,27 @@ UPDATE review_run SET status = 'cancelled', body = ?, completed_at = CURRENT_TIM
 UPDATE review_run SET status = 'cancelled', body = ?, completed_at = CURRENT_TIMESTAMP WHERE session_id = ? AND harness = ? AND status = 'running' AND verdict = '' AND github_review_request_fingerprint = '';
 
 -- name: GetReviewRun :one
-SELECT id, review_id, session_id, harness, pr_url, target_sha, status, verdict, body, created_at, github_review_id, delivered_at, batch_id, auto_inject_review, trigger_source, completed_at, github_review_state, github_review_author, github_review_commit_sha, github_review_error, github_review_request_fingerprint
+SELECT id, review_id, session_id, harness, pr_url, target_sha, status, verdict, body, created_at, github_review_id, delivered_at, batch_id, auto_inject_review, trigger_source, completed_at, github_review_state, github_review_author, github_review_commit_sha, github_review_error, github_review_request_fingerprint, github_review_event, github_review_comments, github_review_expected_actor, github_review_pr_author, worker_handoff
 FROM review_run WHERE id = ?;
 
 -- name: GetReviewRunBySessionPRAndSHA :one
-SELECT id, review_id, session_id, harness, pr_url, target_sha, status, verdict, body, created_at, github_review_id, delivered_at, batch_id, auto_inject_review, trigger_source, completed_at, github_review_state, github_review_author, github_review_commit_sha, github_review_error, github_review_request_fingerprint
+SELECT id, review_id, session_id, harness, pr_url, target_sha, status, verdict, body, created_at, github_review_id, delivered_at, batch_id, auto_inject_review, trigger_source, completed_at, github_review_state, github_review_author, github_review_commit_sha, github_review_error, github_review_request_fingerprint, github_review_event, github_review_comments, github_review_expected_actor, github_review_pr_author, worker_handoff
 FROM review_run WHERE session_id = ? AND pr_url = ? AND target_sha = ? ORDER BY created_at DESC LIMIT 1;
 
 -- name: GetReviewRunBySessionPRSHAAndHarness :one
-SELECT id, review_id, session_id, harness, pr_url, target_sha, status, verdict, body, created_at, github_review_id, delivered_at, batch_id, auto_inject_review, trigger_source, completed_at, github_review_state, github_review_author, github_review_commit_sha, github_review_error, github_review_request_fingerprint
+SELECT id, review_id, session_id, harness, pr_url, target_sha, status, verdict, body, created_at, github_review_id, delivered_at, batch_id, auto_inject_review, trigger_source, completed_at, github_review_state, github_review_author, github_review_commit_sha, github_review_error, github_review_request_fingerprint, github_review_event, github_review_comments, github_review_expected_actor, github_review_pr_author, worker_handoff
 FROM review_run WHERE session_id = ? AND pr_url = ? AND target_sha = ? AND harness = ? ORDER BY created_at DESC LIMIT 1;
 
 -- name: ListReviewRunsBySession :many
-SELECT id, review_id, session_id, harness, pr_url, target_sha, status, verdict, body, created_at, github_review_id, delivered_at, batch_id, auto_inject_review, trigger_source, completed_at, github_review_state, github_review_author, github_review_commit_sha, github_review_error, github_review_request_fingerprint
+SELECT id, review_id, session_id, harness, pr_url, target_sha, status, verdict, body, created_at, github_review_id, delivered_at, batch_id, auto_inject_review, trigger_source, completed_at, github_review_state, github_review_author, github_review_commit_sha, github_review_error, github_review_request_fingerprint, github_review_event, github_review_comments, github_review_expected_actor, github_review_pr_author, worker_handoff
 FROM review_run WHERE session_id = ? ORDER BY created_at DESC;
 
 -- name: ListRunningReviewRunsBySession :many
-SELECT id, review_id, session_id, harness, pr_url, target_sha, status, verdict, body, created_at, github_review_id, delivered_at, batch_id, auto_inject_review, trigger_source, completed_at, github_review_state, github_review_author, github_review_commit_sha, github_review_error, github_review_request_fingerprint
+SELECT id, review_id, session_id, harness, pr_url, target_sha, status, verdict, body, created_at, github_review_id, delivered_at, batch_id, auto_inject_review, trigger_source, completed_at, github_review_state, github_review_author, github_review_commit_sha, github_review_error, github_review_request_fingerprint, github_review_event, github_review_comments, github_review_expected_actor, github_review_pr_author, worker_handoff
 FROM review_run WHERE session_id = ? AND status = 'running' AND verdict = '' ORDER BY created_at DESC;
 
 -- name: ListReviewRunsByBatch :many
-SELECT id, review_id, session_id, harness, pr_url, target_sha, status, verdict, body, created_at, github_review_id, delivered_at, batch_id, auto_inject_review, trigger_source, completed_at, github_review_state, github_review_author, github_review_commit_sha, github_review_error, github_review_request_fingerprint
+SELECT id, review_id, session_id, harness, pr_url, target_sha, status, verdict, body, created_at, github_review_id, delivered_at, batch_id, auto_inject_review, trigger_source, completed_at, github_review_state, github_review_author, github_review_commit_sha, github_review_error, github_review_request_fingerprint, github_review_event, github_review_comments, github_review_expected_actor, github_review_pr_author, worker_handoff
 FROM review_run WHERE session_id = ? AND batch_id = ? ORDER BY created_at ASC, id ASC;
 
 -- name: ListCurrentHeadReviewRunsBySession :many
@@ -290,3 +290,51 @@ WHERE status = 'running' AND verdict = '' AND batch_id != ''
 -- name: ArchiveReviewsBySession :exec
 UPDATE review SET is_archived = TRUE, reviewer_handle_id = '', reviewer_launch_id = '',
     controller_generation = '', reviewer_activity_state = 'exited', updated_at = ? WHERE session_id = ?;
+
+
+-- name: CommitNativeReviewVerdict :execrows
+UPDATE review_run
+SET status = 'complete', verdict = sqlc.arg(verdict), body = sqlc.arg(body), completed_at = CURRENT_TIMESTAMP,
+    github_review_state = 'PENDING', github_review_request_fingerprint = sqlc.arg(fingerprint),
+    github_review_event = sqlc.arg(github_review_event), github_review_comments = sqlc.arg(github_review_comments), github_review_expected_actor = sqlc.arg(github_review_expected_actor),
+    github_review_pr_author = sqlc.arg(github_review_pr_author), auto_inject_review = sqlc.arg(auto_inject_review), worker_handoff = sqlc.arg(worker_handoff)
+WHERE id = sqlc.arg(id) AND status = 'running'
+  AND (github_review_request_fingerprint = '' OR github_review_request_fingerprint = sqlc.arg(fingerprint))
+  AND EXISTS (
+      SELECT 1 FROM pr WHERE pr.url = review_run.pr_url AND pr.session_id = review_run.session_id
+        AND pr.head_sha = review_run.target_sha COLLATE NOCASE AND pr.pr_state IN ('open', 'draft')
+  );
+
+-- name: UpdateNativeReviewPublication :execrows
+UPDATE review_run
+SET github_review_id = ?, github_review_state = ?, github_review_author = ?,
+    github_review_commit_sha = ?, github_review_error = ?
+WHERE id = ? AND github_review_event != '' AND github_review_state IN ('PENDING', 'DEGRADED');
+
+-- name: UpdateNativeReviewHandoff :execrows
+UPDATE review_run
+SET worker_handoff = sqlc.arg(next_state),
+    delivered_at = CASE WHEN sqlc.arg(next_state) = 'delivered' THEN CURRENT_TIMESTAMP ELSE delivered_at END
+WHERE id = sqlc.arg(id) AND worker_handoff = sqlc.arg(previous_state) AND status = 'complete'
+AND (NOT CAST(sqlc.arg(require_current_head) AS BOOLEAN) OR EXISTS (
+      SELECT 1 FROM pr WHERE pr.url = review_run.pr_url AND pr.session_id = review_run.session_id
+        AND pr.head_sha = review_run.target_sha COLLATE NOCASE AND pr.pr_state IN ('open', 'draft')
+));
+
+-- name: ListPendingNativeReviewPublications :many
+SELECT * FROM review_run
+WHERE github_review_event != '' AND github_review_state IN ('PENDING', 'DEGRADED')
+ORDER BY completed_at, id;
+
+-- name: ListPendingNativeReviewHandoffs :many
+SELECT * FROM review_run
+WHERE worker_handoff IN ('pending', 'worker_paused', 'worker_quota',
+                         'worker_unavailable', 'delivery_deferred', 'target_unverified', 'auto_inject_paused')
+   OR (worker_handoff = '' AND verdict = 'changes_requested' AND auto_inject_review
+       AND github_review_state = 'DEGRADED' AND github_review_id = ''
+       AND github_review_request_fingerprint != ''
+       AND github_review_error LIKE 'github review: provider response did not match the requested review: stored PR author % no longer matches provider author %')
+ORDER BY completed_at, id;
+
+-- name: ListNativeReviewRunsForPR :many
+SELECT * FROM review_run WHERE pr_url = ? AND github_review_event != '';

@@ -507,6 +507,7 @@ export type InspectorReviewRun = {
 	status: string;
 	url?: string | null;
 	verdict: InspectorVerdict;
+	progress?: string[];
 };
 
 export type InspectorReviewSummaryAction = {
@@ -930,6 +931,7 @@ function ReviewRunHistory({
 					onViewInlineCommentInFile={onViewInlineCommentInFile}
 					inlineComments={run.inlineComments}
 					resolvedComments={run.resolvedComments}
+					progress={run.progress}
 					source="agent"
 					testId="review-run-summary"
 					timestamp={run.createdAtLabel}
@@ -1430,6 +1432,7 @@ function ReviewSummaryCard({
 	renderAvatar,
 	renderMarkdown,
 	resolvedComments = [],
+	progress = [],
 	source,
 	testId,
 	timestamp,
@@ -1451,6 +1454,7 @@ function ReviewSummaryCard({
 	renderAvatar: (harness: string) => ReactNode;
 	renderMarkdown: (body: string) => ReactNode;
 	resolvedComments?: InspectorInlineComment[];
+	progress?: string[];
 	source: InspectorReviewSummaryAction["source"];
 	testId: string;
 	timestamp: string;
@@ -1479,6 +1483,11 @@ function ReviewSummaryCard({
 				</span>
 				<ReviewSummaryActions body={body ?? ""} className="@max-[420px]/inspector:col-start-2 @max-[420px]/inspector:row-start-1" externalLink={externalLink} labels={labels} onOpenInAOBrowser={onOpenInAOBrowser} onSendReviewSummary={onSendReviewSummary} reviewerId={actor} source={source} url={url} />
 			</span>
+			{progress.length > 0 ? (
+				<ul className="m-0 list-none p-0 text-xs text-muted-foreground">
+					{progress.map((text) => <li key={text}>{text}</li>)}
+				</ul>
+			) : null}
 			{body ? (
 				<ReviewMarkdownBody
 					body={body}

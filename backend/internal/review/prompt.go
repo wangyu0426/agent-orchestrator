@@ -58,13 +58,13 @@ The daemon owns the GitHub App credentials and submits your structured result on
 
 Choose AO verdict as approved or changes_requested. By default, pair approved with APPROVE and changes_requested with REQUEST_CHANGES. Never pair APPROVE with changes_requested or REQUEST_CHANGES with approved. Choose COMMENT only when you intentionally want GitHub's formal review decision to remain unchanged; the AO verdict stays recorded internally. Automated approvals are not human approval and never authorize a merge.
 
-Put each required change in comments as an object with path, line, side, and body: { "path": "<repository-relative file>", "line": <changed line>, "side": "RIGHT", "body": "<finding>" }. Use side RIGHT for added/current lines and LEFT for deleted/old lines. Optional suggestions belong in the summary body only. Use an empty comments array when no inline finding is needed. If you choose event COMMENT with AO verdict changes_requested or approved, begin the body with AO-REVIEW: REQUEST_CHANGES or AO-REVIEW: APPROVE respectively, then HEAD: <full reviewed head SHA>, a blank line, and the feedback text. This lets AO route review-channel feedback while leaving GitHub's formal review decision unchanged.
+Put each required change in comments as an object with path, line, side, and body: { "path": "<repository-relative file>", "line": <changed line>, "side": "RIGHT", "body": "<finding>" }. Use side RIGHT for added/current lines and LEFT for deleted/old lines. Optional suggestions belong in the summary body only. Use an empty comments array when no inline finding is needed. If you choose event COMMENT with AO verdict changes_requested or approved, begin the body with AO-REVIEW: REQUEST_CHANGES or AO-REVIEW: APPROVE respectively, then HEAD: <full reviewed head SHA>, a blank line, and the feedback text. This preserves the review intent for GitHub readers and integrations.
 
 Submit one result per PR/run in a single command, using stdin so no review data is written into the worker checkout:
 
     printf '%%s' '{ "reviews": [ { "runId": "<run-id>", "verdict": "<approved|changes_requested>", "event": "<APPROVE|REQUEST_CHANGES|COMMENT>", "body": "<your full review markdown>", "comments": [ { "path": "<file>", "line": <n>, "side": "RIGHT", "body": "<finding>" } ] } ] }' | ao review submit --session %s --reviews -
 
-The daemon reports whether a verified native GitHub review was created. If the result says the provider route is degraded, do not retry with gh or another credential; the reason is included in Orchestrator's recorded review.`, spec.WorkerID, queueText, spec.WorkerID)
+The daemon reports the AO verdict, GitHub publication and worker handoff independently. After AO records the result, it handles eligible worker delivery and recoverable GitHub publication retries. Never publish with gh or another credential.`, spec.WorkerID, queueText, spec.WorkerID)
 	return prompt, systemPrompt
 }
 

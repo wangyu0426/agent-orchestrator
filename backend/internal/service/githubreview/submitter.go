@@ -32,6 +32,10 @@ var (
 	ErrSameActor = errors.New("github review: reviewer and worker resolve to the same GitHub actor")
 	// ErrStaleHead reports that the PR head no longer matches the reviewed commit.
 	ErrStaleHead = errors.New("github review: pull request head changed since the review started")
+	// ErrClosedPR reports that the review target is no longer open.
+	ErrClosedPR = errors.New("github review: pull request is closed or merged")
+	// ErrUnverifiedActor reports that the provider actors could not be proven.
+	ErrUnverifiedActor = errors.New("github review: could not verify pull request actors")
 	// ErrProviderRejected reports a native review request rejected by GitHub.
 	ErrProviderRejected = errors.New("github review: provider rejected native review")
 	// ErrUnverifiedReview reports that GitHub's response did not match the requested review.
@@ -56,7 +60,10 @@ const (
 	maxReviewPages = 20
 )
 
-var reviewPermission = map[string]string{"metadata": "read", "pull_requests": "write"}
+var (
+	reviewPermission     = map[string]string{"metadata": "read", "pull_requests": "write"}
+	reviewReadPermission = map[string]string{"metadata": "read", "pull_requests": "read"}
+)
 
 // AppIdentity resolves the effective bot account for a GitHub App.
 type AppIdentity interface {
@@ -94,13 +101,16 @@ type Submitter struct {
 
 // Request identifies exactly one AO review attempt and the PR head it reviewed.
 type Request struct {
-	RunID           string
-	PRURL           string
-	PRAuthor        string
-	ExpectedHeadSHA string
-	Event           string
-	Body            string
-	Comments        []Comment
+	RunID            string
+	PRURL            string
+	PRAuthor         string
+	ExpectedReviewer string
+	ExpectedAuthor   string
+	BeforePost       func(context.Context) error
+	ExpectedHeadSHA  string
+	Event            string
+	Body             string
+	Comments         []Comment
 }
 
 // Comment is one inline GitHub review comment anchored to a changed file line.
@@ -167,102 +177,181 @@ func New(cfg Config) (*Submitter, error) {
 	}, nil
 }
 
-// Submit publishes one review as APPROVE, REQUEST_CHANGES, or COMMENT. It
-// checks for a prior run marker before posting, which recovers a response lost
-// after GitHub accepted the mutation without creating a duplicate review.
-func (s *Submitter) Submit(ctx context.Context, in Request) (Result, error) {
+// Target is the provider-verified actor mapping for one open PR head.
+type Target struct {
+	Author   string
+	Reviewer string
+}
+
+type preparedReview struct {
+	target      Target
+	token       string
+	tokenReq    githubapp.ScopedTokenRequest
+	apiPath     string
+	event       string
+	workerActor string
+}
+
+// Validate verifies the exact review payload and its target without posting.
+func (s *Submitter) Validate(ctx context.Context, in Request) (Target, error) {
+	prepared, err := s.prepare(ctx, in, false)
+	if err != nil {
+		return Target{}, err
+	}
+	return s.verifyTarget(ctx, in, prepared)
+}
+
+func (s *Submitter) prepare(ctx context.Context, in Request, write bool) (preparedReview, error) {
 	owner, repo, number, fullRepo, err := s.parsePRURL(in.PRURL)
 	if err != nil {
-		return Result{}, err
+		return preparedReview{}, err
 	}
 	if s.allowed[strings.ToLower(fullRepo)] == "" {
-		return Result{}, fmt.Errorf("%w: %s is outside the configured reviewer repository scope", ErrRepositoryForbidden, fullRepo)
+		return preparedReview{}, fmt.Errorf("%w: %s is outside the configured reviewer repository scope", ErrRepositoryForbidden, fullRepo)
 	}
 	if strings.TrimSpace(in.RunID) == "" || len(in.RunID) > 256 || !validSHA(in.ExpectedHeadSHA) {
-		return Result{}, fmt.Errorf("%w: run id and full reviewed head SHA are required", ErrInvalidRequest)
+		return preparedReview{}, fmt.Errorf("%w: run id and full reviewed head SHA are required", ErrInvalidRequest)
 	}
 	event := strings.ToUpper(strings.TrimSpace(in.Event))
 	if event != EventApprove && event != EventRequestChanges && event != EventComment {
-		return Result{}, fmt.Errorf("%w: event must be APPROVE, REQUEST_CHANGES, or COMMENT", ErrInvalidRequest)
+		return preparedReview{}, fmt.Errorf("%w: event must be APPROVE, REQUEST_CHANGES, or COMMENT", ErrInvalidRequest)
 	}
 	if event == EventRequestChanges && strings.TrimSpace(in.Body) == "" && len(in.Comments) == 0 {
-		return Result{}, fmt.Errorf("%w: REQUEST_CHANGES requires a review body or inline comment", ErrInvalidRequest)
+		return preparedReview{}, fmt.Errorf("%w: REQUEST_CHANGES requires a review body or inline comment", ErrInvalidRequest)
 	}
 	if event == EventComment && strings.TrimSpace(in.Body) == "" && len(in.Comments) == 0 {
-		return Result{}, fmt.Errorf("%w: COMMENT requires a review body or inline comment", ErrInvalidRequest)
+		return preparedReview{}, fmt.Errorf("%w: COMMENT requires a review body or inline comment", ErrInvalidRequest)
 	}
 	if len(in.Body) > 65536 || len(in.Comments) > 100 {
-		return Result{}, fmt.Errorf("%w: review body or inline comment count exceeds GitHub limits", ErrInvalidRequest)
+		return preparedReview{}, fmt.Errorf("%w: review body or inline comment count exceeds GitHub limits", ErrInvalidRequest)
 	}
 	for i := range in.Comments {
-		comment := &in.Comments[i]
+		comment := in.Comments[i]
 		cleanPath := path.Clean(strings.TrimSpace(comment.Path))
 		side := strings.ToUpper(strings.TrimSpace(comment.Side))
-		if path.IsAbs(strings.TrimSpace(comment.Path)) || strings.Contains(comment.Path, "\\") || comment.Line < 1 || cleanPath == "." || strings.HasPrefix(cleanPath, "../") || (side != "LEFT" && side != "RIGHT") || strings.TrimSpace(comment.Body) == "" || len(comment.Body) > 65536 {
-			return Result{}, fmt.Errorf("%w: each inline comment requires a repository path, positive line, LEFT/RIGHT side, and non-empty body", ErrInvalidRequest)
+		if path.IsAbs(strings.TrimSpace(comment.Path)) || strings.Contains(comment.Path, "\\") || comment.Line < 1 || (cleanPath == "." || cleanPath == "..") || strings.HasPrefix(cleanPath, "../") || (side != "LEFT" && side != "RIGHT") || strings.TrimSpace(comment.Body) == "" || len(comment.Body) > 65536 {
+			return preparedReview{}, fmt.Errorf("%w: each inline comment requires a repository path, positive line, LEFT/RIGHT side, and non-empty body", ErrInvalidRequest)
 		}
-		comment.Side = side
 	}
 
 	reviewerActor, err := s.reviewerApp.AppActorLogin(ctx)
 	if err != nil {
-		return Result{}, fmt.Errorf("%w: resolve reviewer App actor: %w", ErrPrePostFailure, err)
+		return preparedReview{}, fmt.Errorf("%w: resolve reviewer App actor: %w", ErrPrePostFailure, err)
 	}
 	reviewerActor = normalizeActor(reviewerActor)
-	if reviewerActor == "" {
-		return Result{}, fmt.Errorf("%w: GitHub did not return the reviewer App actor", ErrUnverifiedReview)
+	if !strings.HasSuffix(reviewerActor, "[bot]") {
+		return preparedReview{}, fmt.Errorf("%w: GitHub did not return the reviewer App actor", ErrUnverifiedActor)
 	}
+	var workerActor string
 	if s.workerApp != nil {
-		workerActor, actorErr := s.workerApp.AppActorLogin(ctx)
-		if actorErr != nil {
-			return Result{}, fmt.Errorf("%w: resolve worker App actor: %w", ErrPrePostFailure, actorErr)
+		workerActor, err = s.workerApp.AppActorLogin(ctx)
+		if err != nil {
+			return preparedReview{}, fmt.Errorf("%w: resolve worker App actor: %w", ErrPrePostFailure, err)
+		}
+		workerActor = normalizeActor(workerActor)
+		if !strings.HasSuffix(workerActor, "[bot]") {
+			return preparedReview{}, ErrUnverifiedActor
 		}
 		if sameActor(reviewerActor, workerActor) {
-			return Result{}, fmt.Errorf("%w: both configured Apps resolve to %q; use different GitHub Apps, not different installations", ErrSameActor, reviewerActor)
+			return preparedReview{}, ErrSameActor
 		}
 	}
-	if strings.TrimSpace(in.PRAuthor) != "" && sameActor(reviewerActor, in.PRAuthor) {
-		return Result{}, fmt.Errorf("%w: PR author %q is also the reviewer App actor; no native review was posted", ErrSameActor, reviewerActor)
+	if sameActor(reviewerActor, in.PRAuthor) {
+		return preparedReview{}, ErrSameActor
 	}
 
-	repositoryName := repo
-	tokenReq := githubapp.ScopedTokenRequest{Repositories: []string{repositoryName}, Permissions: clonePermissions(reviewPermission)}
+	permissions := reviewReadPermission
+	if write {
+		permissions = reviewPermission
+	}
+	tokenReq := githubapp.ScopedTokenRequest{Repositories: []string{repo}, Permissions: clonePermissions(permissions)}
 	token, err := s.reviewerApp.MintScopedToken(ctx, tokenReq)
 	if err != nil {
-		return Result{}, fmt.Errorf("%w: mint reviewer token for %s: %w", ErrPrePostFailure, fullRepo, err)
+		return preparedReview{}, fmt.Errorf("%w: mint reviewer token for %s: %w", ErrPrePostFailure, fullRepo, err)
 	}
 	if len(token.FullNames) != 1 || !strings.EqualFold(token.FullNames[0], fullRepo) {
 		s.reviewerApp.InvalidateScopedToken(tokenReq)
-		return Result{}, fmt.Errorf("%w: reviewer token scope %v does not match %s", ErrRepositoryForbidden, token.FullNames, fullRepo)
+		return preparedReview{}, fmt.Errorf("%w: reviewer token scope %v does not match %s", ErrRepositoryForbidden, token.FullNames, fullRepo)
 	}
 
-	marker := requestMarker(in.RunID, event, in.Body, in.Comments)
 	apiPath := fmt.Sprintf("/repos/%s/%s/pulls/%d", url.PathEscape(owner), url.PathEscape(repo), number)
-	if existing, found, findErr := s.findRunReview(ctx, token.Token, tokenReq, apiPath, marker, in, event, reviewerActor); findErr != nil {
-		return Result{}, fmt.Errorf("%w: inspect prior review marker: %w", ErrPrePostFailure, findErr)
-	} else if found {
-		return existing, nil
-	}
+
+	return preparedReview{target: Target{Reviewer: reviewerActor}, token: token.Token,
+		tokenReq: tokenReq, apiPath: apiPath, event: event, workerActor: workerActor}, nil
+}
+
+func (s *Submitter) verifyTarget(ctx context.Context, in Request, prepared preparedReview) (Target, error) {
 
 	var pull struct {
-		Head struct {
+		State  string `json:"state"`
+		Merged bool   `json:"merged"`
+		Head   struct {
 			SHA string `json:"sha"`
 		} `json:"head"`
 		User struct {
 			Login string `json:"login"`
+			Type  string `json:"type"`
+			ID    int64  `json:"id"`
 		} `json:"user"`
 	}
-	if err := s.doJSON(ctx, token.Token, tokenReq, http.MethodGet, apiPath, nil, &pull, http.StatusOK); err != nil {
-		return Result{}, fmt.Errorf("%w: read pull request head: %w", ErrPrePostFailure, err)
+	if err := s.doJSON(ctx, prepared.token, prepared.tokenReq, http.MethodGet, prepared.apiPath, nil, &pull, http.StatusOK); err != nil {
+		return Target{}, fmt.Errorf("%w: read pull request head: %w", ErrPrePostFailure, err)
 	}
 	if !strings.EqualFold(pull.Head.SHA, in.ExpectedHeadSHA) {
-		return Result{}, fmt.Errorf("%w: expected %s, provider reports %s", ErrStaleHead, in.ExpectedHeadSHA, pull.Head.SHA)
+		return Target{}, fmt.Errorf("%w: expected %s, provider reports %s", ErrStaleHead, in.ExpectedHeadSHA, pull.Head.SHA)
 	}
-	if in.PRAuthor != "" && !sameActor(pull.User.Login, in.PRAuthor) {
-		return Result{}, fmt.Errorf("%w: stored PR author %q no longer matches provider author %q", ErrUnverifiedReview, in.PRAuthor, pull.User.Login)
+	if pull.State != "open" || pull.Merged {
+		return Target{}, ErrClosedPR
 	}
-	if sameActor(reviewerActor, pull.User.Login) {
-		return Result{}, fmt.Errorf("%w: live PR author %q is also the reviewer App actor; no native review was posted", ErrSameActor, reviewerActor)
+	author := strings.TrimSpace(pull.User.Login)
+	if sameActor(prepared.target.Reviewer, author) {
+		return Target{}, ErrSameActor
+	}
+	// GraphQL's Bot login may be the App slug. Accept that projection
+	// only for the configured, authenticated Worker App and a live REST bot
+	// account on the same repository-scoped endpoint.
+	verifiedWorker := pull.User.Type == "Bot" && sameActor(author, prepared.workerActor)
+	verifiedWorkerProjection := verifiedWorker && sameActor(in.PRAuthor, strings.TrimSuffix(prepared.workerActor, "[bot]"))
+	verifiedHuman := pull.User.Type == "User" && !strings.HasSuffix(normalizeActor(author), "[bot]")
+	if pull.User.ID <= 0 || (!verifiedWorker && !verifiedHuman) ||
+		(!sameActor(author, in.PRAuthor) && !verifiedWorkerProjection) {
+		return Target{}, fmt.Errorf("%w: stored PR author %q does not match a trusted provider author %q", ErrUnverifiedActor, in.PRAuthor, author)
+	}
+	if (in.ExpectedReviewer != "" && !sameActor(prepared.target.Reviewer, in.ExpectedReviewer)) ||
+		(in.ExpectedAuthor != "" && !sameActor(author, in.ExpectedAuthor)) {
+		return Target{}, ErrUnverifiedActor
+	}
+	return Target{Author: author, Reviewer: prepared.target.Reviewer}, nil
+}
+
+// Submit reconciles a prior provider mutation by run and payload before posting.
+func (s *Submitter) Submit(ctx context.Context, in Request) (Result, error) {
+	// Normalize a private copy because callers can retain the durable payload.
+	in.Comments = append([]Comment(nil), in.Comments...)
+	for i := range in.Comments {
+		in.Comments[i].Side = strings.ToUpper(strings.TrimSpace(in.Comments[i].Side))
+	}
+	prepared, err := s.prepare(ctx, in, true)
+	if err != nil {
+		return Result{}, err
+	}
+	event, apiPath, tokenReq := prepared.event, prepared.apiPath, prepared.tokenReq
+	token, reviewerActor := prepared.token, prepared.target.Reviewer
+	marker := requestMarker(in.RunID, event, in.Body, in.Comments)
+	existing, found, findErr := s.findRunReview(ctx, token, tokenReq, apiPath, marker, in, event, reviewerActor)
+	if findErr != nil {
+		return Result{}, fmt.Errorf("%w: inspect prior review marker: %w", ErrPrePostFailure, findErr)
+	}
+	if _, err := s.verifyTarget(ctx, in, prepared); err != nil {
+		return Result{}, err
+	}
+	if found {
+		return existing, nil
+	}
+	if in.BeforePost != nil {
+		if err := in.BeforePost(ctx); err != nil {
+			return Result{}, err
+		}
 	}
 
 	comments := make([]Comment, 0, len(in.Comments))
@@ -276,7 +365,7 @@ func (s *Submitter) Submit(ctx context.Context, in Request) (Result, error) {
 		payload["comments"] = comments
 	}
 	var created reviewResponse
-	if err := s.doJSON(ctx, token.Token, tokenReq, http.MethodPost, apiPath+"/reviews", payload, &created, http.StatusOK, http.StatusCreated); err != nil {
+	if err := s.doJSON(ctx, token, tokenReq, http.MethodPost, apiPath+"/reviews", payload, &created, http.StatusOK, http.StatusCreated); err != nil {
 		if errors.Is(err, ErrPrePostFailure) {
 			return Result{}, err
 		}
@@ -285,7 +374,7 @@ func (s *Submitter) Submit(ctx context.Context, in Request) (Result, error) {
 		}
 		// POST delivery may be ambiguous. Reconcile by the stable attempt marker
 		// before returning an error so a caller retry cannot contradict or repeat it.
-		if existing, found, findErr := s.findRunReview(ctx, token.Token, tokenReq, apiPath, marker, in, event, reviewerActor); findErr != nil {
+		if existing, found, findErr := s.findRunReview(ctx, token, tokenReq, apiPath, marker, in, event, reviewerActor); findErr != nil {
 			return Result{}, fmt.Errorf("%w: could not reconcile provider delivery: %w; original submission error: %w", ErrReviewLookupUncertain, findErr, err)
 		} else if found {
 			return existing, nil
@@ -397,6 +486,10 @@ func (s *Submitter) doJSON(ctx context.Context, token string, tokenReq githubapp
 	}
 	message := githubMessage(b)
 	if method == http.MethodPost {
+		if resp.StatusCode == http.StatusTooManyRequests ||
+			(resp.StatusCode == http.StatusForbidden && (resp.Header.Get("Retry-After") != "" || resp.Header.Get("X-RateLimit-Remaining") == "0")) {
+			return fmt.Errorf("%w: GitHub rate limited native review publication", ErrPrePostFailure)
+		}
 		if resp.StatusCode == http.StatusUnprocessableEntity && strings.Contains(strings.ToLower(message), "head") {
 			return fmt.Errorf("%w: %s", ErrStaleHead, message)
 		}
@@ -409,7 +502,7 @@ func (s *Submitter) doJSON(ctx context.Context, token string, tokenReq githubapp
 
 func (s *Submitter) parsePRURL(raw string) (owner, repo string, number int, fullRepo string, err error) {
 	u, parseErr := url.Parse(strings.TrimSpace(raw))
-	if parseErr != nil || !strings.EqualFold(u.Scheme, "https") || !strings.EqualFold(u.Hostname(), s.host) || u.User != nil || u.RawQuery != "" {
+	if parseErr != nil || !strings.EqualFold(u.Scheme, "https") || !strings.EqualFold(u.Hostname(), s.host) || u.User != nil || u.RawQuery != "" || u.Fragment != "" || (u.Port() != "" && u.Port() != "443") {
 		return "", "", 0, "", fmt.Errorf("%w: PR URL must be an HTTPS GitHub pull request on %s", ErrInvalidRequest, s.host)
 	}
 	parts := strings.Split(strings.Trim(path.Clean(u.Path), "/"), "/")
@@ -499,4 +592,9 @@ func githubMessage(body []byte) string {
 		return message
 	}
 	return "provider rejected request"
+}
+
+// HasRunMarker identifies the durable run in an already actor-verified review.
+func HasRunMarker(runID, body string) bool {
+	return strings.Contains(body, runMarkerPrefix(runID)+" payload:")
 }

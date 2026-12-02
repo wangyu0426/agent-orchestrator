@@ -38,6 +38,7 @@ type reviewRun struct {
 	GithubReviewAuthor    string     `json:"githubReviewAuthor,omitempty"`
 	GithubReviewCommitSHA string     `json:"githubReviewCommitSha,omitempty"`
 	GithubReviewError     string     `json:"githubReviewError,omitempty"`
+	WorkerHandoff         string     `json:"workerHandoff,omitempty"`
 	CreatedAt             time.Time  `json:"createdAt"`
 	DeliveredAt           *time.Time `json:"deliveredAt,omitempty"`
 }
@@ -319,7 +320,7 @@ func (c *commandContext) submitReviewBatch(cmd *cobra.Command, session string, o
 		if run.GithubReviewState == "" {
 			continue
 		}
-		if _, err := fmt.Fprintf(cmd.OutOrStdout(), "  run %s%s\n", run.ID, providerReviewSuffix(run)); err != nil {
+		if _, err := fmt.Fprintf(cmd.OutOrStdout(), "  run %s%s\n", run.ID, providerReviewSuffix(run)+workerReviewSuffix(run)); err != nil {
 			return err
 		}
 	}
@@ -330,8 +331,12 @@ func providerReviewSuffix(run reviewRun) string {
 	switch run.GithubReviewState {
 	case "APPROVED", "CHANGES_REQUESTED", "COMMENTED":
 		return fmt.Sprintf("; verified GitHub state %s by %s on %s", run.GithubReviewState, run.GithubReviewAuthor, shortReviewSHA(run.GithubReviewCommitSHA))
+	case "PENDING":
+		return "; GitHub review publication pending"
 	case "DEGRADED":
 		return "; native GitHub review degraded: " + run.GithubReviewError
+	case "BLOCKED":
+		return "; native GitHub review blocked: " + run.GithubReviewError
 	case "LEGACY_UNVERIFIED":
 		return "; legacy GitHub review was recorded without daemon verification"
 	case "NOT_POSTED":
@@ -339,6 +344,13 @@ func providerReviewSuffix(run reviewRun) string {
 	default:
 		return ""
 	}
+}
+
+func workerReviewSuffix(run reviewRun) string {
+	if run.WorkerHandoff == "" || run.WorkerHandoff == "not_required" {
+		return ""
+	}
+	return "; worker handoff " + strings.ReplaceAll(run.WorkerHandoff, "_", " ")
 }
 
 // postReviewJSON retries only transport-level daemon unavailability. The

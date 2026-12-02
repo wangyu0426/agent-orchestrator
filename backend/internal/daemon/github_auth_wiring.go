@@ -107,6 +107,9 @@ func newGitHubAuthWiring(cfg config.GitHubAppConfig, logger *slog.Logger) (githu
 		if hostErr != nil {
 			return githubAuthWiring{appEnabled: true}, fmt.Errorf("github native reviewer: %w", hostErr)
 		}
+		if _, err := resolveBrokerGitHubHost(firstConfiguredURL(cfg.WorkerAPIBaseURL, baseURL), host); err != nil {
+			return githubAuthWiring{appEnabled: true}, fmt.Errorf("github native reviewer: worker App host: %w", err)
+		}
 		allowedRepositories := make([]string, 0, len(repos))
 		owner := strings.TrimSpace(cfg.InstallationOwner)
 		for _, repository := range repos {
