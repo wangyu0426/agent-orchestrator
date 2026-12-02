@@ -617,3 +617,50 @@ func TestScheduledIntakeAmbiguousHoldSurvivesObserverCleanup(t *testing.T) {
 		})
 	}
 }
+
+func TestScheduledIntakeReplacementOwnsCrossProjectHold(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 1, 20, 0, 0, 0, time.UTC)
+	project := domain.ProjectRecord{
+		ID: "original", RepoOriginURL: "https://github.com/acme/demo.git",
+		Config: domain.ProjectConfig{TrackerIntake: domain.TrackerIntakeConfig{
+			Enabled: true, Provider: domain.TrackerProviderGitHub, Assignee: "owner",
+		}},
+	}
+	replacement, ordinary := project, project
+	replacement.ID, ordinary.ID = "replacement", "ordinary"
+
+	// The old deadline sorts after the new one. Creation and active status
+	// determine ownership, independent of the order returned by the store.
+	old := domain.TrackerScheduledIntake{
+		ID: "old", ProjectID: "original", IssueID: "github:acme/demo#115",
+		NotBefore: now.Add(2 * time.Hour), CreatedAt: now.Add(-time.Hour),
+		Status: domain.TrackerScheduledIntakeCancelled, AssignmentAssignee: "owner",
+	}
+	next := domain.TrackerScheduledIntake{
+		ID: "next", ProjectID: "replacement", IssueID: old.IssueID,
+		NotBefore: now.Add(time.Hour), CreatedAt: now, Harness: domain.HarnessCodex,
+		Status: domain.TrackerScheduledIntakeScheduled,
+	}
+	st := newScheduledFakeStore([]domain.ProjectRecord{ordinary, project, replacement}, old, next)
+	tracker := &fakeTracker{issues: []domain.Issue{{
+		ID:    domain.TrackerID{Provider: domain.TrackerProviderGitHub, Native: "acme/demo#115"},
+		State: domain.IssueOpen, Assignees: []string{"owner"},
+	}}}
+	spawner := &scheduledFakeSpawner{}
+	observer := New(SingleTrackerResolver{Adapter: tracker}, st, spawner, Config{Clock: func() time.Time { return now }})
+
+	if err := observer.Poll(ctx); err != nil || len(spawner.calls) != 0 {
+		t.Fatalf("before replacement deadline: calls=%+v err=%v", spawner.calls, err)
+	}
+	now = next.NotBefore
+	if err := observer.Poll(ctx); err != nil || len(spawner.calls) != 1 || spawner.calls[0].ProjectID != "replacement" {
+		t.Fatalf("at replacement deadline: calls=%+v err=%v", spawner.calls, err)
+	}
+	if got := st.getSchedule(next.ID); got.Status != domain.TrackerScheduledIntakeDispatched {
+		t.Fatalf("replacement status = %s", got.Status)
+	}
+	if err := observer.Poll(ctx); err != nil || len(spawner.calls) != 1 {
+		t.Fatalf("after replacement dispatch: calls=%+v err=%v", spawner.calls, err)
+	}
+}

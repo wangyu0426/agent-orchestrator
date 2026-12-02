@@ -66,7 +66,9 @@ AO reuses the schedule ID, checks GitHub’s current assignees before retrying t
 add, and holds admission while confirmation is pending, even past the deadline.
 Other registered projects tracking the same issue also respect the assignment
 hold. A completed or cancelled request stays terminal on retry. Use a new
-deadline to authorize a new run.
+deadline to authorize a new run in the same project or a different one. The new
+schedule controls admission across those projects, including when you omit
+`--assign`.
 
 ### List scheduled intakes
 

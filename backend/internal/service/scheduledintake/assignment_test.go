@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/apierr"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 	"github.com/aoagents/agent-orchestrator/backend/internal/service/scheduledintake"
 	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite/sqlitetest"
@@ -146,6 +147,59 @@ func TestScheduledIntakeLocalTimeClockChanges(t *testing.T) {
 				}
 			} else if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("expected %q, got %v, %v", tc.want, got, err)
+			}
+		})
+	}
+}
+
+func TestScheduleReauthorizesIssueAcrossProjectsAfterTerminalAssignmentHold(t *testing.T) {
+	ctx := context.Background()
+	st := sqlitetest.MustOpen(t)
+	project := domain.ProjectRecord{
+		RepoOriginURL: "https://github.com/acme/demo.git",
+		Config:        domain.ProjectConfig{TrackerIntake: domain.TrackerIntakeConfig{Enabled: true, Assignee: "owner"}},
+	}
+	for _, id := range []string{"original", "replacement", "competing"} {
+		project.ID = id
+		if err := st.UpsertProject(ctx, project); err != nil {
+			t.Fatal(err)
+		}
+	}
+	svc := scheduledintake.New(st, domain.ProjectDefaults{}, nil)
+	svc.SetIssueAssigner(&scheduleAssigner{
+		issue: ports.GitHubDependencyIssue{Number: 2, State: "open", Assignees: []string{"owner"}},
+		write: true,
+	}, "")
+
+	for _, tc := range []struct {
+		issue  string
+		status domain.TrackerScheduledIntakeStatus
+		assign bool
+	}{
+		{"1", domain.TrackerScheduledIntakeCancelled, false},
+		{"2", domain.TrackerScheduledIntakeDispatched, true},
+	} {
+		t.Run(string(tc.status), func(t *testing.T) {
+			old := domain.TrackerScheduledIntake{
+				ID: "old_" + tc.issue, ProjectID: "original", IssueID: domain.IssueID("github:acme/demo#" + tc.issue),
+				NotBefore: time.Date(2026, 12, 2, 7, 0, 0, 0, time.UTC),
+				Status:    tc.status, AssignmentAssignee: "owner", AssignmentConfirmed: true,
+				CreatedAt: time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC),
+			}
+			if err := st.CreateTrackerScheduledIntake(ctx, old); err != nil {
+				t.Fatal(err)
+			}
+			req := scheduledintake.CreateRequest{Issue: tc.issue, NotBefore: "2026-12-02T06:00:00Z", Assign: tc.assign}
+			entry, err := svc.Create(ctx, "replacement", req)
+			if err != nil || entry.ID == old.ID || entry.ProjectID != "replacement" || !entry.Status.IsActive() ||
+				entry.AssignmentConfirmed != tc.assign {
+				t.Fatalf("replacement = %+v, err = %v", entry, err)
+			}
+			req.Assign = false
+			_, err = svc.Create(ctx, "competing", req)
+			var apiErr *apierr.Error
+			if !errors.As(err, &apiErr) || apiErr.Code != "SCHEDULED_INTAKE_CONFLICT" || !strings.Contains(apiErr.Message, entry.ID) {
+				t.Fatalf("competing schedule error = %v, want conflict with %s", err, entry.ID)
 			}
 		})
 	}
