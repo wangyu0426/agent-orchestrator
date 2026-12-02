@@ -98,3 +98,54 @@ WHERE run.harness = 'codex' AND run.batch_id <> ''
     AND turn.provider_turn_id <> '' AND branch.provider_conversation_id <> ''
     AND branch.review_id = run.review_id
     AND message.role = 'user' AND message.origin = 'daemon';
+
+-- name: ListCodexEfficiencyTaskSessions :many
+-- Include every worker for the issue, even if it produced no Codex observations.
+SELECT s.id,
+       CAST(s.harness NOT IN ('', 'codex')
+            OR EXISTS (SELECT 1 FROM usage_bindings b WHERE b.session_id = s.id AND b.harness <> 'codex')
+            OR EXISTS (SELECT 1 FROM session_terminal_turns t WHERE t.session_id = s.id AND t.harness <> 'codex')
+            AS INTEGER) AS unsupported,
+       CAST(EXISTS (SELECT 1 FROM pr WHERE pr.session_id = s.id AND pr.pr_state = 'merged') AS INTEGER) AS delivered,
+       CAST(
+           EXISTS (
+               SELECT 1 FROM session_terminal_turns t
+               WHERE t.session_id = s.id AND t.harness = 'codex'
+                 AND (t.provider_turn_id = '' OR NOT EXISTS (
+                      SELECT 1 FROM codex_efficiency_events e
+                      WHERE e.native_id = lower(t.native_session_id) AND e.turn_id = t.provider_turn_id AND e.kind = 'started'
+                 ))
+           )
+           OR EXISTS (
+               SELECT 1 FROM conversation_turns t
+               JOIN conversation_branches b ON b.id = t.branch_id
+               WHERE t.handled_by_session_id = s.id AND t.handled_by_review_id IS NULL
+                 AND (t.started_at IS NOT NULL OR t.provider_turn_id <> '')
+                 AND (t.provider_turn_id = '' OR NOT EXISTS (
+                      SELECT 1 FROM codex_efficiency_events e
+                      WHERE e.native_id = lower(b.provider_conversation_id) AND e.turn_id = t.provider_turn_id AND e.kind = 'started'
+                 ))
+           ) AS INTEGER) AS missing_turn
+FROM sessions s
+WHERE s.project_id = sqlc.arg(project_id) AND s.issue_id = sqlc.arg(issue_id) AND s.kind = 'worker';
+
+-- name: ListCodexEfficiencyLifecycleTurns :many
+WITH evidence AS (
+    SELECT native_id, turn_id, model, effort, kind,
+           kind IN ('configured', 'usage') AND model NOT IN ('', 'unknown') AND effort NOT IN ('', 'unknown') AS known_config,
+           input_tokens, cached_tokens, output_tokens, reasoning_tokens
+    FROM codex_efficiency_events
+    WHERE native_id IN (sqlc.slice('native_ids'))
+)
+SELECT native_id, turn_id,
+       CAST(COALESCE(MIN(CASE WHEN known_config THEN model END), '') AS TEXT) AS model,
+       CAST(COALESCE(MIN(CASE WHEN known_config THEN effort END), '') AS TEXT) AS effort,
+       COUNT(DISTINCT CASE WHEN known_config THEN json_array(model, effort) END) AS configurations,
+       COUNT(CASE WHEN kind IN ('configured', 'usage') AND NOT known_config THEN 1 END) AS unknown_configs,
+       COUNT(CASE WHEN kind = 'usage' THEN 1 END) AS usage_events,
+       COUNT(CASE WHEN kind = 'started' THEN 1 END) AS starts,
+       COUNT(CASE WHEN kind IN ('completed', 'interrupted') THEN 1 END) AS ends,
+       COUNT(CASE WHEN kind = 'gap' OR (kind = 'usage' AND
+            (input_tokens IS NULL OR cached_tokens IS NULL OR output_tokens IS NULL OR reasoning_tokens IS NULL)) THEN 1 END) AS gaps
+FROM evidence
+GROUP BY native_id, turn_id;

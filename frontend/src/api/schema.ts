@@ -6456,6 +6456,14 @@ export interface components {
             startObserved: boolean;
             usage: components["schemas"]["CodexEfficiencyUsage"][];
         };
+        CodexEfficiencyDelivery: {
+            /** @enum {string} */
+            attribution: "verified" | "mixed" | "partial" | "ambiguous" | "unsupported" | "unknown";
+            effort?: string;
+            issueId: string;
+            model?: string;
+            projectId: string;
+        };
         CodexEfficiencyGroup: {
             /** Format: int64 */
             attempts: number;
@@ -6511,6 +6519,7 @@ export interface components {
             sessionOutcomes: components["schemas"]["CodexEfficiencyOutcome"][];
             /** Format: date-time */
             since: string;
+            taskDeliveries: components["schemas"]["CodexEfficiencyDelivery"][];
             /** Format: date-time */
             until: string;
         };

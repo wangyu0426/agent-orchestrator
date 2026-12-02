@@ -8,6 +8,7 @@ package gen
 import (
 	"context"
 	"database/sql"
+	"strings"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 )
@@ -103,6 +104,85 @@ func (q *Queries) InsertCodexQuotaSnapshot(ctx context.Context, arg InsertCodexQ
 		arg.UsedPercent,
 	)
 	return err
+}
+
+const listCodexEfficiencyLifecycleTurns = `-- name: ListCodexEfficiencyLifecycleTurns :many
+WITH evidence AS (
+    SELECT native_id, turn_id, model, effort, kind,
+           kind IN ('configured', 'usage') AND model NOT IN ('', 'unknown') AND effort NOT IN ('', 'unknown') AS known_config,
+           input_tokens, cached_tokens, output_tokens, reasoning_tokens
+    FROM codex_efficiency_events
+    WHERE native_id IN (/*SLICE:native_ids*/?)
+)
+SELECT native_id, turn_id,
+       CAST(COALESCE(MIN(CASE WHEN known_config THEN model END), '') AS TEXT) AS model,
+       CAST(COALESCE(MIN(CASE WHEN known_config THEN effort END), '') AS TEXT) AS effort,
+       COUNT(DISTINCT CASE WHEN known_config THEN json_array(model, effort) END) AS configurations,
+       COUNT(CASE WHEN kind IN ('configured', 'usage') AND NOT known_config THEN 1 END) AS unknown_configs,
+       COUNT(CASE WHEN kind = 'usage' THEN 1 END) AS usage_events,
+       COUNT(CASE WHEN kind = 'started' THEN 1 END) AS starts,
+       COUNT(CASE WHEN kind IN ('completed', 'interrupted') THEN 1 END) AS ends,
+       COUNT(CASE WHEN kind = 'gap' OR (kind = 'usage' AND
+            (input_tokens IS NULL OR cached_tokens IS NULL OR output_tokens IS NULL OR reasoning_tokens IS NULL)) THEN 1 END) AS gaps
+FROM evidence
+GROUP BY native_id, turn_id
+`
+
+type ListCodexEfficiencyLifecycleTurnsRow struct {
+	NativeID       string
+	TurnID         string
+	Model          string
+	Effort         string
+	Configurations int64
+	UnknownConfigs int64
+	UsageEvents    int64
+	Starts         int64
+	Ends           int64
+	Gaps           int64
+}
+
+func (q *Queries) ListCodexEfficiencyLifecycleTurns(ctx context.Context, nativeIds []string) ([]ListCodexEfficiencyLifecycleTurnsRow, error) {
+	query := listCodexEfficiencyLifecycleTurns
+	var queryParams []interface{}
+	if len(nativeIds) > 0 {
+		for _, v := range nativeIds {
+			queryParams = append(queryParams, v)
+		}
+		query = strings.Replace(query, "/*SLICE:native_ids*/?", strings.Repeat(",?", len(nativeIds))[1:], 1)
+	} else {
+		query = strings.Replace(query, "/*SLICE:native_ids*/?", "NULL", 1)
+	}
+	rows, err := q.db.QueryContext(ctx, query, queryParams...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListCodexEfficiencyLifecycleTurnsRow{}
+	for rows.Next() {
+		var i ListCodexEfficiencyLifecycleTurnsRow
+		if err := rows.Scan(
+			&i.NativeID,
+			&i.TurnID,
+			&i.Model,
+			&i.Effort,
+			&i.Configurations,
+			&i.UnknownConfigs,
+			&i.UsageEvents,
+			&i.Starts,
+			&i.Ends,
+			&i.Gaps,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const listCodexEfficiencyOwners = `-- name: ListCodexEfficiencyOwners :many
@@ -301,6 +381,77 @@ func (q *Queries) ListCodexEfficiencySamples(ctx context.Context, arg ListCodexE
 			&i.DurationMs,
 			&i.MissingCached,
 			&i.MissingReasoning,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listCodexEfficiencyTaskSessions = `-- name: ListCodexEfficiencyTaskSessions :many
+SELECT s.id,
+       CAST(s.harness NOT IN ('', 'codex')
+            OR EXISTS (SELECT 1 FROM usage_bindings b WHERE b.session_id = s.id AND b.harness <> 'codex')
+            OR EXISTS (SELECT 1 FROM session_terminal_turns t WHERE t.session_id = s.id AND t.harness <> 'codex')
+            AS INTEGER) AS unsupported,
+       CAST(EXISTS (SELECT 1 FROM pr WHERE pr.session_id = s.id AND pr.pr_state = 'merged') AS INTEGER) AS delivered,
+       CAST(
+           EXISTS (
+               SELECT 1 FROM session_terminal_turns t
+               WHERE t.session_id = s.id AND t.harness = 'codex'
+                 AND (t.provider_turn_id = '' OR NOT EXISTS (
+                      SELECT 1 FROM codex_efficiency_events e
+                      WHERE e.native_id = lower(t.native_session_id) AND e.turn_id = t.provider_turn_id AND e.kind = 'started'
+                 ))
+           )
+           OR EXISTS (
+               SELECT 1 FROM conversation_turns t
+               JOIN conversation_branches b ON b.id = t.branch_id
+               WHERE t.handled_by_session_id = s.id AND t.handled_by_review_id IS NULL
+                 AND (t.started_at IS NOT NULL OR t.provider_turn_id <> '')
+                 AND (t.provider_turn_id = '' OR NOT EXISTS (
+                      SELECT 1 FROM codex_efficiency_events e
+                      WHERE e.native_id = lower(b.provider_conversation_id) AND e.turn_id = t.provider_turn_id AND e.kind = 'started'
+                 ))
+           ) AS INTEGER) AS missing_turn
+FROM sessions s
+WHERE s.project_id = ?1 AND s.issue_id = ?2 AND s.kind = 'worker'
+`
+
+type ListCodexEfficiencyTaskSessionsParams struct {
+	ProjectID *domain.ProjectID
+	IssueID   domain.IssueID
+}
+
+type ListCodexEfficiencyTaskSessionsRow struct {
+	ID          domain.SessionID
+	Unsupported int64
+	Delivered   int64
+	MissingTurn int64
+}
+
+// Include every worker for the issue, even if it produced no Codex observations.
+func (q *Queries) ListCodexEfficiencyTaskSessions(ctx context.Context, arg ListCodexEfficiencyTaskSessionsParams) ([]ListCodexEfficiencyTaskSessionsRow, error) {
+	rows, err := q.db.QueryContext(ctx, listCodexEfficiencyTaskSessions, arg.ProjectID, arg.IssueID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListCodexEfficiencyTaskSessionsRow{}
+	for rows.Next() {
+		var i ListCodexEfficiencyTaskSessionsRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.Unsupported,
+			&i.Delivered,
+			&i.MissingTurn,
 		); err != nil {
 			return nil, err
 		}

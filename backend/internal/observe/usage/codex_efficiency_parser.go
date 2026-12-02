@@ -21,8 +21,9 @@ type codexEfficiencyCursor struct {
 }
 
 type codexEfficiencyWatermark struct {
-	At       time.Time
-	Baseline *codexEfficiencyCounters
+	At               time.Time
+	Baseline         *codexEfficiencyCounters
+	BaselineVerified bool
 }
 
 type codexEfficiencyCounters struct {
@@ -202,6 +203,7 @@ func parseCodexEfficiencyTokens(state *codexEfficiencyCursor, payload codexEffic
 		total.Input != nil && total.Output != nil && *total.Input == 0 && *total.Output == 0 {
 		// Codex's synthetic context-full sample is followed by a new counter epoch.
 		state.Usage.Baseline = nil
+		state.Usage.BaselineVerified = false
 		return
 	}
 	counters, _ := json.Marshal(info)
@@ -220,35 +222,45 @@ func parseCodexEfficiencyTokens(state *codexEfficiencyCursor, payload codexEffic
 }
 
 func selectCodexEfficiencyTokens(state *codexEfficiencyCursor, total, last *codexEfficiencyCounters) (*codexEfficiencyCounters, bool) {
+	watermark := &state.Usage
 	if !total.valid() {
 		if !last.valid() {
 			return nil, true
 		}
-		// Bridge last-only readings into the running baseline so the next
-		// cumulative snapshot cannot count those increments a second time.
-		base := state.Usage.Baseline
-		if base == nil {
-			state.Usage.Baseline = last
-		} else {
-			state.Usage.Baseline = &codexEfficiencyCounters{
-				Input: addCodexCounters(base.Input, last.Input), Cached: addCodexCounters(base.Cached, last.Cached),
-				Output: addCodexCounters(base.Output, last.Output), Reasoning: addCodexCounters(base.Reasoning, last.Reasoning),
-			}
+		base := watermark.Baseline
+		if !watermark.BaselineVerified {
+			// A last-only reading proves an increment but says nothing about
+			// the cumulative origin. Keep that distinction across restarts.
+			watermark.Baseline = last
+			return last, base == nil || total != nil
 		}
-		if !state.Usage.Baseline.valid() {
-			state.Usage.Baseline = nil
+		// Bridge last-only readings into an established baseline so a later
+		// cumulative snapshot does not count them again.
+		watermark.Baseline = &codexEfficiencyCounters{
+			Input: addCodexCounters(base.Input, last.Input), Cached: addCodexCounters(base.Cached, last.Cached),
+			Output: addCodexCounters(base.Output, last.Output), Reasoning: addCodexCounters(base.Reasoning, last.Reasoning),
+		}
+		if !watermark.Baseline.valid() {
+			watermark.Baseline = last
+			watermark.BaselineVerified = false
 			return last, true
 		}
 		return last, total != nil
 	}
-	base := state.Usage.Baseline
-	state.Usage.Baseline = total
+	base, verified := watermark.Baseline, watermark.BaselineVerified
+	watermark.Baseline = total
+	watermark.BaselineVerified = true
 	if base == nil {
 		if last.valid() && (*total.Input != *last.Input || *total.Output != *last.Output) {
 			// A retained suffix can start with an already accumulated counter.
 			return last, true
 		}
 		return total, last != nil && !last.valid()
+	}
+	if !verified {
+		// Establish the origin without charging the historical difference.
+		// A simultaneous last reading can repeat an increment already seen.
+		return nil, true
 	}
 	delta := codexEfficiencyDelta(total, base)
 	if *delta.Input == 0 && *delta.Output == 0 {

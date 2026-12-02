@@ -51,12 +51,13 @@ type CodexEfficiencyReviewTurnLink struct {
 
 // CodexEfficiencyReport is the local read model for a bounded observation window.
 type CodexEfficiencyReport struct {
-	Since    time.Time                `json:"since"`
-	Until    time.Time                `json:"until"`
-	Harness  string                   `json:"harness"`
-	Attempts []CodexEfficiencyAttempt `json:"attempts"`
-	Groups   []CodexEfficiencyGroup   `json:"groups"`
-	Outcomes []CodexEfficiencyOutcome `json:"sessionOutcomes"`
+	Since      time.Time                 `json:"since"`
+	Until      time.Time                 `json:"until"`
+	Harness    string                    `json:"harness"`
+	Attempts   []CodexEfficiencyAttempt  `json:"attempts"`
+	Groups     []CodexEfficiencyGroup    `json:"groups"`
+	Outcomes   []CodexEfficiencyOutcome  `json:"sessionOutcomes"`
+	Deliveries []CodexEfficiencyDelivery `json:"taskDeliveries"`
 }
 
 // CodexEfficiencyAttempt groups usage and timing by native thread and turn.
@@ -137,4 +138,25 @@ type CodexEfficiencyReview struct {
 	FirstPass   bool       `json:"firstRecordedPass"`
 	StartedAt   time.Time  `json:"startedAt"`
 	CompletedAt *time.Time `json:"completedAt,omitempty"`
+}
+
+// CodexEfficiencyTaskSession holds delivery and coverage facts for a worker on a tracked issue.
+type CodexEfficiencyTaskSession struct {
+	SessionID                           SessionID
+	Unsupported, Delivered, MissingTurn bool
+}
+
+// CodexEfficiencyLifecycleTurn summarizes the evidence needed to attribute one full native turn.
+type CodexEfficiencyLifecycleTurn struct {
+	NativeID, TurnID, Model, Effort                                 string
+	Configurations, UnknownConfigs, UsageEvents, Starts, Ends, Gaps int64
+}
+
+// CodexEfficiencyDelivery reports configuration attribution for an observed merged task.
+type CodexEfficiencyDelivery struct {
+	ProjectID   ProjectID `json:"projectId"`
+	IssueID     string    `json:"issueId"`
+	Attribution string    `json:"attribution" enum:"verified,mixed,partial,ambiguous,unsupported,unknown"`
+	Model       string    `json:"model,omitempty"`
+	Effort      string    `json:"effort,omitempty"`
 }

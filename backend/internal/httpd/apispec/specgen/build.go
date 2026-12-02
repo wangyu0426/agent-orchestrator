@@ -650,6 +650,7 @@ var schemaNames = map[string]string{ //nolint:gosec // Public OpenAPI type names
 	"DomainCodexEfficiencyAttempt":                "CodexEfficiencyAttempt",
 	"DomainCodexEfficiencyUsage":                  "CodexEfficiencyUsage",
 	"DomainCodexEfficiencyGroup":                  "CodexEfficiencyGroup",
+	"DomainCodexEfficiencyDelivery":               "CodexEfficiencyDelivery",
 	"DomainCodexEfficiencyOutcome":                "CodexEfficiencyOutcome",
 	"DomainCodexEfficiencyPR":                     "CodexEfficiencyPR",
 	"DomainCodexEfficiencyReview":                 "CodexEfficiencyReview",

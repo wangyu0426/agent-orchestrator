@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"slices"
 	"strings"
 	"time"
 
@@ -149,4 +150,40 @@ func (s *Store) ListCodexQuotaSnapshots(ctx context.Context, since, until time.T
 		})
 	}
 	return out, nil
+}
+
+// ListCodexEfficiencyTaskSessions reads durable worker and PR evidence across the issue lifecycle.
+func (s *Store) ListCodexEfficiencyTaskSessions(ctx context.Context, project domain.ProjectID, issue string) ([]domain.CodexEfficiencyTaskSession, error) {
+	rows, err := s.qr.ListCodexEfficiencyTaskSessions(ctx, gen.ListCodexEfficiencyTaskSessionsParams{
+		ProjectID: optionalProjectID(project), IssueID: domain.IssueID(issue),
+	})
+	if err != nil {
+		return nil, err
+	}
+	sessions := make([]domain.CodexEfficiencyTaskSession, 0, len(rows))
+	for _, r := range rows {
+		sessions = append(sessions, domain.CodexEfficiencyTaskSession{
+			SessionID: r.ID, Unsupported: r.Unsupported != 0, Delivered: r.Delivered != 0, MissingTurn: r.MissingTurn != 0,
+		})
+	}
+	return sessions, nil
+}
+
+// ListCodexEfficiencyLifecycleTurns reads full turn coverage for the candidate native threads.
+func (s *Store) ListCodexEfficiencyLifecycleTurns(ctx context.Context, nativeIDs []string) ([]domain.CodexEfficiencyLifecycleTurn, error) {
+	var turns []domain.CodexEfficiencyLifecycleTurn
+	for ids := range slices.Chunk(nativeIDs, 500) {
+		rows, err := s.qr.ListCodexEfficiencyLifecycleTurns(ctx, ids)
+		if err != nil {
+			return nil, err
+		}
+		for _, r := range rows {
+			turns = append(turns, domain.CodexEfficiencyLifecycleTurn{
+				NativeID: r.NativeID, TurnID: r.TurnID, Model: r.Model, Effort: r.Effort,
+				Configurations: r.Configurations, UnknownConfigs: r.UnknownConfigs,
+				UsageEvents: r.UsageEvents, Starts: r.Starts, Ends: r.Ends, Gaps: r.Gaps,
+			})
+		}
+	}
+	return turns, nil
 }

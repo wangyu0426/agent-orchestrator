@@ -12,6 +12,8 @@ import (
 type codexEfficiencyReadStore interface {
 	ListCodexEfficiencySamples(context.Context, time.Time, time.Time) ([]domain.CodexEfficiencySample, error)
 	ListCodexEfficiencyOwners(context.Context) ([]domain.CodexEfficiencyOwner, error)
+	ListCodexEfficiencyTaskSessions(context.Context, domain.ProjectID, string) ([]domain.CodexEfficiencyTaskSession, error)
+	ListCodexEfficiencyLifecycleTurns(context.Context, []string) ([]domain.CodexEfficiencyLifecycleTurn, error)
 	ListCodexEfficiencyReviewTurnLinks(context.Context) ([]domain.CodexEfficiencyReviewTurnLink, error)
 	ListReviewRunsBySession(context.Context, domain.SessionID) ([]domain.ReviewRun, error)
 	ListPRsBySession(context.Context, domain.SessionID) ([]domain.PullRequest, error)
@@ -38,7 +40,8 @@ type codexAttemptKey struct{ native, turn string }
 func (r *CodexEfficiencyReader) Efficiency(ctx context.Context, since, until time.Time, project domain.ProjectID) (domain.CodexEfficiencyReport, error) {
 	report := domain.CodexEfficiencyReport{
 		Since: since, Until: until, Harness: string(domain.HarnessCodex),
-		Attempts: []domain.CodexEfficiencyAttempt{}, Groups: []domain.CodexEfficiencyGroup{}, Outcomes: []domain.CodexEfficiencyOutcome{},
+		Attempts: []domain.CodexEfficiencyAttempt{}, Groups: []domain.CodexEfficiencyGroup{},
+		Outcomes: []domain.CodexEfficiencyOutcome{}, Deliveries: []domain.CodexEfficiencyDelivery{},
 	}
 	samples, err := r.store.ListCodexEfficiencySamples(ctx, since, until)
 	if err != nil || len(samples) == 0 {
@@ -91,26 +94,30 @@ func (r *CodexEfficiencyReader) Efficiency(ctx context.Context, since, until tim
 		}
 	}
 
-	delivered := map[domain.SessionID]bool{}
+	seenSessions := map[domain.SessionID]bool{}
 	for i := range report.Attempts {
 		attempt := &report.Attempts[i]
 		if len(attempt.Usage) == 0 {
 			sample := configuration[i]
 			attempt.Usage = []domain.CodexEfficiencyUsage{codexEfficiencyUsage(sample)}
 		}
-		if _, seen := delivered[attempt.SessionID]; seen || attempt.SessionID == "" {
+		if attempt.SessionID == "" || seenSessions[attempt.SessionID] {
 			continue
 		}
-		outcome, merged, err := r.outcome(ctx, attempt.SessionID)
+		outcome, err := r.outcome(ctx, attempt.SessionID)
 		if err != nil {
 			return report, err
 		}
-		delivered[attempt.SessionID] = merged
+		seenSessions[attempt.SessionID] = true
 		if len(outcome.PRs) > 0 {
 			report.Outcomes = append(report.Outcomes, outcome)
 		}
 	}
-	report.Groups = codexEfficiencyGroups(report.Attempts, delivered)
+	report.Deliveries, err = r.taskDeliveries(ctx, samples, owners, byNative, project)
+	if err != nil {
+		return report, err
+	}
+	report.Groups = codexEfficiencyGroups(report.Attempts, report.Deliveries)
 	return report, nil
 }
 
@@ -172,15 +179,8 @@ type codexTaskKey struct {
 	issue   string
 }
 
-type codexTaskAttribution struct {
-	group     codexGroupKey
-	ambiguous bool
-	merged    bool
-}
-
-func codexEfficiencyGroups(attempts []domain.CodexEfficiencyAttempt, delivered map[domain.SessionID]bool) []domain.CodexEfficiencyGroup {
+func codexEfficiencyGroups(attempts []domain.CodexEfficiencyAttempt, deliveries []domain.CodexEfficiencyDelivery) []domain.CodexEfficiencyGroup {
 	groups := map[codexGroupKey]*domain.CodexEfficiencyGroup{}
-	tasks := map[codexTaskKey]codexTaskAttribution{}
 	for _, attempt := range attempts {
 		for _, usage := range attempt.Usage {
 			key := codexGroupKey{attempt.ProjectID, attempt.Role, usage.Model, usage.Effort}
@@ -191,23 +191,15 @@ func codexEfficiencyGroups(attempts []domain.CodexEfficiencyAttempt, delivered m
 				groups[key] = group
 			}
 			addCodexEfficiencyGroupSample(group, attempt, usage)
-			if attempt.Role != "worker" || attempt.IssueID == "" {
-				continue
-			}
-			task := codexTaskKey{attempt.ProjectID, attempt.IssueID}
-			fact, seen := tasks[task]
-			fact.ambiguous = fact.ambiguous || len(attempt.Usage) != 1 || (seen && fact.group != key) ||
-				usage.Model == "unknown" || usage.Effort == "unknown" || usage.Events == 0
-			fact.group = key
-			fact.merged = fact.merged || delivered[attempt.SessionID]
-			tasks[task] = fact
 		}
 	}
-	for _, task := range tasks {
-		if task.merged && !task.ambiguous {
-			groups[task.group].CompletedTasks++
+	for _, task := range deliveries {
+		key := codexGroupKey{task.ProjectID, "worker", task.Model, task.Effort}
+		if group := groups[key]; task.Attribution == "verified" && group != nil {
+			group.CompletedTasks++
 		}
 	}
+
 	out := make([]domain.CodexEfficiencyGroup, 0, len(groups))
 	for _, group := range groups {
 		out = append(out, *group)
@@ -254,26 +246,24 @@ func addCodexEfficiencyGroupSample(g *domain.CodexEfficiencyGroup, attempt domai
 	}
 }
 
-func (r *CodexEfficiencyReader) outcome(ctx context.Context, sessionID domain.SessionID) (domain.CodexEfficiencyOutcome, bool, error) {
+func (r *CodexEfficiencyReader) outcome(ctx context.Context, sessionID domain.SessionID) (domain.CodexEfficiencyOutcome, error) {
 	out := domain.CodexEfficiencyOutcome{SessionID: sessionID}
 	prs, err := r.store.ListPRsBySession(ctx, sessionID)
 	if err != nil || len(prs) == 0 {
-		return out, false, err
+		return out, err
 	}
 	runs, err := r.store.ListReviewRunsBySession(ctx, sessionID)
 	if err != nil {
-		return out, false, err
+		return out, err
 	}
 	slices.SortFunc(runs, func(a, b domain.ReviewRun) int {
 		return cmp.Or(a.CreatedAt.Compare(b.CreatedAt), cmp.Compare(a.ID, b.ID))
 	})
-	merged := false
 	for _, pr := range prs {
 		p := domain.CodexEfficiencyPR{URL: pr.URL, HeadSHA: pr.HeadSHA, Merged: pr.Merged, Reviews: []domain.CodexEfficiencyReview{}}
 		if pr.HeadSHA != "" && pr.CI != domain.CIUnknown {
 			p.CI = string(pr.CI)
 		}
-		merged = merged || pr.Merged
 		var first domain.ReviewRun
 		for _, run := range runs {
 			if run.PRURL != pr.URL {
@@ -292,7 +282,7 @@ func (r *CodexEfficiencyReader) outcome(ctx context.Context, sessionID domain.Se
 		}
 		out.PRs = append(out.PRs, p)
 	}
-	return out, merged, nil
+	return out, nil
 }
 
 func addKnownUsage(left, right *int64) *int64 {

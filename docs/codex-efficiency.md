@@ -41,7 +41,7 @@ curl -fsS "$AO_URL/api/v1/usage/codex-efficiency/quota-snapshots" |
 ```
 
 The report's [OpenAPI schema](../backend/internal/httpd/apispec/openapi.yaml)
-describes three collections.
+describes the report collections.
 
 - `attempts` groups observations by native session ID and native turn ID, with a
   breakdown for each configuration used during the turn. Observations without a
@@ -51,9 +51,20 @@ describes three collections.
 - `groups` sums each configuration by project and role. Mixed-configuration turns
   contribute their tokens to each configuration and are counted in
   `mixedConfigurationAttempts`. Their completion and duration remain on
-  the turn. `completedTasks` counts distinct tracked worker issues with an
-  observed merged PR and a single measured configuration in the selected
-  window. Reports can change as the SCM observer learns about outcomes.
+  the turn. Token totals, turn counts and durations use events in the
+  requested window. `completedTasks` credits verified deliveries selected
+  by that window. These counts are unsuitable for summing across reports
+  because the same issue can have usage in multiple windows.
+- `taskDeliveries` lists issues that have worker usage evidence in the window
+  and a merged PR in AO's current records. Merge and delivery attribution are
+  evaluated as of the report, independent of the merge date. Configuration
+  ownership uses all retained worker sessions and native turns associated with
+  that project and issue, including retries before `since` and after `until`.
+  A verified delivery requires a single known model and effort, unambiguous
+  native ownership, and complete turn and token evidence. Deliveries with
+  conflicting ownership, unsupported harnesses, mixed settings, missing or
+  incomplete telemetry, or unknown settings show their attribution status
+  without contributing to a model group's `completedTasks`.
 - `sessionOutcomes` lists tracked PRs and recorded AO review passes for the
   session. Each review shows its reviewed SHA, AO verdict, provider state,
   and whether it belongs to the first recorded pass. Retries remain separate.
@@ -70,8 +81,12 @@ when a verified AO binding arrives.
 
 Input includes cached input. Output includes reasoning output. Total is input
 plus output. The parser counts cumulative increases or a usable last-event
-increment once. It carries the baseline across a resume and discards repeated
-readings. Incomplete trailing lines wait for a later poll. Malformed records
+increment once. It carries the baseline and its confidence across a resume.
+Last-only readings before the first cumulative snapshot prove increments but
+leave the cumulative origin provisional. The next cumulative snapshot sets the
+baseline without charging the earlier history and marks a coverage gap. Saved
+watermarks from older versions without baseline confidence are treated as
+provisional on the next cumulative reading. Incomplete trailing lines wait for a later poll. Malformed records
 and uncertain counter changes can leave gaps. Missing counters remain absent
 when no value was observed. Partial subset totals cover the events with known
 values, and the corresponding missing-event counts show coverage. A workbook

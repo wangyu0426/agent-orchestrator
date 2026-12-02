@@ -291,6 +291,7 @@ var shippedMigrations = map[int64]string{
 	20261201124754090: "20261201124754090_session_publication_blocked.sql",
 	20261201153251069: "20261201153251069_codex_efficiency.sql",
 	20261201224140805: "20261201224140805_native_review_handoff.sql",
+	20261202020958787: "20261202020958787_codex_efficiency_delivery_native_index.sql",
 }
 
 // burnedVersion reports version numbers that must never be (re)used: they

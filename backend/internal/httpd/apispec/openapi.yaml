@@ -19106,6 +19106,30 @@ components:
       - collectionGaps
       - usage
       type: object
+    CodexEfficiencyDelivery:
+      properties:
+        attribution:
+          enum:
+          - verified
+          - mixed
+          - partial
+          - ambiguous
+          - unsupported
+          - unknown
+          type: string
+        effort:
+          type: string
+        issueId:
+          type: string
+        model:
+          type: string
+        projectId:
+          type: string
+      required:
+      - projectId
+      - issueId
+      - attribution
+      type: object
     CodexEfficiencyGroup:
       properties:
         attempts:
@@ -19246,6 +19270,10 @@ components:
         since:
           format: date-time
           type: string
+        taskDeliveries:
+          items:
+            $ref: '#/components/schemas/CodexEfficiencyDelivery'
+          type: array
         until:
           format: date-time
           type: string
@@ -19256,6 +19284,7 @@ components:
       - attempts
       - groups
       - sessionOutcomes
+      - taskDeliveries
       type: object
     CodexEfficiencyReview:
       properties:
