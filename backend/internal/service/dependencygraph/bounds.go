@@ -9,6 +9,8 @@ import (
 	"strings"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
+	"github.com/aoagents/agent-orchestrator/backend/internal/subissuetree"
 )
 
 var errResolverBounds = errors.New("projected dependency graph exceeds resolver bounds")
@@ -124,39 +126,43 @@ func (p *Planner) configuredResolverRoot(
 	if rootIssue.Number != root || rootIssue.IsPullRequest {
 		return rootUsage, nil, resolverBoundsError("configured root #%d is not a resolvable issue", root)
 	}
-	type treeNode struct {
-		issue int
-		depth int
-	}
-	children := make(map[int]struct{})
-	parentByChild := make(map[int]int)
-	queue := []treeNode{{issue: root}}
-	for index := 0; index < len(queue); index++ {
-		parent := queue[index]
-		refs, err := p.tracker.ListSubIssues(ctx, repo, parent.issue)
+	walker := subissuetree.New(subissuetree.Policy{
+		Repository:            repo.Native,
+		MatchesRepository:     strings.EqualFold,
+		MaxNodes:              domain.MaxTrackerDependencyIssuesPerRoot,
+		MaxDepth:              domain.MaxTrackerDependencyDepth,
+		RejectRootAsChild:     true,
+		RejectMultipleParents: true,
+	})
+	if err := walker.Walk(ctx, []int{root}, func(ctx context.Context, parent int) ([]ports.GitHubIssueReference, error) {
+		refs, err := p.tracker.ListSubIssues(ctx, repo, parent)
 		if err != nil {
-			return rootUsage, nil, fmt.Errorf("list configured root #%d sub-issues under #%d: %w", root, parent.issue, err)
+			return nil, fmt.Errorf("list configured root #%d sub-issues under #%d: %w", root, parent, err)
 		}
-		for _, ref := range refs {
-			if ref.Number <= 0 || !strings.EqualFold(ref.Repository, repo.Native) || ref.Number == root {
-				return rootUsage, nil, resolverBoundsError("configured root #%d has an invalid child reference %q#%d", root, ref.Repository, ref.Number)
-			}
-			depth := parent.depth + 1
-			if depth > domain.MaxTrackerDependencyDepth {
-				return rootUsage, nil, resolverBoundsError("configured root #%d exceeds maximum tree depth %d", root, domain.MaxTrackerDependencyDepth)
-			}
-			if priorParent, exists := parentByChild[ref.Number]; exists && priorParent != parent.issue {
-				return rootUsage, nil, resolverBoundsError("issue #%d appears under multiple parents in configured root #%d", ref.Number, root)
-			}
-			if _, exists := children[ref.Number]; exists {
-				continue
-			}
-			children[ref.Number] = struct{}{}
-			parentByChild[ref.Number] = parent.issue
-			if len(children)+1 > domain.MaxTrackerDependencyIssuesPerRoot {
-				return rootUsage, nil, resolverBoundsError("configured root #%d exceeds maximum of %d tree issues", root, domain.MaxTrackerDependencyIssuesPerRoot)
-			}
-			queue = append(queue, treeNode{issue: ref.Number, depth: depth})
+		return refs, nil
+	}); err != nil {
+		var violation *subissuetree.Violation
+		if !errors.As(err, &violation) {
+			return rootUsage, nil, err
+		}
+		switch {
+		case errors.Is(violation, subissuetree.ErrInvalidReference), errors.Is(violation, subissuetree.ErrRootCycle):
+			return rootUsage, nil, resolverBoundsError("configured root #%d has an invalid child reference %q#%d", root, violation.Repository, violation.Child)
+		case errors.Is(violation, subissuetree.ErrDepthLimit):
+			return rootUsage, nil, resolverBoundsError("configured root #%d exceeds maximum tree depth %d", root, domain.MaxTrackerDependencyDepth)
+		case errors.Is(violation, subissuetree.ErrMultipleParents):
+			return rootUsage, nil, resolverBoundsError("issue #%d appears under multiple parents in configured root #%d", violation.Child, root)
+		case errors.Is(violation, subissuetree.ErrNodeLimit):
+			return rootUsage, nil, resolverBoundsError("configured root #%d exceeds maximum of %d tree issues", root, domain.MaxTrackerDependencyIssuesPerRoot)
+		default:
+			return rootUsage, nil, err
+		}
+	}
+	tree := walker.Graph()
+	children := make(map[int]struct{}, len(tree.Nodes)-1)
+	for issue := range tree.Nodes {
+		if issue != root {
+			children[issue] = struct{}{}
 		}
 	}
 	for issue := range children {

@@ -772,6 +772,39 @@ func TestPreviewEnforcesResolverDepthLimit(t *testing.T) {
 	}
 }
 
+func TestConfiguredResolverRootPreservesEquivalentTreeCounts(t *testing.T) {
+	planner, _, writer, _ := graphPlannerFixture(t)
+	repo := domain.TrackerRepo{Provider: domain.TrackerProviderGitHub, Native: "acme/demo"}
+	addConfiguredResolverRootTree(writer, 3000, 3100, 2)
+	writer.children[3100] = []int{3102}
+	writer.issues[3102] = ports.GitHubDependencyIssue{Number: 3102, DatabaseID: 31020, Title: "Grandchild", State: "open"}
+
+	usage, observed, err := planner.configuredResolverRoot(context.Background(), repo, 3000, "main")
+	if err != nil {
+		t.Fatalf("configuredResolverRoot: %v", err)
+	}
+	if usage.projectIssues != 4 || usage.projectEdges != 3 || len(observed) != 4 {
+		t.Fatalf("root usage = issues %d, edges %d, observed %d; want 4/3/4", usage.projectIssues, usage.projectEdges, len(observed))
+	}
+}
+
+func TestCurrentSubIssueGraphPreservesPlannerCountsAndDefersCycleRejection(t *testing.T) {
+	planner, _, writer, _ := graphPlannerFixture(t)
+	repo := domain.TrackerRepo{Provider: domain.TrackerProviderGitHub, Native: "acme/demo"}
+	writer.children[100] = []int{101, 102}
+	writer.children[101] = []int{103}
+	writer.children[102] = []int{103}
+	writer.children[103] = []int{100}
+
+	graph, err := planner.currentSubIssueGraph(context.Background(), repo, []int{100}, nil, nil)
+	if err != nil {
+		t.Fatalf("currentSubIssueGraph: %v", err)
+	}
+	if len(graph) != 4 || len(graph[100]) != 2 || len(graph[101]) != 1 || graph[101][0] != 103 || len(graph[102]) != 1 || graph[102][0] != 103 || len(graph[103]) != 1 || graph[103][0] != 100 {
+		t.Fatalf("current sub-issue graph = %#v, want 4 nodes and 5 cycle/multi-parent edges", graph)
+	}
+}
+
 func TestPreviewRejectsProjectedCapacityAcrossConfiguredRootDescendants(t *testing.T) {
 	planner, store, writer, plan := graphPlannerFixture(t)
 	store.project.Config.TrackerIntake.DependencyRoots = []domain.TrackerDependencyRoot{

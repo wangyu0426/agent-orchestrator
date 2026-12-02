@@ -20,6 +20,7 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/apierr"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
+	"github.com/aoagents/agent-orchestrator/backend/internal/subissuetree"
 )
 
 const (
@@ -711,80 +712,25 @@ func (p *Planner) currentBlockedByGraph(ctx context.Context, repo domain.Tracker
 // chain. The traversal is bounded so Preview and Apply fail closed instead of
 // approving a cycle whose current GitHub path could not be fully inspected.
 func (p *Planner) currentSubIssueGraph(ctx context.Context, repo domain.TrackerRepo, starts []int, knownChildren map[int][]int, knownParents map[int]int) (map[int][]int, error) {
-	graph := make(map[int][]int)
-	visited := make(map[int]struct{})
-	descendQueue := make([]int, 0, len(starts))
-	seenEdges := make(map[[2]int]struct{})
-	edgeCount := 0
-	addVertex := func(number int, descend bool) error {
-		if number <= 0 {
-			return errInvalidSubIssueRef
-		}
-		if _, exists := visited[number]; exists {
-			return nil
-		}
-		if len(visited) >= domain.MaxTrackerDependencyPlanNodes {
-			return errSubIssueScanLimit
-		}
-		visited[number] = struct{}{}
-		graph[number] = nil
-		if descend {
-			descendQueue = append(descendQueue, number)
-		}
-		return nil
-	}
-	addEdge := func(parent, child int, descend bool) error {
-		if err := addVertex(parent, false); err != nil {
-			return err
-		}
-		if err := addVertex(child, descend); err != nil {
-			return err
-		}
-		edge := [2]int{parent, child}
-		if _, exists := seenEdges[edge]; exists {
-			return nil
-		}
-		if edgeCount >= domain.MaxTrackerDependencyPlanEdges {
-			return errSubIssueScanLimit
-		}
-		seenEdges[edge] = struct{}{}
-		edgeCount++
-		graph[parent] = append(graph[parent], child)
-		return nil
-	}
-	for _, number := range starts {
-		if err := addVertex(number, true); err != nil {
-			return nil, err
-		}
-	}
-	for index := 0; index < len(descendQueue); index++ {
-		parent := descendQueue[index]
-		children, cached := knownChildren[parent]
-		if !cached {
-			references, err := p.tracker.ListSubIssues(ctx, repo, parent)
-			if err != nil {
-				return nil, err
+	walker := subissuetree.New(subissuetree.Policy{
+		Repository:                        repo.Native,
+		MatchesRepository:                 strings.EqualFold,
+		MaxNodes:                          domain.MaxTrackerDependencyPlanNodes,
+		MaxEdges:                          domain.MaxTrackerDependencyPlanEdges,
+		SortChildren:                      true,
+		ValidateReferencesBeforeTraversal: true,
+	})
+	if err := walker.Walk(ctx, starts, func(ctx context.Context, parent int) ([]ports.GitHubIssueReference, error) {
+		if children, cached := knownChildren[parent]; cached {
+			references := make([]ports.GitHubIssueReference, 0, len(children))
+			for _, child := range children {
+				references = append(references, ports.GitHubIssueReference{Repository: repo.Native, Number: child})
 			}
-			children = make([]int, 0, len(references))
-			for _, reference := range references {
-				if reference.Number <= 0 || !strings.EqualFold(reference.Repository, repo.Native) {
-					return nil, errInvalidSubIssueRef
-				}
-				children = append(children, reference.Number)
-			}
+			return references, nil
 		}
-		children = append([]int(nil), children...)
-		sort.Ints(children)
-		unique := children[:0]
-		for _, child := range children {
-			if len(unique) > 0 && unique[len(unique)-1] == child {
-				continue
-			}
-			unique = append(unique, child)
-			if err := addEdge(parent, child, true); err != nil {
-				return nil, err
-			}
-		}
+		return p.tracker.ListSubIssues(ctx, repo, parent)
+	}); err != nil {
+		return nil, mapSubIssueTraversalError(err)
 	}
 	parentWalkDone := make(map[int]struct{})
 	for _, start := range starts {
@@ -805,7 +751,7 @@ func (p *Planner) currentSubIssueGraph(ctx context.Context, repo domain.TrackerR
 					return nil, err
 				}
 				if reference != nil {
-					if reference.Number <= 0 || !strings.EqualFold(reference.Repository, repo.Native) {
+					if err := walker.ValidateReference(*reference); err != nil {
 						return nil, errInvalidSubIssueRef
 					}
 					parent = reference.Number
@@ -814,8 +760,8 @@ func (p *Planner) currentSubIssueGraph(ctx context.Context, repo domain.TrackerR
 			if parent == 0 {
 				break
 			}
-			if err := addEdge(parent, issue, false); err != nil {
-				return nil, err
+			if err := walker.AddObservedEdge(parent, issue); err != nil {
+				return nil, mapSubIssueTraversalError(err)
 			}
 			issue = parent
 		}
@@ -823,10 +769,21 @@ func (p *Planner) currentSubIssueGraph(ctx context.Context, repo domain.TrackerR
 			parentWalkDone[issue] = struct{}{}
 		}
 	}
-	for parent := range graph {
-		sort.Ints(graph[parent])
+	return walker.Graph().Edges, nil
+}
+
+func mapSubIssueTraversalError(err error) error {
+	switch {
+	case errors.Is(err, subissuetree.ErrInvalidReference),
+		errors.Is(err, subissuetree.ErrRootCycle),
+		errors.Is(err, subissuetree.ErrDepthLimit),
+		errors.Is(err, subissuetree.ErrMultipleParents):
+		return errInvalidSubIssueRef
+	case errors.Is(err, subissuetree.ErrNodeLimit), errors.Is(err, subissuetree.ErrEdgeLimit):
+		return errSubIssueScanLimit
+	default:
+		return err
 	}
-	return graph, nil
 }
 
 func validateCurrentAndPlannedCycles(nodes map[string]domain.TrackerDependencyGraphPlanNode, refs map[string]int, currentSubIssues, currentBlockers map[int][]int) error {

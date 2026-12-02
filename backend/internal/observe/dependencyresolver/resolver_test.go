@@ -53,6 +53,121 @@ func TestPollReleasesIndependentSiblingsThenChildAfterAllBlockersComplete(t *tes
 	}
 }
 
+func TestBuildRootSnapshotPreservesSubIssueTreePolicies(t *testing.T) {
+	tests := []struct {
+		name          string
+		setup         func(*resolverFakeTracker)
+		wantChildren  int
+		wantParents   int
+		wantErrorText string
+	}{
+		{
+			name: "ordinary tree counts",
+			setup: func(tracker *resolverFakeTracker) {
+				tracker.children[100] = []ports.GitHubIssueReference{ref(101), ref(102)}
+				tracker.children[101] = []ports.GitHubIssueReference{ref(103)}
+				for _, issue := range []int{101, 102, 103} {
+					tracker.observations[issue] = openObservation(issue)
+				}
+			},
+			wantChildren: 3,
+			wantParents:  3,
+		},
+		{
+			name: "depth eight boundary",
+			setup: func(tracker *resolverFakeTracker) {
+				for issue := 100; issue < 108; issue++ {
+					tracker.children[issue] = []ports.GitHubIssueReference{ref(issue + 1)}
+					tracker.observations[issue+1] = openObservation(issue + 1)
+				}
+			},
+			wantChildren: 8,
+			wantParents:  8,
+		},
+		{
+			name: "depth nine rejected",
+			setup: func(tracker *resolverFakeTracker) {
+				for issue := 100; issue < 109; issue++ {
+					tracker.children[issue] = []ports.GitHubIssueReference{ref(issue + 1)}
+				}
+			},
+			wantErrorText: "sub-issue tree exceeds maximum depth 8",
+		},
+		{
+			name: "multiple parents rejected",
+			setup: func(tracker *resolverFakeTracker) {
+				tracker.children[100] = []ports.GitHubIssueReference{ref(101), ref(102)}
+				tracker.children[101] = []ports.GitHubIssueReference{ref(103)}
+				tracker.children[102] = []ports.GitHubIssueReference{ref(103)}
+			},
+			wantErrorText: "issue #103 appears under multiple parents #101 and #102",
+		},
+		{
+			name: "foreign repository rejected",
+			setup: func(tracker *resolverFakeTracker) {
+				tracker.children[100] = []ports.GitHubIssueReference{{Repository: "other/repo", Number: 101}}
+			},
+			wantErrorText: "unsupported or malformed child reference other/repo#101",
+		},
+		{
+			name: "root cycle rejected before depth",
+			setup: func(tracker *resolverFakeTracker) {
+				tracker.children[100] = []ports.GitHubIssueReference{ref(101)}
+				tracker.children[101] = []ports.GitHubIssueReference{ref(100)}
+			},
+			wantErrorText: "sub-issue tree contains its own root #100",
+		},
+		{
+			name: "tracker failure keeps parent context",
+			setup: func(tracker *resolverFakeTracker) {
+				tracker.children[100] = []ports.GitHubIssueReference{ref(101)}
+				tracker.subIssueErrors[101] = errors.New("read denied")
+			},
+			wantErrorText: "list sub-issues under #101: read denied",
+		},
+		{
+			name: "500 issue cap boundary",
+			setup: func(tracker *resolverFakeTracker) {
+				for issue := 101; issue < 100+domain.MaxTrackerDependencyIssuesPerRoot; issue++ {
+					tracker.children[100] = append(tracker.children[100], ref(issue))
+					tracker.observations[issue] = openObservation(issue)
+				}
+			},
+			wantChildren: domain.MaxTrackerDependencyIssuesPerRoot - 1,
+			wantParents:  domain.MaxTrackerDependencyIssuesPerRoot - 1,
+		},
+		{
+			name: "500 children exceed root-inclusive cap",
+			setup: func(tracker *resolverFakeTracker) {
+				for issue := 101; issue <= 100+domain.MaxTrackerDependencyIssuesPerRoot; issue++ {
+					tracker.children[100] = append(tracker.children[100], ref(issue))
+				}
+			},
+			wantErrorText: "sub-issue tree exceeds maximum of 500 issues",
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			tracker := newResolverFakeTracker()
+			test.setup(tracker)
+			snapshot, err := buildRootSnapshot(context.Background(), tracker, testRepo(), 100, tracker.issues[100], "main", "snapshot")
+			if test.wantErrorText != "" {
+				if err == nil || err.Error() != test.wantErrorText {
+					t.Fatalf("buildRootSnapshot error = %v, want %q", err, test.wantErrorText)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("buildRootSnapshot: %v", err)
+			}
+			if len(snapshot.children) != test.wantChildren || len(snapshot.parentByChild) != test.wantParents || len(snapshot.graph) != test.wantChildren {
+				t.Fatalf("snapshot counts: children=%d parents=%d observations=%d, want %d/%d/%d", len(snapshot.children), len(snapshot.parentByChild), len(snapshot.graph), test.wantChildren, test.wantParents, test.wantChildren)
+			}
+		})
+	}
+}
+
 type fencedReleaseResolverStore struct {
 	*resolverFakeStore
 	fencedIssue int
@@ -719,6 +834,7 @@ type resolverFakeTracker struct {
 	children           map[int][]ports.GitHubIssueReference
 	issues             map[int]ports.GitHubDependencyIssue
 	observations       map[int]ports.GitHubDependencyObservation
+	subIssueErrors     map[int]error
 	assignments        []int
 	addAttempts        []int
 	observationErrors  map[int]error
@@ -731,9 +847,10 @@ type resolverFakeTracker struct {
 
 func newResolverFakeTracker() *resolverFakeTracker {
 	return &resolverFakeTracker{
-		children:     map[int][]ports.GitHubIssueReference{},
-		issues:       map[int]ports.GitHubDependencyIssue{100: {Number: 100, State: "open"}},
-		observations: map[int]ports.GitHubDependencyObservation{},
+		children:       map[int][]ports.GitHubIssueReference{},
+		issues:         map[int]ports.GitHubDependencyIssue{100: {Number: 100, State: "open"}},
+		observations:   map[int]ports.GitHubDependencyObservation{},
+		subIssueErrors: map[int]error{},
 	}
 }
 
@@ -748,6 +865,9 @@ func (f *resolverFakeTracker) ListSubIssues(_ context.Context, _ domain.TrackerR
 	}
 	if f.afterListSubIssues != nil {
 		f.afterListSubIssues(parent)
+	}
+	if err := f.subIssueErrors[parent]; err != nil {
+		return nil, err
 	}
 	return append([]ports.GitHubIssueReference(nil), f.children[parent]...), nil
 }
