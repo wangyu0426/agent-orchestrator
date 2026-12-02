@@ -1085,6 +1085,12 @@ func Run(buildVersion string) (retErr error) {
 	// worktree is torn down (shellTermSvc cannot exist before sessMgr does; see
 	// SetShellTerminalCloser).
 	sessMgr.SetShellTerminalCloser(shellTermSvc)
+	var codexEfficiencyCollector *usagepipeline.CodexEfficiencyCollector
+	var codexEfficiencyReader controllers.CodexEfficiencyService
+	if os.Getenv("AO_CODEX_USAGE_ANALYTICS") == "1" {
+		codexEfficiencyCollector = usagepipeline.NewCodexEfficiencyCollector(store, codexEfficiencyHomes(codexHome))
+		codexEfficiencyReader = usagesvc.NewCodexEfficiencyReader(store)
+	}
 	var (
 		usageCollector *usagesvc.Collector
 		usagePipeline  *usagepipeline.Pipeline
@@ -1455,6 +1461,7 @@ func Run(buildVersion string) (retErr error) {
 		UsageLimitHistory:    usagesvc.NewLimitHistoryReader(store, agentAccountSvc),
 		UsageLimitSetting:    store,
 		UsagePrices:          usagePrices(usagePricing),
+		CodexEfficiency:      codexEfficiencyReader,
 		SessionMemory:        memoryReader,
 		SessionSteps:         lcStack.LCM,
 		Telemetry:            telemetrySink,
@@ -1557,6 +1564,7 @@ func Run(buildVersion string) (retErr error) {
 	if usagePipeline != nil {
 		usageDone = usagePipeline.Start(ctx)
 	}
+	codexEfficiencyDone := startCodexEfficiency(ctx, codexEfficiencyCollector, log)
 	// ponytail: 5s tolerates a brief frontend restart; tune if dev hot-reload trips it.
 	const supervisorGrace = 5 * time.Second
 
@@ -1814,6 +1822,9 @@ func Run(buildVersion string) (retErr error) {
 	chatCancel()
 	if usageDone != nil {
 		<-usageDone
+	}
+	if codexEfficiencyDone != nil {
+		<-codexEfficiencyDone
 	}
 	if usagePricing != nil {
 		usagePricing.Wait()

@@ -256,6 +256,41 @@ type CodexAccountSwitch struct {
 	SourceKind             string
 }
 
+type CodexEfficiencyCursor struct {
+	FileKey   string
+	StateJson string
+}
+
+type CodexEfficiencyEvent struct {
+	EventKey        string
+	NativeID        string
+	TurnID          string
+	Model           string
+	Effort          string
+	ObservedAt      string
+	Kind            string
+	InputTokens     sql.NullInt64
+	CachedTokens    sql.NullInt64
+	OutputTokens    sql.NullInt64
+	ReasoningTokens sql.NullInt64
+	DurationMs      sql.NullInt64
+}
+
+type CodexEfficiencyQuotum struct {
+	SnapshotKey   string
+	ObservedAt    string
+	LimitID       string
+	WindowSlot    string
+	WindowMinutes sql.NullInt64
+	ResetsAt      sql.NullInt64
+	UsedPercent   float64
+}
+
+type CodexEfficiencyWatermark struct {
+	NativeID  string
+	StateJson string
+}
+
 type Conversation struct {
 	ID                         string
 	Scope                      domain.ConversationScope

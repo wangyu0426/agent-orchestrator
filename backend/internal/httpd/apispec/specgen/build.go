@@ -642,6 +642,17 @@ var schemaNames = map[string]string{ //nolint:gosec // Public OpenAPI type names
 	"DomainUsageLimitLogin":                       "UsageLimitLogin",
 	"DomainUsageLimitSpan":                        "UsageLimitSpan",
 	"DomainUsageLimitPoint":                       "UsageLimitPoint",
+	"ControllersCodexEfficiencyWindowQuery":       "CodexEfficiencyWindowQuery",
+	"ControllersCodexEfficiencyQuery":             "CodexEfficiencyQuery",
+	"ControllersCodexQuotaSnapshotsResponse":      "CodexQuotaSnapshotsResponse",
+	"DomainCodexQuotaSnapshot":                    "CodexQuotaSnapshot",
+	"DomainCodexEfficiencyReport":                 "CodexEfficiencyReport",
+	"DomainCodexEfficiencyAttempt":                "CodexEfficiencyAttempt",
+	"DomainCodexEfficiencyUsage":                  "CodexEfficiencyUsage",
+	"DomainCodexEfficiencyGroup":                  "CodexEfficiencyGroup",
+	"DomainCodexEfficiencyOutcome":                "CodexEfficiencyOutcome",
+	"DomainCodexEfficiencyPR":                     "CodexEfficiencyPR",
+	"DomainCodexEfficiencyReview":                 "CodexEfficiencyReview",
 	"ControllersUsageReportQuery":                 "UsageReportQuery",
 	"ControllersUsageReportResponse":              "UsageReportResponse",
 	"ControllersUsageReportRowResponse":           "UsageReportRowResponse",
@@ -1332,6 +1343,28 @@ type sessionConversationSnapshotQuery struct {
 
 func usageOperations() []operation {
 	return []operation{
+		{
+			method: http.MethodGet, path: "/api/v1/usage/codex-efficiency", id: "getCodexEfficiency", tag: "usage",
+			summary:    "Read local Codex attempts and token efficiency by model and effort",
+			pathParams: []any{controllers.CodexEfficiencyQuery{}},
+			resps: []respUnit{
+				{http.StatusOK, domain.CodexEfficiencyReport{}},
+				{http.StatusBadRequest, envelope.APIError{}},
+				{http.StatusInternalServerError, envelope.APIError{}},
+				{http.StatusNotImplemented, envelope.APIError{}},
+			},
+		},
+		{
+			method: http.MethodGet, path: "/api/v1/usage/codex-efficiency/quota-snapshots", id: "getCodexQuotaSnapshots", tag: "usage",
+			summary:    "Read account-level Codex rollout snapshots with unknown login attribution",
+			pathParams: []any{controllers.CodexEfficiencyWindowQuery{}},
+			resps: []respUnit{
+				{http.StatusOK, controllers.CodexQuotaSnapshotsResponse{}},
+				{http.StatusBadRequest, envelope.APIError{}},
+				{http.StatusInternalServerError, envelope.APIError{}},
+				{http.StatusNotImplemented, envelope.APIError{}},
+			},
+		},
 		{
 			method: http.MethodGet, path: "/api/v1/usage/report", id: "getUsageReport", tag: "usage",
 			summary:    "Read token and estimated cost usage over a window, by day or hour, for the usage page",
