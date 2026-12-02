@@ -249,6 +249,34 @@ func assertCodexEfficiencyCounter(t *testing.T, got *int64, want int64) {
 	}
 }
 
+func TestCodexEfficiencyReroutePreservesTurnEffort(t *testing.T) {
+	for _, tc := range []struct {
+		name, rerouteEffort, wantEffort string
+	}{
+		{name: "effort omitted", wantEffort: "max"},
+		{name: "effort reported", rerouteEffort: `,"effort":"medium"`, wantEffort: "medium"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			state := codexEfficiencyCursor{NativeID: codexEfficiencyWorkerID}
+			var batch codexEfficiencyBatch
+			for _, line := range []string{
+				`{"timestamp":"2026-12-02T00:00:01Z","type":"turn_context","payload":{"turn_id":"turn-a","model":"gpt-6-luna","effort":"max"}}`,
+				`{"timestamp":"2026-12-02T00:00:02Z","type":"event_msg","payload":{"type":"model_reroute","from_model":"gpt-6-luna","to_model":"gpt-6.2-sol"` + tc.rerouteEffort + `}}`,
+				`{"timestamp":"2026-12-02T00:00:03Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":10,"output_tokens":2}}}}`,
+			} {
+				parseCodexEfficiencyRecord(&state, jsonlRecord{Data: []byte(line)}, &batch)
+			}
+			if len(batch.events) != 2 {
+				t.Fatalf("expected configuration and usage events, got %+v", batch.events)
+			}
+			usage := batch.events[1]
+			if usage.Kind != "usage" || usage.TurnID != "turn-a" || usage.Model != "gpt-6.2-sol" || usage.Effort != tc.wantEffort {
+				t.Fatalf("rerouted usage = %+v, want gpt-6.2-sol/%s for turn-a", usage, tc.wantEffort)
+			}
+		})
+	}
+}
+
 func TestCodexEfficiencyCounterResetAndUnattributedConfig(t *testing.T) {
 	var state codexEfficiencyCursor
 	state.NativeID = codexEfficiencyWorkerID

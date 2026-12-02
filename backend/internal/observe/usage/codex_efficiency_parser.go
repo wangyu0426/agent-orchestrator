@@ -142,9 +142,11 @@ func parseCodexEfficiencyRecord(state *codexEfficiencyCursor, record jsonlRecord
 	}
 	switch payload.Type {
 	case "model_reroute":
-		// The rollout can report a served model different from turn_context.
+		// Reroutes report the served model and can omit the configured effort.
 		state.Model = codexEfficiencyIdentifier(payload.ToModel)
-		state.Effort = codexEfficiencyIdentifier(payload.Effort)
+		if payload.Effort != "" {
+			state.Effort = codexEfficiencyIdentifier(payload.Effort)
+		}
 	case "task_started", "task_complete", "turn_aborted":
 		parseCodexEfficiencyBoundary(state, payload, at, batch)
 	case "token_count":
