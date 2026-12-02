@@ -186,12 +186,49 @@ func TestScheduleReauthorizesIssueAcrossProjectsAfterTerminalHold(t *testing.T) 
 			old := domain.TrackerScheduledIntake{
 				ID: "old_" + tc.issue, ProjectID: "original", IssueID: domain.IssueID("github:acme/demo#" + tc.issue),
 				NotBefore: time.Date(2026, 12, 2, 7, 0, 0, 0, time.UTC),
+				Harness:   domain.HarnessCodex,
 				Status:    tc.status, AssignmentAssignee: tc.oldAssignee, AssignmentConfirmed: tc.oldAssignee != "",
 				CreatedAt: time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC),
 			}
 			if err := st.CreateTrackerScheduledIntake(ctx, old); err != nil {
 				t.Fatal(err)
 			}
+			// An offset timestamp normalizes to the same instant as the stored UTC deadline.
+			replay := scheduledintake.CreateRequest{
+				Issue: tc.issue, NotBefore: "2026-12-02T18:00:00+11:00",
+				Harness: domain.HarnessCodex, Assign: tc.oldAssignee != "",
+			}
+			if entry, err := svc.Create(ctx, "original", replay); err != nil || entry.ID != old.ID || entry.Status != old.Status {
+				t.Fatalf("terminal replay = %+v, err = %v", entry, err)
+			}
+			changedRoute, changedAssignment := replay, replay
+			changedRoute.Model = "different-model"
+			changedAssignment.Assign = !replay.Assign
+			for _, attempt := range []struct {
+				project string
+				request scheduledintake.CreateRequest
+			}{
+				{"original", changedRoute},
+				{"original", changedAssignment},
+				{"replacement", replay},
+			} {
+				_, err := svc.Create(ctx, domain.ProjectID(attempt.project), attempt.request)
+				var apiErr *apierr.Error
+				if !errors.As(err, &apiErr) || apiErr.Code != "SCHEDULED_INTAKE_CONFLICT" ||
+					!strings.Contains(apiErr.Message, old.ID) || !strings.Contains(apiErr.Message, "Choose a new not-before time") {
+					t.Fatalf("reused terminal deadline in %s: got %v", attempt.project, err)
+				}
+			}
+			rows, err := st.ListTrackerScheduledIntakes(ctx, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, row := range rows {
+				if row.IssueID == old.IssueID && (row.ID != old.ID || row.Status != old.Status) {
+					t.Fatalf("reuse changed terminal schedule history: %+v", row)
+				}
+			}
+
 			req := scheduledintake.CreateRequest{Issue: tc.issue, NotBefore: "2026-12-02T06:00:00Z", Assign: tc.assign}
 			entry, err := svc.Create(ctx, "replacement", req)
 			if err != nil || entry.ID == old.ID || entry.ProjectID != "replacement" || !entry.Status.IsActive() ||

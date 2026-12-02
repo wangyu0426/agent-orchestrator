@@ -17,13 +17,13 @@ import (
 // Match normalized requests even after dispatch or cancellation. For a new
 // schedule of the same issue the owner must choose a new deadline.
 func matchSchedule(schedules []domain.TrackerScheduledIntake, request domain.TrackerScheduledIntake) (domain.TrackerScheduledIntake, error) {
-	var match domain.TrackerScheduledIntake
+	var match, usedDeadline domain.TrackerScheduledIntake
 	for _, entry := range schedules {
 		if trackerintake.ScheduledIssueKey(entry.IssueID) != request.IssueID {
 			continue
 		}
-		sameProject := entry.ProjectID == request.ProjectID
-		if sameProject && entry.NotBefore.Equal(request.NotBefore) &&
+		sameDeadline := entry.NotBefore.Equal(request.NotBefore)
+		if entry.ProjectID == request.ProjectID && sameDeadline &&
 			entry.Harness == request.Harness && entry.Model == request.Model && entry.Effort == request.Effort &&
 			entry.AllowFallback == request.AllowFallback && strings.EqualFold(entry.AssignmentAssignee, request.AssignmentAssignee) {
 			if match.ID == "" || entry.Status.IsActive() || (!match.Status.IsActive() && entry.CreatedAt.After(match.CreatedAt)) {
@@ -35,6 +35,14 @@ func matchSchedule(schedules []domain.TrackerScheduledIntake, request domain.Tra
 			return domain.TrackerScheduledIntake{}, apierr.Conflict("SCHEDULED_INTAKE_CONFLICT",
 				fmt.Sprintf("issue %s already has a conflicting hold %s in project %s", entry.IssueID, entry.ID, entry.ProjectID), nil)
 		}
+		if sameDeadline && usedDeadline.ID == "" {
+			usedDeadline = entry
+		}
+	}
+	if match.ID == "" && usedDeadline.ID != "" {
+		return domain.TrackerScheduledIntake{}, apierr.Conflict("SCHEDULED_INTAKE_CONFLICT",
+			fmt.Sprintf("schedule %s in project %s already used this deadline for issue %s. Choose a new not-before time.",
+				usedDeadline.ID, usedDeadline.ProjectID, usedDeadline.IssueID), nil)
 	}
 	return match, nil
 }

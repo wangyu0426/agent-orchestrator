@@ -65,9 +65,9 @@ exits nonzero with a reason. Fix the issue reported and repeat the same command.
 AO reuses the schedule ID, checks GitHub’s current assignees before retrying the
 add, and holds admission while confirmation is pending, even past the deadline.
 A hold governs admission in every registered project tracking that issue,
-including schedules created without `--assign`. A completed or cancelled request
-stays terminal on retry. Use a new deadline to authorize a new run in the same
-project or a different one.
+including schedules created without `--assign`. An exact retry returns the
+completed or cancelled schedule. A changed request needs a new deadline, even
+if you change the route, assignment option, or project.
 
 ### List scheduled intakes
 
