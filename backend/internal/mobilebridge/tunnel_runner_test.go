@@ -541,12 +541,18 @@ func TestTunnelRunnerDropsAFixedAddressAOCloudWithdrew(t *testing.T) {
 	defer cancel()
 	done := make(chan error, 1)
 	go func() { done <- r.runOnce(ctx) }()
-	// Still handed out: the connector keeps running.
-	time.Sleep(150 * time.Millisecond)
-	select {
-	case err := <-done:
-		t.Fatalf("stopped while AO Cloud still hands out the tunnel: %v", err)
-	default:
+	// Wait for the fixed connector and a recheck while AO Cloud still hands
+	// out the tunnel. Withdrawing it during startup would test a quick tunnel.
+	ticker := time.NewTicker(20 * time.Millisecond)
+	defer ticker.Stop()
+	for r.Runtime.UnsettledHostname() != "h-test.example.dev" || cloud.requests() < 2 {
+		select {
+		case err := <-done:
+			t.Fatalf("stopped while AO Cloud still hands out the tunnel: %v", err)
+		case <-ctx.Done():
+			t.Fatalf("fixed tunnel never registered and rechecked: %+v", r.Runtime.Snapshot())
+		case <-ticker.C:
+		}
 	}
 	// Every account removed the machine.
 	cloud.set(http.StatusUnauthorized)
