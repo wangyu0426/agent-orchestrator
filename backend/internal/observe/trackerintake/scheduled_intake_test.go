@@ -61,7 +61,7 @@ func (s *scheduledFakeStore) ListTrackerScheduledIntakes(_ context.Context, proj
 	defer s.mu.Unlock()
 	var out []domain.TrackerScheduledIntake
 	for _, entry := range s.schedules {
-		if string(entry.ProjectID) == projectID {
+		if projectID == "" || string(entry.ProjectID) == projectID {
 			out = append(out, entry)
 		}
 	}
@@ -103,20 +103,24 @@ func TestScheduledIntakeNotBeforeGateAndSingleDispatch(t *testing.T) {
 		Assignees: []string{"owner"},
 	}
 	sched := domain.TrackerScheduledIntake{
-		ID:            "sched_1",
-		ProjectID:     "demo",
-		IssueID:       "github:acme/demo#115",
-		NotBefore:     notBefore,
-		Harness:       domain.HarnessCodex,
-		Model:         "gpt-5.4",
-		Effort:        "high",
-		AllowFallback: false,
-		Status:        domain.TrackerScheduledIntakeScheduled,
-		CreatedAt:     now,
-		UpdatedAt:     now,
+		ID:                 "sched_1",
+		ProjectID:          "demo",
+		IssueID:            "github:acme/demo#115",
+		NotBefore:          notBefore,
+		Harness:            domain.HarnessCodex,
+		Model:              "gpt-5.4",
+		Effort:             "high",
+		AllowFallback:      false,
+		AssignmentAssignee: "owner",
+		StatusReason:       "assignment pending",
+		Status:             domain.TrackerScheduledIntakeScheduled,
+		CreatedAt:          now,
+		UpdatedAt:          now,
 	}
 
-	st := newScheduledFakeStore([]domain.ProjectRecord{project}, sched)
+	other := project
+	other.ID = "other"
+	st := newScheduledFakeStore([]domain.ProjectRecord{other, project}, sched)
 	tracker := &fakeTracker{issues: []domain.Issue{issue}}
 	spawner := &fakeSpawner{}
 	obs := New(SingleTrackerResolver{Adapter: tracker}, st, spawner, Config{
@@ -143,8 +147,21 @@ func TestScheduledIntakeNotBeforeGateAndSingleDispatch(t *testing.T) {
 		t.Fatalf("spawned %d times 1s before notBefore, want 0", len(spawner.calls))
 	}
 
-	// At deadline: spawns exactly once with explicit Codex-only route constraints.
+	// A provider may have assigned the issue but lost the acknowledgement.
 	now = notBefore
+	if err := obs.Poll(context.Background()); err != nil || len(spawner.calls) != 0 {
+		t.Fatalf("pending assignment allowed dispatch: calls=%+v err=%v", spawner.calls, err)
+	}
+	if got := st.getSchedule(sched.ID); got.StatusReason != "assignment pending" {
+		t.Fatalf("poll overwrote the recoverable reason: %+v", got)
+	}
+	sched.AssignmentConfirmed = true
+	sched.StatusReason = ""
+	if err := st.UpdateTrackerScheduledIntakeState(context.Background(), sched); err != nil {
+		t.Fatal(err)
+	}
+
+	// At deadline after confirmation: dispatch only from the issuing project.
 	if err := obs.Poll(context.Background()); err != nil {
 		t.Fatalf("Poll at deadline: %v", err)
 	}
@@ -156,7 +173,7 @@ func TestScheduledIntakeNotBeforeGateAndSingleDispatch(t *testing.T) {
 		t.Fatalf("spawn quota flags = (enforce=%v, fresh=%v, fallback=%v), want (true, true, false)",
 			call.EnforceWorkerQuota, call.RequireFreshQuota, call.AllowQuotaFallback)
 	}
-	if call.Harness != domain.HarnessCodex || call.AgentConfig.Model != "gpt-5.4" || call.AgentConfig.Effort != "high" {
+	if call.ProjectID != "demo" || call.Harness != domain.HarnessCodex || call.AgentConfig.Model != "gpt-5.4" || call.AgentConfig.Effort != "high" {
 		t.Fatalf("spawn route = (%s, %s, %s), want (codex, gpt-5.4, high)", call.Harness, call.AgentConfig.Model, call.AgentConfig.Effort)
 	}
 	gotSched := st.getSchedule("sched_1")

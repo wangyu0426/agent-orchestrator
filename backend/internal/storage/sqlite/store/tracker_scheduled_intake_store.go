@@ -49,6 +49,9 @@ func (s *Store) CreateTrackerScheduledIntake(ctx context.Context, entry domain.T
 		LastEvaluatedAt: timeToUnixMilli(entry.LastEvaluatedAt),
 		DispatchedAt:    timeToUnixMilli(entry.DispatchedAt),
 		CancelledAt:     timeToUnixMilli(entry.CancelledAt),
+
+		AssignmentAssignee:  entry.AssignmentAssignee,
+		AssignmentConfirmed: boolInt(entry.AssignmentConfirmed),
 	})
 	if err != nil {
 		if strings.Contains(err.Error(), "UNIQUE constraint failed") {
@@ -135,7 +138,9 @@ func (s *Store) UpdateTrackerScheduledIntakeState(ctx context.Context, entry dom
 		LastEvaluatedAt: timeToUnixMilli(entry.LastEvaluatedAt),
 		DispatchedAt:    timeToUnixMilli(entry.DispatchedAt),
 		CancelledAt:     timeToUnixMilli(entry.CancelledAt),
-		ID:              entry.ID,
+
+		AssignmentConfirmed: boolInt(entry.AssignmentConfirmed),
+		ID:                  entry.ID,
 	}); err != nil {
 		return fmt.Errorf("update tracker scheduled intake %s: %w", entry.ID, err)
 	}
@@ -160,6 +165,9 @@ func scheduledIntakeFromRow(row gen.TrackerScheduledIntake) domain.TrackerSchedu
 		LastEvaluatedAt: unixMilliToTime(row.LastEvaluatedAt),
 		DispatchedAt:    unixMilliToTime(row.DispatchedAt),
 		CancelledAt:     unixMilliToTime(row.CancelledAt),
+
+		AssignmentAssignee:  row.AssignmentAssignee,
+		AssignmentConfirmed: row.AssignmentConfirmed == 1,
 	}
 }
 

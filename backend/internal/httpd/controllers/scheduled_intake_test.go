@@ -15,9 +15,13 @@ import (
 	scheduledintakesvc "github.com/aoagents/agent-orchestrator/backend/internal/service/scheduledintake"
 )
 
-type fakeScheduledIntakeService struct{ reconciled domain.SessionID }
+type fakeScheduledIntakeService struct {
+	reconciled domain.SessionID
+	created    scheduledintakesvc.CreateRequest
+}
 
-func (*fakeScheduledIntakeService) Create(context.Context, domain.ProjectID, scheduledintakesvc.CreateRequest) (domain.TrackerScheduledIntake, error) {
+func (f *fakeScheduledIntakeService) Create(_ context.Context, _ domain.ProjectID, req scheduledintakesvc.CreateRequest) (domain.TrackerScheduledIntake, error) {
+	f.created = req
 	return domain.TrackerScheduledIntake{ID: "sched_1", Status: domain.TrackerScheduledIntakeScheduled}, nil
 }
 
@@ -87,5 +91,34 @@ func TestScheduledIntakeMutationsRejectLANScopeEvenWithOperatorToken(t *testing.
 				t.Fatalf("LAN %s status = %d, want 403 (body=%s)", tc.name, w.Code, w.Body.String())
 			}
 		})
+	}
+}
+
+func TestScheduledIntakeAssignmentRequiresOwnerCapability(t *testing.T) {
+	const token = "operator-secret-token"
+	svc := &fakeScheduledIntakeService{}
+	ctrl := &ProjectsController{ScheduledIntakes: svc, IntakeOwnerDigest: sha256.Sum256([]byte(token))}
+	router := chi.NewRouter()
+	ctrl.Register(router)
+	for _, tc := range []struct {
+		token string
+		want  int
+	}{
+		{"", http.StatusForbidden}, {"invalid", http.StatusForbidden}, {token, http.StatusCreated},
+	} {
+		req := httptest.NewRequest(http.MethodPost, "/projects/demo/scheduled-intakes",
+			strings.NewReader(`{"issue":"115","notBefore":"2026-12-02T07:00","timeZone":"Australia/Sydney","assign":true}`))
+		req.Header.Set("X-AO-Caller-Session", "demo-1")
+		if tc.token != "" {
+			req.Header.Set("Authorization", "Bearer "+tc.token)
+		}
+		res := httptest.NewRecorder()
+		router.ServeHTTP(res, req)
+		if res.Code != tc.want || svc.created.Assign != (tc.want == http.StatusCreated) || strings.Contains(res.Body.String(), token) {
+			t.Fatalf("status=%d, assigned request=%+v", res.Code, svc.created)
+		}
+	}
+	if svc.created.TimeZone != "Australia/Sydney" {
+		t.Fatalf("time zone not forwarded to service: %+v", svc.created)
 	}
 }

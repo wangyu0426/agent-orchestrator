@@ -8,6 +8,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 
 	"github.com/go-chi/chi/v5"
@@ -62,6 +63,8 @@ func (c *ProjectsController) createScheduledIntake(w http.ResponseWriter, r *htt
 	entry, err := c.ScheduledIntakes.Create(r.Context(), projectID, scheduledintakesvc.CreateRequest{
 		Issue:         req.Issue,
 		NotBefore:     req.NotBefore,
+		TimeZone:      req.TimeZone,
+		Assign:        req.Assign,
 		Harness:       req.Harness,
 		Model:         req.Model,
 		Effort:        req.Effort,
@@ -80,13 +83,7 @@ func (c *ProjectsController) listProjectScheduledIntakes(w http.ResponseWriter, 
 		return
 	}
 	projectID := domain.ProjectID(chi.URLParam(r, "id"))
-	includeInactive := r.URL.Query().Get("all") == "true" || r.URL.Query().Get("all") == "1"
-	items, err := c.ScheduledIntakes.List(r.Context(), projectID, includeInactive)
-	if err != nil {
-		envelope.WriteError(w, r, err)
-		return
-	}
-	envelope.WriteJSON(w, http.StatusOK, ScheduledIntakeListResponse{Items: items})
+	c.writeScheduledIntakeList(w, r, projectID)
 }
 
 func (c *ProjectsController) listScheduledIntakes(w http.ResponseWriter, r *http.Request) {
@@ -95,11 +92,24 @@ func (c *ProjectsController) listScheduledIntakes(w http.ResponseWriter, r *http
 		return
 	}
 	projectID := domain.ProjectID(r.URL.Query().Get("projectId"))
-	includeInactive := r.URL.Query().Get("all") == "true" || r.URL.Query().Get("all") == "1"
+	c.writeScheduledIntakeList(w, r, projectID)
+}
+
+func (c *ProjectsController) writeScheduledIntakeList(w http.ResponseWriter, r *http.Request, projectID domain.ProjectID) {
+	scheduleID := strings.TrimSpace(r.URL.Query().Get("scheduleId"))
+	includeInactive := scheduleID != "" || r.URL.Query().Get("all") == "true" || r.URL.Query().Get("all") == "1"
 	items, err := c.ScheduledIntakes.List(r.Context(), projectID, includeInactive)
 	if err != nil {
 		envelope.WriteError(w, r, err)
 		return
+	}
+	if scheduleID != "" {
+		index := slices.IndexFunc(items, func(entry domain.TrackerScheduledIntake) bool { return entry.ID == scheduleID })
+		if index < 0 {
+			envelope.WriteError(w, r, apierr.NotFound("SCHEDULED_INTAKE_NOT_FOUND", "scheduled intake not found"))
+			return
+		}
+		items = items[index : index+1]
 	}
 	envelope.WriteJSON(w, http.StatusOK, ScheduledIntakeListResponse{Items: items})
 }

@@ -215,6 +215,22 @@ func (o *Observer) Poll(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	schedStore, _ := o.store.(ScheduledIntakeStore)
+	schedulesByProject := make(map[domain.ProjectID][]domain.TrackerScheduledIntake)
+	assignmentProjects := make(map[domain.IssueID]domain.ProjectID)
+	if schedStore != nil {
+		schedules, err := schedStore.ListTrackerScheduledIntakes(ctx, "")
+		if err != nil {
+			return fmt.Errorf("list scheduled intakes: %w", err)
+		}
+		for _, entry := range schedules {
+			schedulesByProject[entry.ProjectID] = append(schedulesByProject[entry.ProjectID], entry)
+			if entry.AssignmentAssignee != "" {
+				assignmentProjects[ScheduledIssueKey(entry.IssueID)] = entry.ProjectID
+			}
+		}
+	}
+
 	seen := seenIssueIDs(sessions)
 	activeDependencies := dependencyresolver.ActiveIssueKeys(sessions)
 	for _, project := range enabledProjects {
@@ -225,7 +241,7 @@ func (o *Observer) Poll(ctx context.Context) error {
 			o.logger.Debug("tracker intake: project in failure backoff", "project", project.ID, "until", until)
 			continue
 		}
-		if failed := o.pollProject(ctx, project, seen, activeDependencies, now); failed {
+		if failed := o.pollProject(ctx, project, seen, activeDependencies, now, schedStore, schedulesByProject[domain.ProjectID(project.ID)], assignmentProjects); failed {
 			o.backoffUntil[project.ID] = now.Add(o.failureBackoff)
 		} else {
 			delete(o.backoffUntil, project.ID)
@@ -236,7 +252,7 @@ func (o *Observer) Poll(ctx context.Context) error {
 
 // pollProject returns failed=true for conditions that should be retried after a
 // backoff window rather than logged on every poll.
-func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord, seen map[domain.IssueID]bool, activeDependencies map[string]bool, now time.Time) (failed bool) {
+func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord, seen map[domain.IssueID]bool, activeDependencies map[string]bool, now time.Time, schedStore ScheduledIntakeStore, schedules []domain.TrackerScheduledIntake, assignmentProjects map[domain.IssueID]domain.ProjectID) (failed bool) {
 	eff, _ := project.Config.EffectiveTrackerIntake(o.projectDefaults)
 	cfg := eff.WithDefaults()
 	if !cfg.Enabled {
@@ -299,16 +315,9 @@ func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord
 	for _, deferral := range persistedDeferrals {
 		deferrals[deferral.IssueID] = deferral
 	}
-	var schedStore ScheduledIntakeStore
 	scheduledByIssue := make(map[domain.IssueID]domain.TrackerScheduledIntake)
-	if ss, ok := o.store.(ScheduledIntakeStore); ok {
-		schedStore = ss
-		allSchedules, err := ss.ListTrackerScheduledIntakes(ctx, project.ID)
-		if err != nil {
-			o.logger.Error("tracker intake: list scheduled intakes failed", "project", project.ID, "err", err)
-			return true
-		}
-		for _, entry := range allSchedules {
+	if len(schedules) > 0 {
+		for _, entry := range schedules {
 			key := ScheduledIssueKey(entry.IssueID)
 			previous, exists := scheduledByIssue[key]
 			if !exists || (!previous.Status.IsActive() && (entry.Status.IsActive() || entry.CreatedAt.After(previous.CreatedAt))) {
@@ -365,6 +374,13 @@ func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord
 		}
 		processed[scheduleKey] = true
 		sched, hasSched := scheduledByIssue[scheduleKey]
+		if owner, held := assignmentProjects[scheduleKey]; held && owner != domain.ProjectID(project.ID) {
+			o.clearQuotaDeferral(ctx, project.ID, issueID, deferrals, "scheduled assignment belongs to another project")
+			continue
+		}
+		if hasSched && sched.AssignmentAssignee != "" && !sched.AssignmentConfirmed && sched.Status.IsActive() {
+			continue
+		}
 		if hasSched && !sched.Status.IsActive() {
 			o.clearQuotaDeferral(ctx, project.ID, issueID, deferrals, "schedule terminal hold")
 			continue
@@ -598,7 +614,7 @@ func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord
 		}
 	}
 	for issueID, sched := range scheduledByIssue {
-		if !sched.Status.IsActive() || sched.SessionID != "" || authorized[issueID] {
+		if !sched.Status.IsActive() || sched.SessionID != "" || authorized[issueID] || (sched.AssignmentAssignee != "" && !sched.AssignmentConfirmed) {
 			continue
 		}
 		if seen[issueID] {

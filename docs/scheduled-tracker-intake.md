@@ -1,57 +1,86 @@
 # One-Shot Scheduled Tracker Intake
 
-One-shot scheduled tracker intake lets the project owner pre-authorize a specific tracker issue with an explicit `notBefore` admission instant (RFC3339 with timezone offset, stored as a UTC instant) and optional worker route constraints (harness, model, effort, and fallback policy).
+One-shot scheduled tracker intake lets the project owner pre-authorize a specific tracker issue with an explicit `notBefore` admission instant (RFC3339 with an offset or local date and time with an IANA zone, stored as a UTC instant) and optional worker route constraints (harness, model, effort, and fallback policy).
 
 ## Admission semantics
 
 - **Hard `notBefore` gate**: Before `notBefore`, neither scheduled intake nor ordinary tracker intake will spawn a session for the issue.
 - **Time alone is not permission or quota**: At or after `notBefore`, the intake observer rechecks that the issue is still open and authorized (matches the project's configured `trackerIntake.assignee`), passes dependency and concurrency gates, and has fresh, non-exhausted quota for an allowed route.
-- **Codex-only / no spillover**: By default (`--allow-fallback=false`), specifying `--harness codex` restricts admission strictly to Codex and never spills over to AGY or other configured fallbacks.
+- **Codex-only / no spillover**: The fallback policy defaults to `--allow-fallback=false`. Use `--harness codex` to stay on Codex even if the project has AGY fallbacks. Codex is the default when using `--timezone` or `--assign`. Omit model and effort to use the selected harness’s defaults.
 - **Strict quota coverage**: All returned applicable windows must be fresh and available. Quotum must include both session and weekly windows for Codex/Claude; AGY's model-group binding must enumerate applicable quota buckets. Missing coverage defers rather than guessing. Scheduled fallback is an admission-time choice; no unchecked later runtime fallback budget is persisted.
 - **Quota deferral (#110)**: If quota is exhausted or stale at `notBefore`, the schedule transitions to `pending_quota` and reuses the durable `#110` quota deferral recovery loop.
 - **Persistence**: Schedules are persisted in SQLite (`tracker_scheduled_intakes`) and survive daemon restarts. A terminal cancelled/dispatched schedule remains a durable hold against ordinary intake, even if the issue stays assigned. An explicit new schedule supersedes that hold; use a new not-before time to reauthorize.
-- **Operator workflow**: Create the schedule before assigning the issue; then assign it to the configured intake assignee immediately, not at the deadline. Schedule creation alone does not change tracker assignment. Unassignment still prevents dispatch. Do not assign first because ordinary intake may already have admitted the issue.
+- **Operator workflow**: Pass `--assign` to assign an open GitHub issue to the configured intake assignee after AO verifies the stored hold. Without `--assign`, save the schedule before assigning the issue manually. The observer still requires assignment at dispatch time and runs the usual dependency and quota checks.
 
 ## Operator authorization
 
-Schedule creation, cancellation and reconciliation require an explicit operator capability. Configure a high-entropy secret (at least 32 characters) in `AO_SCHEDULED_INTAKE_OWNER_TOKEN` for the daemon at startup and supply the same value only in the trusted operator CLI shell. Use a protected secret configuration or environment file; never put the value in an issue, a prompt, a project environment, logs, or command arguments. The daemon removes it from the environment before launching workers and retains a SHA-256 digest. Mutations fail closed when the capability is unset or wrong. List remains read-only. This is an application capability, not an OS security sandbox: same-UID untrusted workers may inspect daemon state or operator credentials unless isolated externally. Do not expose the mutation endpoints through a remote gateway.
+Schedule creation, cancellation and reconciliation require a separate owner
+capability. On Linux and macOS, create it once in the daemon’s data directory
+(default `~/.ao/data`, overridable with `AO_DATA_DIR`), then start or restart AO
+to load it. For example, in a trusted local shell:
+
+```bash
+intake_data_dir="${AO_DATA_DIR:-$HOME/.ao/data}"
+mkdir -p "$intake_data_dir"
+(umask 077; set -C; openssl rand -hex 32 > "$intake_data_dir/scheduled-intake-owner-token")
+```
+
+AO accepts an owner-only regular file and the command above refuses to overwrite
+an existing file. The daemon retains a digest and the local CLI reads the file
+when sending a mutation directly to loopback. The existing
+`AO_SCHEDULED_INTAKE_OWNER_TOKEN` override remains supported and takes precedence.
+Use it with a protected secret configuration on Windows. The daemon removes that
+variable before launching workers. Keep the capability out of arguments, project
+environment settings, issue bodies, chat, and logs. If the capability is absent
+or invalid, mutations fail closed.
+
+The CLI rejects mutation calls from agent sessions. A worker that can read the
+owner’s files or inspect the owner’s processes under the same OS user can still
+obtain the capability and bypass that CLI check. Use a separate OS identity or a
+sandbox that protects the owner’s data and processes for untrusted workers.
 
 ## CLI commands
 
-### Schedule a one-shot intake
-
-Example for `07:00 Australia/Sydney` (`+11:00` AEDT, stored as `2026-12-01T20:00:00Z`) on Codex only:
+### Schedule and optionally assign one issue
 
 ```bash
-ao intake schedule \
-  --project agent-orchestrator \
-  --issue 115 \
-  --not-before 2026-12-02T07:00:00+11:00 \
-  --harness codex \
-  --model gpt-5.4 \
-  --effort high
+ao intake schedule --project demo --issue 115 \
+  --not-before 2026-12-09T07:00 --timezone Australia/Sydney --assign
 ```
 
-Flags:
-- `--project <id>`: Project ID (defaults to `AO_PROJECT_ID` or current registered repo).
-- `--issue <ref>`: Issue number (`115`), `owner/repo#115`, or canonical `github:owner/repo#115`.
-- `--not-before <RFC3339>`: Required. Must include an explicit timezone offset (`Z` or `±HH:MM`).
-- `--harness`, `--model`, `--effort`: Optional route overrides.
-- `--allow-fallback`: Optional (default `false`). Omit to prevent spillover to other providers.
-- `--json`: Output JSON.
+The command shows the schedule ID, `2026-12-09T07:00:00+11:00 Australia/Sydney`,
+`2026-12-08T20:00:00Z`, the worker route and the assignment result. An explicit
+RFC3339 timestamp such as `2026-12-09T07:00:00+11:00` also works without
+`--timezone`. For a clock change that repeats a local time, use an explicit
+offset. A local time skipped by a clock change is rejected.
+
+- `--project <id>` defaults to `AO_PROJECT_ID` or the current registered repository.
+- `--issue <ref>` accepts `115`, `owner/repo#115`, or `github:owner/repo#115`.
+- `--harness`, `--model` and `--effort` override the route. `--allow-fallback` explicitly enables configured quota fallbacks.
+- `--assign` uses the daemon’s GitHub tracker credentials and requires a specific configured intake assignee. In GitHub App mode, configure `AO_GITHUB_APP_OPERATOR_LOGIN` with a human operator who has repository write access. The App installation performs the write and needs issue-write permission. In user-token mode, AO checks the authenticated GitHub user’s repository write access.
+- `--json` returns the schedule entry, including UTC `notBefore`, route overrides and assignment state.
+
+When assignment cannot be confirmed, the CLI prints the saved schedule ID and
+exits nonzero with a reason. Fix the issue reported and repeat the same command.
+AO reuses the schedule ID, checks GitHub’s current assignees before retrying the
+add, and holds admission while confirmation is pending, even past the deadline.
+Other registered projects tracking the same issue also respect the assignment
+hold. A completed or cancelled request stays terminal on retry. Use a new
+deadline to authorize a new run.
 
 ### List scheduled intakes
 
 ```bash
 ao intake list --project agent-orchestrator
 ao intake list --project agent-orchestrator --all   # include dispatched and cancelled
+ao intake list sched_example  # includes a terminal entry when requested by ID
 ao intake list --json
 ```
 
 ### Cancel a scheduled intake
 
 ```bash
-ao intake cancel <schedule-id> --project agent-orchestrator --reason "postponed"
+ao intake cancel <schedule-id> --reason "postponed"
 ```
 
 ### Reconcile an ambiguous launch
@@ -63,6 +92,26 @@ ao intake cancel <schedule-id> --project agent-orchestrator --reconcile-session 
 ```
 
 Reconciliation records the session ID on the cancelled schedule and leaves the session untouched. The cancelled schedule continues to block ordinary tracker intake. Only create a new schedule after verifying that running the issue again would be safe.
+
+## API and remote boundary
+
+`POST /api/v1/projects/{id}/scheduled-intakes` accepts the existing fields
+`issue`, `notBefore`, `harness`, `model`, `effort`, and `allowFallback`, plus
+optional `timeZone` and `assign`. Using `timeZone` or `assign` defaults an omitted
+harness to Codex. Legacy API requests with an omitted harness keep the existing
+project route. A `201` response confirms a saved hold. When `assignmentAssignee`
+is present, inspect `assignmentConfirmed` and `statusReason` before treating
+the GitHub assignment as complete. Use `GET /api/v1/scheduled-intakes?scheduleId=<id>`
+to inspect a known schedule, or the project-scoped cancellation endpoint with
+the schedule ID.
+
+The existing operator gateway has a read-only route allowlist. A future dashboard
+mutation would need separate owner approval to expose an exact method and path,
+its own authenticated owner principal, explicit confirmation of the project,
+issue, time, route and assignment, and an auditable operation record. The remote
+principal would need a dedicated scheduling capability, with any daemon-side
+credential held by a trusted local component. The local owner token stays off
+the network and out of dashboard and worker credentials.
 
 ## Local smoke test (mocked worker, future timestamp)
 
@@ -101,5 +150,5 @@ ao intake list --project <project-id> --all
 
 ## Deployment and rollback
 
-- **Deploy**: Build and deploy the daemon binary as usual; the `20261201072728670_tracker_scheduled_intakes.sql` migration runs automatically on daemon startup.
+- **Deploy**: Build and deploy the daemon binary as usual; the scheduled-intake migrations run automatically on daemon startup.
 - **Rollback**: Cancel active schedules and remove intake assignment from held issues (or disable tracker intake) before reverting. Older binaries ignore schedule holds. Stop the daemon and revert to the previous binary. Because `tracker_scheduled_intakes` is an additive table, rolling back the binary does not affect existing sessions or ordinary tracker intake.

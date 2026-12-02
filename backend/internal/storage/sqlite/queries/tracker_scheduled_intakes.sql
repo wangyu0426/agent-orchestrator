@@ -3,14 +3,16 @@ INSERT INTO tracker_scheduled_intakes (
     id, project_id, issue_id, not_before,
     harness, model, effort, allow_fallback,
     status, status_reason, session_id,
-    created_at, updated_at, last_evaluated_at, dispatched_at, cancelled_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+    created_at, updated_at, last_evaluated_at, dispatched_at, cancelled_at,
+    assignment_assignee, assignment_confirmed
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
 
 -- name: GetTrackerScheduledIntake :one
 SELECT id, project_id, issue_id, not_before,
        harness, model, effort, allow_fallback,
        status, status_reason, session_id,
-       created_at, updated_at, last_evaluated_at, dispatched_at, cancelled_at
+       created_at, updated_at, last_evaluated_at, dispatched_at, cancelled_at,
+       assignment_assignee, assignment_confirmed
 FROM tracker_scheduled_intakes
 WHERE id = ?;
 
@@ -18,7 +20,8 @@ WHERE id = ?;
 SELECT id, project_id, issue_id, not_before,
        harness, model, effort, allow_fallback,
        status, status_reason, session_id,
-       created_at, updated_at, last_evaluated_at, dispatched_at, cancelled_at
+       created_at, updated_at, last_evaluated_at, dispatched_at, cancelled_at,
+       assignment_assignee, assignment_confirmed
 FROM tracker_scheduled_intakes
 WHERE project_id = ? AND issue_id = ? AND status IN ('scheduled', 'pending_quota');
 
@@ -26,7 +29,8 @@ WHERE project_id = ? AND issue_id = ? AND status IN ('scheduled', 'pending_quota
 SELECT id, project_id, issue_id, not_before,
        harness, model, effort, allow_fallback,
        status, status_reason, session_id,
-       created_at, updated_at, last_evaluated_at, dispatched_at, cancelled_at
+       created_at, updated_at, last_evaluated_at, dispatched_at, cancelled_at,
+       assignment_assignee, assignment_confirmed
 FROM tracker_scheduled_intakes
 ORDER BY not_before ASC, created_at ASC;
 
@@ -34,7 +38,8 @@ ORDER BY not_before ASC, created_at ASC;
 SELECT id, project_id, issue_id, not_before,
        harness, model, effort, allow_fallback,
        status, status_reason, session_id,
-       created_at, updated_at, last_evaluated_at, dispatched_at, cancelled_at
+       created_at, updated_at, last_evaluated_at, dispatched_at, cancelled_at,
+       assignment_assignee, assignment_confirmed
 FROM tracker_scheduled_intakes
 WHERE project_id = ?
 ORDER BY not_before ASC, created_at ASC;
@@ -43,7 +48,8 @@ ORDER BY not_before ASC, created_at ASC;
 SELECT id, project_id, issue_id, not_before,
        harness, model, effort, allow_fallback,
        status, status_reason, session_id,
-       created_at, updated_at, last_evaluated_at, dispatched_at, cancelled_at
+       created_at, updated_at, last_evaluated_at, dispatched_at, cancelled_at,
+       assignment_assignee, assignment_confirmed
 FROM tracker_scheduled_intakes
 WHERE project_id = ? AND status IN ('scheduled', 'pending_quota')
 ORDER BY not_before ASC, created_at ASC;
@@ -56,5 +62,6 @@ SET status = ?,
     updated_at = ?,
     last_evaluated_at = ?,
     dispatched_at = ?,
-    cancelled_at = ?
+    cancelled_at = ?,
+    assignment_confirmed = ?
 WHERE id = ?;

@@ -5,12 +5,14 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
-	"os"
 	"strings"
 	"text/tabwriter"
 	"time"
 
 	"github.com/spf13/cobra"
+
+	"github.com/aoagents/agent-orchestrator/backend/internal/config"
+	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 )
 
 type scheduledIntakeDTO struct {
@@ -30,6 +32,9 @@ type scheduledIntakeDTO struct {
 	LastEvaluatedAt string `json:"lastEvaluatedAt,omitempty"`
 	DispatchedAt    string `json:"dispatchedAt,omitempty"`
 	CancelledAt     string `json:"cancelledAt,omitempty"`
+
+	AssignmentAssignee  string `json:"assignmentAssignee,omitempty"`
+	AssignmentConfirmed bool   `json:"assignmentConfirmed,omitempty"`
 }
 
 type scheduledIntakeListDTO struct {
@@ -43,6 +48,8 @@ type createScheduledIntakeDTO struct {
 	Model         string `json:"model,omitempty"`
 	Effort        string `json:"effort,omitempty"`
 	AllowFallback bool   `json:"allowFallback,omitempty"`
+	TimeZone      string `json:"timeZone,omitempty"`
+	Assign        bool   `json:"assign,omitempty"`
 }
 
 type cancelScheduledIntakeDTO struct {
@@ -65,8 +72,8 @@ func newIntakeCommand(ctx *commandContext) *cobra.Command {
 }
 
 func newIntakeScheduleCommand(ctx *commandContext) *cobra.Command {
-	var project, issue, notBefore, harness, model, effort string
-	var allowFallback, jsonOutput bool
+	var project, issue, notBefore, timeZone, harness, model, effort string
+	var allowFallback, assign, jsonOutput bool
 	cmd := &cobra.Command{
 		Use:   "schedule",
 		Short: "Schedule a one-shot tracker intake with an explicit not-before time",
@@ -76,10 +83,10 @@ func newIntakeScheduleCommand(ctx *commandContext) *cobra.Command {
 				return usageError{errors.New("--issue is required")}
 			}
 			if strings.TrimSpace(notBefore) == "" {
-				return usageError{errors.New("--not-before is required (RFC3339 with timezone offset, e.g. 2026-12-02T07:00:00+11:00)")}
+				return usageError{errors.New("--not-before is required (RFC3339 or local time with --timezone)")}
 			}
-			if _, err := time.Parse(time.RFC3339, strings.TrimSpace(notBefore)); err != nil {
-				return usageError{fmt.Errorf("invalid --not-before %q: must be RFC3339 with timezone offset (e.g. 2026-12-02T07:00:00+11:00)", notBefore)}
+			if _, err := domain.ParseScheduledIntakeNotBefore(notBefore, timeZone); err != nil {
+				return usageError{fmt.Errorf("--not-before: %w", err)}
 			}
 			resolved, err := ctx.resolveSpawnProject(cmd.Context(), project)
 			if err != nil {
@@ -92,23 +99,45 @@ func newIntakeScheduleCommand(ctx *commandContext) *cobra.Command {
 				Model:         strings.TrimSpace(model),
 				Effort:        strings.TrimSpace(effort),
 				AllowFallback: allowFallback,
+				TimeZone:      strings.TrimSpace(timeZone),
+				Assign:        assign,
 			}
 			var response scheduledIntakeDTO
 			if err := postScheduledIntake(ctx, cmd, "projects/"+url.PathEscape(resolved.ID)+"/scheduled-intakes", body, &response); err != nil {
 				return err
 			}
 			if jsonOutput {
-				return writeJSON(cmd.OutOrStdout(), response)
+				err = writeJSON(cmd.OutOrStdout(), response)
+			} else {
+				_, err = fmt.Fprintf(cmd.OutOrStdout(), "scheduled %s for %s in project %s (not-before %s, route %s, status %s)\n",
+					response.ID, response.IssueID, response.ProjectID, formatScheduledTime(response.NotBefore, notBefore, body.TimeZone),
+					formatScheduledRoute(response), response.Status)
+				if err == nil && response.AssignmentConfirmed {
+					_, err = fmt.Fprintf(cmd.OutOrStdout(), "assigned to %s\n", response.AssignmentAssignee)
+				}
 			}
-			_, err = fmt.Fprintf(cmd.OutOrStdout(), "scheduled %s for %s in project %s (not-before %s, status %s)\n",
-				response.ID, response.IssueID, response.ProjectID, response.NotBefore, response.Status)
+			if err != nil {
+				return err
+			}
+			if assign && response.AssignmentAssignee == "" {
+				return fmt.Errorf("schedule %s: daemon did not acknowledge assignment; check the daemon version and inspect the hold with ao intake list", response.ID)
+			}
+			if response.Status != "cancelled" && response.Status != "dispatched" &&
+				response.AssignmentAssignee != "" && !response.AssignmentConfirmed {
+				return fmt.Errorf("schedule %s: %s", response.ID, response.StatusReason)
+			}
+			if !jsonOutput && response.StatusReason != "" {
+				_, err = fmt.Fprintln(cmd.OutOrStdout(), response.StatusReason)
+			}
 			return err
 		},
 	}
-	cmd.Flags().StringVar(&project, "project", "", "Project id (default: AO_PROJECT_ID, current session, or current registered repo)")
+	cmd.Flags().StringVar(&project, "project", "", "Project id (default: AO_PROJECT_ID or current registered repo)")
 	cmd.Flags().StringVar(&issue, "issue", "", "Issue reference (e.g. 115, owner/repo#115, or github:owner/repo#115)")
-	cmd.Flags().StringVar(&notBefore, "not-before", "", "Earliest admission instant in RFC3339 with timezone offset (e.g. 2026-12-02T07:00:00+11:00)")
-	cmd.Flags().StringVar(&harness, "harness", "", "Optional worker harness override (e.g. codex)")
+	cmd.Flags().StringVar(&notBefore, "not-before", "", "Earliest admission instant in RFC3339 or local time with --timezone")
+	cmd.Flags().StringVar(&timeZone, "timezone", "", "IANA time zone for a local time (e.g. Australia/Sydney)")
+	cmd.Flags().BoolVar(&assign, "assign", false, "Assign the GitHub issue to the configured intake assignee after saving the hold")
+	cmd.Flags().StringVar(&harness, "harness", "", "Worker harness (defaults to Codex with --timezone or --assign)")
 	cmd.Flags().StringVar(&model, "model", "", "Optional worker model override")
 	cmd.Flags().StringVar(&effort, "effort", "", "Optional worker effort override")
 	cmd.Flags().BoolVar(&allowFallback, "allow-fallback", false, "Allow configured worker quota fallbacks when the primary route is unavailable")
@@ -120,13 +149,20 @@ func newIntakeListCommand(ctx *commandContext) *cobra.Command {
 	var project string
 	var all, jsonOutput bool
 	cmd := &cobra.Command{
-		Use:     "list",
+		Use:     "list [schedule-id]",
 		Aliases: []string{"ls"},
 		Short:   "List scheduled tracker intakes",
-		Args:    usageArgs(cobra.NoArgs),
-		RunE: func(cmd *cobra.Command, _ []string) error {
+		Args:    usageArgs(cobra.MaximumNArgs(1)),
+		RunE: func(cmd *cobra.Command, args []string) error {
 			path := "scheduled-intakes"
 			query := url.Values{}
+			if len(args) > 0 {
+				scheduleID := strings.TrimSpace(args[0])
+				if scheduleID == "" {
+					return usageError{errors.New("schedule id is required")}
+				}
+				query.Set("scheduleId", scheduleID)
+			}
 			if strings.TrimSpace(project) != "" {
 				path = "projects/" + url.PathEscape(strings.TrimSpace(project)) + "/scheduled-intakes"
 			}
@@ -187,23 +223,30 @@ func newIntakeCancelCommand(ctx *commandContext) *cobra.Command {
 			if cmd.Flags().Changed("reconcile-session") && body.ReconcileSessionID == "" {
 				return usageError{errors.New("--reconcile-session requires a session id")}
 			}
-			resolved, err := ctx.resolveSpawnProject(cmd.Context(), project)
-			if err != nil {
-				return err
+			projectID := strings.TrimSpace(project)
+			if projectID == "" {
+				var schedules scheduledIntakeListDTO
+				if err := ctx.getJSON(cmd.Context(), "scheduled-intakes?scheduleId="+url.QueryEscape(scheduleID), &schedules); err != nil {
+					return err
+				}
+				if len(schedules.Items) != 1 || schedules.Items[0].ID != scheduleID {
+					return fmt.Errorf("could not resolve project for schedule %s; supply --project", scheduleID)
+				}
+				projectID = schedules.Items[0].ProjectID
 			}
 			var response scheduledIntakeDTO
-			path := "projects/" + url.PathEscape(resolved.ID) + "/scheduled-intakes/" + url.PathEscape(scheduleID) + "/cancel"
+			path := "projects/" + url.PathEscape(projectID) + "/scheduled-intakes/" + url.PathEscape(scheduleID) + "/cancel"
 			if err := postScheduledIntake(ctx, cmd, path, body, &response); err != nil {
 				return err
 			}
 			if jsonOutput {
 				return writeJSON(cmd.OutOrStdout(), response)
 			}
-			_, err = fmt.Fprintf(cmd.OutOrStdout(), "cancelled %s for %s (status %s)\n", response.ID, response.IssueID, response.Status)
+			_, err := fmt.Fprintf(cmd.OutOrStdout(), "cancelled %s for %s (status %s)\n", response.ID, response.IssueID, response.Status)
 			return err
 		},
 	}
-	cmd.Flags().StringVar(&project, "project", "", "Project id (default: AO_PROJECT_ID, current session, or current registered repo)")
+	cmd.Flags().StringVar(&project, "project", "", "Project id (default: look up by schedule ID)")
 	cmd.Flags().StringVar(&reason, "reason", "", "Optional cancellation reason")
 	cmd.Flags().StringVar(&reconcileSessionID, "reconcile-session", "", "Acknowledge the ambiguous session ID and close the schedule without retrying")
 	cmd.Flags().BoolVar(&jsonOutput, "json", false, "Print JSON")
@@ -225,17 +268,49 @@ func formatScheduledRoute(item scheduledIntakeDTO) string {
 	if len(parts) > 0 {
 		route = strings.Join(parts, "/")
 	}
-	if !item.AllowFallback {
-		route += " (no-fallback)"
+	if item.AllowFallback {
+		return route + " (fallback allowed)"
 	}
-	return route
+	return route + " (no-fallback)"
+}
+
+func formatScheduledTime(raw, requested, timeZone string) string {
+	utc, err := time.Parse(time.RFC3339, raw)
+	if err != nil {
+		return raw
+	}
+	var loc *time.Location
+	if timeZone != "" {
+		loc, _ = time.LoadLocation(timeZone)
+	} else if parsed, err := time.Parse(time.RFC3339, strings.TrimSpace(requested)); err == nil {
+		_, offset := parsed.Zone()
+		loc = time.FixedZone("", offset)
+	}
+	if loc == nil {
+		loc = time.UTC
+	}
+	local := utc.In(loc).Format(time.RFC3339Nano)
+	if timeZone != "" {
+		local += " " + timeZone
+	}
+	return local + " / " + utc.UTC().Format(time.RFC3339Nano) + " UTC"
 }
 
 func postScheduledIntake(ctx *commandContext, cmd *cobra.Command, path string, body, out any) error {
-	token := strings.TrimSpace(os.Getenv("AO_SCHEDULED_INTAKE_OWNER_TOKEN"))
-	if token == "" {
-		return usageError{errors.New("set AO_SCHEDULED_INTAKE_OWNER_TOKEN in the operator shell")}
+	if callerSession() != "" {
+		return usageError{errors.New("run scheduled intake mutations from a trusted local operator shell")}
 	}
-	return ctx.doJSONPathWithHeaders(cmd.Context(), http.MethodPost, "/api/v1/"+path, body, out,
-		map[string]string{"Authorization": "Bearer " + token})
+	_, dataDir, _, err := config.ResolvePaths()
+	if err != nil {
+		return err
+	}
+	token, err := config.ScheduledIntakeOwnerToken(dataDir)
+	if err != nil {
+		return err
+	}
+	if token == "" {
+		return usageError{errors.New("configure the local scheduled-intake-owner-token file or AO_SCHEDULED_INTAKE_OWNER_TOKEN")}
+	}
+	return ctx.doJSONPathWithHeadersAndTimeout(cmd.Context(), http.MethodPost, "/api/v1/"+path, body, out,
+		map[string]string{"Authorization": "Bearer " + token}, commandTimeout, true)
 }

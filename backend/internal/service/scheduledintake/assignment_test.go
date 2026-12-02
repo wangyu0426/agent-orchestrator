@@ -1,0 +1,152 @@
+package scheduledintake_test
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
+	"github.com/aoagents/agent-orchestrator/backend/internal/service/scheduledintake"
+	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite/sqlitetest"
+)
+
+type scheduleAssigner struct {
+	issue ports.GitHubDependencyIssue
+	add   func() (ports.GitHubDependencyIssue, error)
+	calls int
+	write bool
+}
+
+func (*scheduleAssigner) AuthenticatedLogin(context.Context) (string, error) {
+	return "operator", nil
+}
+
+func (a *scheduleAssigner) HasRepositoryWriteAccess(_ context.Context, repo domain.TrackerRepo, login string) (bool, error) {
+	return a.write && repo.Native == "acme/demo" && login == "operator", nil
+}
+
+func (a *scheduleAssigner) GetDependencyIssue(context.Context, domain.TrackerRepo, int) (ports.GitHubDependencyIssue, error) {
+	return a.issue, nil
+}
+
+func (a *scheduleAssigner) AddAssignee(_ context.Context, _ domain.TrackerRepo, _ int, _ string) (ports.GitHubDependencyIssue, error) {
+	a.calls++
+	return a.add()
+}
+
+type failingIntakeStore struct {
+	scheduledintake.Store
+}
+
+func (failingIntakeStore) CreateTrackerScheduledIntake(context.Context, domain.TrackerScheduledIntake) error {
+	return errors.New("insert failed")
+}
+
+func TestScheduleAndAssignDurableHoldAndRetries(t *testing.T) {
+	ctx := context.Background()
+	st := sqlitetest.MustOpen(t)
+	project := domain.ProjectRecord{
+		ID: "demo", RepoOriginURL: "https://github.com/acme/demo.git",
+		Config: domain.ProjectConfig{TrackerIntake: domain.TrackerIntakeConfig{Enabled: true, Assignee: "owner"}},
+	}
+	if err := st.UpsertProject(ctx, project); err != nil {
+		t.Fatal(err)
+	}
+	project.ID = "other"
+	if err := st.UpsertProject(ctx, project); err != nil {
+		t.Fatal(err)
+	}
+	req := scheduledintake.CreateRequest{
+		Issue: "115", NotBefore: "2026-12-02T07:00", TimeZone: "Australia/Sydney", Assign: true,
+	}
+	assigner := &scheduleAssigner{issue: ports.GitHubDependencyIssue{Number: 115, State: "open", Assignees: []string{"existing"}}, write: true}
+	assigner.add = func() (ports.GitHubDependencyIssue, error) {
+		rows, err := st.ListTrackerScheduledIntakes(ctx, "")
+		if err != nil || len(rows) != 1 || rows[0].AssignmentAssignee != "owner" || rows[0].AssignmentConfirmed {
+			t.Fatalf("GitHub called without a persisted pending hold: rows=%+v, err=%v", rows, err)
+		}
+		return ports.GitHubDependencyIssue{}, errors.New("private provider diagnostic")
+	}
+	svc := scheduledintake.New(failingIntakeStore{st}, domain.ProjectDefaults{}, nil)
+	svc.SetIssueAssigner(assigner, "")
+	if _, err := svc.Create(ctx, "demo", req); err == nil || assigner.calls != 0 {
+		t.Fatalf("failed create: calls=%d err=%v", assigner.calls, err)
+	}
+
+	svc = scheduledintake.New(st, domain.ProjectDefaults{}, nil)
+	svc.SetIssueAssigner(assigner, "")
+	assigner.write = false
+	blocked, err := svc.Create(ctx, "demo", req)
+	if err != nil || blocked.AssignmentConfirmed || assigner.calls != 0 || !strings.Contains(blocked.StatusReason, "write access") {
+		t.Fatalf("unauthorized operator: entry=%+v calls=%d err=%v", blocked, assigner.calls, err)
+	}
+
+	assigner.write = true
+	first, err := svc.Create(ctx, "demo", req)
+	if err != nil || first.ID != blocked.ID || first.AssignmentConfirmed || assigner.calls != 1 ||
+		first.Harness != domain.HarnessCodex || first.AllowFallback ||
+		first.NotBefore.Format(time.RFC3339) != "2026-12-01T20:00:00Z" ||
+		!strings.Contains(first.StatusReason, "repeat the same request") || strings.Contains(first.StatusReason, "private provider diagnostic") {
+		t.Fatalf("assignment failure: entry=%+v calls=%d err=%v", first, assigner.calls, err)
+	}
+	if _, err := svc.Create(ctx, "other", req); err == nil || assigner.calls != 1 {
+		t.Fatalf("second project raced the assignment hold: calls=%d err=%v", assigner.calls, err)
+	}
+
+	// The provider makes the change but loses the response. A fresh service
+	// verifies the existing assignment and clears the hold without a third POST.
+	assigner.add = func() (ports.GitHubDependencyIssue, error) {
+		assigner.issue.Assignees = append(assigner.issue.Assignees, "owner")
+		return ports.GitHubDependencyIssue{}, errors.New("response lost")
+	}
+	retry, err := svc.Create(ctx, "demo", req)
+	if err != nil || retry.ID != first.ID || retry.AssignmentConfirmed || assigner.calls != 2 {
+		t.Fatalf("uncertain assignment: entry=%+v calls=%d err=%v", retry, assigner.calls, err)
+	}
+	svc = scheduledintake.New(st, domain.ProjectDefaults{}, nil)
+	svc.SetIssueAssigner(assigner, "")
+	req.NotBefore, req.TimeZone = "2026-12-01T20:00:00Z", ""
+	for range 2 {
+		entry, err := svc.Create(ctx, "demo", req)
+		if err != nil || entry.ID != first.ID || !entry.AssignmentConfirmed || assigner.calls != 2 {
+			t.Fatalf("reconciled retry: entry=%+v calls=%d err=%v", entry, assigner.calls, err)
+		}
+	}
+	if _, err := svc.Cancel(ctx, "demo", first.ID, ""); err != nil {
+		t.Fatal(err)
+	}
+	entry, err := svc.Create(ctx, "demo", req)
+	if err != nil || entry.ID != first.ID || entry.Status != domain.TrackerScheduledIntakeCancelled || assigner.calls != 2 {
+		t.Fatalf("retry reactivated a cancelled hold: entry=%+v calls=%d err=%v", entry, assigner.calls, err)
+	}
+	rows, err := st.ListTrackerScheduledIntakes(ctx, "")
+	if err != nil || len(rows) != 1 || !rows[0].AssignmentConfirmed {
+		t.Fatalf("durable result: %+v, %v", rows, err)
+	}
+}
+
+func TestScheduledIntakeLocalTimeClockChanges(t *testing.T) {
+	for _, tc := range []struct{ value, zone, want string }{
+		{"2026-12-02T07:00", "Australia/Sydney", "2026-12-01T20:00:00Z"},
+		{"2026-06-02T07:00", "Australia/Sydney", "2026-06-01T21:00:00Z"},
+		{"2026-10-04T02:30", "Australia/Sydney", "does not exist"},
+		{"2026-04-05T02:30", "Australia/Sydney", "ambiguous"},
+		{"2026-12-02T07:00:00+11:00", "Australia/Sydney", "without an offset"},
+		{"2026-12-02T07:00", "Local", "invalid IANA"},
+		{"2026-12-02T07:00:00.0001", "Australia/Sydney", "2026-12-01T20:00:00.001Z"},
+	} {
+		t.Run(tc.value+"/"+tc.zone, func(t *testing.T) {
+			got, err := domain.ParseScheduledIntakeNotBefore(tc.value, tc.zone)
+			if strings.HasSuffix(tc.want, "Z") {
+				if err != nil || got.Format(time.RFC3339Nano) != tc.want {
+					t.Fatalf("got %v, %v; want %s", got, err, tc.want)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("expected %q, got %v, %v", tc.want, got, err)
+			}
+		})
+	}
+}
