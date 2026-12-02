@@ -78,11 +78,14 @@ type UsageController struct {
 	LimitHistory        UsageLimitHistoryService
 	LimitHistorySetting UsageLimitHistorySetting
 	Prices              UsagePriceService
+	CodexEfficiency     CodexEfficiencyService
 }
 
 // Register mounts usage routes on the supplied router.
 func (c *UsageController) Register(r chi.Router) {
 	r.Get("/usage/report", c.getReport)
+	r.Get("/usage/codex-efficiency", c.getCodexEfficiency)
+	r.Get("/usage/codex-efficiency/quota-snapshots", c.getCodexQuotaSnapshots)
 	r.Get("/usage/limit-windows", c.getLimitWindows)
 	r.Put("/usage/limit-history", c.setLimitHistory)
 	r.Get("/usage/prices", c.getPrices)

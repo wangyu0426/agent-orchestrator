@@ -5272,6 +5272,40 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/usage/codex-efficiency": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Read local Codex attempts and token efficiency by model and effort */
+        get: operations["getCodexEfficiency"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/usage/codex-efficiency/quota-snapshots": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Read account-level Codex rollout snapshots with unknown login attribution */
+        get: operations["getCodexQuotaSnapshots"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/usage/limit-history": {
         parameters: {
             query?: never;
@@ -6397,6 +6431,148 @@ export interface components {
             status: "not_checked" | "checking" | "verified" | "temporarily_unavailable" | "blocked";
             /** Format: date-time */
             verifiedAt?: null | string;
+        };
+        CodexEfficiencyAttempt: {
+            /** @enum {string} */
+            attribution: "verified" | "unattributed" | "ambiguous";
+            /** Format: int64 */
+            collectionGaps: number;
+            completionObserved: boolean;
+            durationMs?: null | number;
+            /** Format: date-time */
+            firstObservedAt: string;
+            interruptionObserved: boolean;
+            issueId?: string;
+            /** Format: date-time */
+            lastObservedAt: string;
+            nativeSessionId: string;
+            nativeTurnId?: string;
+            projectId?: string;
+            reviewId?: string;
+            reviewRunIds?: string[];
+            /** @enum {string} */
+            role: "worker" | "reviewer" | "orchestrator" | "unknown";
+            sessionId?: string;
+            startObserved: boolean;
+            usage: components["schemas"]["CodexEfficiencyUsage"][];
+        };
+        CodexEfficiencyDelivery: {
+            /** @enum {string} */
+            attribution: "verified" | "mixed" | "partial" | "ambiguous" | "unsupported" | "unknown";
+            effort?: string;
+            issueId: string;
+            model?: string;
+            projectId: string;
+        };
+        CodexEfficiencyGroup: {
+            /** Format: int64 */
+            attempts: number;
+            /** Format: int64 */
+            attemptsMissingUsage: number;
+            cachedInputTokens?: null | number;
+            /** Format: int64 */
+            completedTasks: number;
+            /** Format: int64 */
+            completedTurns: number;
+            durationMs?: null | number;
+            effort?: string;
+            /** Format: int64 */
+            events: number;
+            /** Format: int64 */
+            eventsMissingCachedInput: number;
+            /** Format: int64 */
+            eventsMissingReasoningOutput: number;
+            inputTokens?: null | number;
+            /** Format: int64 */
+            mixedConfigurationAttempts: number;
+            model?: string;
+            outputTokens?: null | number;
+            /** Format: int64 */
+            partialAttempts: number;
+            projectId?: string;
+            reasoningOutputTokens?: null | number;
+            /** @enum {string} */
+            role: "worker" | "reviewer" | "orchestrator" | "unknown";
+            /** Format: int64 */
+            timedAttempts: number;
+            totalTokens?: null | number;
+            /** Format: int64 */
+            unscopedThreads: number;
+            /** Format: int64 */
+            verifiedSamples: number;
+        };
+        CodexEfficiencyOutcome: {
+            prs: components["schemas"]["CodexEfficiencyPR"][];
+            sessionId: string;
+        };
+        CodexEfficiencyPR: {
+            merged: boolean;
+            observedHeadCi?: string;
+            observedHeadSha?: string;
+            reviews: components["schemas"]["CodexEfficiencyReview"][];
+            url: string;
+        };
+        CodexEfficiencyReport: {
+            attempts: components["schemas"]["CodexEfficiencyAttempt"][];
+            groups: components["schemas"]["CodexEfficiencyGroup"][];
+            harness: string;
+            sessionOutcomes: components["schemas"]["CodexEfficiencyOutcome"][];
+            /** Format: date-time */
+            since: string;
+            taskDeliveries: components["schemas"]["CodexEfficiencyDelivery"][];
+            /** Format: date-time */
+            until: string;
+        };
+        CodexEfficiencyReview: {
+            aoVerdict?: string;
+            /** Format: date-time */
+            completedAt?: null | string;
+            firstRecordedPass: boolean;
+            harness: string;
+            id: string;
+            providerReviewState?: string;
+            /** Format: date-time */
+            startedAt: string;
+            status: string;
+            targetSha: string;
+        };
+        CodexEfficiencyUsage: {
+            cachedInputTokens?: null | number;
+            effort?: string;
+            /** Format: int64 */
+            events: number;
+            /** Format: int64 */
+            eventsMissingCachedInput: number;
+            /** Format: int64 */
+            eventsMissingReasoningOutput: number;
+            inputTokens?: null | number;
+            model?: string;
+            outputTokens?: null | number;
+            reasoningOutputTokens?: null | number;
+            totalTokens?: null | number;
+        };
+        CodexQuotaSnapshot: {
+            /** Format: date-time */
+            at: string;
+            limitId: string;
+            resetsAtUnix?: null | number;
+            slot: string;
+            /** Format: double */
+            usedPercent: number;
+            windowMinutes?: null | number;
+        };
+        CodexQuotaSnapshotsResponse: {
+            /** @enum {string} */
+            accountAttribution: "unknown";
+            /** @enum {string} */
+            scope: "account";
+            /** Format: date-time */
+            since: string;
+            snapshots: components["schemas"]["CodexQuotaSnapshot"][];
+            /** @enum {string} */
+            source: "codex_rollout";
+            /** Format: date-time */
+            until: string;
         };
         CodexResetCreditsSummaryResponse: {
             /** Format: int64 */
@@ -29878,6 +30054,112 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["TerminalShellCheckResponse"];
+                };
+            };
+        };
+    };
+    getCodexEfficiency: {
+        parameters: {
+            query?: {
+                /** @description Inclusive RFC3339 timestamp. Defaults to seven days before until. */
+                since?: string;
+                /** @description Exclusive RFC3339 timestamp. Defaults to the current time. */
+                until?: string;
+                /** @description Restrict results to this verified AO project. Omit to include unattributed samples. */
+                projectId?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CodexEfficiencyReport"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Not Implemented */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+        };
+    };
+    getCodexQuotaSnapshots: {
+        parameters: {
+            query?: {
+                /** @description Inclusive RFC3339 timestamp. Defaults to seven days before until. */
+                since?: string;
+                /** @description Exclusive RFC3339 timestamp. Defaults to the current time. */
+                until?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CodexQuotaSnapshotsResponse"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Not Implemented */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
                 };
             };
         };

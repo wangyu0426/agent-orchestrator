@@ -31,6 +31,7 @@ in [gemini-cli.md](gemini-cli.md).
 | [scm-observer.md](scm-observer.md)                     | SCM subsystem: polling pipeline, durable-state invariants, PR identity model, and the rename/transfer design.         |
 | [github-review-identities.md](github-review-identities.md) | Separate Worker and Reviewer GitHub Apps, native review events, permissions, ruleset effects, migration, and rollback. |
 | [worker-quota-failover.md](worker-quota-failover.md) | Daemon-wide worker quota routing, Quotum configuration, and session recovery. |
+| [codex-efficiency.md](codex-efficiency.md) | Local Codex token and duration comparison by model, reasoning effort, role, and project. |
 | [merged-session-archive-recovery.md](merged-session-archive-recovery.md) | Safe diagnostics and post-reboot smoke checks for merged session ownership reconciliation. |
 | [backend-code-structure.md](backend-code-structure.md) | Package ownership rules for the Go backend: domain, services, ports, adapters, storage, HTTP, CLI, and daemon wiring. |
 | [cli/README.md](cli/README.md)                         | CLI commands and daemon control surface.                                                                              |
