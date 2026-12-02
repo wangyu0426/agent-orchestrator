@@ -975,20 +975,47 @@ func (s *quotaBatchSpawner) Spawn(_ context.Context, cfg ports.SpawnConfig) (dom
 	}
 	s.calls[cfg.IssueID]++
 	now := s.clock()
-	target, ready := workerquota.Select(s.targets, s.windows, now)
+	var target workerquota.Target
+	var ready, reserved, exhausted, unknown bool
+	decisionWindows := make(map[workerquota.Target][]workerquota.Window, len(s.targets))
+	for _, route := range s.targets {
+		assessment := workerquota.Assess(s.windows[route], now, false)
+		decisionWindows[route] = assessment.Windows
+		switch assessment.Decision {
+		case workerquota.DecisionAllowed:
+			target, ready = route, true
+		case workerquota.DecisionQuotaReserved:
+			reserved = true
+		case workerquota.DecisionQuotaExhausted:
+			exhausted = true
+		case workerquota.DecisionEvidenceUnknown:
+			unknown = true
+		}
+		if ready {
+			break
+		}
+	}
 	if !ready {
-		retryAt, _ := workerquota.NextResetAt(s.targets, s.windows, now)
+		retryAt, _ := workerquota.NextResetAt(s.targets, decisionWindows, now)
 		var observedAt time.Time
-		for _, targetWindows := range s.windows {
+		for _, targetWindows := range decisionWindows {
 			for _, window := range targetWindows {
 				if window.ObservedAt.After(observedAt) {
 					observedAt = window.ObservedAt
 				}
 			}
 		}
+		decision := workerquota.DecisionQuotaExhausted
+		reason := "all configured worker routes are quota-exhausted"
+		switch {
+		case reserved:
+			decision, reason = workerquota.DecisionQuotaReserved, "no otherwise-compatible worker route is admissible; at least one route is at or below its configured quota reserve floor"
+		case unknown && !exhausted:
+			decision, reason = workerquota.DecisionEvidenceUnknown, "quota observation is stale or unavailable"
+		}
 		deferred := &workerquota.DeferredError{
-			Role: workerquota.RoleWorker, RetryAt: retryAt, Reason: "all configured worker routes are quota-exhausted",
-			RouteConstraints: append([]workerquota.Target(nil), s.targets...), Windows: s.windows, ObservedAt: observedAt,
+			Role: workerquota.RoleWorker, Decision: decision, RetryAt: retryAt, Reason: reason,
+			RouteConstraints: append([]workerquota.Target(nil), s.targets...), Windows: decisionWindows, ObservedAt: observedAt,
 		}
 		apiErr := apierr.Unavailable("WORKER_QUOTA_DEFERRED", deferred.Error())
 		apiErr.Cause = deferred
@@ -1251,6 +1278,111 @@ func TestTrackerIntakeWaitsWhenWeeklyQuotaRemainsExhausted(t *testing.T) {
 	}
 	if len(store.sessions) != 1 || len(store.deferrals) != 0 || spawner.calls["github:acme/demo#4"] != 3 {
 		t.Fatalf("after weekly recovery: sessions=%d deferrals=%d calls=%+v", len(store.sessions), len(store.deferrals), spawner.calls)
+	}
+}
+
+func TestTrackerIntakeReserveDeferralRechecksEveryFreshWindow(t *testing.T) {
+	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+	shortFloor, weeklyFloor := 20.0, 35.0
+	shortReset, weeklyReset := now.Add(5*time.Hour), now.Add(6*24*time.Hour)
+	target := workerquota.Target{Harness: domain.HarnessCodex, Model: "codex-model"}
+	window := func(id string, observed, validUntil, reset time.Time, remaining, floor float64) workerquota.Window {
+		return workerquota.Window{
+			BucketID: id, ObservedAt: observed, ValidUntil: validUntil, ResetAt: reset,
+			Remaining: remaining, RemainingKnown: true, ReserveFloor: floor, HasReserveFloor: true,
+		}
+	}
+	store := &fakeStore{projects: []domain.ProjectRecord{quotaIntakeProject()}}
+	tracker := &fakeTracker{issues: []domain.Issue{quotaIssue(9)}}
+	spawner := &quotaBatchSpawner{
+		store: store, clock: func() time.Time { return now }, targets: []workerquota.Target{target},
+		windows: map[workerquota.Target][]workerquota.Window{target: {
+			window("session", now, now.Add(time.Hour), shortReset, 20, shortFloor),
+			window("weekly", now, now.Add(time.Hour), weeklyReset, 80, weeklyFloor),
+		}},
+	}
+	var logs strings.Builder
+	cfg := quotaIntakeConfig(&now)
+	cfg.Logger = slog.New(slog.NewTextHandler(&logs, nil))
+	observer := New(singleResolver(tracker), store, spawner, cfg)
+
+	poll := func() {
+		t.Helper()
+		if err := observer.Poll(t.Context()); err != nil {
+			t.Fatalf("Poll: %v", err)
+		}
+	}
+	poll()
+	key := trackerDeferralKey("demo", "github:acme/demo#9")
+	deferral, ok := store.deferrals[key]
+	if !ok || deferral.Decision != string(workerquota.DecisionQuotaReserved) || len(deferral.QuotaWindows) != 2 {
+		t.Fatalf("initial reserve deferral = %+v, want quota_reserved and both buckets", deferral)
+	}
+	if deferral.QuotaWindows[0].BucketID != "session" || !deferral.QuotaWindows[0].HasReserveFloor ||
+		deferral.QuotaWindows[0].ReserveFloor != shortFloor || deferral.QuotaWindows[0].Decision != string(workerquota.DecisionQuotaReserved) ||
+		deferral.QuotaWindows[1].Decision != string(workerquota.DecisionAllowed) {
+		t.Fatalf("initial bucket diagnostics = %+v", deferral.QuotaWindows)
+	}
+
+	// A stale reading above the short-window floor cannot release a reserve
+	// deferral; missing freshness is reported separately from exhaustion.
+	now = now.Add(time.Minute)
+	spawner.windows[target] = []workerquota.Window{
+		window("session", now.Add(-2*time.Hour), now.Add(-time.Minute), shortReset, 80, shortFloor),
+		window("weekly", now, now.Add(time.Hour), weeklyReset, 80, weeklyFloor),
+	}
+	poll()
+	deferral = store.deferrals[key]
+	if len(store.sessions) != 0 || deferral.Decision != string(workerquota.DecisionEvidenceUnknown) {
+		t.Fatalf("stale reserve evidence released intake: sessions=%d deferral=%+v", len(store.sessions), deferral)
+	}
+
+	// The fresh 5-hour observation has recovered, while weekly remains exactly
+	// at its floor. The weekly window still blocks the route.
+	now = now.Add(time.Minute)
+	spawner.windows[target] = []workerquota.Window{
+		window("session", now, now.Add(time.Hour), now.Add(5*time.Hour), 80, shortFloor),
+		window("weekly", now, now.Add(time.Hour), weeklyReset, weeklyFloor, weeklyFloor),
+	}
+	poll()
+	deferral = store.deferrals[key]
+	if len(store.sessions) != 0 || deferral.Decision != string(workerquota.DecisionQuotaReserved) ||
+		deferral.QuotaWindows[0].Decision != string(workerquota.DecisionAllowed) ||
+		deferral.QuotaWindows[1].Decision != string(workerquota.DecisionQuotaReserved) {
+		t.Fatalf("short reset overrode weekly reserve: sessions=%d deferral=%+v", len(store.sessions), deferral)
+	}
+
+	// A fresh weekly reading above its floor releases the task via the normal
+	// tracker intake path.
+	now = now.Add(time.Minute)
+	spawner.windows[target] = []workerquota.Window{
+		window("session", now, now.Add(time.Hour), now.Add(5*time.Hour), 80, shortFloor),
+		window("weekly", now, now.Add(time.Hour), now.Add(6*24*time.Hour), 36, weeklyFloor),
+	}
+	poll()
+	if len(store.sessions) != 1 || len(store.deferrals) != 0 || spawner.calls["github:acme/demo#9"] != 4 {
+		t.Fatalf("after fresh recovery: sessions=%d deferrals=%d calls=%+v", len(store.sessions), len(store.deferrals), spawner.calls)
+	}
+	for _, field := range []string{"admission_decision=quota_reserved", "quota_windows=", "session"} {
+		if !strings.Contains(logs.String(), field) {
+			t.Fatalf("intake diagnostics missing %q: %s", field, logs.String())
+		}
+	}
+}
+
+func TestQuotaDeferralPersistsUnknownEvidenceDecision(t *testing.T) {
+	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+	deferred := &workerquota.DeferredError{
+		Role: workerquota.RoleWorker, Decision: workerquota.DecisionEvidenceUnknown,
+		Reason: "quota observation is stale or unavailable",
+	}
+	err := fmt.Errorf("spawn: %w", deferred)
+	apiError := apierr.Unavailable("WORKER_QUOTA_DEFERRED", deferred.Error())
+	apiError.Cause = deferred
+
+	got := quotaDeferralFromError("demo", domain.IssueID("github:acme/demo#10"), err, apiError, now, time.Minute)
+	if got.Decision != string(workerquota.DecisionEvidenceUnknown) || got.Reason != deferred.Reason {
+		t.Fatalf("durable quota deferral = %+v; want evidence-unavailable decision", got)
 	}
 }
 

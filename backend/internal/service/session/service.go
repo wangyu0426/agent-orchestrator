@@ -2245,18 +2245,28 @@ func toSpawnAPIError(err error) error {
 		apiErr := apierr.Unavailable("WORKER_QUOTA_DEFERRED", err.Error())
 		var deferred *workerquota.DeferredError
 		if errors.As(err, &deferred) {
+			decision := deferred.Decision
+			if decision == "" {
+				decision = workerquota.DecisionQuotaExhausted
+			}
 			windows := make([]map[string]any, 0)
 			for _, target := range deferred.RouteConstraints {
 				for _, window := range deferred.Windows[target] {
-					windows = append(windows, map[string]any{
+					item := map[string]any{
 						"target": target, "observedAt": window.ObservedAt,
 						"validUntil": window.ValidUntil, "resetAt": window.ResetAt,
+						"bucketId": window.BucketID, "remaining": window.Remaining,
+						"remainingKnown": window.RemainingKnown, "reserveFloor": window.ReserveFloor,
+						"hasReserveFloor": window.HasReserveFloor,
+						"fresh":           window.Fresh, "decision": window.Decision,
 						"exhausted": window.Exhausted,
-					})
+					}
+					windows = append(windows, item)
 				}
 			}
 			apiErr.Details = map[string]any{
 				"role":                   deferred.Role,
+				"admissionDecision":      decision,
 				"reason":                 deferred.Reason,
 				"routeConstraints":       deferred.RouteConstraints,
 				"quotaWindows":           windows,

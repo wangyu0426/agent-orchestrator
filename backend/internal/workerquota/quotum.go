@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -22,8 +23,18 @@ const quotumPollInterval = 30 * time.Second
 // which apply in addition to the account-wide windows. Operators choose these
 // explicitly because AO and Quotum expose different account and model IDs.
 type Binding struct {
-	SourceID    string              `json:"sourceId"`
-	ModelGroups map[string][]string `json:"modelGroups"`
+	SourceID      string                    `json:"sourceId"`
+	ModelGroups   map[string][]string       `json:"modelGroups"`
+	ReserveFloors map[string]float64        `json:"reserveFloors,omitempty"`
+	Accounts      map[string]AccountBinding `json:"accounts,omitempty"`
+}
+
+// AccountBinding scopes a Quotum source, model groups, and reserve floors to
+// one explicitly selected saved AO account.
+type AccountBinding struct {
+	SourceID      string              `json:"sourceId"`
+	ModelGroups   map[string][]string `json:"modelGroups,omitempty"`
+	ReserveFloors map[string]float64  `json:"reserveFloors,omitempty"`
 }
 
 type quotumCard struct {
@@ -77,8 +88,25 @@ func NewQuotum(base, board, session string, bindings map[domain.AgentHarness]Bin
 		return nil, errors.New("invalid Quotum session cookie value")
 	}
 	for harness, binding := range bindings {
-		if quotumProviders[harness] == "" || binding.SourceID == "" {
-			return nil, errors.New("Quotum binding requires a supported harness and sourceId")
+		if quotumProviders[harness] == "" || (binding.SourceID == "" && len(binding.Accounts) == 0) {
+			return nil, errors.New("Quotum binding requires a supported harness and a sourceId or account binding")
+		}
+		if binding.SourceID != "" {
+			if err := validateBinding(harness, AccountBinding{
+				SourceID: binding.SourceID, ModelGroups: binding.ModelGroups, ReserveFloors: binding.ReserveFloors,
+			}); err != nil {
+				return nil, err
+			}
+		} else if len(binding.ModelGroups) != 0 || len(binding.ReserveFloors) != 0 {
+			return nil, errors.New("Quotum modelGroups and reserveFloors require a sourceId")
+		}
+		for accountID, accountBinding := range binding.Accounts {
+			if accountID == "" || strings.TrimSpace(accountID) != accountID {
+				return nil, errors.New("Quotum account bindings require non-empty trimmed account IDs")
+			}
+			if err := validateBinding(harness, accountBinding); err != nil {
+				return nil, err
+			}
 		}
 	}
 	u = u.JoinPath("api", "overview")
@@ -103,30 +131,94 @@ func (q *Quotum) Read(ctx context.Context, targets []Target) (map[Target][]Windo
 			q.next = now.Add(quotumPollInterval)
 		}
 	}
-	if q.lastErr != nil {
-		return nil, q.lastErr
-	}
 	result := make(map[Target][]Window, len(targets))
 	for _, t := range targets {
-		binding, ok := q.bindings[t.Harness]
+		binding, ok := q.bindingForTarget(t)
 		if !ok {
 			continue
 		}
+		scoped := binding.ModelGroups[t.Model]
+		if q.lastErr != nil {
+			result[t] = unknownReserveWindows(binding.ReserveFloors, scoped)
+			continue
+		}
+		found := false
 		for _, card := range q.cards {
-			if card.ID == binding.SourceID && card.Provider == quotumProviders[t.Harness] {
-				scoped := binding.ModelGroups[t.Model]
-				result[t] = card.windows(scoped)
-				// Ordinary quota selection treats unknown windows as eligible.
-				// Scheduled intake requires a complete fresh observation, so
-				// preserve missing required buckets as an unknown sentinel.
-				if !card.hasRequiredWindows(t.Harness, scoped) {
-					result[t] = append(result[t], Window{})
+			if card.ID != binding.SourceID || card.Provider != quotumProviders[t.Harness] {
+				continue
+			}
+			result[t] = card.windows(scoped, binding.ReserveFloors)
+			result[t] = appendMissingReserveWindows(result[t], binding.ReserveFloors, scoped)
+			// Ordinary quota selection treats unknown windows as eligible.
+			// Scheduled intake requires a complete fresh observation, so
+			// preserve missing required buckets as an unknown sentinel.
+			if !card.hasRequiredWindows(t.Harness, scoped) {
+				result[t] = append(result[t], Window{})
+			}
+			found = true
+			break
+		}
+		if !found {
+			result[t] = unknownReserveWindows(binding.ReserveFloors, scoped)
+		}
+	}
+	if q.lastErr != nil && len(result) == 0 {
+		return nil, q.lastErr
+	}
+	return result, q.lastErr
+}
+
+func (q *Quotum) bindingForTarget(target Target) (AccountBinding, bool) {
+	binding, ok := q.bindings[target.Harness]
+	if !ok {
+		return AccountBinding{}, false
+	}
+	if target.Account != "" {
+		account, found := binding.Accounts[target.Account]
+		return account, found
+	}
+	if binding.SourceID == "" {
+		return AccountBinding{}, false
+	}
+	return AccountBinding{
+		SourceID: binding.SourceID, ModelGroups: binding.ModelGroups, ReserveFloors: binding.ReserveFloors,
+	}, true
+}
+
+func (q *Quotum) hasTargetBinding(target Target) bool {
+	_, ok := q.bindingForTarget(target)
+	return ok
+}
+
+func validateBinding(harness domain.AgentHarness, binding AccountBinding) error {
+	if quotumProviders[harness] == "" || binding.SourceID == "" {
+		return errors.New("Quotum account binding requires a supported harness and sourceId")
+	}
+	for bucketID, floor := range binding.ReserveFloors {
+		if bucketID == "" || strings.TrimSpace(bucketID) != bucketID || floor < 0 || floor > 100 ||
+			math.IsNaN(floor) || math.IsInf(floor, 0) {
+			return errors.New("Quotum reserveFloors require non-empty bucket IDs and remaining percentages from 0 to 100")
+		}
+		if appliesToModel(bucketID, "", nil) {
+			continue
+		}
+		mapped := false
+		for _, buckets := range binding.ModelGroups {
+			for _, mappedBucket := range buckets {
+				if mappedBucket == bucketID {
+					mapped = true
+					break
 				}
+			}
+			if mapped {
 				break
 			}
 		}
+		if !mapped {
+			return errors.New("Quotum reserveFloors bucket must be account-wide or mapped in modelGroups")
+		}
 	}
-	return result, nil
+	return nil
 }
 
 func (q *Quotum) readOverview(ctx context.Context) ([]quotumCard, error) {
@@ -152,23 +244,57 @@ func (q *Quotum) readOverview(ctx context.Context) ([]quotumCard, error) {
 	return snapshot.Sources, nil
 }
 
-func (c quotumCard) windows(scoped []string) []Window {
+func (c quotumCard) windows(scoped []string, reserveFloors map[string]float64) []Window {
 	if c.Stale == nil || *c.Stale || (len(c.Error) > 0 && string(c.Error) != "null") ||
 		c.SuccessAt <= 0 || c.StaleAfterMS <= 0 || c.StaleAfterMS > int64((24*time.Hour)/time.Millisecond) {
-		return nil
+		return unknownReserveWindows(reserveFloors, scoped)
 	}
 	var result []Window
 	for _, w := range c.Windows {
 		if w.Used == nil || *w.Used < 0 || *w.Used > 100 || !appliesToModel(w.ID, w.Label, scoped) {
 			continue
 		}
-		window := Window{ObservedAt: time.UnixMilli(c.SuccessAt), ValidUntil: time.UnixMilli(c.SuccessAt + c.StaleAfterMS), Exhausted: *w.Used == 100}
+		window := Window{
+			BucketID: w.ID, ObservedAt: time.UnixMilli(c.SuccessAt),
+			ValidUntil: time.UnixMilli(c.SuccessAt + c.StaleAfterMS),
+			Exhausted:  *w.Used == 100, Remaining: 100 - *w.Used, RemainingKnown: true,
+		}
+		if floor, ok := reserveFloors[w.ID]; ok {
+			window.ReserveFloor = floor
+			window.HasReserveFloor = true
+		}
 		if w.ResetAt > 0 {
 			window.ResetAt = time.UnixMilli(w.ResetAt)
 		}
 		result = append(result, window)
 	}
 	return result
+}
+
+func unknownReserveWindows(floors map[string]float64, scoped []string) []Window {
+	var windows []Window
+	for bucketID, floor := range floors {
+		if !appliesToModel(bucketID, "", scoped) {
+			continue
+		}
+		windows = append(windows, Window{BucketID: bucketID, ReserveFloor: floor, HasReserveFloor: true})
+	}
+	return windows
+}
+
+func appendMissingReserveWindows(windows []Window, floors map[string]float64, scoped []string) []Window {
+	seen := make(map[string]bool, len(windows))
+	for _, window := range windows {
+		if window.BucketID != "" {
+			seen[window.BucketID] = true
+		}
+	}
+	for _, missing := range unknownReserveWindows(floors, scoped) {
+		if !seen[missing.BucketID] {
+			windows = append(windows, missing)
+		}
+	}
+	return windows
 }
 
 func (c quotumCard) hasRequiredWindows(harness domain.AgentHarness, scoped []string) bool {

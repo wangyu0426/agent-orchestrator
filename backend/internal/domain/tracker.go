@@ -167,6 +167,7 @@ type TrackerIntakeQuotaDeferral struct {
 	IssueID                IssueID                    `json:"issueId"`
 	RouteConstraints       []WorkerQuotaTarget        `json:"routeConstraints"`
 	QuotaWindows           []TrackerIntakeQuotaWindow `json:"quotaWindows,omitempty"`
+	Decision               string                     `json:"decision,omitempty"`
 	Reason                 string                     `json:"reason"`
 	ResetHintAt            time.Time                  `json:"resetHintAt,omitempty"`
 	NextCheckAt            time.Time                  `json:"nextCheckAt"`
@@ -177,11 +178,18 @@ type TrackerIntakeQuotaDeferral struct {
 // TrackerIntakeQuotaWindow is the safe, normalized quota evidence retained for
 // a pending issue. It contains no provider credentials or raw payloads.
 type TrackerIntakeQuotaWindow struct {
-	Target     WorkerQuotaTarget `json:"target"`
-	ObservedAt time.Time         `json:"observedAt,omitempty"`
-	ValidUntil time.Time         `json:"validUntil,omitempty"`
-	ResetAt    time.Time         `json:"resetAt,omitempty"`
-	Exhausted  bool              `json:"exhausted"`
+	Target          WorkerQuotaTarget `json:"target"`
+	BucketID        string            `json:"bucketId,omitempty"`
+	ObservedAt      time.Time         `json:"observedAt,omitempty"`
+	ValidUntil      time.Time         `json:"validUntil,omitempty"`
+	ResetAt         time.Time         `json:"resetAt,omitempty"`
+	Remaining       float64           `json:"remaining"`
+	RemainingKnown  bool              `json:"remainingKnown"`
+	ReserveFloor    float64           `json:"reserveFloor"`
+	HasReserveFloor bool              `json:"hasReserveFloor"`
+	Fresh           bool              `json:"fresh"`
+	Decision        string            `json:"decision,omitempty"`
+	Exhausted       bool              `json:"exhausted"`
 }
 
 // TrackerScheduledIntakeStatus is the durable lifecycle state of a one-shot

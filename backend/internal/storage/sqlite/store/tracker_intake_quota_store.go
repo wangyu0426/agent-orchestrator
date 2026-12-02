@@ -13,7 +13,10 @@ import (
 // UpsertTrackerIntakeQuotaDeferral saves the bounded retry and quota evidence
 // for one tracker task. Route and window summaries contain no provider secrets.
 func (s *Store) UpsertTrackerIntakeQuotaDeferral(ctx context.Context, deferral domain.TrackerIntakeQuotaDeferral) error {
-	routes, err := json.Marshal(deferral.RouteConstraints)
+	routes, err := json.Marshal(struct {
+		RouteConstraints []domain.WorkerQuotaTarget `json:"routeConstraints"`
+		Decision         string                     `json:"decision,omitempty"`
+	}{RouteConstraints: deferral.RouteConstraints, Decision: deferral.Decision})
 	if err != nil {
 		return fmt.Errorf("encode tracker intake quota routes: %w", err)
 	}
@@ -56,7 +59,14 @@ func (s *Store) ListTrackerIntakeQuotaDeferrals(ctx context.Context, projectID s
 			LastQuotaObservationAt: unixMilliToTime(row.LastQuotaObservedAt),
 			UpdatedAt:              unixMilliToTime(row.UpdatedAt),
 		}
-		if err := json.Unmarshal([]byte(row.RouteConstraintsJson), &deferral.RouteConstraints); err != nil {
+		var routeSnapshot struct {
+			RouteConstraints []domain.WorkerQuotaTarget `json:"routeConstraints"`
+			Decision         string                     `json:"decision,omitempty"`
+		}
+		if err := json.Unmarshal([]byte(row.RouteConstraintsJson), &routeSnapshot); err == nil {
+			deferral.RouteConstraints = routeSnapshot.RouteConstraints
+			deferral.Decision = routeSnapshot.Decision
+		} else if err := json.Unmarshal([]byte(row.RouteConstraintsJson), &deferral.RouteConstraints); err != nil {
 			return nil, fmt.Errorf("decode tracker intake quota routes for %s/%s: %w", row.ProjectID, row.IssueID, err)
 		}
 		if err := json.Unmarshal([]byte(row.QuotaWindowsJson), &deferral.QuotaWindows); err != nil {

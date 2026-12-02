@@ -4133,12 +4133,18 @@ func TestToSpawnAPIErrorRetainsQuotaDeferralDiagnostics(t *testing.T) {
 	now := time.Date(2026, 11, 30, 18, 0, 0, 0, time.UTC)
 	resetAt := now.Add(time.Hour)
 	target := workerquota.Target{Harness: domain.HarnessCodex, Model: "luna-max", Effort: "high"}
+	floor := 20.0
 	deferred := &workerquota.DeferredError{
-		Role: workerquota.RoleWorker, RetryAt: resetAt, ObservedAt: now,
-		Reason:           "all otherwise-compatible worker routes are quota-exhausted",
+		Role: workerquota.RoleWorker, Decision: workerquota.DecisionQuotaReserved,
+		RetryAt: resetAt, ObservedAt: now,
+		Reason:           "all otherwise-compatible worker routes are at or below configured quota reserve floors",
 		RouteConstraints: []workerquota.Target{target},
 		Windows: map[workerquota.Target][]workerquota.Window{
-			target: {{ObservedAt: now, ValidUntil: resetAt, ResetAt: resetAt, Exhausted: true}},
+			target: {{
+				BucketID: "session", ObservedAt: now, ValidUntil: resetAt, ResetAt: resetAt,
+				Remaining: floor, RemainingKnown: true, ReserveFloor: floor, HasReserveFloor: true,
+				Fresh: true, Decision: workerquota.DecisionQuotaReserved,
+			}},
 		},
 	}
 	mapped := toSpawnAPIError(fmt.Errorf("spawn project-1: %w", deferred))
@@ -4146,7 +4152,8 @@ func TestToSpawnAPIErrorRetainsQuotaDeferralDiagnostics(t *testing.T) {
 	if !errors.As(mapped, &apiError) || apiError.Code != "WORKER_QUOTA_DEFERRED" {
 		t.Fatalf("mapped error = %v, want WORKER_QUOTA_DEFERRED", mapped)
 	}
-	if apiError.Details["role"] != workerquota.RoleWorker || apiError.Details["reason"] != deferred.Reason ||
+	if apiError.Details["role"] != workerquota.RoleWorker || apiError.Details["admissionDecision"] != workerquota.DecisionQuotaReserved ||
+		apiError.Details["reason"] != deferred.Reason ||
 		!apiError.Details["lastQuotaObservationAt"].(time.Time).Equal(now) || !apiError.Details["resetHintAt"].(time.Time).Equal(resetAt) {
 		t.Fatalf("quota details = %#v, want role/reason/observation/reset", apiError.Details)
 	}
@@ -4156,12 +4163,31 @@ func TestToSpawnAPIErrorRetainsQuotaDeferralDiagnostics(t *testing.T) {
 	if _, ok := apiError.Details["quotaWindows"].([]map[string]any); !ok {
 		t.Fatalf("quotaWindows type = %T, want JSON-safe window list", apiError.Details["quotaWindows"])
 	}
+	quotaWindows := apiError.Details["quotaWindows"].([]map[string]any)
+	if quotaWindows[0]["bucketId"] != "session" || quotaWindows[0]["remaining"] != floor ||
+		quotaWindows[0]["reserveFloor"] != floor || quotaWindows[0]["hasReserveFloor"] != true || quotaWindows[0]["fresh"] != true ||
+		quotaWindows[0]["decision"] != workerquota.DecisionQuotaReserved {
+		t.Fatalf("bucket diagnostic = %#v, want reserve floor, fresh evidence, and reserved decision", quotaWindows[0])
+	}
 	if _, err := json.Marshal(apiError.Details); err != nil {
 		t.Fatalf("marshal quota diagnostics: %v", err)
 	}
 	var cause *workerquota.DeferredError
 	if !errors.As(mapped, &cause) || cause != deferred {
 		t.Fatalf("mapped cause = %v, want original quota deferral", cause)
+	}
+}
+
+func TestToSpawnAPIErrorPreservesUnknownQuotaDecision(t *testing.T) {
+	deferred := &workerquota.DeferredError{
+		Role: workerquota.RoleWorker, Decision: workerquota.DecisionEvidenceUnknown,
+		Reason: "quota observation is stale or unavailable",
+	}
+	mapped := toSpawnAPIError(deferred)
+	var apiError *apierr.Error
+	if !errors.As(mapped, &apiError) || apiError.Code != "WORKER_QUOTA_DEFERRED" ||
+		apiError.Details["admissionDecision"] != workerquota.DecisionEvidenceUnknown {
+		t.Fatalf("mapped error = %#v, want quota_evidence_unavailable details", mapped)
 	}
 }
 

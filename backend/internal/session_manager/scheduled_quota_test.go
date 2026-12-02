@@ -176,11 +176,41 @@ func TestScheduledQuotaRejectsMixedFreshAndUnknownWindows(t *testing.T) {
 	fresh := workerquota.Window{ObservedAt: now.Add(-time.Minute), ValidUntil: now.Add(time.Minute)}
 	stale := workerquota.Window{ObservedAt: now.Add(-time.Hour), ValidUntil: now.Add(-time.Minute)}
 	for _, windows := range [][]workerquota.Window{nil, {fresh, stale}, {fresh, {}}, {fresh, {ObservedAt: fresh.ObservedAt, ValidUntil: fresh.ValidUntil, ResetAt: now}}} {
-		if hasFreshQuotaWindow(windows, now) {
+		if workerquota.Assess(windows, now, true).Decision == workerquota.DecisionAllowed {
 			t.Fatalf("accepted incomplete or stale quota: %+v", windows)
 		}
 	}
-	if !hasFreshQuotaWindow([]workerquota.Window{fresh, fresh}, now) {
+	if workerquota.Assess([]workerquota.Window{fresh, fresh}, now, true).Decision != workerquota.DecisionAllowed {
 		t.Fatal("rejected complete fresh windows")
+	}
+}
+
+func TestScheduledQuotaMissingPolicyOrRoutesReportsUnknownEvidence(t *testing.T) {
+	allowFallback := false
+	project := domain.ProjectRecord{ID: "demo"}
+	tests := []struct {
+		name   string
+		policy *workerquota.Policy
+	}{
+		{name: "missing policy"},
+		{name: "empty target set", policy: &workerquota.Policy{Role: workerquota.RoleWorker}},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			manager := &Manager{
+				logger:      slog.New(slog.DiscardHandler),
+				workerQuota: test.policy,
+			}
+			cfg := ports.SpawnConfig{
+				ProjectID: "demo", Kind: domain.KindWorker, CreatedBy: domain.SessionCreatedByAutomation,
+				EnforceWorkerQuota: true, AllowQuotaFallback: &allowFallback, RequireFreshQuota: true,
+			}
+			_, err := manager.selectWorkerQuota(context.Background(), &cfg, &project)
+			var deferred *workerquota.DeferredError
+			if !errors.As(err, &deferred) || deferred.Decision != workerquota.DecisionEvidenceUnknown ||
+				deferred.Reason != "quota observation is stale or unavailable" {
+				t.Fatalf("scheduled deferral = %+v, err=%v; want unavailable evidence", deferred, err)
+			}
+		})
 	}
 }

@@ -157,8 +157,10 @@ daemon user. Renew the file and restart the daemon when the hub session expires.
 The board selection defaults to the hub's first board for that account.
 
 Copy each source ID and the relevant window IDs from your board's overview.
-Map each harness to the board source for the same computer login AO uses.
-AO ignores those bindings for launches using a different saved account.
+Map the top-level source for each harness to the computer login AO uses. To
+bind a saved AO account, add its exact account ID under that harness's accounts
+map with its own sourceId, modelGroups, and reserveFloors. AO ignores a source
+binding for saved accounts that do not have an exact account ID match.
 Unscoped windows apply to every model on that source. For model groups such as
 Antigravity's Gemini and third-party pools, list each applicable window ID for
 each configured model. Use an empty model key to bind scoped windows for a
@@ -166,6 +168,67 @@ provider-default model. Models that share a pool should reference the same windo
 IDs. AO treats fresh 100% readings as exhausted until the reported reset or the
 snapshot loses freshness, whichever comes first. Board source IDs and window
 schema are tied to the Quotum hub release.
+
+### Optional worker reserve floors
+
+Each Quotum binding may set reserveFloors, a map from stable bucket/window ID
+to a minimum remaining percentage. The binding's sourceId identifies the
+account or provider pool; its reserve floors apply only to fresh buckets from
+that source. For model-scoped buckets, include the same IDs in that model's
+modelGroups entry. Omit reserveFloors to keep the existing exhaustion-only
+behavior. Reserve floors apply only when worker quota failover is enabled with
+AO_WORKER_QUOTA_FAILOVER=on; they do not change reviewer or orchestrator
+routing.
+
+This illustrative configuration shows independent Codex 5-hour/weekly and AGY
+Gemini 5-hour/weekly floors. The numbers and IDs are examples: copy actual bucket
+IDs and units from the configured Quotum board, and choose thresholds for the
+specific account. AO does not install or enable these values by default.
+
+    export AO_QUOTUM_BINDINGS='{
+      "codex":{
+        "sourceId":"your-codex-account-source",
+        "reserveFloors":{"session":20,"weekly":10},
+        "accounts":{
+          "your-saved-account-id":{
+            "sourceId":"your-saved-codex-source",
+            "reserveFloors":{"session":15,"weekly":5}
+          }
+        }
+      },
+      "agy":{
+        "sourceId":"your-agy-account-source",
+        "modelGroups":{
+          "your-gemini-model":["gemini:session","gemini:weekly"]
+        },
+        "reserveFloors":{"gemini:session":20,"gemini:weekly":10}
+      }
+    }'
+
+Quotum's used percentage is converted to remaining percentage. A route passes
+only when every applicable configured bucket has fresh evidence and its
+remaining value is strictly greater than that bucket's floor. A shared account
+bucket therefore applies to every model mapped to it. At or below a floor the
+route is excluded as quota_reserved; confirmed full exhaustion remains
+quota_exhausted. AO tries only the already-authorized configured fallbacks.
+If every route is blocked, tracker intake uses its existing durable deferral and
+rechecks using current quota evidence.
+
+For a configured floor, missing or stale bucket evidence is
+quota_evidence_unavailable: that route cannot prove it is above the floor.
+Other routes with no configured floor keep the existing unknown-quota behavior.
+A window reset is only a recheck hint. A fresh 5-hour reading cannot clear a
+weekly reserve, and a predicted reset or expired snapshot cannot release a
+reserve deferral without a new observation above every applicable floor.
+
+The existing WORKER_QUOTA_DEFERRED error details and tracker intake logs expose
+the admission decision and per-bucket ID, observed remaining value, configured
+floor, freshness, and bucket decision. This is a soft admission guard: concurrent
+launches can use the same observed snapshot, and already-running sessions plus
+authorized reviewer/orchestrator work can continue consuming the pool. AO does
+not estimate task cost, reserve quota in advance, or guarantee a provider-side
+allocation. Confirm the provider/account sharing semantics, window identifiers,
+and observation units before enabling a floor.
 
 ## Exhaustion and recovery
 

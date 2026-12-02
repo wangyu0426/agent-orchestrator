@@ -142,6 +142,7 @@ func (m *Manager) selectWorkerQuota(ctx context.Context, cfg *ports.SpawnConfig,
 		if cfg.RequireFreshQuota {
 			return quotaSelection{}, &workerquota.DeferredError{
 				Role:             role,
+				Decision:         workerquota.DecisionEvidenceUnknown,
 				Reason:           "quota observation is stale or unavailable",
 				RouteConstraints: append([]workerquota.Target(nil), targets...),
 			}
@@ -150,7 +151,10 @@ func (m *Manager) selectWorkerQuota(ctx context.Context, cfg *ports.SpawnConfig,
 	}
 	if len(targets) == 0 {
 		if cfg.RequireFreshQuota {
-			return quotaSelection{}, &workerquota.DeferredError{Role: role, Reason: "quota observation is stale or unavailable"}
+			return quotaSelection{}, &workerquota.DeferredError{
+				Role: role, Decision: workerquota.DecisionEvidenceUnknown,
+				Reason: "quota observation is stale or unavailable",
+			}
 		}
 		return quotaSelection{}, nil
 	}
@@ -164,10 +168,12 @@ func (m *Manager) selectWorkerQuota(ctx context.Context, cfg *ports.SpawnConfig,
 	var remaining []workerquota.Target
 	var blocked bool
 	var staleOnly bool
+	var reserved bool
 	var unready bool
 	var firstPauseErr error
 	var firstSandboxErr error
 	compatibleTargets := make([]workerquota.Target, 0, len(targets))
+	decisionWindows := make(map[workerquota.Target][]workerquota.Window, len(targets))
 	now := m.clock()
 	for i, route := range targets {
 		effectiveSandbox := applySpawnAgentConfig(effectiveAgentConfigWithDefaults(route.Harness, cfg.Kind, project.Config, m.projectDefaults), cfg.AgentConfig).Sandbox
@@ -178,13 +184,20 @@ func (m *Manager) selectWorkerQuota(ctx context.Context, cfg *ports.SpawnConfig,
 			continue
 		}
 		compatibleTargets = append(compatibleTargets, route)
-		if _, ok := workerquota.Select([]workerquota.Target{route}, windows, now); !ok {
-			blocked = true
-			continue
+		routeWindows := windows[route]
+		if role != workerquota.RoleWorker {
+			routeWindows = append([]workerquota.Window(nil), routeWindows...)
+			for j := range routeWindows {
+				routeWindows[j].ReserveFloor = 0
+				routeWindows[j].HasReserveFloor = false
+			}
 		}
-		if cfg.RequireFreshQuota && !hasFreshQuotaWindow(windows[route], now) {
+		assessment := workerquota.Assess(routeWindows, now, cfg.RequireFreshQuota)
+		decisionWindows[route] = assessment.Windows
+		if assessment.Decision != workerquota.DecisionAllowed {
 			blocked = true
-			staleOnly = true
+			reserved = reserved || assessment.Decision == workerquota.DecisionQuotaReserved
+			staleOnly = staleOnly || assessment.Decision == workerquota.DecisionEvidenceUnknown
 			continue
 		}
 		bypassReady := policy.Primary == nil && route == primary
@@ -231,18 +244,25 @@ func (m *Manager) selectWorkerQuota(ctx context.Context, cfg *ports.SpawnConfig,
 			return quotaSelection{}, firstPauseErr
 		}
 		if blocked && !unready {
-			retryAt, _ := workerquota.NextResetAt(compatibleTargets, windows, now)
+			retryAt, _ := workerquota.NextResetAt(compatibleTargets, decisionWindows, now)
+			decision := workerquota.DecisionQuotaExhausted
 			reason := "all otherwise-compatible worker routes are quota-exhausted"
-			if staleOnly && retryAt.IsZero() {
+			if reserved {
+				decision = workerquota.DecisionQuotaReserved
+				reason = "no otherwise-compatible worker route is admissible; at least one route is at or below its configured quota reserve floor"
+			}
+			if staleOnly && !reserved && retryAt.IsZero() {
+				decision = workerquota.DecisionEvidenceUnknown
 				reason = "quota observation is stale or unavailable"
 			}
 			return quotaSelection{}, &workerquota.DeferredError{
 				Role:             role,
+				Decision:         decision,
 				RetryAt:          retryAt,
 				Reason:           reason,
 				RouteConstraints: append([]workerquota.Target(nil), targets...),
-				Windows:          windows,
-				ObservedAt:       latestQuotaObservation(windows),
+				Windows:          decisionWindows,
+				ObservedAt:       latestQuotaObservation(decisionWindows),
 			}
 		}
 		if firstSandboxErr != nil {
@@ -278,6 +298,16 @@ func (m *Manager) selectWorkerQuota(ctx context.Context, cfg *ports.SpawnConfig,
 			"role", role, "project", cfg.ProjectID, "harness", selected.Harness,
 			"model", cfg.AgentConfig.Model, "effort", selected.Effort, "mode", selectedMode, "account", selected.Account)
 	}
+	if role == workerquota.RoleWorker && hasReserveFloor(windows) {
+		for _, route := range targets {
+			if _, assessed := decisionWindows[route]; !assessed {
+				decisionWindows[route] = workerquota.Assess(windows[route], now, cfg.RequireFreshQuota).Windows
+			}
+		}
+		m.logger.Info("worker quota admission evaluated",
+			"project", cfg.ProjectID, "admission_decision", workerquota.DecisionAllowed,
+			"selected_route", selected, "quota_windows", decisionWindows)
+	}
 	// A scheduled admission authorizes the selected fresh route. Do not
 	// persist an unchecked runtime fallback budget for a later provider switch.
 	if cfg.RequireFreshQuota {
@@ -304,17 +334,15 @@ func latestQuotaObservation(windows map[workerquota.Target][]workerquota.Window)
 	return latest
 }
 
-func hasFreshQuotaWindow(windows []workerquota.Window, now time.Time) bool {
-	if len(windows) == 0 {
-		return false
-	}
-	for _, w := range windows {
-		if w.ObservedAt.IsZero() || w.ObservedAt.After(now) || !now.Before(w.ValidUntil) ||
-			(!w.ResetAt.IsZero() && !now.Before(w.ResetAt)) || w.Exhausted {
-			return false
+func hasReserveFloor(windows map[workerquota.Target][]workerquota.Window) bool {
+	for _, targetWindows := range windows {
+		for _, window := range targetWindows {
+			if window.HasReserveFloor {
+				return true
+			}
 		}
 	}
-	return true
+	return false
 }
 
 func (m *Manager) roleQuotaWindows(ctx context.Context, policy *workerquota.Policy, targets []workerquota.Target, defaults map[domain.AgentHarness]string) map[workerquota.Target][]workerquota.Window {
