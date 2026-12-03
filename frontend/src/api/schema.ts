@@ -2227,7 +2227,7 @@ export interface paths {
         /** List one-shot scheduled tracker intakes for one project */
         get: operations["listProjectScheduledIntakes"];
         put?: never;
-        /** Create an owner-authorized one-shot scheduled tracker intake with explicit not-before admission */
+        /** Hold an issue for scheduled intake and optionally assign it after the hold is durable */
         post: operations["createProjectScheduledIntake"];
         delete?: never;
         options?: never;
@@ -7415,11 +7415,13 @@ export interface components {
         };
         CreateScheduledIntakeRequest: {
             allowFallback?: boolean;
+            assign?: boolean;
             effort?: string;
             harness?: string;
             issue: string;
             model?: string;
             notBefore: string;
+            timeZone?: string;
         };
         CueDefinitionRequest: {
             /** @description Shell command for a command cue. At most 4096 bytes; cleared when saving agent cues. */
@@ -9994,6 +9996,8 @@ export interface components {
         };
         TrackerScheduledIntake: {
             allowFallback: boolean;
+            assignmentAssignee?: string;
+            assignmentConfirmed?: boolean;
             /** Format: date-time */
             cancelledAt?: string;
             /** Format: date-time */
@@ -18039,6 +18043,7 @@ export interface operations {
         parameters: {
             query?: {
                 all?: boolean;
+                scheduleId?: string;
             };
             header?: never;
             path: {
@@ -18056,6 +18061,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ScheduledIntakeListResponse"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
                 };
             };
             /** @description Internal Server Error */
@@ -20193,6 +20207,7 @@ export interface operations {
             query?: {
                 projectId?: string;
                 all?: boolean;
+                scheduleId?: string;
             };
             header?: never;
             path?: never;
@@ -20207,6 +20222,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ScheduledIntakeListResponse"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
                 };
             };
             /** @description Internal Server Error */

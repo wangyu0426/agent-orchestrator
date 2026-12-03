@@ -13,7 +13,8 @@ const getActiveTrackerScheduledIntakeByIssue = `-- name: GetActiveTrackerSchedul
 SELECT id, project_id, issue_id, not_before,
        harness, model, effort, allow_fallback,
        status, status_reason, session_id,
-       created_at, updated_at, last_evaluated_at, dispatched_at, cancelled_at
+       created_at, updated_at, last_evaluated_at, dispatched_at, cancelled_at,
+       assignment_assignee, assignment_confirmed
 FROM tracker_scheduled_intakes
 WHERE project_id = ? AND issue_id = ? AND status IN ('scheduled', 'pending_quota')
 `
@@ -43,6 +44,8 @@ func (q *Queries) GetActiveTrackerScheduledIntakeByIssue(ctx context.Context, ar
 		&i.LastEvaluatedAt,
 		&i.DispatchedAt,
 		&i.CancelledAt,
+		&i.AssignmentAssignee,
+		&i.AssignmentConfirmed,
 	)
 	return i, err
 }
@@ -51,7 +54,8 @@ const getTrackerScheduledIntake = `-- name: GetTrackerScheduledIntake :one
 SELECT id, project_id, issue_id, not_before,
        harness, model, effort, allow_fallback,
        status, status_reason, session_id,
-       created_at, updated_at, last_evaluated_at, dispatched_at, cancelled_at
+       created_at, updated_at, last_evaluated_at, dispatched_at, cancelled_at,
+       assignment_assignee, assignment_confirmed
 FROM tracker_scheduled_intakes
 WHERE id = ?
 `
@@ -76,6 +80,8 @@ func (q *Queries) GetTrackerScheduledIntake(ctx context.Context, id string) (Tra
 		&i.LastEvaluatedAt,
 		&i.DispatchedAt,
 		&i.CancelledAt,
+		&i.AssignmentAssignee,
+		&i.AssignmentConfirmed,
 	)
 	return i, err
 }
@@ -85,27 +91,30 @@ INSERT INTO tracker_scheduled_intakes (
     id, project_id, issue_id, not_before,
     harness, model, effort, allow_fallback,
     status, status_reason, session_id,
-    created_at, updated_at, last_evaluated_at, dispatched_at, cancelled_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    created_at, updated_at, last_evaluated_at, dispatched_at, cancelled_at,
+    assignment_assignee, assignment_confirmed
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 `
 
 type InsertTrackerScheduledIntakeParams struct {
-	ID              string
-	ProjectID       string
-	IssueID         string
-	NotBefore       int64
-	Harness         string
-	Model           string
-	Effort          string
-	AllowFallback   int64
-	Status          string
-	StatusReason    string
-	SessionID       string
-	CreatedAt       int64
-	UpdatedAt       int64
-	LastEvaluatedAt int64
-	DispatchedAt    int64
-	CancelledAt     int64
+	ID                  string
+	ProjectID           string
+	IssueID             string
+	NotBefore           int64
+	Harness             string
+	Model               string
+	Effort              string
+	AllowFallback       int64
+	Status              string
+	StatusReason        string
+	SessionID           string
+	CreatedAt           int64
+	UpdatedAt           int64
+	LastEvaluatedAt     int64
+	DispatchedAt        int64
+	CancelledAt         int64
+	AssignmentAssignee  string
+	AssignmentConfirmed int64
 }
 
 func (q *Queries) InsertTrackerScheduledIntake(ctx context.Context, arg InsertTrackerScheduledIntakeParams) error {
@@ -126,6 +135,8 @@ func (q *Queries) InsertTrackerScheduledIntake(ctx context.Context, arg InsertTr
 		arg.LastEvaluatedAt,
 		arg.DispatchedAt,
 		arg.CancelledAt,
+		arg.AssignmentAssignee,
+		arg.AssignmentConfirmed,
 	)
 	return err
 }
@@ -134,7 +145,8 @@ const listActiveTrackerScheduledIntakesByProject = `-- name: ListActiveTrackerSc
 SELECT id, project_id, issue_id, not_before,
        harness, model, effort, allow_fallback,
        status, status_reason, session_id,
-       created_at, updated_at, last_evaluated_at, dispatched_at, cancelled_at
+       created_at, updated_at, last_evaluated_at, dispatched_at, cancelled_at,
+       assignment_assignee, assignment_confirmed
 FROM tracker_scheduled_intakes
 WHERE project_id = ? AND status IN ('scheduled', 'pending_quota')
 ORDER BY not_before ASC, created_at ASC
@@ -166,6 +178,8 @@ func (q *Queries) ListActiveTrackerScheduledIntakesByProject(ctx context.Context
 			&i.LastEvaluatedAt,
 			&i.DispatchedAt,
 			&i.CancelledAt,
+			&i.AssignmentAssignee,
+			&i.AssignmentConfirmed,
 		); err != nil {
 			return nil, err
 		}
@@ -184,7 +198,8 @@ const listTrackerScheduledIntakes = `-- name: ListTrackerScheduledIntakes :many
 SELECT id, project_id, issue_id, not_before,
        harness, model, effort, allow_fallback,
        status, status_reason, session_id,
-       created_at, updated_at, last_evaluated_at, dispatched_at, cancelled_at
+       created_at, updated_at, last_evaluated_at, dispatched_at, cancelled_at,
+       assignment_assignee, assignment_confirmed
 FROM tracker_scheduled_intakes
 ORDER BY not_before ASC, created_at ASC
 `
@@ -215,6 +230,8 @@ func (q *Queries) ListTrackerScheduledIntakes(ctx context.Context) ([]TrackerSch
 			&i.LastEvaluatedAt,
 			&i.DispatchedAt,
 			&i.CancelledAt,
+			&i.AssignmentAssignee,
+			&i.AssignmentConfirmed,
 		); err != nil {
 			return nil, err
 		}
@@ -233,7 +250,8 @@ const listTrackerScheduledIntakesByProject = `-- name: ListTrackerScheduledIntak
 SELECT id, project_id, issue_id, not_before,
        harness, model, effort, allow_fallback,
        status, status_reason, session_id,
-       created_at, updated_at, last_evaluated_at, dispatched_at, cancelled_at
+       created_at, updated_at, last_evaluated_at, dispatched_at, cancelled_at,
+       assignment_assignee, assignment_confirmed
 FROM tracker_scheduled_intakes
 WHERE project_id = ?
 ORDER BY not_before ASC, created_at ASC
@@ -265,6 +283,8 @@ func (q *Queries) ListTrackerScheduledIntakesByProject(ctx context.Context, proj
 			&i.LastEvaluatedAt,
 			&i.DispatchedAt,
 			&i.CancelledAt,
+			&i.AssignmentAssignee,
+			&i.AssignmentConfirmed,
 		); err != nil {
 			return nil, err
 		}
@@ -287,19 +307,21 @@ SET status = ?,
     updated_at = ?,
     last_evaluated_at = ?,
     dispatched_at = ?,
-    cancelled_at = ?
+    cancelled_at = ?,
+    assignment_confirmed = ?
 WHERE id = ?
 `
 
 type UpdateTrackerScheduledIntakeStateParams struct {
-	Status          string
-	StatusReason    string
-	SessionID       string
-	UpdatedAt       int64
-	LastEvaluatedAt int64
-	DispatchedAt    int64
-	CancelledAt     int64
-	ID              string
+	Status              string
+	StatusReason        string
+	SessionID           string
+	UpdatedAt           int64
+	LastEvaluatedAt     int64
+	DispatchedAt        int64
+	CancelledAt         int64
+	AssignmentConfirmed int64
+	ID                  string
 }
 
 func (q *Queries) UpdateTrackerScheduledIntakeState(ctx context.Context, arg UpdateTrackerScheduledIntakeStateParams) error {
@@ -311,6 +333,7 @@ func (q *Queries) UpdateTrackerScheduledIntakeState(ctx context.Context, arg Upd
 		arg.LastEvaluatedAt,
 		arg.DispatchedAt,
 		arg.CancelledAt,
+		arg.AssignmentConfirmed,
 		arg.ID,
 	)
 	return err

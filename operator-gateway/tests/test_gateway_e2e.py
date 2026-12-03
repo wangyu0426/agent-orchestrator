@@ -236,6 +236,14 @@ class GatewayEndToEndTests(unittest.TestCase):
                 self.assertEqual(status, 501)
         self.assertEqual(self.upstream.requests, [])
 
+    def test_scheduled_intake_mutations_are_not_forwarded(self):
+        path = "/api/v1/projects/agent-orchestrator/scheduled-intakes"
+        for target in (path, path + "/sched_example/cancel"):
+            with self.subTest(target=target):
+                status, _, _ = self.request("POST", target)
+                self.assertEqual(status, 501)
+        self.assertEqual(self.upstream.requests, [])
+
     def test_upstream_timeout_maps_to_502(self):
         path = "/api/v1/projects/agent-orchestrator/dependency-graph"
         self.upstream.delays[path] = 0.3

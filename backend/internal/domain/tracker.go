@@ -235,6 +235,9 @@ type TrackerScheduledIntake struct {
 	LastEvaluatedAt time.Time                    `json:"lastEvaluatedAt,omitempty"`
 	DispatchedAt    time.Time                    `json:"dispatchedAt,omitempty"`
 	CancelledAt     time.Time                    `json:"cancelledAt,omitempty"`
+
+	AssignmentAssignee  string `json:"assignmentAssignee,omitempty"`
+	AssignmentConfirmed bool   `json:"assignmentConfirmed,omitempty"`
 }
 
 // TrackerNoPRCompletionPolicy controls whether completed issues without an

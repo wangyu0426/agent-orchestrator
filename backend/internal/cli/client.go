@@ -206,7 +206,7 @@ func (c *commandContext) postJSON(ctx context.Context, path string, body, out an
 // hanging up cancels the call and its Setup. Interrupting the command closes
 // the connection, which cancels it on the daemon.
 func (c *commandContext) postSetupJSON(ctx context.Context, path string, body, out any) error {
-	return c.doJSONPathWithHeadersAndTimeout(ctx, http.MethodPost, "/api/v1/"+path, body, out, nil, 0)
+	return c.doJSONPathWithHeadersAndTimeout(ctx, http.MethodPost, "/api/v1/"+path, body, out, nil, 0, false)
 }
 
 // patchJSON sends body as JSON to PATCH /api/v1/<path> on the running daemon
@@ -245,7 +245,7 @@ func (c *commandContext) doJSONPathWithHeaders(
 	body, out any,
 	headers map[string]string,
 ) error {
-	return c.doJSONPathWithHeadersAndTimeout(ctx, method, path, body, out, headers, commandTimeout)
+	return c.doJSONPathWithHeadersAndTimeout(ctx, method, path, body, out, headers, commandTimeout, false)
 }
 
 func (c *commandContext) doJSONPathWithHeadersAndTimeout(
@@ -254,6 +254,7 @@ func (c *commandContext) doJSONPathWithHeadersAndTimeout(
 	body, out any,
 	headers map[string]string,
 	timeout time.Duration,
+	directLoopback bool,
 ) error {
 	cfg, err := config.Load()
 	if err != nil {
@@ -266,11 +267,27 @@ func (c *commandContext) doJSONPathWithHeadersAndTimeout(
 	if info == nil {
 		return daemonUnavailableError{message: "Orchestrator daemon is not running — start it with `ao start`", cause: errDaemonNotRunning}
 	}
-	client, err := c.daemonHTTPClient()
-	if err != nil {
-		return err
+	client := *c.deps.HTTPClient
+	if directLoopback {
+		client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		if client.Transport == nil {
+			client.Transport = http.DefaultTransport
+		}
+		if transport, ok := client.Transport.(*http.Transport); ok {
+			directTransport := transport.Clone()
+			directTransport.Proxy = nil
+			client.Transport = directTransport
+			defer directTransport.CloseIdleConnections()
+		}
+	} else {
+		client, err = c.daemonHTTPClient()
+		if err != nil {
+			return err
+		}
 	}
-	if !c.deps.ProcessAlive(info.PID) && !c.daemonMatchesRunFile(ctx, info, &client) {
+	// Verify the endpoint before sending an owner capability even if the PID
+	// is alive, since a stale run-file may point to a reused PID and port.
+	if (directLoopback || !c.deps.ProcessAlive(info.PID)) && !c.daemonMatchesRunFile(ctx, info, &client) {
 		// A daemon may have atomically replaced running.json after this request
 		// read the stale entry. Re-read once and accept a new target only when
 		// its loopback health response identifies the AO service and exact PID.

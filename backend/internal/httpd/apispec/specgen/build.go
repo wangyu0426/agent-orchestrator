@@ -3354,6 +3354,7 @@ func projectOperations() []operation {
 			pathParams: []any{controllers.ListScheduledIntakesQuery{}},
 			resps: []respUnit{
 				{http.StatusOK, controllers.ScheduledIntakeListResponse{}},
+				{http.StatusNotFound, envelope.APIError{}},
 				{http.StatusInternalServerError, envelope.APIError{}},
 			},
 		}, {
@@ -3362,11 +3363,12 @@ func projectOperations() []operation {
 			pathParams: []any{controllers.ProjectIDParam{}, controllers.ListProjectScheduledIntakesQuery{}},
 			resps: []respUnit{
 				{http.StatusOK, controllers.ScheduledIntakeListResponse{}},
+				{http.StatusNotFound, envelope.APIError{}},
 				{http.StatusInternalServerError, envelope.APIError{}},
 			},
 		}, {
 			method: http.MethodPost, path: "/api/v1/projects/{id}/scheduled-intakes", id: "createProjectScheduledIntake", tag: "projects",
-			summary:    "Create an owner-authorized one-shot scheduled tracker intake with explicit not-before admission",
+			summary:    "Hold an issue for scheduled intake and optionally assign it after the hold is durable",
 			pathParams: []any{controllers.ProjectIDParam{}},
 			reqBody:    controllers.CreateScheduledIntakeRequest{},
 			resps: []respUnit{

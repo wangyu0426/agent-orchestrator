@@ -4851,6 +4851,8 @@ type CreateScheduledIntakeRequest struct {
 	Model         string              `json:"model,omitempty"`
 	Effort        string              `json:"effort,omitempty"`
 	AllowFallback bool                `json:"allowFallback,omitempty"`
+	TimeZone      string              `json:"timeZone,omitempty"`
+	Assign        bool                `json:"assign,omitempty"`
 }
 
 // CancelScheduledIntakeRequest is the optional body of POST /projects/{id}/scheduled-intakes/{scheduleID}/cancel.
@@ -4872,11 +4874,13 @@ type ScheduleIDParam struct {
 
 // ListScheduledIntakesQuery is the query parameter set on GET /scheduled-intakes.
 type ListScheduledIntakesQuery struct {
-	ProjectID string `query:"projectId"`
-	All       bool   `query:"all"`
+	ProjectID  string `query:"projectId"`
+	All        bool   `query:"all"`
+	ScheduleID string `query:"scheduleId"`
 }
 
 // ListProjectScheduledIntakesQuery is the query parameter set on GET /projects/{id}/scheduled-intakes.
 type ListProjectScheduledIntakesQuery struct {
-	All bool `query:"all"`
+	All        bool   `query:"all"`
+	ScheduleID string `query:"scheduleId"`
 }

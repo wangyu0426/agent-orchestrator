@@ -165,13 +165,17 @@ func TestPollFencesAmbiguousCreatedIssueByMarkerAndKeepsOtherIntake(t *testing.T
 
 func TestPollDependencyGateRejectsManualAssignmentUntilBlockerCompletes(t *testing.T) {
 	const mergedSHA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-	store := &fakeStore{projects: []domain.ProjectRecord{{
+	store := newScheduledFakeStore([]domain.ProjectRecord{{
 		ID: "demo", RepoOriginURL: "https://github.com/acme/demo.git",
 		Config: domain.ProjectConfig{DefaultBranch: "main", TrackerIntake: domain.TrackerIntakeConfig{
 			Enabled: true, Assignee: "alice",
 			DependencyRoots: []domain.TrackerDependencyRoot{{Issue: 100, ReleaseAssignee: "alice"}},
 		}},
-	}}}
+	}}, domain.TrackerScheduledIntake{
+		ID: "sched_dependency", ProjectID: "demo", IssueID: "github:acme/demo#101",
+		NotBefore: time.Now().Add(-time.Hour), Status: domain.TrackerScheduledIntakeScheduled,
+		AssignmentAssignee: "alice", AssignmentConfirmed: true, Harness: domain.HarnessCodex,
+	})
 	tracker := &dependencyAdmissionTracker{
 		fakeTracker: &fakeTracker{issues: []domain.Issue{
 			{ID: domain.TrackerID{Provider: domain.TrackerProviderGitHub, Native: "acme/demo#100"}, State: domain.IssueOpen, Assignees: []string{"alice"}},
@@ -192,6 +196,9 @@ func TestPollDependencyGateRejectsManualAssignmentUntilBlockerCompletes(t *testi
 		t.Fatalf("spawn calls while manually assigned issue is blocked = %d, want 0", len(spawner.calls))
 	}
 
+	if got := store.getSchedule("sched_dependency"); !strings.Contains(got.StatusReason, "dependency gate") {
+		t.Fatalf("schedule did not record dependency block: %+v", got)
+	}
 	blocker := tracker.observations[99]
 	blocker.Issue.State = "closed"
 	blocker.Issue.StateReason = "completed"

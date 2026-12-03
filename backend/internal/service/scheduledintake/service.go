@@ -13,6 +13,7 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/apierr"
 	"github.com/aoagents/agent-orchestrator/backend/internal/observe/trackerintake"
+	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite/store"
 )
 
@@ -32,6 +33,8 @@ type Store interface {
 type CreateRequest struct {
 	Issue         string
 	NotBefore     string
+	TimeZone      string
+	Assign        bool
 	Harness       domain.AgentHarness
 	Model         string
 	Effort        string
@@ -43,6 +46,8 @@ type Service struct {
 	store           Store
 	projectDefaults domain.ProjectDefaults
 	clock           func() time.Time
+	assigner        IssueAssigner
+	operatorLogin   string
 }
 
 // New constructs a scheduled intake service.
@@ -55,6 +60,20 @@ func New(st Store, projectDefaults domain.ProjectDefaults, clock func() time.Tim
 		projectDefaults: projectDefaults,
 		clock:           clock,
 	}
+}
+
+// IssueAssigner is the GitHub capability used only by owner-authorized requests.
+type IssueAssigner interface {
+	AuthenticatedLogin(context.Context) (string, error)
+	HasRepositoryWriteAccess(context.Context, domain.TrackerRepo, string) (bool, error)
+	GetDependencyIssue(context.Context, domain.TrackerRepo, int) (ports.GitHubDependencyIssue, error)
+	AddAssignee(context.Context, domain.TrackerRepo, int, string) (ports.GitHubDependencyIssue, error)
+}
+
+// SetIssueAssigner wires the daemon's operator tracker before serving requests.
+func (s *Service) SetIssueAssigner(assigner IssueAssigner, operatorLogin string) {
+	s.assigner = assigner
+	s.operatorLogin = operatorLogin
 }
 
 // Create validates and persists a new one-shot scheduled intake entry.
@@ -93,12 +112,12 @@ func (s *Service) Create(ctx context.Context, projectID domain.ProjectID, req Cr
 		)
 	}
 
-	notBefore, err := ParseNotBefore(req.NotBefore)
+	notBefore, err := domain.ParseScheduledIntakeNotBefore(req.NotBefore, req.TimeZone)
 	if err != nil {
 		return domain.TrackerScheduledIntake{}, apierr.Invalid("INVALID_NOT_BEFORE", err.Error(), nil)
 	}
 
-	issueID, err := s.normalizeIssueID(project, req.Issue)
+	issueID, err := trackerintake.NormalizeScheduledIssueID(project, intakeCfg, req.Issue)
 	if err != nil {
 		return domain.TrackerScheduledIntake{}, apierr.Invalid("INVALID_ISSUE", err.Error(), nil)
 	}
@@ -108,18 +127,8 @@ func (s *Service) Create(ctx context.Context, projectID domain.ProjectID, req Cr
 		return domain.TrackerScheduledIntake{}, apierr.Invalid("INVALID_HARNESS", fmt.Sprintf("unsupported harness %q", harness), nil)
 	}
 
-	sessions, err := s.store.ListAllSessions(ctx)
-	if err != nil {
-		return domain.TrackerScheduledIntake{}, fmt.Errorf("list sessions: %w", err)
-	}
-	for _, sess := range sessions {
-		if trackerintake.ScheduledIssueKey(sess.IssueID) == issueID && !sess.IsTerminated {
-			return domain.TrackerScheduledIntake{}, apierr.Conflict(
-				"SCHEDULED_INTAKE_SESSION_EXISTS",
-				fmt.Sprintf("an active session (%s) already exists for issue %s", sess.ID, issueID),
-				nil,
-			)
-		}
+	if harness == "" && (req.Assign || strings.TrimSpace(req.TimeZone) != "") {
+		harness = domain.HarnessCodex
 	}
 
 	now := s.clock().UTC()
@@ -136,6 +145,45 @@ func (s *Service) Create(ctx context.Context, projectID domain.ProjectID, req Cr
 		CreatedAt:     now,
 		UpdatedAt:     now,
 	}
+	if req.Assign {
+		entry.AssignmentAssignee = strings.TrimSpace(intakeCfg.Assignee)
+		if !strings.HasPrefix(string(issueID), "github:") || entry.AssignmentAssignee == "" ||
+			entry.AssignmentAssignee == "*" || strings.EqualFold(entry.AssignmentAssignee, "none") {
+			return domain.TrackerScheduledIntake{}, apierr.Invalid("SCHEDULED_INTAKE_ASSIGNMENT_CONFIG",
+				"schedule-and-assign requires GitHub intake with a specific assignee", nil)
+		}
+		entry.StatusReason = "assignment pending: repeat the same schedule request with assignment enabled to retry"
+	}
+
+	schedules, err := s.store.ListTrackerScheduledIntakes(ctx, "")
+	if err != nil {
+		return domain.TrackerScheduledIntake{}, fmt.Errorf("check existing scheduled intakes: %w", err)
+	}
+	existing, err := matchSchedule(schedules, entry)
+	if err != nil {
+		return domain.TrackerScheduledIntake{}, err
+	}
+	if existing.ID != "" {
+		if existing.Status.IsActive() && req.Assign && !existing.AssignmentConfirmed {
+			return s.assign(ctx, existing), nil
+		}
+		return existing, nil
+	}
+
+	sessions, err := s.store.ListAllSessions(ctx)
+	if err != nil {
+		return domain.TrackerScheduledIntake{}, fmt.Errorf("list sessions: %w", err)
+	}
+	for _, sess := range sessions {
+		if trackerintake.ScheduledIssueKey(sess.IssueID) == issueID && !sess.IsTerminated {
+			return domain.TrackerScheduledIntake{}, apierr.Conflict(
+				"SCHEDULED_INTAKE_SESSION_EXISTS",
+				fmt.Sprintf("an active session (%s) already exists for issue %s", sess.ID, issueID),
+				nil,
+			)
+		}
+	}
+
 	// Invalidate any prior quota deferral for this issue under the admission gate
 	// before inserting the new schedule so a cleanup failure never leaves an
 	// orphaned active schedule behind and the new route is evaluated fresh.
@@ -151,6 +199,9 @@ func (s *Service) Create(ctx context.Context, projectID domain.ProjectID, req Cr
 			)
 		}
 		return domain.TrackerScheduledIntake{}, fmt.Errorf("create scheduled intake: %w", err)
+	}
+	if req.Assign {
+		entry = s.assign(ctx, entry)
 	}
 	return entry, nil
 }
@@ -291,31 +342,6 @@ func (s *Service) deleteQuotaDeferralsForIssue(ctx context.Context, projectID st
 		}
 	}
 	return nil
-}
-
-// ParseNotBefore parses an RFC3339 timestamp with an explicit timezone offset
-// (Z or +/-HH:MM) and returns its UTC instant, rounding sub-millisecond
-// precision up to the next millisecond so storage never admits before the
-// requested deadline.
-func ParseNotBefore(raw string) (time.Time, error) {
-	s := strings.TrimSpace(raw)
-	if s == "" {
-		return time.Time{}, errors.New("notBefore is required (RFC3339 with timezone offset, e.g. 2026-12-02T07:00:00+11:00)")
-	}
-	t, err := time.Parse(time.RFC3339, s)
-	if err != nil {
-		return time.Time{}, fmt.Errorf("invalid notBefore %q: must be RFC3339 with timezone offset (e.g. 2026-12-02T07:00:00+11:00)", raw)
-	}
-	t = t.UTC()
-	if rem := t.Nanosecond() % int(time.Millisecond); rem != 0 {
-		t = t.Add(time.Millisecond - time.Duration(rem))
-	}
-	return t, nil
-}
-
-func (s *Service) normalizeIssueID(project domain.ProjectRecord, raw string) (domain.IssueID, error) {
-	eff, _ := project.Config.EffectiveTrackerIntake(s.projectDefaults)
-	return trackerintake.NormalizeScheduledIssueID(project, eff.WithDefaults(), raw)
 }
 
 func newScheduleID() string {

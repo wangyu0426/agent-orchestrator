@@ -5754,6 +5754,10 @@ paths:
         name: all
         schema:
           type: boolean
+      - in: query
+        name: scheduleId
+        schema:
+          type: string
       responses:
         "200":
           content:
@@ -5761,6 +5765,12 @@ paths:
               schema:
                 $ref: '#/components/schemas/ScheduledIntakeListResponse'
           description: OK
+        "404":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Found
         "500":
           content:
             application/json:
@@ -5823,8 +5833,8 @@ paths:
               schema:
                 $ref: '#/components/schemas/APIError'
           description: Internal Server Error
-      summary: Create an owner-authorized one-shot scheduled tracker intake with explicit
-        not-before admission
+      summary: Hold an issue for scheduled intake and optionally assign it after the
+        hold is durable
       tags:
       - projects
   /api/v1/projects/{id}/scheduled-intakes/{scheduleID}/cancel:
@@ -7451,6 +7461,10 @@ paths:
         name: all
         schema:
           type: boolean
+      - in: query
+        name: scheduleId
+        schema:
+          type: string
       responses:
         "200":
           content:
@@ -7458,6 +7472,12 @@ paths:
               schema:
                 $ref: '#/components/schemas/ScheduledIntakeListResponse'
           description: OK
+        "404":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Found
         "500":
           content:
             application/json:
@@ -21533,6 +21553,8 @@ components:
       properties:
         allowFallback:
           type: boolean
+        assign:
+          type: boolean
         effort:
           type: string
         harness:
@@ -21544,6 +21566,8 @@ components:
           type: string
         notBefore:
           minLength: 1
+          type: string
+        timeZone:
           type: string
       required:
       - issue
@@ -28265,6 +28289,10 @@ components:
     TrackerScheduledIntake:
       properties:
         allowFallback:
+          type: boolean
+        assignmentAssignee:
+          type: string
+        assignmentConfirmed:
           type: boolean
         cancelledAt:
           format: date-time

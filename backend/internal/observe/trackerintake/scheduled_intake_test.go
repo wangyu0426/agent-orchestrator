@@ -61,7 +61,7 @@ func (s *scheduledFakeStore) ListTrackerScheduledIntakes(_ context.Context, proj
 	defer s.mu.Unlock()
 	var out []domain.TrackerScheduledIntake
 	for _, entry := range s.schedules {
-		if string(entry.ProjectID) == projectID {
+		if projectID == "" || string(entry.ProjectID) == projectID {
 			out = append(out, entry)
 		}
 	}
@@ -103,20 +103,24 @@ func TestScheduledIntakeNotBeforeGateAndSingleDispatch(t *testing.T) {
 		Assignees: []string{"owner"},
 	}
 	sched := domain.TrackerScheduledIntake{
-		ID:            "sched_1",
-		ProjectID:     "demo",
-		IssueID:       "github:acme/demo#115",
-		NotBefore:     notBefore,
-		Harness:       domain.HarnessCodex,
-		Model:         "gpt-5.4",
-		Effort:        "high",
-		AllowFallback: false,
-		Status:        domain.TrackerScheduledIntakeScheduled,
-		CreatedAt:     now,
-		UpdatedAt:     now,
+		ID:                 "sched_1",
+		ProjectID:          "demo",
+		IssueID:            "github:acme/demo#115",
+		NotBefore:          notBefore,
+		Harness:            domain.HarnessCodex,
+		Model:              "gpt-5.4",
+		Effort:             "high",
+		AllowFallback:      false,
+		AssignmentAssignee: "owner",
+		StatusReason:       "assignment pending",
+		Status:             domain.TrackerScheduledIntakeScheduled,
+		CreatedAt:          now,
+		UpdatedAt:          now,
 	}
 
-	st := newScheduledFakeStore([]domain.ProjectRecord{project}, sched)
+	other := project
+	other.ID = "other"
+	st := newScheduledFakeStore([]domain.ProjectRecord{other, project}, sched)
 	tracker := &fakeTracker{issues: []domain.Issue{issue}}
 	spawner := &fakeSpawner{}
 	obs := New(SingleTrackerResolver{Adapter: tracker}, st, spawner, Config{
@@ -143,8 +147,21 @@ func TestScheduledIntakeNotBeforeGateAndSingleDispatch(t *testing.T) {
 		t.Fatalf("spawned %d times 1s before notBefore, want 0", len(spawner.calls))
 	}
 
-	// At deadline: spawns exactly once with explicit Codex-only route constraints.
+	// A provider may have assigned the issue but lost the acknowledgement.
 	now = notBefore
+	if err := obs.Poll(context.Background()); err != nil || len(spawner.calls) != 0 {
+		t.Fatalf("pending assignment allowed dispatch: calls=%+v err=%v", spawner.calls, err)
+	}
+	if got := st.getSchedule(sched.ID); got.StatusReason != "assignment pending" {
+		t.Fatalf("poll overwrote the recoverable reason: %+v", got)
+	}
+	sched.AssignmentConfirmed = true
+	sched.StatusReason = ""
+	if err := st.UpdateTrackerScheduledIntakeState(context.Background(), sched); err != nil {
+		t.Fatal(err)
+	}
+
+	// At deadline after confirmation: dispatch only from the issuing project.
 	if err := obs.Poll(context.Background()); err != nil {
 		t.Fatalf("Poll at deadline: %v", err)
 	}
@@ -156,7 +173,7 @@ func TestScheduledIntakeNotBeforeGateAndSingleDispatch(t *testing.T) {
 		t.Fatalf("spawn quota flags = (enforce=%v, fresh=%v, fallback=%v), want (true, true, false)",
 			call.EnforceWorkerQuota, call.RequireFreshQuota, call.AllowQuotaFallback)
 	}
-	if call.Harness != domain.HarnessCodex || call.AgentConfig.Model != "gpt-5.4" || call.AgentConfig.Effort != "high" {
+	if call.ProjectID != "demo" || call.Harness != domain.HarnessCodex || call.AgentConfig.Model != "gpt-5.4" || call.AgentConfig.Effort != "high" {
 		t.Fatalf("spawn route = (%s, %s, %s), want (codex, gpt-5.4, high)", call.Harness, call.AgentConfig.Model, call.AgentConfig.Effort)
 	}
 	gotSched := st.getSchedule("sched_1")
@@ -279,43 +296,58 @@ func TestScheduledIntakeIssueUnassignedAndClosed(t *testing.T) {
 		UpdatedAt: now.Add(-time.Hour),
 	}
 
-	st := newScheduledFakeStore([]domain.ProjectRecord{project}, sched)
-	// Issue is open but unassigned -> List(assignee="owner") returns empty; Get returns open.
-	tracker := &scheduledFakeTracker{
-		fakeTracker: &fakeTracker{issues: nil},
-		byID: map[domain.TrackerID]domain.Issue{
-			{Provider: domain.TrackerProviderGitHub, Native: "acme/demo#117"}: {
+	for _, tc := range []struct {
+		name       string
+		assignee   string
+		reason     string
+		wantReason string
+	}{
+		{name: "unassigned", wantReason: "waiting for issue authorization"},
+		{name: "assignment pending", assignee: "owner", reason: "assignment pending: repeat the same request", wantReason: "assignment pending: repeat the same request"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sched := sched
+			sched.AssignmentAssignee, sched.StatusReason = tc.assignee, tc.reason
+
+			st := newScheduledFakeStore([]domain.ProjectRecord{project}, sched)
+			// Issue is open but unassigned -> List(assignee="owner") returns empty; Get returns open.
+			tracker := &scheduledFakeTracker{
+				fakeTracker: &fakeTracker{issues: nil},
+				byID: map[domain.TrackerID]domain.Issue{
+					{Provider: domain.TrackerProviderGitHub, Native: "acme/demo#117"}: {
+						ID:    domain.TrackerID{Provider: domain.TrackerProviderGitHub, Native: "acme/demo#117"},
+						State: domain.IssueOpen,
+					},
+				},
+			}
+			spawner := &fakeSpawner{}
+			obs := New(SingleTrackerResolver{Adapter: tracker}, st, spawner, Config{
+				Clock: func() time.Time { return now },
+			})
+
+			// Unassigned at deadline: time alone is NOT permission -> does NOT spawn.
+			if err := obs.Poll(context.Background()); err != nil {
+				t.Fatalf("Poll unassigned: %v", err)
+			}
+			if len(spawner.calls) != 0 {
+				t.Fatalf("spawned %d times for unassigned issue, want 0", len(spawner.calls))
+			}
+			if got := st.getSchedule("sched_u"); got.Status != domain.TrackerScheduledIntakeScheduled || got.StatusReason != tc.wantReason {
+				t.Fatalf("schedule unassigned = %+v", got)
+			}
+
+			// Issue closed -> schedule transitions to cancelled.
+			tracker.byID[domain.TrackerID{Provider: domain.TrackerProviderGitHub, Native: "acme/demo#117"}] = domain.Issue{
 				ID:    domain.TrackerID{Provider: domain.TrackerProviderGitHub, Native: "acme/demo#117"},
-				State: domain.IssueOpen,
-			},
-		},
-	}
-	spawner := &fakeSpawner{}
-	obs := New(SingleTrackerResolver{Adapter: tracker}, st, spawner, Config{
-		Clock: func() time.Time { return now },
-	})
-
-	// Unassigned at deadline: time alone is NOT permission -> does NOT spawn.
-	if err := obs.Poll(context.Background()); err != nil {
-		t.Fatalf("Poll unassigned: %v", err)
-	}
-	if len(spawner.calls) != 0 {
-		t.Fatalf("spawned %d times for unassigned issue, want 0", len(spawner.calls))
-	}
-	if got := st.getSchedule("sched_u"); got.Status != domain.TrackerScheduledIntakeScheduled || got.StatusReason != "waiting for issue authorization" {
-		t.Fatalf("schedule unassigned = %+v", got)
-	}
-
-	// Issue closed -> schedule transitions to cancelled.
-	tracker.byID[domain.TrackerID{Provider: domain.TrackerProviderGitHub, Native: "acme/demo#117"}] = domain.Issue{
-		ID:    domain.TrackerID{Provider: domain.TrackerProviderGitHub, Native: "acme/demo#117"},
-		State: domain.IssueDone,
-	}
-	if err := obs.Poll(context.Background()); err != nil {
-		t.Fatalf("Poll closed: %v", err)
-	}
-	if got := st.getSchedule("sched_u"); got.Status != domain.TrackerScheduledIntakeCancelled || got.StatusReason != "issue closed" {
-		t.Fatalf("schedule closed = %+v, want cancelled/issue closed", got)
+				State: domain.IssueDone,
+			}
+			if err := obs.Poll(context.Background()); err != nil {
+				t.Fatalf("Poll closed: %v", err)
+			}
+			if got := st.getSchedule("sched_u"); got.Status != domain.TrackerScheduledIntakeCancelled || got.StatusReason != "issue closed" {
+				t.Fatalf("schedule closed = %+v, want cancelled/issue closed", got)
+			}
+		})
 	}
 }
 
@@ -598,5 +630,52 @@ func TestScheduledIntakeAmbiguousHoldSurvivesObserverCleanup(t *testing.T) {
 			tracker.issues = []domain.Issue{issue}
 			poll()
 		})
+	}
+}
+
+func TestScheduledIntakeReplacementOwnsCrossProjectHold(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 1, 20, 0, 0, 0, time.UTC)
+	project := domain.ProjectRecord{
+		ID: "original", RepoOriginURL: "https://github.com/acme/demo.git",
+		Config: domain.ProjectConfig{TrackerIntake: domain.TrackerIntakeConfig{
+			Enabled: true, Provider: domain.TrackerProviderGitHub, Assignee: "owner",
+		}},
+	}
+	replacement, ordinary := project, project
+	replacement.ID, ordinary.ID = "replacement", "ordinary"
+
+	// The old deadline sorts after the new one. Creation and active status
+	// determine ownership, independent of the order returned by the store.
+	old := domain.TrackerScheduledIntake{
+		ID: "old", ProjectID: "original", IssueID: "github:acme/demo#115",
+		NotBefore: now.Add(2 * time.Hour), CreatedAt: now.Add(-time.Hour),
+		Status: domain.TrackerScheduledIntakeCancelled,
+	}
+	next := domain.TrackerScheduledIntake{
+		ID: "next", ProjectID: "replacement", IssueID: old.IssueID,
+		NotBefore: now.Add(time.Hour), CreatedAt: now, Harness: domain.HarnessCodex,
+		Status: domain.TrackerScheduledIntakeScheduled,
+	}
+	st := newScheduledFakeStore([]domain.ProjectRecord{ordinary, project, replacement}, old, next)
+	tracker := &fakeTracker{issues: []domain.Issue{{
+		ID:    domain.TrackerID{Provider: domain.TrackerProviderGitHub, Native: "acme/demo#115"},
+		State: domain.IssueOpen, Assignees: []string{"owner"},
+	}}}
+	spawner := &scheduledFakeSpawner{}
+	observer := New(SingleTrackerResolver{Adapter: tracker}, st, spawner, Config{Clock: func() time.Time { return now }})
+
+	if err := observer.Poll(ctx); err != nil || len(spawner.calls) != 0 {
+		t.Fatalf("before replacement deadline: calls=%+v err=%v", spawner.calls, err)
+	}
+	now = next.NotBefore
+	if err := observer.Poll(ctx); err != nil || len(spawner.calls) != 1 || spawner.calls[0].ProjectID != "replacement" {
+		t.Fatalf("at replacement deadline: calls=%+v err=%v", spawner.calls, err)
+	}
+	if got := st.getSchedule(next.ID); got.Status != domain.TrackerScheduledIntakeDispatched {
+		t.Fatalf("replacement status = %s", got.Status)
+	}
+	if err := observer.Poll(ctx); err != nil || len(spawner.calls) != 1 {
+		t.Fatalf("after replacement dispatch: calls=%+v err=%v", spawner.calls, err)
 	}
 }

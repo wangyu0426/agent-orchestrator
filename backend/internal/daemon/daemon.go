@@ -177,14 +177,14 @@ func Run(buildVersion string) (retErr error) {
 	// A schedule mutates future admission. Keep its operator capability in
 	// the daemon only, never in the environment inherited by launched agents.
 	var scheduledIntakeOwnerDigest [32]byte
-	ownerToken := strings.TrimSpace(os.Getenv("AO_SCHEDULED_INTAKE_OWNER_TOKEN"))
-	if err := os.Unsetenv("AO_SCHEDULED_INTAKE_OWNER_TOKEN"); err != nil {
+	ownerToken, tokenErr := config.ScheduledIntakeOwnerToken(cfg.DataDir)
+	if err := os.Unsetenv(config.ScheduledIntakeOwnerTokenEnv); err != nil {
 		return fmt.Errorf("scrub scheduled intake operator capability: %w", err)
 	}
+	if tokenErr != nil {
+		return tokenErr
+	}
 	if ownerToken != "" {
-		if len(ownerToken) < 32 {
-			return errors.New("AO_SCHEDULED_INTAKE_OWNER_TOKEN must contain at least 32 characters")
-		}
 		scheduledIntakeOwnerDigest = sha256.Sum256([]byte(ownerToken))
 	}
 	// A daemon started from an AO shell tab must not pass that tab's marker to
@@ -917,8 +917,10 @@ func Run(buildVersion string) (retErr error) {
 		Tracker:           tracker,
 	})
 	dependencyGraphSvc := dependencygraphsvc.New(store, 2*cfg.TrackerDependencyResolverInterval, cfg.ProjectDefaults)
+	scheduledIntakes := scheduledintakesvc.New(store, cfg.ProjectDefaults, nil)
 	var dependencyGraphPlanner *dependencygraphsvc.Planner
 	if graphWriter, ok := tracker.(ports.GitHubDependencyGraphWriter); ok {
+		scheduledIntakes.SetIssueAssigner(graphWriter, ghAuth.operatorLogin)
 		dependencyGraphPlanner, err = dependencygraphsvc.NewPlanner(store, graphWriter, cfg.ProjectDefaults, ghAuth.operatorLogin)
 		if err != nil {
 			return fmt.Errorf("initialize dependency graph planner: %w", err)
@@ -1412,7 +1414,7 @@ func Run(buildVersion string) (retErr error) {
 		Projects:             projectSvc,
 		DependencyGraphs:     dependencyGraphSvc,
 		DependencyGraphPlans: dependencyGraphPlanner,
-		ScheduledIntakes:     scheduledintakesvc.New(store, cfg.ProjectDefaults, nil),
+		ScheduledIntakes:     scheduledIntakes,
 		IntakeOwnerDigest:    scheduledIntakeOwnerDigest,
 		ArtifactVersions:     lcStack.ArtifactVersions,
 		HostID:               hostIdentity.HostID,
