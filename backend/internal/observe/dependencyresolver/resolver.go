@@ -16,6 +16,7 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/observe"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
+	"github.com/aoagents/agent-orchestrator/backend/internal/subissuetree"
 )
 
 const (
@@ -428,48 +429,49 @@ type rootSnapshot struct {
 	graph         map[int]ports.GitHubDependencyObservation
 }
 
-type treeParent struct {
-	issue int
-	depth int
-}
-
 func buildRootSnapshot(ctx context.Context, dependencies ports.GitHubDependencyTracker, repo domain.TrackerRepo, root int, rootIssue ports.GitHubDependencyIssue, expectedBase, snapshot string) (rootSnapshot, error) {
 	if rootIssue.IsPullRequest {
 		return rootSnapshot{}, fmt.Errorf("configured root #%d is a pull request", root)
 	}
-	children := map[int]bool{}
-	parentByChild := map[int]int{}
-	queue := []treeParent{{issue: root, depth: 0}}
-	for len(queue) > 0 {
-		parent := queue[0]
-		queue = queue[1:]
-		refs, err := dependencies.ListSubIssues(ctx, repo, parent.issue)
+	walker := subissuetree.New(subissuetree.Policy{
+		Repository:            repo.Native,
+		MatchesRepository:     sameRepo,
+		MaxNodes:              domain.MaxTrackerDependencyIssuesPerRoot,
+		MaxDepth:              domain.MaxTrackerDependencyDepth,
+		RejectRootAsChild:     true,
+		RejectMultipleParents: true,
+	})
+	if err := walker.Walk(ctx, []int{root}, func(ctx context.Context, parent int) ([]ports.GitHubIssueReference, error) {
+		refs, err := dependencies.ListSubIssues(ctx, repo, parent)
 		if err != nil {
-			return rootSnapshot{}, fmt.Errorf("list sub-issues under #%d: %w", parent.issue, err)
+			return nil, fmt.Errorf("list sub-issues under #%d: %w", parent, err)
 		}
-		for _, ref := range refs {
-			if !sameRepo(ref.Repository, repo.Native) || ref.Number <= 0 {
-				return rootSnapshot{}, fmt.Errorf("unsupported or malformed child reference %s#%d", ref.Repository, ref.Number)
-			}
-			if ref.Number == root {
-				return rootSnapshot{}, fmt.Errorf("sub-issue tree contains its own root #%d", root)
-			}
-			depth := parent.depth + 1
-			if depth > domain.MaxTrackerDependencyDepth {
-				return rootSnapshot{}, fmt.Errorf("sub-issue tree exceeds maximum depth %d", domain.MaxTrackerDependencyDepth)
-			}
-			if priorParent, exists := parentByChild[ref.Number]; exists && priorParent != parent.issue {
-				return rootSnapshot{}, fmt.Errorf("issue #%d appears under multiple parents #%d and #%d", ref.Number, priorParent, parent.issue)
-			}
-			if children[ref.Number] {
-				continue
-			}
-			children[ref.Number] = true
-			parentByChild[ref.Number] = parent.issue
-			if len(children)+1 > domain.MaxTrackerDependencyIssuesPerRoot {
-				return rootSnapshot{}, fmt.Errorf("sub-issue tree exceeds maximum of %d issues", domain.MaxTrackerDependencyIssuesPerRoot)
-			}
-			queue = append(queue, treeParent{issue: ref.Number, depth: depth})
+		return refs, nil
+	}); err != nil {
+		var violation *subissuetree.Violation
+		if !errors.As(err, &violation) {
+			return rootSnapshot{}, err
+		}
+		switch {
+		case errors.Is(violation, subissuetree.ErrInvalidReference):
+			return rootSnapshot{}, fmt.Errorf("unsupported or malformed child reference %s#%d", violation.Repository, violation.Child)
+		case errors.Is(violation, subissuetree.ErrRootCycle):
+			return rootSnapshot{}, fmt.Errorf("sub-issue tree contains its own root #%d", root)
+		case errors.Is(violation, subissuetree.ErrDepthLimit):
+			return rootSnapshot{}, fmt.Errorf("sub-issue tree exceeds maximum depth %d", domain.MaxTrackerDependencyDepth)
+		case errors.Is(violation, subissuetree.ErrMultipleParents):
+			return rootSnapshot{}, fmt.Errorf("issue #%d appears under multiple parents #%d and #%d", violation.Child, violation.PriorParent, violation.Parent)
+		case errors.Is(violation, subissuetree.ErrNodeLimit):
+			return rootSnapshot{}, fmt.Errorf("sub-issue tree exceeds maximum of %d issues", domain.MaxTrackerDependencyIssuesPerRoot)
+		default:
+			return rootSnapshot{}, err
+		}
+	}
+	tree := walker.Graph()
+	children := make(map[int]bool, len(tree.Nodes)-1)
+	for issue := range tree.Nodes {
+		if issue != root {
+			children[issue] = true
 		}
 	}
 	starts := sortedIssueNumbers(children)
@@ -477,7 +479,7 @@ func buildRootSnapshot(ctx context.Context, dependencies ports.GitHubDependencyT
 	if err != nil {
 		return rootSnapshot{}, err
 	}
-	return rootSnapshot{root: root, snapshot: snapshot, rootIssue: rootIssue, children: children, parentByChild: parentByChild, graph: graph}, nil
+	return rootSnapshot{root: root, snapshot: snapshot, rootIssue: rootIssue, children: children, parentByChild: tree.ParentByChild, graph: graph}, nil
 }
 
 func sortedIssueNumbers(issues map[int]bool) []int {
