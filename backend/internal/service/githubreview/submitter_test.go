@@ -425,3 +425,69 @@ func TestSubmitChecksOpenHeadAndLocalAdmissionBeforePosting(t *testing.T) {
 		})
 	}
 }
+
+func TestSubmitterVerifyLinkedIssue(t *testing.T) {
+	app := &testApp{actor: "reviewer[bot]", fullNames: []string{"org/repo"}}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer scoped-review-token" {
+			http.Error(w, `{"message":"unauthorized"}`, http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/repos/org/repo/issues/10":
+			_, _ = w.Write([]byte(`{"number":10,"title":"Real issue"}`))
+		case "/repos/org/repo/issues/11":
+			_, _ = w.Write([]byte(`{"number":11,"title":"PR masquerading as issue","pull_request":{"url":"https://api.github.com/repos/org/repo/pulls/11"}}`))
+		default:
+			http.Error(w, `{"message":"Not Found"}`, http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	sub, err := New(Config{
+		ReviewerApp:  app,
+		APIBaseURL:   srv.URL,
+		GitHubHost:   "github.com",
+		Repositories: []string{"org/repo"},
+		HTTPClient:   srv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	ctx := context.Background()
+
+	// Valid issue succeeds and requests read-only issues permission.
+	if err := sub.VerifyLinkedIssue(ctx, "org/repo", 10); err != nil {
+		t.Fatalf("VerifyLinkedIssue(10): %v", err)
+	}
+	if app.lastReq.Permissions["issues"] != "read" || app.lastReq.Permissions["pull_requests"] != "" {
+		t.Fatalf("expected read-only issues permission, got %v", app.lastReq.Permissions)
+	}
+
+	// PR masquerading as an issue is rejected.
+	if err := sub.VerifyLinkedIssue(ctx, "org/repo", 11); !errors.Is(err, ErrIssueIsPullRequest) {
+		t.Fatalf("VerifyLinkedIssue(11/PR) err = %v, want ErrIssueIsPullRequest", err)
+	}
+
+	// Nonexistent issue returns ErrIssueNotFound.
+	if err := sub.VerifyLinkedIssue(ctx, "org/repo", 999); !errors.Is(err, ErrIssueNotFound) {
+		t.Fatalf("VerifyLinkedIssue(999) err = %v, want ErrIssueNotFound", err)
+	}
+
+	// Out-of-scope repo returns ErrRepositoryForbidden.
+	if err := sub.VerifyLinkedIssue(ctx, "other/repo", 10); !errors.Is(err, ErrRepositoryForbidden) {
+		t.Fatalf("VerifyLinkedIssue(other/repo) err = %v, want ErrRepositoryForbidden", err)
+	}
+
+	// Invalid issue numbers fail closed.
+	if err := sub.VerifyLinkedIssue(ctx, "org/repo", 0); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("VerifyLinkedIssue(0) err = %v, want ErrInvalidRequest", err)
+	}
+
+	// Token mint error fails closed.
+	app.mintErr = errors.New("app key unavailable")
+	if err := sub.VerifyLinkedIssue(ctx, "org/repo", 10); err == nil {
+		t.Fatalf("expected error when token mint fails")
+	}
+}

@@ -48,6 +48,10 @@ var (
 	ErrConflictingRetry = errors.New("github review: run already has a different provider submission")
 	// ErrReviewLookupUncertain reports that an ambiguous delivery could not be reconciled.
 	ErrReviewLookupUncertain = errors.New("github review: could not prove whether a previous submission exists")
+	// ErrIssueNotFound reports that a linked issue does not exist in the repository.
+	ErrIssueNotFound = errors.New("github review: linked issue not found")
+	// ErrIssueIsPullRequest reports that a linked issue reference resolves to a pull request instead of an issue.
+	ErrIssueIsPullRequest = errors.New("github review: linked reference is a pull request, not an issue")
 	// ErrPrePostFailure marks an attempt known not to have created a provider
 	// review, either during preflight or through a definitive rejection. The
 	// service may release a new claim while preserving one from an ambiguous try.
@@ -67,6 +71,7 @@ const (
 var (
 	reviewPermission     = map[string]string{"metadata": "read", "pull_requests": "write"}
 	reviewReadPermission = map[string]string{"metadata": "read", "pull_requests": "read"}
+	issueReadPermission  = map[string]string{"metadata": "read", "issues": "read"}
 )
 
 // AppIdentity resolves the effective bot account for a GitHub App.
@@ -746,4 +751,52 @@ func (s *Submitter) FetchLivePR(ctx context.Context, prURL string) (LivePR, erro
 		AuthorID:      pull.User.ID,
 		ReviewerActor: reviewerActor,
 	}, nil
+}
+
+// VerifyLinkedIssue verifies via the GitHub Issues API that issueNumber exists
+// in repoFull and is an actual issue (not a pull request masquerading as an
+// issue). Uses a read-only repository-scoped token and fails closed on any
+// credential, scope, or provider error.
+func (s *Submitter) VerifyLinkedIssue(ctx context.Context, repoFull string, issueNumber int) error {
+	if issueNumber <= 0 {
+		return fmt.Errorf("%w: linked issue number must be positive", ErrInvalidRequest)
+	}
+	owner, repo, ok := strings.Cut(strings.TrimSpace(repoFull), "/")
+	if !ok || owner == "" || repo == "" || strings.Contains(repo, "/") || strings.ContainsAny(repoFull, "?#") {
+		return fmt.Errorf("%w: repository %q must be owner/repo", ErrInvalidRequest, repoFull)
+	}
+	repo = strings.TrimSuffix(repo, ".git")
+	fullRepo := owner + "/" + repo
+	if s.allowed[strings.ToLower(fullRepo)] == "" {
+		return fmt.Errorf("%w: %s is outside the configured reviewer repository scope", ErrRepositoryForbidden, fullRepo)
+	}
+	tokenReq := githubapp.ScopedTokenRequest{Repositories: []string{repo}, Permissions: clonePermissions(issueReadPermission)}
+	token, err := s.reviewerApp.MintScopedToken(ctx, tokenReq)
+	if err != nil {
+		return fmt.Errorf("%w: mint reviewer issue-read token for %s: %w", ErrPrePostFailure, fullRepo, err)
+	}
+	if len(token.FullNames) != 1 || !strings.EqualFold(token.FullNames[0], fullRepo) {
+		s.reviewerApp.InvalidateScopedToken(tokenReq)
+		return fmt.Errorf("%w: reviewer token scope %v does not match %s", ErrRepositoryForbidden, token.FullNames, fullRepo)
+	}
+	apiPath := fmt.Sprintf("/repos/%s/%s/issues/%d", url.PathEscape(owner), url.PathEscape(repo), issueNumber)
+	var issue struct {
+		Number      int             `json:"number"`
+		PullRequest json.RawMessage `json:"pull_request"`
+	}
+	if err := s.doJSON(ctx, token.Token, tokenReq, http.MethodGet, apiPath, nil, &issue, http.StatusOK); err != nil {
+		msg := err.Error()
+		if strings.Contains(msg, "HTTP 404:") || strings.Contains(msg, "HTTP 410:") {
+			return fmt.Errorf("%w: %s#%d", ErrIssueNotFound, fullRepo, issueNumber)
+		}
+		return fmt.Errorf("%w: verify linked issue %s#%d: %w", ErrPrePostFailure, fullRepo, issueNumber, err)
+	}
+	prField := bytes.TrimSpace(issue.PullRequest)
+	if len(prField) > 0 && string(prField) != "null" {
+		return fmt.Errorf("%w: %s#%d is a pull request, not an issue", ErrIssueIsPullRequest, fullRepo, issueNumber)
+	}
+	if issue.Number != issueNumber {
+		return fmt.Errorf("%w: provider returned issue #%d, expected #%d", ErrIssueNotFound, issue.Number, issueNumber)
+	}
+	return nil
 }
