@@ -98,6 +98,10 @@ type LaunchSpec struct {
 	// prompt. The engine uses this while replacing a live reviewer so the old
 	// process can be stopped before the replacement receives executable work.
 	DeferInitialMessage bool
+	// PromptOverride and SystemPromptOverride let non-worker review intakes
+	// reuse this launcher without altering native worker review prompts.
+	PromptOverride       string
+	SystemPromptOverride string
 }
 
 // LaunchResult is the terminal/runtime state created by a reviewer launch.
