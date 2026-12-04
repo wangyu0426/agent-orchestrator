@@ -104,6 +104,35 @@ func (q *Queries) FailExternalPRReviewRun(ctx context.Context, arg FailExternalP
 	return result.RowsAffected()
 }
 
+const failRunningExternalPRReviewRun = `-- name: FailRunningExternalPRReviewRun :execrows
+UPDATE external_pr_review_runs
+SET status = 'failed',
+    body = ?,
+    completed_at = ?,
+    updated_at = ?
+WHERE id = ? AND status = 'running'
+`
+
+type FailRunningExternalPRReviewRunParams struct {
+	Body        string
+	CompletedAt sql.NullTime
+	UpdatedAt   time.Time
+	ID          string
+}
+
+func (q *Queries) FailRunningExternalPRReviewRun(ctx context.Context, arg FailRunningExternalPRReviewRunParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, failRunningExternalPRReviewRun,
+		arg.Body,
+		arg.CompletedAt,
+		arg.UpdatedAt,
+		arg.ID,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
 const getExternalPRAdmission = `-- name: GetExternalPRAdmission :one
 SELECT id, project_id, provider, host, repo, pr_number, pr_url, expected_base_sha, expected_head_sha, linked_issue, allowed_actor, admitted_by, admitted_at, provider_pr_id, pr_state, is_draft, is_merged, is_closed, live_head_sha, live_base_sha, live_author, live_author_type, live_author_id, pr_title, source_branch, target_branch, review_checkout_path, observed_at, updated_at FROM external_pr_admissions WHERE id = ?
 `
@@ -147,7 +176,7 @@ func (q *Queries) GetExternalPRAdmission(ctx context.Context, id string) (Extern
 
 const getExternalPRAdmissionByPRAndHead = `-- name: GetExternalPRAdmissionByPRAndHead :one
 SELECT id, project_id, provider, host, repo, pr_number, pr_url, expected_base_sha, expected_head_sha, linked_issue, allowed_actor, admitted_by, admitted_at, provider_pr_id, pr_state, is_draft, is_merged, is_closed, live_head_sha, live_base_sha, live_author, live_author_type, live_author_id, pr_title, source_branch, target_branch, review_checkout_path, observed_at, updated_at FROM external_pr_admissions
-WHERE pr_url = ? AND expected_head_sha = ? COLLATE NOCASE
+WHERE pr_url = ? COLLATE NOCASE AND expected_head_sha = ? COLLATE NOCASE
 `
 
 type GetExternalPRAdmissionByPRAndHeadParams struct {
@@ -240,7 +269,7 @@ func (q *Queries) GetExternalPRReviewRun(ctx context.Context, id string) (Extern
 
 const getExternalPRReviewRunByPRHeadIntent = `-- name: GetExternalPRReviewRunByPRHeadIntent :one
 SELECT id, admission_id, project_id, pr_url, target_head_sha, target_base_sha, harness, model, effort, interface_mode, trigger_source, review_intent, rereview_reason, requested_by, status, verdict, body, findings_json, reviewer_handle_id, deferral_reason, deferral_retry_at, github_review_id, github_review_state, github_review_author, github_review_commit_sha, github_review_error, github_review_request_fingerprint, github_review_event, github_review_expected_actor, github_review_pr_author, handoff_status, created_at, completed_at, updated_at FROM external_pr_review_runs
-WHERE pr_url = ? AND target_head_sha = ? COLLATE NOCASE AND review_intent = ?
+WHERE pr_url = ? COLLATE NOCASE AND target_head_sha = ? COLLATE NOCASE AND review_intent = ?
   AND status IN ('running', 'complete', 'deferred')
 ORDER BY created_at DESC, id DESC
 LIMIT 1
@@ -665,7 +694,7 @@ func (q *Queries) ListExternalPRReviewRunsByAdmission(ctx context.Context, admis
 
 const listExternalPRReviewRunsByPRAndHead = `-- name: ListExternalPRReviewRunsByPRAndHead :many
 SELECT id, admission_id, project_id, pr_url, target_head_sha, target_base_sha, harness, model, effort, interface_mode, trigger_source, review_intent, rereview_reason, requested_by, status, verdict, body, findings_json, reviewer_handle_id, deferral_reason, deferral_retry_at, github_review_id, github_review_state, github_review_author, github_review_commit_sha, github_review_error, github_review_request_fingerprint, github_review_event, github_review_expected_actor, github_review_pr_author, handoff_status, created_at, completed_at, updated_at FROM external_pr_review_runs
-WHERE pr_url = ? AND target_head_sha = ? COLLATE NOCASE
+WHERE pr_url = ? COLLATE NOCASE AND target_head_sha = ? COLLATE NOCASE
 ORDER BY created_at DESC, id DESC
 `
 
@@ -740,6 +769,70 @@ ORDER BY completed_at ASC, id ASC
 
 func (q *Queries) ListPendingExternalPRReviewPublications(ctx context.Context) ([]ExternalPRReviewRun, error) {
 	rows, err := q.db.QueryContext(ctx, listPendingExternalPRReviewPublications)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ExternalPRReviewRun{}
+	for rows.Next() {
+		var i ExternalPRReviewRun
+		if err := rows.Scan(
+			&i.ID,
+			&i.AdmissionID,
+			&i.ProjectID,
+			&i.PRURL,
+			&i.TargetHeadSha,
+			&i.TargetBaseSha,
+			&i.Harness,
+			&i.Model,
+			&i.Effort,
+			&i.InterfaceMode,
+			&i.TriggerSource,
+			&i.ReviewIntent,
+			&i.RereviewReason,
+			&i.RequestedBy,
+			&i.Status,
+			&i.Verdict,
+			&i.Body,
+			&i.FindingsJson,
+			&i.ReviewerHandleID,
+			&i.DeferralReason,
+			&i.DeferralRetryAt,
+			&i.GithubReviewID,
+			&i.GithubReviewState,
+			&i.GithubReviewAuthor,
+			&i.GithubReviewCommitSha,
+			&i.GithubReviewError,
+			&i.GithubReviewRequestFingerprint,
+			&i.GithubReviewEvent,
+			&i.GithubReviewExpectedActor,
+			&i.GithubReviewPRAuthor,
+			&i.HandoffStatus,
+			&i.CreatedAt,
+			&i.CompletedAt,
+			&i.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listRunningExternalPRReviewRuns = `-- name: ListRunningExternalPRReviewRuns :many
+SELECT id, admission_id, project_id, pr_url, target_head_sha, target_base_sha, harness, model, effort, interface_mode, trigger_source, review_intent, rereview_reason, requested_by, status, verdict, body, findings_json, reviewer_handle_id, deferral_reason, deferral_retry_at, github_review_id, github_review_state, github_review_author, github_review_commit_sha, github_review_error, github_review_request_fingerprint, github_review_event, github_review_expected_actor, github_review_pr_author, handoff_status, created_at, completed_at, updated_at FROM external_pr_review_runs
+WHERE status = 'running'
+ORDER BY created_at ASC, id ASC
+`
+
+func (q *Queries) ListRunningExternalPRReviewRuns(ctx context.Context) ([]ExternalPRReviewRun, error) {
+	rows, err := q.db.QueryContext(ctx, listRunningExternalPRReviewRuns)
 	if err != nil {
 		return nil, err
 	}
@@ -978,11 +1071,14 @@ func (q *Queries) UpdateExternalPRReviewPublication(ctx context.Context, arg Upd
 
 const updateExternalPRReviewRunDeferred = `-- name: UpdateExternalPRReviewRunDeferred :execrows
 UPDATE external_pr_review_runs
-SET deferral_reason = ?, deferral_retry_at = ?, updated_at = ?
+SET harness = ?, model = ?, effort = ?, deferral_reason = ?, deferral_retry_at = ?, updated_at = ?
 WHERE id = ? AND status = 'deferred'
 `
 
 type UpdateExternalPRReviewRunDeferredParams struct {
+	Harness         string
+	Model           string
+	Effort          string
 	DeferralReason  string
 	DeferralRetryAt sql.NullTime
 	UpdatedAt       time.Time
@@ -991,6 +1087,9 @@ type UpdateExternalPRReviewRunDeferredParams struct {
 
 func (q *Queries) UpdateExternalPRReviewRunDeferred(ctx context.Context, arg UpdateExternalPRReviewRunDeferredParams) (int64, error) {
 	result, err := q.db.ExecContext(ctx, updateExternalPRReviewRunDeferred,
+		arg.Harness,
+		arg.Model,
+		arg.Effort,
 		arg.DeferralReason,
 		arg.DeferralRetryAt,
 		arg.UpdatedAt,
