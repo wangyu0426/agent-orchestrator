@@ -32,6 +32,7 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 	reviewcore "github.com/aoagents/agent-orchestrator/backend/internal/review"
 	chatsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/chat"
+	externalreviewsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/externalreview"
 	reviewsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/review"
 	sessionsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/session"
 	sessionmanager "github.com/aoagents/agent-orchestrator/backend/internal/session_manager"
@@ -458,6 +459,10 @@ func startSession(ctx context.Context, cfg config.Config, ghAuth githubAuthWirin
 	if cfg.ReviewerQuota != nil && cfg.ReviewerQuota.Primary != nil {
 		reviewerQuotaPrimary = domain.ReviewerHarness(cfg.ReviewerQuota.Primary.Harness)
 	}
+	reviewLauncher := reviewcore.NewLauncher(reviewers, runtime, cfg.DataDir,
+		reviewcore.WithRunFilePath(cfg.RunFilePath),
+		reviewcore.WithAgentAuth(reviewerAgentAuth{readiness: agentReadiness}),
+		reviewcore.WithReviewerChat(reviewerChat))
 	reviewEngine := reviewcore.New(reviewcore.Deps{
 		// The manager's installer gate is bound after the installer is built.
 		HarnessUse:              mgr,
@@ -466,10 +471,7 @@ func startSession(ctx context.Context, cfg config.Config, ghAuth githubAuthWirin
 		PRs:                     store,
 		Projects:                store,
 		NativeReviewSubmissions: ghAuth.nativeReviewer != nil,
-		Launcher: reviewcore.NewLauncher(reviewers, runtime, cfg.DataDir,
-			reviewcore.WithRunFilePath(cfg.RunFilePath),
-			reviewcore.WithAgentAuth(reviewerAgentAuth{readiness: agentReadiness}),
-			reviewcore.WithReviewerChat(reviewerChat)),
+		Launcher:                reviewLauncher,
 
 		ChatRecoveryDone:     reviewerRecoveryDone,
 		ProjectDefaults:      cfg.ProjectDefaults,
@@ -516,6 +518,24 @@ func startSession(ctx context.Context, cfg config.Config, ghAuth githubAuthWirin
 		reviewOpts = append(reviewOpts, reviewsvc.WithThreadRefresher(reviewRefresher))
 	}
 	reviewSvc := reviewsvc.New(reviewEngine, store, reviewOpts...)
+	var extLivePR externalreviewsvc.LivePRFetcher
+	var extNative externalreviewsvc.NativeReviewer
+	if ghAuth.nativeReviewer != nil {
+		extLivePR = ghAuth.nativeReviewer
+		extNative = ghAuth.nativeReviewer
+	}
+	externalReviewSvc := externalreviewsvc.New(externalreviewsvc.Config{
+		Store:           store,
+		LivePR:          extLivePR,
+		NativeReviewer:  extNative,
+		Launcher:        reviewLauncher,
+		Checkout:        &externalreviewsvc.GitCheckoutPreparer{DataDir: cfg.DataDir},
+		Quota:           cfg.ReviewerQuota,
+		QuotaFailures:   store.WorkerQuotaFailures,
+		ProjectDefaults: cfg.ProjectDefaults,
+		Logger:          log,
+	})
+	reviewsvc.AttachExternalReviews(reviewSvc, externalReviewSvc)
 	mgr.SetReviewerTerminator(reviewSvc)
 	return sessionSvc, reviewSvc, mgr, nil
 }
