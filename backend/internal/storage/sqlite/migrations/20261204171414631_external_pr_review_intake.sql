@@ -31,7 +31,7 @@ CREATE TABLE external_pr_admissions (
     review_checkout_path TEXT NOT NULL DEFAULT '',
     observed_at         TIMESTAMP,
     updated_at          TIMESTAMP NOT NULL,
-    UNIQUE (pr_url, expected_head_sha)
+    UNIQUE (pr_url COLLATE NOCASE, expected_head_sha COLLATE NOCASE)
 );
 -- +goose StatementEnd
 
@@ -40,7 +40,7 @@ CREATE INDEX idx_external_pr_admissions_project ON external_pr_admissions (proje
 -- +goose StatementEnd
 
 -- +goose StatementBegin
-CREATE INDEX idx_external_pr_admissions_pr_url ON external_pr_admissions (pr_url);
+CREATE INDEX idx_external_pr_admissions_pr_url ON external_pr_admissions (pr_url COLLATE NOCASE);
 -- +goose StatementEnd
 
 -- +goose StatementBegin
@@ -86,8 +86,20 @@ CREATE TABLE external_pr_review_runs (
 
 -- +goose StatementBegin
 CREATE UNIQUE INDEX idx_external_pr_review_runs_dedupe
-    ON external_pr_review_runs (pr_url, target_head_sha, review_intent)
+    ON external_pr_review_runs (pr_url COLLATE NOCASE, target_head_sha COLLATE NOCASE, review_intent)
     WHERE status IN ('running', 'complete', 'deferred');
+-- +goose StatementEnd
+
+-- +goose StatementBegin
+CREATE UNIQUE INDEX idx_external_pr_review_runs_one_running
+    ON external_pr_review_runs (pr_url COLLATE NOCASE, target_head_sha COLLATE NOCASE)
+    WHERE status = 'running';
+-- +goose StatementEnd
+
+-- +goose StatementBegin
+CREATE INDEX idx_external_pr_review_runs_running
+    ON external_pr_review_runs (status, updated_at)
+    WHERE status = 'running';
 -- +goose StatementEnd
 
 -- +goose StatementBegin
@@ -107,6 +119,12 @@ DROP INDEX IF EXISTS idx_external_pr_review_runs_pending_pub;
 -- +goose StatementEnd
 -- +goose StatementBegin
 DROP INDEX IF EXISTS idx_external_pr_review_runs_admission;
+-- +goose StatementEnd
+-- +goose StatementBegin
+DROP INDEX IF EXISTS idx_external_pr_review_runs_running;
+-- +goose StatementEnd
+-- +goose StatementBegin
+DROP INDEX IF EXISTS idx_external_pr_review_runs_one_running;
 -- +goose StatementEnd
 -- +goose StatementBegin
 DROP INDEX IF EXISTS idx_external_pr_review_runs_dedupe;

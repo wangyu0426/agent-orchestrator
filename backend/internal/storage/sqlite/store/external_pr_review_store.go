@@ -259,6 +259,19 @@ func (s *Store) ListExternalPRReviewRunsByAdmission(ctx context.Context, admissi
 	return out, nil
 }
 
+// ListRunningExternalPRReviewRuns lists all external PR review runs currently in running status.
+func (s *Store) ListRunningExternalPRReviewRuns(ctx context.Context) ([]domain.ExternalPRReviewRun, error) {
+	rows, err := s.qr.ListRunningExternalPRReviewRuns(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("list running external pr review runs: %w", err)
+	}
+	out := make([]domain.ExternalPRReviewRun, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, externalReviewRunFromRow(row))
+	}
+	return out, nil
+}
+
 // ListExternalPRReviewRunsByPRAndHead lists all runs for a (prURL, headSHA), newest first.
 func (s *Store) ListExternalPRReviewRunsByPRAndHead(ctx context.Context, prURL, targetHeadSHA string) ([]domain.ExternalPRReviewRun, error) {
 	rows, err := s.qr.ListExternalPRReviewRunsByPRAndHead(ctx, gen.ListExternalPRReviewRunsByPRAndHeadParams{
@@ -304,8 +317,22 @@ func (s *Store) FailExternalPRReviewRun(ctx context.Context, id, body, ghState, 
 	return n > 0, err
 }
 
-// UpdateExternalPRReviewRunDeferred updates the deferral reason and retry deadline on a deferred run.
-func (s *Store) UpdateExternalPRReviewRunDeferred(ctx context.Context, id, reason string, retryAt *time.Time, now time.Time) (bool, error) {
+// FailRunningExternalPRReviewRun marks an orphaned running run failed without touching completed or deferred runs.
+func (s *Store) FailRunningExternalPRReviewRun(ctx context.Context, id, body string, now time.Time) (bool, error) {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	utc := now.UTC()
+	n, err := s.qw.FailRunningExternalPRReviewRun(ctx, gen.FailRunningExternalPRReviewRunParams{
+		Body:        body,
+		CompletedAt: sql.NullTime{Time: utc, Valid: true},
+		UpdatedAt:   utc,
+		ID:          id,
+	})
+	return n > 0, err
+}
+
+// UpdateExternalPRReviewRunDeferred updates the target, deferral reason, and retry deadline on a deferred run.
+func (s *Store) UpdateExternalPRReviewRunDeferred(ctx context.Context, id string, harness domain.ReviewerHarness, model, effort, reason string, retryAt *time.Time, now time.Time) (bool, error) {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 	var retry sql.NullTime
@@ -313,6 +340,9 @@ func (s *Store) UpdateExternalPRReviewRunDeferred(ctx context.Context, id, reaso
 		retry = sql.NullTime{Time: retryAt.UTC(), Valid: true}
 	}
 	n, err := s.qw.UpdateExternalPRReviewRunDeferred(ctx, gen.UpdateExternalPRReviewRunDeferredParams{
+		Harness:         string(harness),
+		Model:           model,
+		Effort:          effort,
 		DeferralReason:  reason,
 		DeferralRetryAt: retry,
 		UpdatedAt:       now.UTC(),

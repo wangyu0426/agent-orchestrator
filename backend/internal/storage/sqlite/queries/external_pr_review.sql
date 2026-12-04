@@ -21,7 +21,7 @@ SELECT * FROM external_pr_admissions WHERE id = ?;
 
 -- name: GetExternalPRAdmissionByPRAndHead :one
 SELECT * FROM external_pr_admissions
-WHERE pr_url = ? AND expected_head_sha = ? COLLATE NOCASE;
+WHERE pr_url = ? COLLATE NOCASE AND expected_head_sha = ? COLLATE NOCASE;
 
 -- name: ListExternalPRAdmissions :many
 SELECT * FROM external_pr_admissions
@@ -85,7 +85,7 @@ SELECT * FROM external_pr_review_runs WHERE id = ?;
 
 -- name: GetExternalPRReviewRunByPRHeadIntent :one
 SELECT * FROM external_pr_review_runs
-WHERE pr_url = ? AND target_head_sha = ? COLLATE NOCASE AND review_intent = ?
+WHERE pr_url = ? COLLATE NOCASE AND target_head_sha = ? COLLATE NOCASE AND review_intent = ?
   AND status IN ('running', 'complete', 'deferred')
 ORDER BY created_at DESC, id DESC
 LIMIT 1;
@@ -97,8 +97,13 @@ ORDER BY created_at DESC, id DESC;
 
 -- name: ListExternalPRReviewRunsByPRAndHead :many
 SELECT * FROM external_pr_review_runs
-WHERE pr_url = ? AND target_head_sha = ? COLLATE NOCASE
+WHERE pr_url = ? COLLATE NOCASE AND target_head_sha = ? COLLATE NOCASE
 ORDER BY created_at DESC, id DESC;
+
+-- name: ListRunningExternalPRReviewRuns :many
+SELECT * FROM external_pr_review_runs
+WHERE status = 'running'
+ORDER BY created_at ASC, id ASC;
 
 -- name: UpdateExternalPRReviewRunHandle :execrows
 UPDATE external_pr_review_runs
@@ -116,9 +121,17 @@ SET status = 'failed',
     updated_at = sqlc.arg(updated_at)
 WHERE id = sqlc.arg(id) AND status IN ('running', 'deferred');
 
+-- name: FailRunningExternalPRReviewRun :execrows
+UPDATE external_pr_review_runs
+SET status = 'failed',
+    body = ?,
+    completed_at = ?,
+    updated_at = ?
+WHERE id = ? AND status = 'running';
+
 -- name: UpdateExternalPRReviewRunDeferred :execrows
 UPDATE external_pr_review_runs
-SET deferral_reason = ?, deferral_retry_at = ?, updated_at = ?
+SET harness = ?, model = ?, effort = ?, deferral_reason = ?, deferral_retry_at = ?, updated_at = ?
 WHERE id = ? AND status = 'deferred';
 
 -- name: PromoteDeferredExternalPRReviewRun :execrows
