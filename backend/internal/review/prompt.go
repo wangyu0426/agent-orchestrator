@@ -15,6 +15,17 @@ import (
 // The texts are self-contained — they carry the ids the reviewer needs to
 // submit — so no environment variables are required.
 func reviewTexts(spec LaunchSpec) (prompt, systemPrompt string) {
+	if strings.TrimSpace(spec.PromptOverride) != "" {
+		sys := strings.TrimSpace(spec.SystemPromptOverride)
+		if sys == "" {
+			if spec.NativeReviewSubmission {
+				sys = nativeReviewSystemPrompt()
+			} else {
+				sys = reviewSystemPrompt()
+			}
+		}
+		return spec.PromptOverride, sys
+	}
 	systemPrompt = reviewSystemPrompt()
 
 	queueText := reviewQueueText(spec)
