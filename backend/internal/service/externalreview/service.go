@@ -72,9 +72,11 @@ type Store interface {
 	GetExternalPRReviewRunByPRHeadIntent(ctx context.Context, prURL, targetHeadSHA, reviewIntent string) (domain.ExternalPRReviewRun, bool, error)
 	ListExternalPRReviewRunsByAdmission(ctx context.Context, admissionID string) ([]domain.ExternalPRReviewRun, error)
 	ListExternalPRReviewRunsByPRAndHead(ctx context.Context, prURL, targetHeadSHA string) ([]domain.ExternalPRReviewRun, error)
+	ListRunningExternalPRReviewRuns(ctx context.Context) ([]domain.ExternalPRReviewRun, error)
 	UpdateExternalPRReviewRunHandle(ctx context.Context, id, handleID string, updatedAt time.Time) (bool, error)
 	FailExternalPRReviewRun(ctx context.Context, id, body, ghState, ghError, handoffStatus string, now time.Time) (bool, error)
-	UpdateExternalPRReviewRunDeferred(ctx context.Context, id, reason string, retryAt *time.Time, now time.Time) (bool, error)
+	FailRunningExternalPRReviewRun(ctx context.Context, id, body string, now time.Time) (bool, error)
+	UpdateExternalPRReviewRunDeferred(ctx context.Context, id string, harness domain.ReviewerHarness, model, effort, reason string, retryAt *time.Time, now time.Time) (bool, error)
 	PromoteDeferredExternalPRReviewRun(ctx context.Context, id string, harness domain.ReviewerHarness, model, effort string, mode domain.ReviewerInterfaceMode, now time.Time) (bool, error)
 	CommitExternalPRReviewVerdict(ctx context.Context, r domain.ExternalPRReviewRun) (bool, error)
 	UpdateExternalPRReviewPublication(ctx context.Context, r domain.ExternalPRReviewRun) (bool, error)
@@ -135,8 +137,9 @@ type Service struct {
 	clock           func() time.Time
 	newID           func() string
 
-	locksMu sync.Mutex
-	locks   map[string]*sync.Mutex
+	locksMu   sync.Mutex
+	locks     map[string]*sync.Mutex
+	launching sync.Map
 }
 
 // New creates an external PR review service.
@@ -213,11 +216,11 @@ type PlannedRoute struct {
 
 // AdmitResult is returned by Admit (including read-only DryRun).
 type AdmitResult struct {
-	DryRun    bool                        `json:"dryRun"`
-	Created   bool                        `json:"created"`
-	Admission domain.ExternalPRAdmission  `json:"admission"`
-	Status    AdmissionStatus             `json:"status"`
-	Route     PlannedRoute                `json:"route"`
+	DryRun    bool                      `json:"dryRun"`
+	Created   bool                      `json:"created"`
+	Admission domain.ExternalPRAdmission `json:"admission"`
+	Status    AdmissionStatus           `json:"status"`
+	Route     PlannedRoute              `json:"route"`
 	Run       *domain.ExternalPRReviewRun `json:"run,omitempty"`
 }
 
@@ -326,10 +329,13 @@ func (s *Service) Admit(ctx context.Context, req AdmitRequest) (AdmitResult, err
 		admittedBy = "owner"
 	}
 
-	prURL := fmt.Sprintf("https://%s/%s/pull/%d", host, repoFull, req.PRNumber)
+	prURL := canonicalPRURL(host, repoFull, req.PRNumber)
 	unlock := s.lockKey("admit:" + strings.ToLower(prURL) + ":" + expectedHead)
 	defer unlock()
 
+	if s.issueVerifier == nil {
+		return AdmitResult{}, fmt.Errorf("%w: linked-issue verification is unavailable", ErrIssueMismatch)
+	}
 	live, err := s.livePR.FetchLivePR(ctx, prURL)
 	if err != nil {
 		return AdmitResult{}, mapProviderError("fetch live PR", err)
@@ -337,10 +343,8 @@ func (s *Service) Admit(ctx context.Context, req AdmitRequest) (AdmitResult, err
 	if err := validateLivePRForAdmission(live, repoFull, req.PRNumber, expectedBase, expectedHead, allowedActor); err != nil {
 		return AdmitResult{}, err
 	}
-	if s.issueVerifier != nil {
-		if err := s.issueVerifier.VerifyLinkedIssue(ctx, repoFull, issueNumber); err != nil {
-			return AdmitResult{}, fmt.Errorf("%w: %v", ErrIssueMismatch, err)
-		}
+	if err := s.issueVerifier.VerifyLinkedIssue(ctx, repoFull, issueNumber); err != nil {
+		return AdmitResult{}, fmt.Errorf("%w: %v", ErrIssueMismatch, err)
 	}
 
 	now := s.clock().UTC()
@@ -456,10 +460,16 @@ func (s *Service) Trigger(ctx context.Context, req TriggerRequest) (TriggerResul
 	if admissionID == "" {
 		return TriggerResult{}, fmt.Errorf("%w: admission id is required", ErrInvalid)
 	}
-	unlock := s.lockKey("trigger:" + admissionID)
-	defer unlock()
-
 	admission, ok, err := s.store.GetExternalPRAdmission(ctx, admissionID)
+	if err != nil {
+		return TriggerResult{}, err
+	}
+	if !ok {
+		return TriggerResult{}, fmt.Errorf("%w: external PR admission %q", ErrNotFound, admissionID)
+	}
+	unlock := s.lockKey("pr-head:" + strings.ToLower(admission.PRURL) + ":" + strings.ToLower(admission.ExpectedHeadSHA))
+	defer unlock()
+	admission, ok, err = s.store.GetExternalPRAdmission(ctx, admissionID)
 	if err != nil {
 		return TriggerResult{}, err
 	}
@@ -495,6 +505,14 @@ func (s *Service) Trigger(ctx context.Context, req TriggerRequest) (TriggerResul
 	if err != nil {
 		return TriggerResult{}, err
 	}
+	if reaped, err := s.reconcileRunningSlice(ctx, runs); err != nil {
+		return TriggerResult{}, err
+	} else if reaped {
+		runs, err = s.store.ListExternalPRReviewRunsByPRAndHead(ctx, admission.PRURL, admission.ExpectedHeadSHA)
+		if err != nil {
+			return TriggerResult{}, err
+		}
+	}
 
 	triggerSource := domain.ExternalReviewTriggerManual
 	intent := strings.TrimSpace(req.ReviewIntent)
@@ -504,19 +522,10 @@ func (s *Service) Trigger(ctx context.Context, req TriggerRequest) (TriggerResul
 			return TriggerResult{}, fmt.Errorf("%w: explicit --reason is required for manual re-review", ErrInvalid)
 		}
 		triggerSource = domain.ExternalReviewTriggerManualRereview
-		// Never run two concurrent reviews on the same head.
-		for _, r := range runs {
-			if r.Status == domain.ExternalReviewRunRunning {
-				return TriggerResult{}, fmt.Errorf("%w: run %s is already running", ErrReviewAlreadyRunning, r.ID)
+		if intent != "" {
+			if _, err := parseManualRereviewIntent(intent); err != nil {
+				return TriggerResult{}, err
 			}
-		}
-		if intent == "" {
-			rereviewCount := countManualRereviews(runs)
-			if rereviewCount >= domain.MaxExternalManualRereviewsPerHead {
-				return TriggerResult{}, fmt.Errorf("%w: max %d manual re-reviews per head", ErrRereviewLimitExceeded, domain.MaxExternalManualRereviewsPerHead)
-			}
-			intent = fmt.Sprintf("manual_rereview:%d", rereviewCount+1)
-		} else {
 			if existing, found, err := s.store.GetExternalPRReviewRunByPRHeadIntent(ctx, admission.PRURL, admission.ExpectedHeadSHA, intent); err != nil {
 				return TriggerResult{}, err
 			} else if found && existing.Status != domain.ExternalReviewRunDeferred {
@@ -526,15 +535,37 @@ func (s *Service) Trigger(ctx context.Context, req TriggerRequest) (TriggerResul
 					Admission: admission,
 					Run:       existing,
 				}, nil
-			}
-			if countManualRereviews(runs) >= domain.MaxExternalManualRereviewsPerHead {
+			} else if !found && countManualRereviews(runs) >= domain.MaxExternalManualRereviewsPerHead {
 				return TriggerResult{}, fmt.Errorf("%w: max %d manual re-reviews per head", ErrRereviewLimitExceeded, domain.MaxExternalManualRereviewsPerHead)
+			}
+		} else {
+			for _, r := range runs {
+				if r.TriggerSource == domain.ExternalReviewTriggerManualRereview && r.Status == domain.ExternalReviewRunDeferred {
+					intent = r.ReviewIntent
+					break
+				}
+			}
+			if intent == "" {
+				if countManualRereviews(runs) >= domain.MaxExternalManualRereviewsPerHead {
+					return TriggerResult{}, fmt.Errorf("%w: max %d manual re-reviews per head", ErrRereviewLimitExceeded, domain.MaxExternalManualRereviewsPerHead)
+				}
+				nextIntent, ok := nextUnusedManualRereviewIntent(runs)
+				if !ok {
+					return TriggerResult{}, fmt.Errorf("%w: max %d manual re-reviews per head", ErrRereviewLimitExceeded, domain.MaxExternalManualRereviewsPerHead)
+				}
+				intent = nextIntent
+			}
+		}
+		for _, r := range runs {
+			if r.Status == domain.ExternalReviewRunRunning {
+				return TriggerResult{}, fmt.Errorf("%w: run %s is already running", ErrReviewAlreadyRunning, r.ID)
 			}
 		}
 	} else {
-		if intent == "" {
-			intent = domain.ExternalPRReviewIntentInitial
+		if intent != "" && intent != domain.ExternalPRReviewIntentInitial {
+			return TriggerResult{}, fmt.Errorf("%w: ordinary review trigger only allows canonical %q intent; use --rereview with --reason for manual re-review", ErrInvalid, domain.ExternalPRReviewIntentInitial)
 		}
+		intent = domain.ExternalPRReviewIntentInitial
 		if existing, found, err := s.store.GetExternalPRReviewRunByPRHeadIntent(ctx, admission.PRURL, admission.ExpectedHeadSHA, intent); err != nil {
 			return TriggerResult{}, err
 		} else if found && existing.Status != domain.ExternalReviewRunDeferred {
@@ -545,6 +576,11 @@ func (s *Service) Trigger(ctx context.Context, req TriggerRequest) (TriggerResul
 				Run:       existing,
 			}, nil
 		}
+		for _, r := range runs {
+			if r.Status == domain.ExternalReviewRunRunning {
+				return TriggerResult{}, fmt.Errorf("%w: run %s is already running", ErrReviewAlreadyRunning, r.ID)
+			}
+		}
 	}
 
 	route := s.planReviewerRoute(ctx, project, req.Harness, req.Model, req.Effort, now)
@@ -553,7 +589,7 @@ func (s *Service) Trigger(ctx context.Context, req TriggerRequest) (TriggerResul
 		if deferralReason == "" {
 			deferralReason = "reviewer_quota_deferred"
 		}
-		run, err := s.recordDeferredRun(ctx, admission, triggerSource, intent, rereviewReason, req.RequestedBy, route.Harness, deferralReason, route.DeferralRetryAt, now)
+		run, err := s.recordDeferredRun(ctx, admission, triggerSource, intent, rereviewReason, req.RequestedBy, route.Harness, route.Model, route.Effort, deferralReason, route.DeferralRetryAt, now)
 		if err != nil {
 			return TriggerResult{}, err
 		}
@@ -589,6 +625,8 @@ func (s *Service) Trigger(ctx context.Context, req TriggerRequest) (TriggerResul
 	if existing, found, err := s.store.GetExternalPRReviewRunByPRHeadIntent(ctx, admission.PRURL, admission.ExpectedHeadSHA, intent); err != nil {
 		return TriggerResult{}, err
 	} else if found && existing.Status == domain.ExternalReviewRunDeferred {
+		s.launching.Store(existing.ID, struct{}{})
+		defer s.launching.Delete(existing.ID)
 		ok, err := s.store.PromoteDeferredExternalPRReviewRun(ctx, existing.ID, route.Harness, route.Model, route.Effort, domain.ReviewerInterfaceTUI, now)
 		if err != nil {
 			return TriggerResult{}, err
@@ -611,31 +649,34 @@ func (s *Service) Trigger(ctx context.Context, req TriggerRequest) (TriggerResul
 			requestedBy = admission.AdmittedBy
 		}
 		run = domain.ExternalPRReviewRun{
-			ID:             "extrun-" + s.newID(),
-			AdmissionID:    admission.ID,
-			ProjectID:      admission.ProjectID,
-			PRURL:          admission.PRURL,
-			TargetHeadSHA:  admission.ExpectedHeadSHA,
-			TargetBaseSHA:  admission.ExpectedBaseSHA,
-			Harness:        route.Harness,
-			Model:          route.Model,
-			Effort:         route.Effort,
-			InterfaceMode:  domain.ReviewerInterfaceTUI,
-			TriggerSource:  triggerSource,
-			ReviewIntent:   intent,
+			ID:            "extrun-" + s.newID(),
+			AdmissionID:   admission.ID,
+			ProjectID:     admission.ProjectID,
+			PRURL:         admission.PRURL,
+			TargetHeadSHA: admission.ExpectedHeadSHA,
+			TargetBaseSHA: admission.ExpectedBaseSHA,
+			Harness:       route.Harness,
+			Model:         route.Model,
+			Effort:        route.Effort,
+			InterfaceMode: domain.ReviewerInterfaceTUI,
+			TriggerSource: triggerSource,
+			ReviewIntent:  intent,
 			RereviewReason: rereviewReason,
-			RequestedBy:    requestedBy,
-			Status:         domain.ExternalReviewRunRunning,
-			Findings:       []domain.ExternalPRReviewFinding{},
-			FindingsJSON:   "[]",
-			CreatedAt:      now,
-			UpdatedAt:      now,
+			RequestedBy:   requestedBy,
+			Status:        domain.ExternalReviewRunRunning,
+			Findings:      []domain.ExternalPRReviewFinding{},
+			FindingsJSON:  "[]",
+			CreatedAt:     now,
+			UpdatedAt:     now,
 		}
+		s.launching.Store(run.ID, struct{}{})
+		defer s.launching.Delete(run.ID)
 		if err := s.store.InsertExternalPRReviewRun(ctx, run); err != nil {
 			if errors.Is(err, domain.ErrDuplicateReviewRun) {
 				if dup, found, getErr := s.store.GetExternalPRReviewRunByPRHeadIntent(ctx, admission.PRURL, admission.ExpectedHeadSHA, intent); getErr == nil && found {
 					return TriggerResult{Created: false, Deduped: true, Admission: admission, Run: dup, Route: route}, nil
 				}
+				return TriggerResult{}, fmt.Errorf("%w: another review run is already active for this PR head", ErrReviewAlreadyRunning)
 			}
 			return TriggerResult{}, err
 		}
@@ -897,6 +938,87 @@ func (s *Service) ReconcilePublications(ctx context.Context) error {
 	return nil
 }
 
+// ReconcileRunningRuns inspects all durable running external review runs and
+// marks orphaned runs (missing handle after an interrupted launch or dead
+// reviewer process) as failed without fabricating a Worker session or silently
+// launching a replacement reviewer. Live reviewers and completed runs are
+// strictly preserved.
+func (s *Service) ReconcileRunningRuns(ctx context.Context) error {
+	if s.store == nil {
+		return nil
+	}
+	runs, err := s.store.ListRunningExternalPRReviewRuns(ctx)
+	if err != nil {
+		return err
+	}
+	_, err = s.reconcileRunningSlice(ctx, runs)
+	return err
+}
+
+func (s *Service) reconcileRunningSlice(ctx context.Context, runs []domain.ExternalPRReviewRun) (bool, error) {
+	reapedAny := false
+	for _, r := range runs {
+		if ctx.Err() != nil {
+			return reapedAny, ctx.Err()
+		}
+		if r.Status != domain.ExternalReviewRunRunning {
+			continue
+		}
+		reaped, err := s.reconcileRunIfOrphaned(ctx, r)
+		if err != nil {
+			s.logger.Warn("external review running-run check deferred", "run", r.ID, "err", err)
+			continue
+		}
+		if reaped {
+			reapedAny = true
+		}
+	}
+	return reapedAny, nil
+}
+
+func (s *Service) reconcileRunIfOrphaned(ctx context.Context, run domain.ExternalPRReviewRun) (bool, error) {
+	if _, active := s.launching.Load(run.ID); active {
+		return false, nil
+	}
+	unlock := s.lockKey("submit:" + run.ID)
+	defer unlock()
+
+	current, found, err := s.store.GetExternalPRReviewRun(ctx, run.ID)
+	if err != nil || !found || current.Status != domain.ExternalReviewRunRunning {
+		return false, err
+	}
+	if _, active := s.launching.Load(current.ID); active {
+		return false, nil
+	}
+	handleID := strings.TrimSpace(current.ReviewerHandleID)
+	if handleID == "" {
+		ok, err := s.store.FailRunningExternalPRReviewRun(
+			ctx,
+			current.ID,
+			"external reviewer launch was interrupted before recording a runtime handle; retry review explicitly",
+			s.clock().UTC(),
+		)
+		return ok, err
+	}
+	if s.launcher == nil {
+		return false, nil
+	}
+	alive, err := s.launcher.Alive(ctx, handleID, "")
+	if err != nil {
+		return false, err
+	}
+	if alive {
+		return false, nil
+	}
+	ok, err := s.store.FailRunningExternalPRReviewRun(
+		ctx,
+		current.ID,
+		"external reviewer process exited without submitting a verdict; retry review explicitly",
+		s.clock().UTC(),
+	)
+	return ok, err
+}
+
 // List returns all admitted external PRs (optionally filtered by project) with
 // derived staleness/readiness state and review history.
 func (s *Service) List(ctx context.Context, projectID domain.ProjectID) ([]AdmissionStatus, error) {
@@ -1051,6 +1173,7 @@ func (s *Service) recordDeferredRun(
 	admission domain.ExternalPRAdmission,
 	triggerSource, intent, rereviewReason, requestedBy string,
 	harness domain.ReviewerHarness,
+	model, effort string,
 	reason string,
 	retryAt *time.Time,
 	now time.Time,
@@ -1058,10 +1181,13 @@ func (s *Service) recordDeferredRun(
 	if existing, found, err := s.store.GetExternalPRReviewRunByPRHeadIntent(ctx, admission.PRURL, admission.ExpectedHeadSHA, intent); err != nil {
 		return domain.ExternalPRReviewRun{}, err
 	} else if found && existing.Status == domain.ExternalReviewRunDeferred {
-		_, err := s.store.UpdateExternalPRReviewRunDeferred(ctx, existing.ID, reason, retryAt, now)
+		_, err := s.store.UpdateExternalPRReviewRunDeferred(ctx, existing.ID, harness, model, effort, reason, retryAt, now)
 		if err != nil {
 			return domain.ExternalPRReviewRun{}, err
 		}
+		existing.Harness = harness
+		existing.Model = model
+		existing.Effort = effort
 		existing.DeferralReason = reason
 		existing.DeferralRetryAt = retryAt
 		existing.UpdatedAt = now
@@ -1078,6 +1204,8 @@ func (s *Service) recordDeferredRun(
 		TargetHeadSHA:   admission.ExpectedHeadSHA,
 		TargetBaseSHA:   admission.ExpectedBaseSHA,
 		Harness:         harness,
+		Model:           model,
+		Effort:          effort,
 		InterfaceMode:   domain.ReviewerInterfaceTUI,
 		TriggerSource:   triggerSource,
 		ReviewIntent:    intent,
