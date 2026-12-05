@@ -39,6 +39,7 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/sessionartifacts"
 	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite"
 	"github.com/aoagents/agent-orchestrator/backend/internal/structuredreview"
+	"github.com/aoagents/agent-orchestrator/backend/internal/workerquota"
 )
 
 const startupReconcileWorkers = 4
@@ -520,18 +521,22 @@ func startSession(ctx context.Context, cfg config.Config, ghAuth githubAuthWirin
 	reviewSvc := reviewsvc.New(reviewEngine, store, reviewOpts...)
 	var extLivePR externalreviewsvc.LivePRFetcher
 	var extNative externalreviewsvc.NativeReviewer
+	var extIssueVerifier externalreviewsvc.IssueVerifier
 	if ghAuth.nativeReviewer != nil {
 		extLivePR = ghAuth.nativeReviewer
 		extNative = ghAuth.nativeReviewer
+		extIssueVerifier = ghAuth.nativeReviewer
 	}
 	externalReviewSvc := externalreviewsvc.New(externalreviewsvc.Config{
 		Store:           store,
 		LivePR:          extLivePR,
 		NativeReviewer:  extNative,
+		IssueVerifier:   extIssueVerifier,
 		Launcher:        reviewLauncher,
 		Checkout:        &externalreviewsvc.GitCheckoutPreparer{DataDir: cfg.DataDir},
 		Quota:           cfg.ReviewerQuota,
 		QuotaFailures:   store.WorkerQuotaFailures,
+		RouteReady:      externalReviewerRouteReady(agentReadiness, reviewers),
 		ProjectDefaults: cfg.ProjectDefaults,
 		Logger:          log,
 	})
@@ -1079,5 +1084,37 @@ func (r reviewPRRefresher) RefreshPR(ctx context.Context, workerID domain.Sessio
 		return fmt.Errorf("%w: Orchestrator could not fetch %s from the provider; try again shortly", reviewcore.ErrInvalid, prURL)
 	default:
 		return err
+	}
+}
+
+// externalReviewerRouteReady applies the same native TUI reviewer installation,
+// authentication, and adapter preflight readiness checks used by autoreview.
+func externalReviewerRouteReady(agentReadiness ports.AgentReadinessProvider, reviewers ports.ReviewerResolver) func(context.Context, workerquota.Target) bool {
+	return func(ctx context.Context, target workerquota.Target) bool {
+		if agentReadiness != nil {
+			readiness, err := agentReadiness.EnsureAgentReadiness(ctx, string(target.Harness), domain.AgentReadinessPurposeLaunch)
+			if err != nil || readiness.Installation.State == domain.AgentInstallationNotInstalled {
+				return false
+			}
+			if readiness.Authentication.State == domain.AgentAuthenticationUnauthorized && readiness.Authentication.Freshness == domain.AgentReadinessFresh {
+				if target.Harness != domain.HarnessAgy || target.Mode != domain.SessionModeTUI {
+					return false
+				}
+			}
+		}
+		if reviewers != nil {
+			reviewer, ok := reviewers.Reviewer(domain.ReviewerHarness(target.Harness))
+			if !ok {
+				return false
+			}
+			if pf, ok := reviewer.(interface {
+				ReviewPreflight(context.Context, string) error
+			}); ok {
+				if err := pf.ReviewPreflight(ctx, ""); err != nil {
+					return false
+				}
+			}
+		}
+		return true
 	}
 }
