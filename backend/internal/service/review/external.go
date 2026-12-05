@@ -9,11 +9,15 @@ type externalPublicationReconciler interface {
 	ReconcilePublications(ctx context.Context) error
 }
 
+type externalRunningRunReconciler interface {
+	ReconcileRunningRuns(ctx context.Context) error
+}
+
 var externalReviewsRegistry sync.Map
 
 // AttachExternalReviews binds an external PR review service instance to a
-// review Service so the loopback HTTP router and background publication
-// recovery sweep can reuse the same daemon lifecycle wiring.
+// review Service so the loopback HTTP router and background recovery sweeps
+// can reuse the same daemon lifecycle wiring.
 func AttachExternalReviews(s *Service, ext any) {
 	if s == nil || ext == nil {
 		return
@@ -46,4 +50,22 @@ func ReconcileExternalPublications(ctx context.Context, s *Service) error {
 		return nil
 	}
 	return rec.ReconcilePublications(ctx)
+}
+
+// ReconcileExternalRunningRuns marks orphaned external PR review runs
+// (interrupted launches or dead reviewer handles) as failed without spawning a
+// native Worker session or silently launching a replacement reviewer.
+func ReconcileExternalRunningRuns(ctx context.Context, s *Service) error {
+	if s == nil {
+		return nil
+	}
+	v, ok := externalReviewsRegistry.Load(s)
+	if !ok {
+		return nil
+	}
+	rec, ok := v.(externalRunningRunReconciler)
+	if !ok {
+		return nil
+	}
+	return rec.ReconcileRunningRuns(ctx)
 }
