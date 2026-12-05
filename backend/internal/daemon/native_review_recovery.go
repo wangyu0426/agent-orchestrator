@@ -31,6 +31,15 @@ func startNativeReviewRecovery(ctx context.Context, reviews *reviewsvc.Service, 
 				if err := reviews.ReconcileNativeReviews(ctx, publication); err != nil && ctx.Err() == nil {
 					log.Warn("native review recovery deferred", "publication", publication, "error", err)
 				}
+				if publication {
+					if err := reviewsvc.ReconcileExternalPublications(ctx, reviews); err != nil && ctx.Err() == nil {
+						log.Warn("external review publication recovery deferred", "error", err)
+					}
+				} else {
+					if err := reviewsvc.ReconcileExternalRunningRuns(ctx, reviews); err != nil && ctx.Err() == nil {
+						log.Warn("external review running-run recovery deferred", "error", err)
+					}
+				}
 				select {
 				case <-ctx.Done():
 					return

@@ -501,6 +501,75 @@ type DeletedSessionAccountUsage struct {
 	EstimatedCostNanos int64
 }
 
+type ExternalPRAdmission struct {
+	ID                 string
+	ProjectID          string
+	Provider           string
+	Host               string
+	Repo               string
+	PRNumber           int64
+	PRURL              string
+	ExpectedBaseSha    string
+	ExpectedHeadSha    string
+	LinkedIssue        string
+	AllowedActor       string
+	AdmittedBy         string
+	AdmittedAt         time.Time
+	ProviderPRID       string
+	PRState            string
+	IsDraft            bool
+	IsMerged           bool
+	IsClosed           bool
+	LiveHeadSha        string
+	LiveBaseSha        string
+	LiveAuthor         string
+	LiveAuthorType     string
+	LiveAuthorID       int64
+	PRTitle            string
+	SourceBranch       string
+	TargetBranch       string
+	ReviewCheckoutPath string
+	ObservedAt         sql.NullTime
+	UpdatedAt          time.Time
+}
+
+type ExternalPRReviewRun struct {
+	ID                             string
+	AdmissionID                    string
+	ProjectID                      string
+	PRURL                          string
+	TargetHeadSha                  string
+	TargetBaseSha                  string
+	Harness                        string
+	Model                          string
+	Effort                         string
+	InterfaceMode                  string
+	TriggerSource                  string
+	ReviewIntent                   string
+	RereviewReason                 string
+	RequestedBy                    string
+	Status                         string
+	Verdict                        string
+	Body                           string
+	FindingsJson                   string
+	ReviewerHandleID               string
+	DeferralReason                 string
+	DeferralRetryAt                sql.NullTime
+	GithubReviewID                 string
+	GithubReviewState              string
+	GithubReviewAuthor             string
+	GithubReviewCommitSha          string
+	GithubReviewError              string
+	GithubReviewRequestFingerprint string
+	GithubReviewEvent              string
+	GithubReviewExpectedActor      string
+	GithubReviewPRAuthor           string
+	HandoffStatus                  string
+	CreatedAt                      time.Time
+	CompletedAt                    sql.NullTime
+	UpdatedAt                      time.Time
+}
+
 type ManagedHarnessRelease struct {
 	Harness   string
 	Release   string

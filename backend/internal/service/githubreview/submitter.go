@@ -32,6 +32,10 @@ var (
 	ErrSameActor = errors.New("github review: reviewer and worker resolve to the same GitHub actor")
 	// ErrStaleHead reports that the PR head no longer matches the reviewed commit.
 	ErrStaleHead = errors.New("github review: pull request head changed since the review started")
+	// ErrStaleBase reports that the PR base no longer matches the admitted base commit.
+	ErrStaleBase = errors.New("github review: pull request base changed since admission")
+	// ErrDraftPR reports that the PR is currently a draft and not eligible for review publication.
+	ErrDraftPR = errors.New("github review: pull request is a draft")
 	// ErrClosedPR reports that the review target is no longer open.
 	ErrClosedPR = errors.New("github review: pull request is closed or merged")
 	// ErrUnverifiedActor reports that the provider actors could not be proven.
@@ -44,6 +48,10 @@ var (
 	ErrConflictingRetry = errors.New("github review: run already has a different provider submission")
 	// ErrReviewLookupUncertain reports that an ambiguous delivery could not be reconciled.
 	ErrReviewLookupUncertain = errors.New("github review: could not prove whether a previous submission exists")
+	// ErrIssueNotFound reports that a linked issue does not exist in the repository.
+	ErrIssueNotFound = errors.New("github review: linked issue not found")
+	// ErrIssueIsPullRequest reports that a linked issue reference resolves to a pull request instead of an issue.
+	ErrIssueIsPullRequest = errors.New("github review: linked reference is a pull request, not an issue")
 	// ErrPrePostFailure marks an attempt known not to have created a provider
 	// review, either during preflight or through a definitive rejection. The
 	// service may release a new claim while preserving one from an ambiguous try.
@@ -63,6 +71,7 @@ const (
 var (
 	reviewPermission     = map[string]string{"metadata": "read", "pull_requests": "write"}
 	reviewReadPermission = map[string]string{"metadata": "read", "pull_requests": "read"}
+	issueReadPermission  = map[string]string{"metadata": "read", "issues": "read"}
 )
 
 // AppIdentity resolves the effective bot account for a GitHub App.
@@ -101,16 +110,19 @@ type Submitter struct {
 
 // Request identifies exactly one AO review attempt and the PR head it reviewed.
 type Request struct {
-	RunID            string
-	PRURL            string
-	PRAuthor         string
-	ExpectedReviewer string
-	ExpectedAuthor   string
-	BeforePost       func(context.Context) error
-	ExpectedHeadSHA  string
-	Event            string
-	Body             string
-	Comments         []Comment
+	RunID                string
+	PRURL                string
+	PRAuthor             string
+	ExpectedReviewer     string
+	ExpectedAuthor       string
+	BeforePost           func(context.Context) error
+	ExpectedHeadSHA      string
+	ExpectedBaseSHA      string
+	RejectDraft          bool
+	AllowedExternalActor string
+	Event                string
+	Body                 string
+	Comments             []Comment
 }
 
 // Comment is one inline GitHub review comment anchored to a changed file line.
@@ -188,6 +200,7 @@ type preparedReview struct {
 	token       string
 	tokenReq    githubapp.ScopedTokenRequest
 	apiPath     string
+	fullRepo    string
 	event       string
 	workerActor string
 }
@@ -277,17 +290,24 @@ func (s *Submitter) prepare(ctx context.Context, in Request, write bool) (prepar
 	apiPath := fmt.Sprintf("/repos/%s/%s/pulls/%d", url.PathEscape(owner), url.PathEscape(repo), number)
 
 	return preparedReview{target: Target{Reviewer: reviewerActor}, token: token.Token,
-		tokenReq: tokenReq, apiPath: apiPath, event: event, workerActor: workerActor}, nil
+		tokenReq: tokenReq, apiPath: apiPath, fullRepo: fullRepo, event: event, workerActor: workerActor}, nil
 }
 
 func (s *Submitter) verifyTarget(ctx context.Context, in Request, prepared preparedReview) (Target, error) {
 
 	var pull struct {
 		State  string `json:"state"`
+		Draft  bool   `json:"draft"`
 		Merged bool   `json:"merged"`
 		Head   struct {
 			SHA string `json:"sha"`
 		} `json:"head"`
+		Base struct {
+			SHA  string `json:"sha"`
+			Repo struct {
+				FullName string `json:"full_name"`
+			} `json:"repo"`
+		} `json:"base"`
 		User struct {
 			Login string `json:"login"`
 			Type  string `json:"type"`
@@ -297,25 +317,40 @@ func (s *Submitter) verifyTarget(ctx context.Context, in Request, prepared prepa
 	if err := s.doJSON(ctx, prepared.token, prepared.tokenReq, http.MethodGet, prepared.apiPath, nil, &pull, http.StatusOK); err != nil {
 		return Target{}, fmt.Errorf("%w: read pull request head: %w", ErrPrePostFailure, err)
 	}
+	if pull.Base.Repo.FullName != "" && !strings.EqualFold(pull.Base.Repo.FullName, prepared.fullRepo) {
+		return Target{}, fmt.Errorf("%w: provider repository %q does not match %q", ErrRepositoryForbidden, pull.Base.Repo.FullName, prepared.fullRepo)
+	}
 	if !strings.EqualFold(pull.Head.SHA, in.ExpectedHeadSHA) {
 		return Target{}, fmt.Errorf("%w: expected %s, provider reports %s", ErrStaleHead, in.ExpectedHeadSHA, pull.Head.SHA)
 	}
+	if in.ExpectedBaseSHA != "" && !strings.EqualFold(pull.Base.SHA, in.ExpectedBaseSHA) {
+		return Target{}, fmt.Errorf("%w: expected %s, provider reports %s", ErrStaleBase, in.ExpectedBaseSHA, pull.Base.SHA)
+	}
 	if pull.State != "open" || pull.Merged {
 		return Target{}, ErrClosedPR
+	}
+	if in.RejectDraft && pull.Draft {
+		return Target{}, ErrDraftPR
 	}
 	author := strings.TrimSpace(pull.User.Login)
 	if sameActor(prepared.target.Reviewer, author) {
 		return Target{}, ErrSameActor
 	}
-	// GraphQL's Bot login may be the App slug. Accept that projection
-	// only for the configured, authenticated Worker App and a live REST bot
-	// account on the same repository-scoped endpoint.
-	verifiedWorker := pull.User.Type == "Bot" && sameActor(author, prepared.workerActor)
-	verifiedWorkerProjection := verifiedWorker && sameActor(in.PRAuthor, strings.TrimSuffix(prepared.workerActor, "[bot]"))
-	verifiedHuman := pull.User.Type == "User" && !strings.HasSuffix(normalizeActor(author), "[bot]")
-	if pull.User.ID <= 0 || (!verifiedWorker && !verifiedHuman) ||
-		(!sameActor(author, in.PRAuthor) && !verifiedWorkerProjection) {
-		return Target{}, fmt.Errorf("%w: stored PR author %q does not match a trusted provider author %q", ErrUnverifiedActor, in.PRAuthor, author)
+	if strings.TrimSpace(in.AllowedExternalActor) != "" {
+		if pull.User.ID <= 0 || !sameActor(author, in.AllowedExternalActor) || !sameActor(author, in.PRAuthor) {
+			return Target{}, fmt.Errorf("%w: admitted external actor %q does not match live provider author %q", ErrUnverifiedActor, in.AllowedExternalActor, author)
+		}
+	} else {
+		// GraphQL's Bot login may be the App slug. Accept that projection
+		// only for the configured, authenticated Worker App and a live REST bot
+		// account on the same repository-scoped endpoint.
+		verifiedWorker := pull.User.Type == "Bot" && sameActor(author, prepared.workerActor)
+		verifiedWorkerProjection := verifiedWorker && sameActor(in.PRAuthor, strings.TrimSuffix(prepared.workerActor, "[bot]"))
+		verifiedHuman := pull.User.Type == "User" && !strings.HasSuffix(normalizeActor(author), "[bot]")
+		if pull.User.ID <= 0 || (!verifiedWorker && !verifiedHuman) ||
+			(!sameActor(author, in.PRAuthor) && !verifiedWorkerProjection) {
+			return Target{}, fmt.Errorf("%w: stored PR author %q does not match a trusted provider author %q", ErrUnverifiedActor, in.PRAuthor, author)
+		}
 	}
 	if (in.ExpectedReviewer != "" && !sameActor(prepared.target.Reviewer, in.ExpectedReviewer)) ||
 		(in.ExpectedAuthor != "" && !sameActor(author, in.ExpectedAuthor)) {
@@ -597,4 +632,171 @@ func githubMessage(body []byte) string {
 // HasRunMarker identifies the durable run in an already actor-verified review.
 func HasRunMarker(runID, body string) bool {
 	return strings.Contains(body, runMarkerPrefix(runID)+" payload:")
+}
+
+// LivePR holds authoritative provider facts for a GitHub pull request fetched
+// using a read-only repository-scoped reviewer App token.
+type LivePR struct {
+	ProviderPRID  string
+	RepoFullName  string
+	Number        int
+	HTMLURL       string
+	State         string
+	Draft         bool
+	Merged        bool
+	Closed        bool
+	HeadSHA       string
+	BaseSHA       string
+	SourceBranch  string
+	TargetBranch  string
+	Title         string
+	Body          string
+	AuthorLogin   string
+	AuthorType    string
+	AuthorID      int64
+	ReviewerActor string
+}
+
+// FetchLivePR reads authoritative pull request facts from GitHub without
+// requesting write permissions or mutating provider state.
+func (s *Submitter) FetchLivePR(ctx context.Context, prURL string) (LivePR, error) {
+	owner, repo, number, fullRepo, err := s.parsePRURL(prURL)
+	if err != nil {
+		return LivePR{}, err
+	}
+	if s.allowed[strings.ToLower(fullRepo)] == "" {
+		return LivePR{}, fmt.Errorf("%w: %s is outside the configured reviewer repository scope", ErrRepositoryForbidden, fullRepo)
+	}
+	reviewerActor, err := s.reviewerApp.AppActorLogin(ctx)
+	if err != nil {
+		return LivePR{}, fmt.Errorf("%w: resolve reviewer App actor: %w", ErrPrePostFailure, err)
+	}
+	reviewerActor = normalizeActor(reviewerActor)
+	if !strings.HasSuffix(reviewerActor, "[bot]") {
+		return LivePR{}, fmt.Errorf("%w: GitHub did not return the reviewer App actor", ErrUnverifiedActor)
+	}
+	tokenReq := githubapp.ScopedTokenRequest{Repositories: []string{repo}, Permissions: clonePermissions(reviewReadPermission)}
+	token, err := s.reviewerApp.MintScopedToken(ctx, tokenReq)
+	if err != nil {
+		return LivePR{}, fmt.Errorf("%w: mint reviewer token for %s: %w", ErrPrePostFailure, fullRepo, err)
+	}
+	if len(token.FullNames) != 1 || !strings.EqualFold(token.FullNames[0], fullRepo) {
+		s.reviewerApp.InvalidateScopedToken(tokenReq)
+		return LivePR{}, fmt.Errorf("%w: reviewer token scope %v does not match %s", ErrRepositoryForbidden, token.FullNames, fullRepo)
+	}
+	apiPath := fmt.Sprintf("/repos/%s/%s/pulls/%d", url.PathEscape(owner), url.PathEscape(repo), number)
+	var pull struct {
+		ID      int64  `json:"id"`
+		Number  int    `json:"number"`
+		HTMLURL string `json:"html_url"`
+		State   string `json:"state"`
+		Draft   bool   `json:"draft"`
+		Merged  bool   `json:"merged"`
+		Title   string `json:"title"`
+		Body    string `json:"body"`
+		Head    struct {
+			SHA string `json:"sha"`
+			Ref string `json:"ref"`
+		} `json:"head"`
+		Base struct {
+			SHA  string `json:"sha"`
+			Ref  string `json:"ref"`
+			Repo struct {
+				FullName string `json:"full_name"`
+			} `json:"repo"`
+		} `json:"base"`
+		User struct {
+			Login string `json:"login"`
+			Type  string `json:"type"`
+			ID    int64  `json:"id"`
+		} `json:"user"`
+	}
+	if err := s.doJSON(ctx, token.Token, tokenReq, http.MethodGet, apiPath, nil, &pull, http.StatusOK); err != nil {
+		return LivePR{}, fmt.Errorf("%w: read pull request: %w", ErrPrePostFailure, err)
+	}
+	liveRepo := strings.TrimSpace(pull.Base.Repo.FullName)
+	if liveRepo == "" {
+		liveRepo = fullRepo
+	}
+	if !strings.EqualFold(liveRepo, fullRepo) {
+		return LivePR{}, fmt.Errorf("%w: provider repository %q does not match %q", ErrRepositoryForbidden, liveRepo, fullRepo)
+	}
+	closed := strings.EqualFold(pull.State, "closed") && !pull.Merged
+	state := "open"
+	switch {
+	case pull.Merged:
+		state = "merged"
+	case closed:
+		state = "closed"
+	case pull.Draft:
+		state = "draft"
+	}
+	return LivePR{
+		ProviderPRID:  strconv.FormatInt(pull.ID, 10),
+		RepoFullName:  liveRepo,
+		Number:        pull.Number,
+		HTMLURL:       strings.TrimSpace(pull.HTMLURL),
+		State:         state,
+		Draft:         pull.Draft,
+		Merged:        pull.Merged,
+		Closed:        closed,
+		HeadSHA:       strings.TrimSpace(pull.Head.SHA),
+		BaseSHA:       strings.TrimSpace(pull.Base.SHA),
+		SourceBranch:  strings.TrimSpace(pull.Head.Ref),
+		TargetBranch:  strings.TrimSpace(pull.Base.Ref),
+		Title:         strings.TrimSpace(pull.Title),
+		Body:          pull.Body,
+		AuthorLogin:   strings.TrimSpace(pull.User.Login),
+		AuthorType:    strings.TrimSpace(pull.User.Type),
+		AuthorID:      pull.User.ID,
+		ReviewerActor: reviewerActor,
+	}, nil
+}
+
+// VerifyLinkedIssue verifies via the GitHub Issues API that issueNumber exists
+// in repoFull and is an actual issue (not a pull request masquerading as an
+// issue). Uses a read-only repository-scoped token and fails closed on any
+// credential, scope, or provider error.
+func (s *Submitter) VerifyLinkedIssue(ctx context.Context, repoFull string, issueNumber int) error {
+	if issueNumber <= 0 {
+		return fmt.Errorf("%w: linked issue number must be positive", ErrInvalidRequest)
+	}
+	owner, repo, ok := strings.Cut(strings.TrimSpace(repoFull), "/")
+	if !ok || owner == "" || repo == "" || strings.Contains(repo, "/") || strings.ContainsAny(repoFull, "?#") {
+		return fmt.Errorf("%w: repository %q must be owner/repo", ErrInvalidRequest, repoFull)
+	}
+	repo = strings.TrimSuffix(repo, ".git")
+	fullRepo := owner + "/" + repo
+	if s.allowed[strings.ToLower(fullRepo)] == "" {
+		return fmt.Errorf("%w: %s is outside the configured reviewer repository scope", ErrRepositoryForbidden, fullRepo)
+	}
+	tokenReq := githubapp.ScopedTokenRequest{Repositories: []string{repo}, Permissions: clonePermissions(issueReadPermission)}
+	token, err := s.reviewerApp.MintScopedToken(ctx, tokenReq)
+	if err != nil {
+		return fmt.Errorf("%w: mint reviewer issue-read token for %s: %w", ErrPrePostFailure, fullRepo, err)
+	}
+	if len(token.FullNames) != 1 || !strings.EqualFold(token.FullNames[0], fullRepo) {
+		s.reviewerApp.InvalidateScopedToken(tokenReq)
+		return fmt.Errorf("%w: reviewer token scope %v does not match %s", ErrRepositoryForbidden, token.FullNames, fullRepo)
+	}
+	apiPath := fmt.Sprintf("/repos/%s/%s/issues/%d", url.PathEscape(owner), url.PathEscape(repo), issueNumber)
+	var issue struct {
+		Number      int             `json:"number"`
+		PullRequest json.RawMessage `json:"pull_request"`
+	}
+	if err := s.doJSON(ctx, token.Token, tokenReq, http.MethodGet, apiPath, nil, &issue, http.StatusOK); err != nil {
+		msg := err.Error()
+		if strings.Contains(msg, "HTTP 404:") || strings.Contains(msg, "HTTP 410:") {
+			return fmt.Errorf("%w: %s#%d", ErrIssueNotFound, fullRepo, issueNumber)
+		}
+		return fmt.Errorf("%w: verify linked issue %s#%d: %w", ErrPrePostFailure, fullRepo, issueNumber, err)
+	}
+	prField := bytes.TrimSpace(issue.PullRequest)
+	if len(prField) > 0 && string(prField) != "null" {
+		return fmt.Errorf("%w: %s#%d is a pull request, not an issue", ErrIssueIsPullRequest, fullRepo, issueNumber)
+	}
+	if issue.Number != issueNumber {
+		return fmt.Errorf("%w: provider returned issue #%d, expected #%d", ErrIssueNotFound, issue.Number, issueNumber)
+	}
+	return nil
 }
