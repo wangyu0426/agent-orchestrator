@@ -78,6 +78,20 @@ func newFakeGitHubServer(t *testing.T, pr *fakeGitHubPR) *httptest.Server {
 		pr.mu.Lock()
 		defer pr.mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/issues/") {
+			switch {
+			case strings.HasSuffix(r.URL.Path, "/issues/10"):
+				_ = json.NewEncoder(w).Encode(map[string]any{"number": 10, "title": "Admitted issue"})
+			case strings.HasSuffix(r.URL.Path, "/issues/99"):
+				_ = json.NewEncoder(w).Encode(map[string]any{"number": 99, "title": "Alternate issue"})
+			case strings.HasSuffix(r.URL.Path, "/issues/11"):
+				_ = json.NewEncoder(w).Encode(map[string]any{"number": 11, "title": "PR masquerade", "pull_request": map[string]any{"url": "https://api.github.com/repos/" + pr.repoFullName + "/pulls/11"}})
+			default:
+				w.WriteHeader(http.StatusNotFound)
+				_ = json.NewEncoder(w).Encode(map[string]any{"message": "Not Found"})
+			}
+			return
+		}
 		if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/reviews") {
 			_ = json.NewEncoder(w).Encode(pr.reviews)
 			return
@@ -156,6 +170,8 @@ type fakeLauncher struct {
 	mu       sync.Mutex
 	spawns   []reviewcore.LaunchSpec
 	spawnErr error
+	alive    map[string]bool
+	aliveErr error
 }
 
 func (f *fakeLauncher) InterfaceMode(domain.ReviewerHarness) domain.ReviewerInterfaceMode {
@@ -171,13 +187,33 @@ func (f *fakeLauncher) Spawn(_ context.Context, spec reviewcore.LaunchSpec) (rev
 		return reviewcore.LaunchResult{}, f.spawnErr
 	}
 	f.spawns = append(f.spawns, spec)
-	return reviewcore.LaunchResult{HandleID: "review-ext-" + spec.RunID}, nil
+	handleID := "review-ext-" + spec.RunID
+	if f.alive == nil {
+		f.alive = make(map[string]bool)
+	}
+	f.alive[handleID] = true
+	return reviewcore.LaunchResult{HandleID: handleID}, nil
 }
 func (f *fakeLauncher) RestoreTerminal(context.Context, reviewcore.LaunchSpec) (reviewcore.LaunchResult, error) {
 	return reviewcore.LaunchResult{}, nil
 }
 func (f *fakeLauncher) Notify(context.Context, string, reviewcore.LaunchSpec) error { return nil }
-func (f *fakeLauncher) Alive(context.Context, string, string) (bool, error)         { return false, nil }
+func (f *fakeLauncher) Alive(_ context.Context, handleID, _ string) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.aliveErr != nil {
+		return false, f.aliveErr
+	}
+	return f.alive[handleID], nil
+}
+func (f *fakeLauncher) setAlive(handleID string, alive bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.alive == nil {
+		f.alive = make(map[string]bool)
+	}
+	f.alive[handleID] = alive
+}
 func (f *fakeLauncher) Reusable(domain.ReviewerHarness) bool                        { return false }
 func (f *fakeLauncher) Cancel(context.Context, string, domain.ReviewerHarness) error {
 	return nil
@@ -312,6 +348,9 @@ func newTestHarness(t *testing.T, quota *workerquota.Policy, issueVerifier exter
 }
 
 func (h *testHarness) newService(quota *workerquota.Policy, issueVerifier externalreview.IssueVerifier) *externalreview.Service {
+	if issueVerifier == nil {
+		issueVerifier = h.submitter
+	}
 	return externalreview.New(externalreview.Config{
 		Store:          h.st,
 		LivePR:         h.submitter,
@@ -869,5 +908,269 @@ func TestExternalPRReview_ManualRereviewExplicitBoundedAndAuditable(t *testing.T
 		Reason:      "exceeds cap",
 	}); !errors.Is(err, externalreview.ErrRereviewLimitExceeded) {
 		t.Fatalf("4th manual re-review err = %v, want ErrRereviewLimitExceeded", err)
+	}
+}
+
+func TestExternalPRReview_LinkedIssueFailClosedPRMasqueradeAndOverflow(t *testing.T) {
+	h := newTestHarness(t, nil, nil)
+	ctx := context.Background()
+
+	// Nil IssueVerifier fails closed (even on --dry-run) and writes nothing.
+	unverifiedSvc := externalreview.New(externalreview.Config{
+		Store:          h.st,
+		LivePR:         h.submitter,
+		NativeReviewer: h.submitter,
+		IssueVerifier:  nil,
+		Launcher:       h.launcher,
+		Checkout:       h.checkout,
+		Clock:          func() time.Time { return h.now },
+	})
+	dryReq := baseAdmitReq()
+	dryReq.DryRun = true
+	if _, err := unverifiedSvc.Admit(ctx, dryReq); !errors.Is(err, externalreview.ErrIssueMismatch) {
+		t.Fatalf("Admit(nil IssueVerifier, dry-run) err = %v, want ErrIssueMismatch", err)
+	}
+	if items, _ := h.svc.List(ctx, ""); len(items) != 0 {
+		t.Fatalf("expected 0 persisted admissions on failed dry-run, got %d", len(items))
+	}
+
+	// PR masquerading as an issue (#11 has pull_request field) is rejected.
+	prIssueReq := baseAdmitReq()
+	prIssueReq.LinkedIssue = "#11"
+	if _, err := h.svc.Admit(ctx, prIssueReq); !errors.Is(err, externalreview.ErrIssueMismatch) {
+		t.Fatalf("Admit(PR masquerade #11) err = %v, want ErrIssueMismatch", err)
+	}
+
+	// Overflowing issue number is rejected cleanly without strconv overflow wrap.
+	overflowReq := baseAdmitReq()
+	overflowReq.LinkedIssue = "#99999999999999999999999999999"
+	if _, err := h.svc.Admit(ctx, overflowReq); !errors.Is(err, externalreview.ErrIssueMismatch) {
+		t.Fatalf("Admit(overflow issue) err = %v, want ErrIssueMismatch", err)
+	}
+}
+
+func TestExternalPRReview_IntentBypassConcurrencyAndCaseInsensitiveDedupe(t *testing.T) {
+	h := newTestHarness(t, nil, nil)
+	ctx := context.Background()
+
+	// Mixed-case repository name canonicalizes to the same admission and dedupes across restarts.
+	req1 := baseAdmitReq()
+	req1.Repo = "WangYu0426/AO-Eval-Lab"
+	res1, err := h.svc.Admit(ctx, req1)
+	if err != nil || !res1.Created {
+		t.Fatalf("Admit(mixed-case): %+v, %v", res1, err)
+	}
+	req2 := baseAdmitReq()
+	req2.Repo = "wangyu0426/ao-eval-lab"
+	res2, err := h.svc.Admit(ctx, req2)
+	if err != nil || res2.Created || res2.Admission.ID != res1.Admission.ID {
+		t.Fatalf("Admit(lower-case) should reuse canonical admission: %+v, %v", res2, err)
+	}
+
+	// Ordinary trigger MUST reject arbitrary non-initial ReviewIntent (closing the re-review bypass).
+	if _, err := h.svc.Trigger(ctx, externalreview.TriggerRequest{
+		AdmissionID:  res1.Admission.ID,
+		ReviewIntent: "bypass-arbitrary-intent",
+	}); !errors.Is(err, externalreview.ErrInvalid) {
+		t.Fatalf("Trigger(arbitrary intent without rereview) err = %v, want ErrInvalid", err)
+	}
+
+	// Manual re-review MUST reject invalid or out-of-range ReviewIntent server-side.
+	for _, badIntent := range []string{"initial", "custom", "manual_rereview:0", "manual_rereview:4", "manual_rereview:999"} {
+		if _, err := h.svc.Trigger(ctx, externalreview.TriggerRequest{
+			AdmissionID:  res1.Admission.ID,
+			Rereview:     true,
+			Reason:       "audit reason",
+			ReviewIntent: badIntent,
+		}); !errors.Is(err, externalreview.ErrInvalid) {
+			t.Fatalf("Trigger(rereview, badIntent=%q) err = %v, want ErrInvalid", badIntent, err)
+		}
+	}
+
+	// Start initial review pass.
+	trig1, err := h.svc.Trigger(ctx, externalreview.TriggerRequest{AdmissionID: res1.Admission.ID})
+	if err != nil || !trig1.Created {
+		t.Fatalf("Trigger(initial): %+v, %v", trig1, err)
+	}
+	// Verify reviewer prompt explicitly instructs how to obtain the PR diff.
+	h.launcher.mu.Lock()
+	prompt := h.launcher.spawns[0].PromptOverride
+	h.launcher.mu.Unlock()
+	if !strings.Contains(prompt, "git diff "+testBaseSHA+"..."+testHeadSHA) {
+		t.Fatalf("reviewer prompt missing explicit git diff command: %s", prompt)
+	}
+
+	// Concurrent manual re-review while initial run is live must fail with ErrReviewAlreadyRunning.
+	if _, err := h.svc.Trigger(ctx, externalreview.TriggerRequest{
+		AdmissionID: res1.Admission.ID,
+		Rereview:    true,
+		Reason:      "concurrent attempt",
+	}); !errors.Is(err, externalreview.ErrReviewAlreadyRunning) {
+		t.Fatalf("concurrent rereview err = %v, want ErrReviewAlreadyRunning", err)
+	}
+	if h.launcher.spawnCount() != 1 {
+		t.Fatalf("expected 1 spawn, got %d", h.launcher.spawnCount())
+	}
+}
+
+func TestExternalPRReview_ExplicitOverrideRespectsQuotaAndRouteReady(t *testing.T) {
+	now := time.Date(2026, 12, 4, 18, 0, 0, 0, time.UTC)
+	codexTarget := workerquota.Target{Harness: domain.HarnessCodex, Model: "codex-luna-max", Effort: "high"}
+	claudeTarget := workerquota.Target{Harness: domain.HarnessClaudeCode, Model: "claude-opus-4-6", Effort: "high"}
+
+	qSource := &fakeQuotaSource{
+		windows: map[workerquota.Target][]workerquota.Window{
+			codexTarget: {{
+				BucketID: "codex-5h", Exhausted: false, Remaining: 90, RemainingKnown: true,
+				ObservedAt: now, ValidUntil: now.Add(15 * time.Minute),
+			}},
+			claudeTarget: {{
+				BucketID: "claude-5h", Exhausted: true, Remaining: 0, RemainingKnown: true,
+				ObservedAt: now, ValidUntil: now.Add(20 * time.Minute), ResetAt: now.Add(20 * time.Minute),
+			}},
+		},
+	}
+	policy := &workerquota.Policy{
+		Role:    workerquota.RoleReviewer,
+		Primary: &codexTarget,
+		Source:  qSource,
+	}
+
+	h := newTestHarness(t, policy, nil)
+	ctx := context.Background()
+
+	admitRes, err := h.svc.Admit(ctx, baseAdmitReq())
+	if err != nil {
+		t.Fatalf("Admit: %v", err)
+	}
+
+	// Explicit harness override to exhausted claude-code MUST NOT bypass quota!
+	trig, err := h.svc.Trigger(ctx, externalreview.TriggerRequest{
+		AdmissionID: admitRes.Admission.ID,
+		Harness:     domain.ReviewerClaudeCode,
+		Model:       "claude-opus-4-6",
+		Effort:      "high",
+	})
+	if !errors.Is(err, externalreview.ErrQuotaUnavailable) {
+		t.Fatalf("Trigger(exhausted override) err = %v, want ErrQuotaUnavailable", err)
+	}
+	if !trig.Deferred || trig.Run.Status != domain.ExternalReviewRunDeferred || trig.Run.DeferralRetryAt == nil || h.launcher.spawnCount() != 0 {
+		t.Fatalf("expected deferred override run with retryAt and 0 spawns, got %+v spawns=%d", trig, h.launcher.spawnCount())
+	}
+
+	// Unavailable route via RouteReady MUST defer without spawning.
+	unreadySvc := externalreview.New(externalreview.Config{
+		Store:          h.st,
+		LivePR:         h.submitter,
+		NativeReviewer: h.submitter,
+		IssueVerifier:  h.submitter,
+		Launcher:       h.launcher,
+		Checkout:       h.checkout,
+		Quota:          policy,
+		RouteReady:     func(context.Context, workerquota.Target) bool { return false },
+		Clock:          func() time.Time { return h.now },
+	})
+	trigUnready, err := unreadySvc.Trigger(ctx, externalreview.TriggerRequest{
+		AdmissionID: admitRes.Admission.ID,
+		Harness:     domain.ReviewerCodex,
+	})
+	if !errors.Is(err, externalreview.ErrQuotaUnavailable) || !trigUnready.Deferred || trigUnready.Route.DeferralReason != "reviewer_route_unavailable" {
+		t.Fatalf("Trigger(unready route) = %+v, err=%v", trigUnready, err)
+	}
+	if h.launcher.spawnCount() != 0 {
+		t.Fatalf("unready route must not spawn reviewer, got %d", h.launcher.spawnCount())
+	}
+}
+
+func TestExternalPRReview_OrphanedRunRecoveryAndCompletedRunPreservation(t *testing.T) {
+	h := newTestHarness(t, nil, nil)
+	ctx := context.Background()
+
+	admitRes, err := h.svc.Admit(ctx, baseAdmitReq())
+	if err != nil {
+		t.Fatalf("Admit: %v", err)
+	}
+	trig1, err := h.svc.Trigger(ctx, externalreview.TriggerRequest{AdmissionID: admitRes.Admission.ID})
+	if err != nil || !trig1.Created {
+		t.Fatalf("Trigger 1: %+v, %v", trig1, err)
+	}
+
+	// While live reviewer handle is alive, ReconcileRunningRuns and Trigger MUST NOT reap or double-run.
+	if err := h.svc.ReconcileRunningRuns(ctx); err != nil {
+		t.Fatalf("ReconcileRunningRuns(alive): %v", err)
+	}
+	dedup, err := h.svc.Trigger(ctx, externalreview.TriggerRequest{AdmissionID: admitRes.Admission.ID})
+	if err != nil || !dedup.Deduped || dedup.Run.ID != trig1.Run.ID || h.launcher.spawnCount() != 1 {
+		t.Fatalf("expected live run dedupe without double-run, got %+v err=%v spawns=%d", dedup, err, h.launcher.spawnCount())
+	}
+
+	// Simulate reviewer process exit / daemon crash: handle is dead.
+	h.launcher.setAlive(trig1.Run.ReviewerHandleID, false)
+	restarted := h.newService(nil, nil)
+	if err := restarted.ReconcileRunningRuns(ctx); err != nil {
+		t.Fatalf("ReconcileRunningRuns(dead): %v", err)
+	}
+	// ReconcileRunningRuns must mark it failed and NOT silently spawn a replacement.
+	status, err := restarted.Get(ctx, admitRes.Admission.ID, false)
+	if err != nil || status.LatestRun == nil || status.LatestRun.Status != domain.ExternalReviewRunFailed {
+		t.Fatalf("expected orphaned run to be marked failed, got %+v err=%v", status.LatestRun, err)
+	}
+	if h.launcher.spawnCount() != 1 {
+		t.Fatalf("recovery must not silently relaunch reviewer, got %d spawns", h.launcher.spawnCount())
+	}
+
+	// Explicit operator retry now succeeds cleanly!
+	trig2, err := restarted.Trigger(ctx, externalreview.TriggerRequest{AdmissionID: admitRes.Admission.ID})
+	if err != nil || !trig2.Created || trig2.Run.ID == trig1.Run.ID || h.launcher.spawnCount() != 2 {
+		t.Fatalf("explicit retry after orphan recovery failed: %+v err=%v spawns=%d", trig2, err, h.launcher.spawnCount())
+	}
+
+	// Complete trig2, then simulate its process exiting -> ReconcileRunningRuns MUST preserve completed run!
+	completed, err := restarted.Submit(ctx, externalreview.SubmitRequest{
+		AdmissionID: admitRes.Admission.ID,
+		RunID:       trig2.Run.ID,
+		Verdict:     domain.VerdictApproved,
+		Event:       githubreview.EventApprove,
+		Body:        "Looks good",
+	})
+	if err != nil || completed.Status != domain.ExternalReviewRunComplete {
+		t.Fatalf("Submit: %+v, %v", completed, err)
+	}
+	h.launcher.setAlive(trig2.Run.ReviewerHandleID, false)
+	if err := restarted.ReconcileRunningRuns(ctx); err != nil {
+		t.Fatalf("ReconcileRunningRuns(post-complete): %v", err)
+	}
+	after, err := restarted.Get(ctx, admitRes.Admission.ID, false)
+	if err != nil || after.LatestRun == nil || after.LatestRun.Status != domain.ExternalReviewRunComplete || after.LatestRun.Verdict != domain.VerdictApproved {
+		t.Fatalf("completed run must be preserved, got %+v err=%v", after.LatestRun, err)
+	}
+
+	// Interrupted launch (running row with empty ReviewerHandleID left after crash) is also reaped.
+	interrupted := domain.ExternalPRReviewRun{
+		ID:            "extrun-interrupted-crash",
+		AdmissionID:   admitRes.Admission.ID,
+		ProjectID:     admitRes.Admission.ProjectID,
+		PRURL:         admitRes.Admission.PRURL,
+		TargetHeadSHA: admitRes.Admission.ExpectedHeadSHA,
+		TargetBaseSHA: admitRes.Admission.ExpectedBaseSHA,
+		Harness:       domain.ReviewerCodex,
+		InterfaceMode: domain.ReviewerInterfaceTUI,
+		TriggerSource: domain.ExternalReviewTriggerManualRereview,
+		ReviewIntent:  "manual_rereview:1",
+		RereviewReason: "crash test",
+		Status:        domain.ExternalReviewRunRunning,
+		FindingsJSON:  "[]",
+		CreatedAt:     h.now,
+		UpdatedAt:     h.now,
+	}
+	if err := h.st.InsertExternalPRReviewRun(ctx, interrupted); err != nil {
+		t.Fatalf("insert interrupted run: %v", err)
+	}
+	if err := restarted.ReconcileRunningRuns(ctx); err != nil {
+		t.Fatalf("ReconcileRunningRuns(interrupted): %v", err)
+	}
+	reaped, found, err := h.st.GetExternalPRReviewRun(ctx, interrupted.ID)
+	if err != nil || !found || reaped.Status != domain.ExternalReviewRunFailed {
+		t.Fatalf("expected interrupted launch row to be reaped as failed, got %+v found=%v err=%v", reaped, found, err)
 	}
 }
