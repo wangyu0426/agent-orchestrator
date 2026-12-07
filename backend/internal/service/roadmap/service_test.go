@@ -999,3 +999,20 @@ func TestOlderHeadChecksBesideUnattributedCheckAreUnknownNotStale(t *testing.T) 
 	d, _ = roadmap.New(g, st).Issue(context.Background(), "demo", 101)
 	want(t, stage(t, d.Attempts[0].PullRequests[0].Stages, domain.RoadmapStageBuildTest), domain.RoadmapStatusUnknown, domain.RoadmapEvidenceStale, "checks_for_older_head")
 }
+
+func TestReviewObservedAtComesFromTheDecidingRuns(t *testing.T) {
+	g, st := scenario()
+	const open = "https://example.invalid/demo/pull/211"
+	done := t0.Add(2 * time.Hour)
+	st.runs["s-102-codex"] = []domain.ReviewRun{
+		{ID: "ok", Harness: "claude-code", PRURL: open, TargetSHA: "head2", Status: domain.ReviewRunComplete, Verdict: domain.VerdictApproved, CreatedAt: t0, CompletedAt: &done},
+		// A much newer pass for an older head must not freshen the approval.
+		{ID: "old", Harness: "codex", PRURL: open, TargetSHA: "head1", Status: domain.ReviewRunRunning, CreatedAt: t0.Add(50 * time.Hour)},
+	}
+	d, _ := roadmap.New(g, st).Issue(context.Background(), "demo", 102)
+	rv := stage(t, d.Attempts[1].PullRequests[0].Stages, domain.RoadmapStageReview)
+	want(t, rv, domain.RoadmapStatusPassed, domain.RoadmapEvidenceCurrent, "approved_on_head")
+	if rv.ObservedAt == nil || !rv.ObservedAt.Equal(done) {
+		t.Fatalf("observedAt = %v, want %v", rv.ObservedAt, done)
+	}
+}
