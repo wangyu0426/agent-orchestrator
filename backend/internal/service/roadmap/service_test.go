@@ -956,3 +956,27 @@ func TestLaterCommentOnlyReviewKeepsApproval(t *testing.T) {
 	d, _ := roadmap.New(g, st).Issue(context.Background(), "demo", 102)
 	want(t, stage(t, d.Attempts[1].PullRequests[0].Stages, domain.RoadmapStageHumanGate), domain.RoadmapStatusPassed, domain.RoadmapEvidenceCurrent, "human_approved")
 }
+
+func TestUnattributedCheckBesideHeadPassIsInconclusive(t *testing.T) {
+	g, st := scenario()
+	const merged = "https://example.invalid/demo/pull/201"
+	for _, extra := range []domain.PRCheckStatus{domain.PRCheckFailed, domain.PRCheckInProgress, domain.PRCheckPassed} {
+		st.checks[merged] = []domain.PullRequestCheck{
+			{Name: "build", CommitHash: "m1", Status: domain.PRCheckPassed, CreatedAt: t0},
+			{Name: "legacy", Status: extra, CreatedAt: t0},
+		}
+		d, _ := roadmap.New(g, st).Issue(context.Background(), "demo", 101)
+		bt := stage(t, d.Attempts[0].PullRequests[0].Stages, domain.RoadmapStageBuildTest)
+		want(t, bt, domain.RoadmapStatusUnknown, domain.RoadmapEvidencePartial, "checks_partly_unattributed")
+		if bt.Facts["checks_unattributed"] != 1 {
+			t.Fatalf("facts: %+v", bt.Facts)
+		}
+	}
+	// A failure attributed to this head still wins over unattributed rows.
+	st.checks[merged] = []domain.PullRequestCheck{
+		{Name: "build", CommitHash: "m1", Status: domain.PRCheckFailed, CreatedAt: t0},
+		{Name: "legacy", Status: domain.PRCheckPassed, CreatedAt: t0},
+	}
+	d, _ := roadmap.New(g, st).Issue(context.Background(), "demo", 101)
+	want(t, stage(t, d.Attempts[0].PullRequests[0].Stages, domain.RoadmapStageBuildTest), domain.RoadmapStatusFailed, domain.RoadmapEvidenceCurrent, "checks_failed")
+}

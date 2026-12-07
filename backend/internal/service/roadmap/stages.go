@@ -126,6 +126,10 @@ func (b stageBuilder) buildTest(pr domain.PullRequest, checks []domain.PullReque
 		return b.make(domain.RoadmapStageBuildTest, domain.RoadmapStatusUnknown, domain.RoadmapEvidenceCurrent, "checks_cancelled", obs, facts)
 	case unknown > 0:
 		return b.make(domain.RoadmapStageBuildTest, domain.RoadmapStatusUnknown, domain.RoadmapEvidenceCurrent, "checks_unknown_status", obs, facts)
+	case unattributed > 0:
+		// A check with no recorded commit may belong to this head and may not
+		// have passed; failures and running checks above still stand.
+		return b.make(domain.RoadmapStageBuildTest, domain.RoadmapStatusUnknown, domain.RoadmapEvidencePartial, "checks_partly_unattributed", obs, facts)
 	case passed > 0:
 		return b.make(domain.RoadmapStageBuildTest, domain.RoadmapStatusPassed, domain.RoadmapEvidenceCurrent, "checks_passed", obs, facts)
 	}
