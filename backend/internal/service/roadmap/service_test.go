@@ -25,19 +25,23 @@ func (g fakeGraph) Get(context.Context, domain.ProjectID) (domain.TrackerDepende
 }
 
 type fakeStore struct {
-	sessions []domain.SessionRecord
-	prs      map[domain.SessionID][]domain.PullRequest
-	checks   map[string][]domain.PullRequestCheck
-	reviews  map[string][]domain.PullRequestReview
-	threads  map[string][]domain.PullRequestReviewThread
-	feedback map[string][]domain.PullRequestConversationFeedback
-	runs     map[domain.SessionID][]domain.ReviewRun
-	failPR   map[string]bool // checks fail for this PR URL
-	calls    int
+	failSessions bool
+	sessions     []domain.SessionRecord
+	prs          map[domain.SessionID][]domain.PullRequest
+	checks       map[string][]domain.PullRequestCheck
+	reviews      map[string][]domain.PullRequestReview
+	threads      map[string][]domain.PullRequestReviewThread
+	feedback     map[string][]domain.PullRequestConversationFeedback
+	runs         map[domain.SessionID][]domain.ReviewRun
+	failPR       map[string]bool // checks fail for this PR URL
+	calls        int
 }
 
 func (s *fakeStore) ListSessions(context.Context, domain.ProjectID) ([]domain.SessionRecord, error) {
 	s.calls++
+	if s.failSessions {
+		return nil, errors.New("sqlite: busy")
+	}
 	return s.sessions, nil
 }
 func (s *fakeStore) ListPRsBySession(_ context.Context, id domain.SessionID) ([]domain.PullRequest, error) {
@@ -436,4 +440,73 @@ func TestReadsAreRepeatableAndLeaveInputsUntouched(t *testing.T) {
 func isKind(err error, kind apierr.Kind) bool {
 	var e *apierr.Error
 	return errors.As(err, &e) && e.Kind == kind
+}
+
+func TestCancelledCheckBesidePassingIsInconclusive(t *testing.T) {
+	g, st := scenario()
+	const merged = "https://example.invalid/demo/pull/201"
+	st.checks[merged] = append(st.checks[merged], domain.PullRequestCheck{Name: "e2e", CommitHash: "m1", Status: domain.PRCheckCancelled, CreatedAt: t0})
+	d, err := roadmap.New(g, st).Issue(context.Background(), "demo", 101)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bt := stage(t, d.Attempts[0].PullRequests[0].Stages, domain.RoadmapStageBuildTest)
+	want(t, bt, domain.RoadmapStatusUnknown, domain.RoadmapEvidenceCurrent, "checks_cancelled")
+	if bt.Facts["passed"] != 1 || bt.Facts["cancelled"] != 1 {
+		t.Fatalf("facts: %+v", bt.Facts)
+	}
+}
+
+func TestSummaryReportsCappedAttemptAndPRCounts(t *testing.T) {
+	g, st := scenario()
+	for i := range g.view.Issues {
+		if g.view.Issues[i].Number == 102 {
+			g.view.Issues[i].SessionIDsTruncated = true
+		}
+	}
+	var prs []domain.PullRequest
+	for i := 0; i < domain.RoadmapMaxPRsPerAttempt+1; i++ {
+		prs = append(prs, domain.PullRequest{URL: "https://example.invalid/demo/pull/" + itoa(600+i), Number: 600 + i})
+	}
+	st.prs["s-102-codex"] = prs
+	out, _ := roadmap.New(g, st).Snapshot(context.Background(), "demo", roadmap.SnapshotQuery{})
+	for _, i := range out.Issues {
+		switch i.Number {
+		case 102:
+			if !i.AttemptsTruncated || !i.PullRequestsTruncated {
+				t.Fatalf("102 must flag both caps: %+v", i)
+			}
+		case 101:
+			if i.AttemptsTruncated || i.PullRequestsTruncated {
+				t.Fatalf("101 is not capped: %+v", i)
+			}
+		}
+	}
+}
+
+func TestSessionReadFailureKeepsGraphAndDegradesLinkedIssues(t *testing.T) {
+	g, st := scenario()
+	st.failSessions = true
+	svc := roadmap.New(g, st)
+	out, err := svc.Snapshot(context.Background(), "demo", roadmap.SnapshotQuery{})
+	if err != nil || len(out.Issues) != 6 || len(out.Edges) != 7 {
+		t.Fatalf("graph must survive: %v %d", err, len(out.Issues))
+	}
+	for _, i := range out.Issues {
+		switch i.Number {
+		case 101, 102:
+			wantIntake := "completed"
+			if i.Number == 102 {
+				wantIntake = "dispatched"
+			}
+			want(t, stage(t, i.Stages, domain.RoadmapStageIntake), domain.RoadmapStatusPassed, domain.RoadmapEvidenceCurrent, wantIntake)
+			want(t, stage(t, i.Stages, domain.RoadmapStageImplementation), domain.RoadmapStatusError, domain.RoadmapEvidenceError, "evidence_read_failed")
+			want(t, stage(t, i.Stages, domain.RoadmapStageMerge), domain.RoadmapStatusError, domain.RoadmapEvidenceError, "evidence_read_failed")
+		case 103:
+			want(t, stage(t, i.Stages, domain.RoadmapStageIntake), domain.RoadmapStatusPending, domain.RoadmapEvidenceCurrent, "blocked_by_prerequisites")
+		}
+	}
+	if _, err := svc.Issue(context.Background(), "demo", 102); err != nil {
+		t.Fatal(err)
+	}
 }

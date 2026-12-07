@@ -24,6 +24,8 @@
     "dispatch": "dispatched",
     "attemptCount": 2,
     "pullRequestCount": 2,
+    "attemptsTruncated": false,
+    "pullRequestsTruncated": false,
     "stages": [
       {
         "stage": "intake",

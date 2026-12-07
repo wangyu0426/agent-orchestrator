@@ -89,10 +89,7 @@ func (s *Service) Snapshot(ctx context.Context, projectID domain.ProjectID, q Sn
 	if len(selected) == 0 {
 		return out, nil
 	}
-	ev, err := s.newEvidence(ctx, projectID)
-	if err != nil {
-		return domain.RoadmapSnapshot{}, err
-	}
+	ev := s.newEvidence(ctx, projectID)
 	included := make(map[int]bool, len(selected))
 	for _, issue := range selected {
 		included[issue.Number] = true
@@ -123,10 +120,7 @@ func (s *Service) Issue(ctx context.Context, projectID domain.ProjectID, number 
 	if found == nil {
 		return domain.RoadmapIssueDetail{}, apierr.NotFound("ROADMAP_ISSUE_NOT_FOUND", "Issue is not in the stored graph")
 	}
-	ev, err := s.newEvidence(ctx, projectID)
-	if err != nil {
-		return domain.RoadmapIssueDetail{}, err
-	}
+	ev := s.newEvidence(ctx, projectID)
 	summary, attempts := ev.card(ctx, view, *found)
 	return domain.RoadmapIssueDetail{
 		Version:           domain.RoadmapContractVersion,
@@ -198,18 +192,18 @@ func reachable(v domain.TrackerDependencyGraphView, root int) []domain.TrackerDe
 type evidence struct {
 	store    Store
 	sessions map[domain.SessionID]domain.SessionRecord
+	// sessionsErr records a failed session read. It degrades the stages of
+	// issues that have linked sessions; the graph itself is still returned.
+	sessionsErr error
 }
 
-func (s *Service) newEvidence(ctx context.Context, projectID domain.ProjectID) (*evidence, error) {
+func (s *Service) newEvidence(ctx context.Context, projectID domain.ProjectID) *evidence {
 	records, err := s.store.ListSessions(ctx, projectID)
-	if err != nil {
-		return nil, err
-	}
 	m := make(map[domain.SessionID]domain.SessionRecord, len(records))
 	for _, r := range records {
 		m[r.ID] = r
 	}
-	return &evidence{store: s.store, sessions: m}, nil
+	return &evidence{store: s.store, sessions: m, sessionsErr: err}
 }
 
 // card builds the summary and the per-attempt detail for one issue.
@@ -228,9 +222,10 @@ func (e *evidence) card(ctx context.Context, view domain.TrackerDependencyGraphV
 		}
 		return attempts[i].SessionID < attempts[j].SessionID
 	})
-	prCount := 0
+	prCount, prTruncated := 0, false
 	for _, a := range attempts {
 		prCount += len(a.PullRequests)
+		prTruncated = prTruncated || a.PullRequestsTruncated
 	}
 	summary := domain.RoadmapIssueSummary{
 		Number: issue.Number, Title: issue.Title, IssueState: issue.IssueState, Scope: issue.Scope,
@@ -238,11 +233,12 @@ func (e *evidence) card(ctx context.Context, view domain.TrackerDependencyGraphV
 		ResolverState: issue.ResolverState, ReleaseEligible: issue.ReleaseEligible,
 		Reason: issue.Reason, Blockers: nonNilStrings(issue.Blockers),
 		Dispatch: domain.RoadmapUndispatched, AttemptCount: len(attempts), PullRequestCount: prCount,
+		AttemptsTruncated: issue.SessionIDsTruncated, PullRequestsTruncated: prTruncated,
 	}
 	if len(issue.SessionIDs) > 0 {
 		summary.Dispatch = domain.RoadmapDispatched
 	}
-	summary.Stages = rollup(view, issue, attempts)
+	summary.Stages = rollup(view, issue, attempts, e.sessionsErr != nil)
 	return summary, attempts
 }
 

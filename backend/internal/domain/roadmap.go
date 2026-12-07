@@ -159,20 +159,25 @@ type RoadmapAttempt struct {
 // a rollup that follows the issue's current pull request; per-attempt and
 // per-PR evidence is in the issue detail.
 type RoadmapIssueSummary struct {
-	Number           int                         `json:"number" minimum:"1"`
-	Title            string                      `json:"title,omitempty"`
-	IssueState       string                      `json:"issueState"`
-	Scope            TrackerDependencyGraphScope `json:"scope" enum:"child,prerequisite,root"`
-	ParentIssue      int                         `json:"parentIssue,omitempty" minimum:"1"`
-	BlockedBy        []int                       `json:"blockedBy"`
-	ResolverState    TrackerDependencyGraphState `json:"resolverState" enum:"READY,BLOCKED,RUNNING,DONE,ERROR"`
-	ReleaseEligible  bool                        `json:"releaseEligible"`
-	Reason           string                      `json:"reason"`
-	Blockers         []string                    `json:"blockers"`
-	Dispatch         RoadmapDispatchState        `json:"dispatch" enum:"undispatched,dispatched"`
-	AttemptCount     int                         `json:"attemptCount"`
-	PullRequestCount int                         `json:"pullRequestCount"`
-	Stages           []RoadmapStageEvidence      `json:"stages"`
+	Number          int                         `json:"number" minimum:"1"`
+	Title           string                      `json:"title,omitempty"`
+	IssueState      string                      `json:"issueState"`
+	Scope           TrackerDependencyGraphScope `json:"scope" enum:"child,prerequisite,root"`
+	ParentIssue     int                         `json:"parentIssue,omitempty" minimum:"1"`
+	BlockedBy       []int                       `json:"blockedBy"`
+	ResolverState   TrackerDependencyGraphState `json:"resolverState" enum:"READY,BLOCKED,RUNNING,DONE,ERROR"`
+	ReleaseEligible bool                        `json:"releaseEligible"`
+	Reason          string                      `json:"reason"`
+	Blockers        []string                    `json:"blockers"`
+	Dispatch        RoadmapDispatchState        `json:"dispatch" enum:"undispatched,dispatched"`
+	// AttemptCount and PullRequestCount are lower bounds when the matching
+	// *Truncated flag is true: the resolver caps linked sessions and the
+	// roadmap caps pull requests per attempt.
+	AttemptCount          int                    `json:"attemptCount"`
+	PullRequestCount      int                    `json:"pullRequestCount"`
+	AttemptsTruncated     bool                   `json:"attemptsTruncated"`
+	PullRequestsTruncated bool                   `json:"pullRequestsTruncated"`
+	Stages                []RoadmapStageEvidence `json:"stages"`
 }
 
 // RoadmapGraphStatus carries the dependency resolver's freshness fields

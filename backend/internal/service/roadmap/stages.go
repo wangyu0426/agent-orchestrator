@@ -101,6 +101,10 @@ func (b stageBuilder) buildTest(pr domain.PullRequest, checks []domain.PullReque
 		return b.make(domain.RoadmapStageBuildTest, domain.RoadmapStatusFailed, domain.RoadmapEvidenceCurrent, "checks_failed", obs, facts)
 	case pending > 0:
 		return b.make(domain.RoadmapStageBuildTest, domain.RoadmapStatusActive, domain.RoadmapEvidenceCurrent, "checks_running", obs, facts)
+	case cancelled > 0:
+		// A cancellation beside passing checks is inconclusive: AO cannot tell
+		// whether a later run superseded it.
+		return b.make(domain.RoadmapStageBuildTest, domain.RoadmapStatusUnknown, domain.RoadmapEvidenceCurrent, "checks_cancelled", obs, facts)
 	case passed > 0:
 		return b.make(domain.RoadmapStageBuildTest, domain.RoadmapStatusPassed, domain.RoadmapEvidenceCurrent, "checks_passed", obs, facts)
 	}
@@ -317,8 +321,8 @@ func (b stageBuilder) merge(pr domain.PullRequest) domain.RoadmapStageEvidence {
 // rollup picks the issue's current pull request and reports its stages next to
 // the issue-level intake and implementation stages. Every attempt and PR is
 // still available in the issue detail.
-func rollup(view domain.TrackerDependencyGraphView, issue domain.TrackerDependencyGraphIssue, attempts []domain.RoadmapAttempt) []domain.RoadmapStageEvidence {
-	out := []domain.RoadmapStageEvidence{intake(view, issue, len(attempts) > 0)}
+func rollup(view domain.TrackerDependencyGraphView, issue domain.TrackerDependencyGraphIssue, attempts []domain.RoadmapAttempt, sessionsUnreadable bool) []domain.RoadmapStageEvidence {
+	out := []domain.RoadmapStageEvidence{intake(view, issue, len(issue.SessionIDs) > 0)}
 	var cur *domain.RoadmapPullRequest
 	var owner *domain.RoadmapAttempt
 	for i := range attempts {
@@ -341,6 +345,11 @@ func rollup(view domain.TrackerDependencyGraphView, issue domain.TrackerDependen
 	case owner != nil:
 		out = append(out, owner.Implementation)
 		out = append(out, cur.Stages...)
+	case len(attempts) == 0 && sessionsUnreadable && len(issue.SessionIDs) > 0:
+		// Sessions are linked but could not be read: not evidence of "no PR".
+		impl := domain.RoadmapStageEvidence{Stage: domain.RoadmapStageImplementation, Status: domain.RoadmapStatusError, EvidenceState: domain.RoadmapEvidenceError, Reason: "evidence_read_failed"}
+		out = append(out, impl)
+		out = append(out, none("evidence_read_failed", domain.RoadmapStatusError, domain.RoadmapEvidenceError)...)
 	case len(attempts) > 0:
 		out = append(out, attempts[len(attempts)-1].Implementation)
 		// An unreadable PR list is not evidence that no PR exists.

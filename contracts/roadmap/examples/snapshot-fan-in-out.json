@@ -34,6 +34,8 @@
       "dispatch": "undispatched",
       "attemptCount": 0,
       "pullRequestCount": 0,
+      "attemptsTruncated": false,
+      "pullRequestsTruncated": false,
       "stages": [
         {
           "stage": "intake",
@@ -100,6 +102,8 @@
       "dispatch": "dispatched",
       "attemptCount": 1,
       "pullRequestCount": 1,
+      "attemptsTruncated": false,
+      "pullRequestsTruncated": false,
       "stages": [
         {
           "stage": "intake",
@@ -199,6 +203,8 @@
       "dispatch": "dispatched",
       "attemptCount": 2,
       "pullRequestCount": 2,
+      "attemptsTruncated": false,
+      "pullRequestsTruncated": false,
       "stages": [
         {
           "stage": "intake",
@@ -307,6 +313,8 @@
       "dispatch": "undispatched",
       "attemptCount": 0,
       "pullRequestCount": 0,
+      "attemptsTruncated": false,
+      "pullRequestsTruncated": false,
       "stages": [
         {
           "stage": "intake",
@@ -372,6 +380,8 @@
       "dispatch": "undispatched",
       "attemptCount": 0,
       "pullRequestCount": 0,
+      "attemptsTruncated": false,
+      "pullRequestsTruncated": false,
       "stages": [
         {
           "stage": "intake",
@@ -438,6 +448,8 @@
       "dispatch": "undispatched",
       "attemptCount": 0,
       "pullRequestCount": 0,
+      "attemptsTruncated": false,
+      "pullRequestsTruncated": false,
       "stages": [
         {
           "stage": "intake",

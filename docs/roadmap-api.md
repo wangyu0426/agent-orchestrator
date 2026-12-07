@@ -89,8 +89,17 @@ a stage can be satisfied while another is not. Each carries:
 | `human_gate` | Latest non-bot review per author on the current head; an approval on an older head is `stale`. |
 | `merge` | Merged, closed, draft, or the stored mergeability. |
 
-Evidence that cannot be read yields `error` for that stage only; the response
-still succeeds.
+A cancelled check on the current head keeps `build_test` at `unknown`
+(`checks_cancelled`) even beside passing checks, because AO cannot tell whether
+a later run superseded it.
+
+Evidence that cannot be read yields `error` for the affected stages only; the
+response still succeeds. If the project's session list cannot be read, the graph
+is still returned and issues with linked sessions report `evidence_read_failed`
+(their detail `attempts` is empty); undispatched issues are unaffected.
+
+On the issue summary, `attemptCount` and `pullRequestCount` are lower bounds when
+`attemptsTruncated` or `pullRequestsTruncated` is true.
 
 ## Attempts, pull requests, and providers
 

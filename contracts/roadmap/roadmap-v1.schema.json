@@ -149,6 +149,9 @@
         "attemptCount": {
           "type": "integer"
         },
+        "attemptsTruncated": {
+          "type": "boolean"
+        },
         "blockedBy": {
           "items": {
             "type": "integer"
@@ -181,6 +184,9 @@
         },
         "pullRequestCount": {
           "type": "integer"
+        },
+        "pullRequestsTruncated": {
+          "type": "boolean"
         },
         "reason": {
           "type": "string"
@@ -228,6 +234,8 @@
         "dispatch",
         "attemptCount",
         "pullRequestCount",
+        "attemptsTruncated",
+        "pullRequestsTruncated",
         "stages"
       ],
       "type": "object"

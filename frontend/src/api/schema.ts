@@ -8683,6 +8683,7 @@ export interface components {
         };
         RoadmapIssueSummary: {
             attemptCount: number;
+            attemptsTruncated: boolean;
             blockedBy: number[];
             blockers: string[];
             /** @enum {string} */
@@ -8691,6 +8692,7 @@ export interface components {
             number: number;
             parentIssue?: number;
             pullRequestCount: number;
+            pullRequestsTruncated: boolean;
             reason: string;
             releaseEligible: boolean;
             /** @enum {string} */
