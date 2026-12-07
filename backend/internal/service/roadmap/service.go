@@ -123,12 +123,13 @@ func (s *Service) Issue(ctx context.Context, projectID domain.ProjectID, number 
 	ev := s.newEvidence(ctx, projectID)
 	summary, attempts := ev.card(ctx, view, *found)
 	return domain.RoadmapIssueDetail{
-		Version:           domain.RoadmapContractVersion,
-		ProjectID:         projectID,
-		Graph:             graphStatus(view),
-		Issue:             summary,
-		Attempts:          attempts,
-		AttemptsTruncated: found.SessionIDsTruncated,
+		Version:             domain.RoadmapContractVersion,
+		ProjectID:           projectID,
+		Graph:               graphStatus(view),
+		Issue:               summary,
+		AttemptsUnavailable: summary.AttemptsUnavailable,
+		Attempts:            attempts,
+		AttemptsTruncated:   found.SessionIDsTruncated,
 	}, nil
 }
 
@@ -274,7 +275,14 @@ func (e *evidence) attempt(ctx context.Context, rec domain.SessionRecord) domain
 	updated := rec.UpdatedAt.UTC()
 	prs, prErr := e.store.ListPRsBySession(ctx, rec.ID)
 	runs, runErr := e.store.ListReviewRunsBySession(ctx, rec.ID)
-	sort.SliceStable(prs, func(i, j int) bool { return prs[i].ObservedAt.After(prs[j].ObservedAt) })
+	// Keep the rollup candidate under the cap: unfinished PRs first, then
+	// merged, then closed, newest first within each.
+	sort.SliceStable(prs, func(i, j int) bool {
+		if ri, rj := currentRank(prState(prs[i])), currentRank(prState(prs[j])); ri != rj {
+			return ri > rj
+		}
+		return prs[i].ObservedAt.After(prs[j].ObservedAt)
+	})
 	if len(prs) > domain.RoadmapMaxPRsPerAttempt {
 		prs = prs[:domain.RoadmapMaxPRsPerAttempt]
 		a.PullRequestsTruncated = true

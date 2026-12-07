@@ -571,3 +571,47 @@ func TestChecksWithoutCommitHashAreNotHeadEvidence(t *testing.T) {
 		t.Fatalf("facts: %+v", bt.Facts)
 	}
 }
+
+func TestDetailEnvelopeCarriesUnavailableAttempts(t *testing.T) {
+	g, st := scenario()
+	st.sessions = st.sessions[1:]
+	d, _ := roadmap.New(g, st).Issue(context.Background(), "demo", 101)
+	if d.AttemptsUnavailable != 1 || d.Issue.AttemptsUnavailable != 1 {
+		t.Fatalf("envelope=%d issue=%d", d.AttemptsUnavailable, d.Issue.AttemptsUnavailable)
+	}
+}
+
+func TestReviewsWithoutHeadAreNotCurrentEvidence(t *testing.T) {
+	g, st := scenario()
+	const open = "https://example.invalid/demo/pull/211"
+	st.threads[open] = nil
+	st.reviews[open] = []domain.PullRequestReview{{ID: "legacy", Author: "bob", State: domain.ReviewApproved, SubmittedAt: t0}}
+	st.prs["s-102-codex"][0].Review = domain.ReviewNone
+	d, _ := roadmap.New(g, st).Issue(context.Background(), "demo", 102)
+	hg := stage(t, d.Attempts[1].PullRequests[0].Stages, domain.RoadmapStageHumanGate)
+	want(t, hg, domain.RoadmapStatusUnknown, domain.RoadmapEvidenceUnknown, "reviews_not_attributed_to_head")
+	st.reviews[open] = []domain.PullRequestReview{{ID: "legacy", Author: "bob", State: domain.ReviewChangesRequest, SubmittedAt: t0}}
+	st.prs["s-102-codex"][0].ReviewPartial = false
+	d, _ = roadmap.New(g, st).Issue(context.Background(), "demo", 102)
+	cm := stage(t, d.Attempts[1].PullRequests[0].Stages, domain.RoadmapStageCommentsRework)
+	want(t, cm, domain.RoadmapStatusUnknown, domain.RoadmapEvidenceUnknown, "reviews_not_attributed_to_head")
+}
+
+func TestOlderOpenPRSurvivesCapAndDrivesRollup(t *testing.T) {
+	g, st := scenario()
+	var prs []domain.PullRequest
+	for i := 0; i < domain.RoadmapMaxPRsPerAttempt+3; i++ {
+		prs = append(prs, domain.PullRequest{URL: "https://example.invalid/demo/pull/" + itoa(700+i), Number: 700 + i, Merged: true, ObservedAt: t0.Add(time.Duration(10+i) * time.Hour)})
+	}
+	prs = append(prs, domain.PullRequest{URL: "https://example.invalid/demo/pull/799", Number: 799, ObservedAt: t0, CI: domain.CIPending})
+	st.prs["s-102-codex"] = prs
+	out, _ := roadmap.New(g, st).Snapshot(context.Background(), "demo", roadmap.SnapshotQuery{})
+	for _, i := range out.Issues {
+		if i.Number == 102 {
+			if !i.PullRequestsTruncated {
+				t.Fatal("expected truncation")
+			}
+			want(t, stage(t, i.Stages, domain.RoadmapStageCI), domain.RoadmapStatusActive, domain.RoadmapEvidenceCurrent, "ci_pending")
+		}
+	}
+}

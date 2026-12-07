@@ -214,20 +214,23 @@ func (b stageBuilder) comments(pr domain.PullRequest, reviews []domain.PullReque
 			unresolved++
 		}
 	}
-	var olderChanges, headChanges int
+	var olderChanges, headChanges, unattributedChanges int
 	for _, r := range reviews {
 		if r.State != domain.ReviewChangesRequest {
 			continue
 		}
-		if r.TargetSHA != "" && !sameSHA(r.TargetSHA, pr.HeadSHA) {
-			olderChanges++
-		} else {
+		switch {
+		case r.TargetSHA == "":
+			unattributedChanges++
+		case sameSHA(r.TargetSHA, pr.HeadSHA):
 			headChanges++
+		default:
+			olderChanges++
 		}
 	}
 	facts := map[string]int{
 		"threads_total": len(threads), "threads_unresolved": unresolved, "feedback_active": len(feedback),
-		"changes_requested_on_head": headChanges, "changes_requested_older_heads": olderChanges,
+		"changes_requested_on_head": headChanges, "changes_requested_older_heads": olderChanges, "changes_requested_unattributed": unattributedChanges,
 	}
 	obs := pr.ReviewObservedAt
 	state := domain.RoadmapEvidenceCurrent
@@ -239,6 +242,9 @@ func (b stageBuilder) comments(pr domain.PullRequest, reviews []domain.PullReque
 		return b.make(domain.RoadmapStageCommentsRework, domain.RoadmapStatusAttention, state, "unresolved_comments", obs, facts)
 	case headChanges > 0:
 		return b.make(domain.RoadmapStageCommentsRework, domain.RoadmapStatusAttention, state, "changes_requested_on_head", obs, facts)
+	case unattributedChanges > 0:
+		// A change request with no recorded head may still apply to this one.
+		return b.make(domain.RoadmapStageCommentsRework, domain.RoadmapStatusUnknown, domain.RoadmapEvidenceUnknown, "reviews_not_attributed_to_head", obs, facts)
 	case pr.ReviewObservedAt.IsZero():
 		return b.make(domain.RoadmapStageCommentsRework, domain.RoadmapStatusUnknown, domain.RoadmapEvidenceUnknown, "reviews_not_observed", time.Time{}, facts)
 	case pr.ReviewPartial:
@@ -263,31 +269,39 @@ func (b stageBuilder) humanGate(pr domain.PullRequest, reviews []domain.PullRequ
 	type verdict struct {
 		at    time.Time
 		state domain.ReviewDecision
-		head  bool
+		attr  int // 0 current head, 1 older head, 2 no recorded head
 	}
 	latestByAuthor := map[string]verdict{}
 	for _, r := range reviews {
 		if r.IsBot {
 			continue
 		}
-		head := r.TargetSHA == "" || sameSHA(r.TargetSHA, pr.HeadSHA)
+		attr := 1
+		switch {
+		case r.TargetSHA == "":
+			attr = 2
+		case sameSHA(r.TargetSHA, pr.HeadSHA):
+			attr = 0
+		}
 		cur, ok := latestByAuthor[r.Author]
 		if !ok || r.SubmittedAt.After(cur.at) {
-			latestByAuthor[r.Author] = verdict{r.SubmittedAt, r.State, head}
+			latestByAuthor[r.Author] = verdict{r.SubmittedAt, r.State, attr}
 		}
 	}
-	var changes, approved, olderApproved int
+	var changes, approved, olderApproved, unattributed int
 	for _, v := range latestByAuthor {
 		switch {
-		case v.head && v.state == domain.ReviewChangesRequest:
+		case v.attr == 0 && v.state == domain.ReviewChangesRequest:
 			changes++
-		case v.head && v.state == domain.ReviewApproved:
+		case v.attr == 0 && v.state == domain.ReviewApproved:
 			approved++
-		case !v.head && v.state == domain.ReviewApproved:
+		case v.attr == 1 && v.state == domain.ReviewApproved:
 			olderApproved++
+		case v.attr == 2 && (v.state == domain.ReviewApproved || v.state == domain.ReviewChangesRequest):
+			unattributed++
 		}
 	}
-	facts := map[string]int{"human_reviewers": len(latestByAuthor), "approved_on_head": approved, "changes_requested_on_head": changes, "approved_older_head": olderApproved}
+	facts := map[string]int{"human_reviewers": len(latestByAuthor), "approved_on_head": approved, "changes_requested_on_head": changes, "approved_older_head": olderApproved, "verdicts_unattributed": unattributed}
 	switch {
 	case changes > 0:
 		return b.make(domain.RoadmapStageHumanGate, domain.RoadmapStatusAttention, domain.RoadmapEvidenceCurrent, "human_changes_requested", obs, facts)
@@ -297,6 +311,8 @@ func (b stageBuilder) humanGate(pr domain.PullRequest, reviews []domain.PullRequ
 		return b.make(domain.RoadmapStageHumanGate, domain.RoadmapStatusPending, domain.RoadmapEvidenceStale, "approval_on_older_head", obs, facts)
 	case pr.Review == domain.ReviewRequired:
 		return b.make(domain.RoadmapStageHumanGate, domain.RoadmapStatusAttention, domain.RoadmapEvidenceCurrent, "awaiting_human_review", obs, facts)
+	case unattributed > 0:
+		return b.make(domain.RoadmapStageHumanGate, domain.RoadmapStatusUnknown, domain.RoadmapEvidenceUnknown, "reviews_not_attributed_to_head", obs, facts)
 	case pr.ReviewObservedAt.IsZero():
 		return b.make(domain.RoadmapStageHumanGate, domain.RoadmapStatusUnknown, domain.RoadmapEvidenceUnknown, "reviews_not_observed", time.Time{}, facts)
 	}

@@ -159,6 +159,7 @@
           "facts": {
             "changes_requested_older_heads": 0,
             "changes_requested_on_head": 0,
+            "changes_requested_unattributed": 0,
             "feedback_active": 0,
             "threads_total": 0,
             "threads_unresolved": 0
@@ -264,6 +265,7 @@
           "facts": {
             "changes_requested_older_heads": 1,
             "changes_requested_on_head": 0,
+            "changes_requested_unattributed": 0,
             "feedback_active": 0,
             "threads_total": 2,
             "threads_unresolved": 1
@@ -288,7 +290,8 @@
             "approved_older_head": 1,
             "approved_on_head": 0,
             "changes_requested_on_head": 0,
-            "human_reviewers": 2
+            "human_reviewers": 2,
+            "verdicts_unattributed": 0
           }
         },
         {
