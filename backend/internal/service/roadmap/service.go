@@ -314,6 +314,10 @@ func implementation(rec domain.SessionRecord, hasPR bool, prErr error, updated *
 		ev.Status, ev.Reason = domain.RoadmapStatusPassed, "artifact_delivered"
 	case rec.IsTerminated:
 		ev.Status, ev.Reason = domain.RoadmapStatusAttention, "ended_without_pull_request"
+	case rec.Activity.State == domain.ActivityWaitingInput:
+		ev.Status, ev.Reason = domain.RoadmapStatusAttention, "waiting_for_input"
+	case rec.Activity.State == domain.ActivityBlocked:
+		ev.Status, ev.Reason = domain.RoadmapStatusAttention, "blocked_on_decision"
 	default:
 		ev.Status, ev.Reason = domain.RoadmapStatusActive, "session_running"
 	}

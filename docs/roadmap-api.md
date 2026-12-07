@@ -81,7 +81,7 @@ a stage can be satisfied while another is not. Each carries:
 | Stage | Evidence |
 | --- | --- |
 | `intake` | Resolver state and linked sessions (`awaiting_dispatch`, `blocked_by_prerequisites`, `dispatched`, `completed`). Stale when the graph is not fresh. |
-| `implementation` | Per attempt: PR opened, artifact delivered, running, or ended without a PR. |
+| `implementation` | Per attempt: PR opened, artifact delivered, running, paused on the user (`waiting_for_input`, `blocked_on_decision`; `attention`), or ended without a PR. |
 | `build_test` | Individual check runs recorded for the exact head. Checks for another head are counted separately (`checks_other_head`) and never satisfy the current head. A check with an unknown status keeps the stage `unknown` (`checks_unknown_status`); skipped checks are non-blocking (a head whose checks are all skipped reports `passed` / `checks_skipped`). Checks stored without a commit hash are counted as `checks_unattributed` and are not head evidence (`checks_not_attributed_to_head`). |
 | `ci` | The provider's aggregate CI state and its observation time; `stale` when every stored check is for another head. |
 | `review` | AO review passes (`reviewRuns`). The newest pass per reviewer harness on the current head decides; the stage is computed from every stored run (only the listed `reviewRuns` are capped); passes on older heads yield `stale`/`reviewed_older_head`. |

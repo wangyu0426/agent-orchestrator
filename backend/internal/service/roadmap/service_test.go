@@ -854,3 +854,22 @@ func TestLaterApprovalClearsEarlierChangeRequestInCommentsStage(t *testing.T) {
 	d, _ = roadmap.New(g, st).Issue(context.Background(), "demo", 102)
 	want(t, stage(t, d.Attempts[1].PullRequests[0].Stages, domain.RoadmapStageCommentsRework), domain.RoadmapStatusAttention, domain.RoadmapEvidenceCurrent, "changes_requested_on_head")
 }
+
+func TestPausedSessionIsAttentionNotActive(t *testing.T) {
+	for state, reason := range map[domain.ActivityState]string{
+		domain.ActivityWaitingInput: "waiting_for_input",
+		domain.ActivityBlocked:      "blocked_on_decision",
+		domain.ActivityIdle:         "session_running",
+	} {
+		g, st := scenario()
+		st.prs["s-102-codex"] = nil
+		st.sessions[2].Activity.State = state
+		d, _ := roadmap.New(g, st).Issue(context.Background(), "demo", 102)
+		impl := d.Attempts[1].Implementation
+		wantStatus := domain.RoadmapStatusAttention
+		if state == domain.ActivityIdle {
+			wantStatus = domain.RoadmapStatusActive
+		}
+		want(t, impl, wantStatus, domain.RoadmapEvidenceCurrent, reason)
+	}
+}
