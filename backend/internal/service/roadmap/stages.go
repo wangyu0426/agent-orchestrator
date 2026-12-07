@@ -185,7 +185,9 @@ func (b stageBuilder) review(rec domain.SessionRecord, pr domain.PullRequest, ru
 			// No recorded target: not proof of an older head.
 			unattributed++
 			unattrObs = latest(unattrObs, t)
-			if r.Verdict == domain.VerdictChangesRequested {
+			// A targetless change request, failure, or running pass may belong
+			// to this head, so it keeps an on-head approval from passing.
+			if r.Verdict == domain.VerdictChangesRequested || r.Status == domain.ReviewRunFailed || r.Status == domain.ReviewRunRunning {
 				unattributedChanges++
 				unattrChangesObs = latest(unattrChangesObs, t)
 			}
@@ -253,7 +255,8 @@ func (b stageBuilder) review(rec domain.SessionRecord, pr domain.PullRequest, ru
 	case running > 0:
 		return b.make(domain.RoadmapStageReview, domain.RoadmapStatusActive, domain.RoadmapEvidenceCurrent, "review_running", runningT, facts)
 	case unattributedChanges > 0:
-		// A change request with no recorded head may apply to this one.
+		// A change request, failure, or running pass with no recorded head may
+		// apply to this one.
 		return b.make(domain.RoadmapStageReview, domain.RoadmapStatusUnknown, domain.RoadmapEvidenceUnknown, "reviews_not_attributed_to_head", unattrChangesObs, facts)
 	case approved > 0 && other == 0:
 		return b.make(domain.RoadmapStageReview, domain.RoadmapStatusPassed, domain.RoadmapEvidenceCurrent, "approved_on_head", approvedT, facts)

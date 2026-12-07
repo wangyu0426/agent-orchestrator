@@ -1016,3 +1016,18 @@ func TestReviewObservedAtComesFromTheDecidingRuns(t *testing.T) {
 		t.Fatalf("observedAt = %v, want %v", rv.ObservedAt, done)
 	}
 }
+
+func TestUnattributedFailedOrRunningReviewBlocksOnHeadApproval(t *testing.T) {
+	g, st := scenario()
+	const open = "https://example.invalid/demo/pull/211"
+	ok := domain.ReviewRun{ID: "ok", Harness: "claude-code", PRURL: open, TargetSHA: "head2", Status: domain.ReviewRunComplete, Verdict: domain.VerdictApproved, CreatedAt: t0}
+	for _, status := range []domain.ReviewRunStatus{domain.ReviewRunFailed, domain.ReviewRunRunning} {
+		st.runs["s-102-codex"] = []domain.ReviewRun{ok, {ID: "legacy", Harness: "codex", PRURL: open, Status: status, CreatedAt: t0.Add(time.Hour)}}
+		d, _ := roadmap.New(g, st).Issue(context.Background(), "demo", 102)
+		want(t, stage(t, d.Attempts[1].PullRequests[0].Stages, domain.RoadmapStageReview), domain.RoadmapStatusUnknown, domain.RoadmapEvidenceUnknown, "reviews_not_attributed_to_head")
+	}
+	// A cancelled or approved targetless run does not block the approval.
+	st.runs["s-102-codex"] = []domain.ReviewRun{ok, {ID: "legacy", Harness: "codex", PRURL: open, Status: domain.ReviewRunCancelled, CreatedAt: t0.Add(time.Hour)}}
+	d, _ := roadmap.New(g, st).Issue(context.Background(), "demo", 102)
+	want(t, stage(t, d.Attempts[1].PullRequests[0].Stages, domain.RoadmapStageReview), domain.RoadmapStatusPassed, domain.RoadmapEvidenceCurrent, "approved_on_head")
+}
