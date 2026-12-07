@@ -84,9 +84,9 @@ a stage can be satisfied while another is not. Each carries:
 | `implementation` | Per attempt: PR opened, artifact delivered, running, or ended without a PR. |
 | `build_test` | Individual check runs recorded for the exact head. Checks for another head are counted separately (`checks_other_head`) and never satisfy the current head. Checks stored without a commit hash are counted as `checks_unattributed` and are not head evidence (`checks_not_attributed_to_head`). |
 | `ci` | The provider's aggregate CI state and its observation time; `stale` when every stored check is for another head. |
-| `review` | AO review passes (`reviewRuns`). The newest pass per reviewer harness on the current head decides; passes on older heads yield `stale`/`reviewed_older_head`. |
+| `review` | AO review passes (`reviewRuns`). The newest pass per reviewer harness on the current head decides; the stage is computed from every stored run (only the listed `reviewRuns` are capped); passes on older heads yield `stale`/`reviewed_older_head`. |
 | `comments_rework` | Unresolved actionable review threads and active `/ao review-feedback` items; a changes-requested review on the current head keeps the stage at `attention` (`changes_requested_on_head`) even with no open thread; those on older heads are only counted. `partial` when the provider thread window was capped. |
-| `human_gate` | Latest non-bot review per author on the current head; an approval on an older head is `stale`. A review stored without a head SHA is never current evidence (`reviews_not_attributed_to_head`); the same holds for `comments_rework`. |
+| `human_gate` | Latest non-bot review per author on the current head; an approval on an older head is `stale`. Approvals do not pass the gate while the provider's aggregate review state is still `required` (`approval_insufficient`). A review stored without a head SHA is never current evidence (`reviews_not_attributed_to_head`); the same holds for `comments_rework`. |
 | `merge` | Merged, closed, draft, or the stored mergeability. |
 
 A cancelled check on the current head keeps `build_test` at `unknown`

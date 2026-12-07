@@ -648,3 +648,30 @@ func (f perSessionFail) ListPRsBySession(ctx context.Context, id domain.SessionI
 	}
 	return f.fakeStore.ListPRsBySession(ctx, id)
 }
+
+func TestHumanGateRespectsProviderRequirement(t *testing.T) {
+	g, st := scenario()
+	const open = "https://example.invalid/demo/pull/211"
+	st.reviews[open] = []domain.PullRequestReview{{ID: "a", Author: "bob", State: domain.ReviewApproved, TargetSHA: "head2", SubmittedAt: t0}}
+	d, _ := roadmap.New(g, st).Issue(context.Background(), "demo", 102) // provider review still required
+	want(t, stage(t, d.Attempts[1].PullRequests[0].Stages, domain.RoadmapStageHumanGate), domain.RoadmapStatusAttention, domain.RoadmapEvidenceCurrent, "approval_insufficient")
+	st.prs["s-102-codex"][0].Review = domain.ReviewApproved
+	d, _ = roadmap.New(g, st).Issue(context.Background(), "demo", 102)
+	want(t, stage(t, d.Attempts[1].PullRequests[0].Stages, domain.RoadmapStageHumanGate), domain.RoadmapStatusPassed, domain.RoadmapEvidenceCurrent, "human_approved")
+}
+
+func TestReviewStageUsesRunsBeyondTheListCap(t *testing.T) {
+	g, st := scenario()
+	const open = "https://example.invalid/demo/pull/211"
+	runs := []domain.ReviewRun{{ID: "old-changes", Harness: "codex", PRURL: open, TargetSHA: "head2", Status: domain.ReviewRunComplete, Verdict: domain.VerdictChangesRequested, CreatedAt: t0}}
+	for i := 0; i < domain.RoadmapMaxReviewRunsPerPR+2; i++ {
+		runs = append(runs, domain.ReviewRun{ID: itoa(i), Harness: "claude-code", PRURL: open, TargetSHA: "head2", Status: domain.ReviewRunComplete, Verdict: domain.VerdictApproved, CreatedAt: t0.Add(time.Duration(i+1) * time.Hour)})
+	}
+	st.runs["s-102-codex"] = runs
+	d, _ := roadmap.New(g, st).Issue(context.Background(), "demo", 102)
+	pr := d.Attempts[1].PullRequests[0]
+	if !pr.ReviewRunsTruncated || len(pr.ReviewRuns) != domain.RoadmapMaxReviewRunsPerPR {
+		t.Fatalf("list cap: %d %v", len(pr.ReviewRuns), pr.ReviewRunsTruncated)
+	}
+	want(t, stage(t, pr.Stages, domain.RoadmapStageReview), domain.RoadmapStatusAttention, domain.RoadmapEvidenceCurrent, "changes_requested_on_head")
+}

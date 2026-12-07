@@ -34,11 +34,13 @@ func (e *evidence) pullRequest(ctx context.Context, rec domain.SessionRecord, pr
 		BaseBranch: pr.TargetBranch, MergeCommitSha: pr.MergeCommitSHA, ObservedAt: timePtr(pr.ObservedAt),
 		ReviewRuns: []domain.RoadmapReviewRun{},
 	}
-	if len(prRuns) > domain.RoadmapMaxReviewRunsPerPR {
-		prRuns = prRuns[:domain.RoadmapMaxReviewRunsPerPR]
+	// The stage is judged from every run; only the serialized list is capped.
+	listed := prRuns
+	if len(listed) > domain.RoadmapMaxReviewRunsPerPR {
+		listed = listed[:domain.RoadmapMaxReviewRunsPerPR]
 		out.ReviewRunsTruncated = true
 	}
-	for _, r := range prRuns {
+	for _, r := range listed {
 		out.ReviewRuns = append(out.ReviewRuns, domain.RoadmapReviewRun{
 			ID: r.ID, ReviewerHarness: string(r.Harness), TargetSha: r.TargetSHA, HeadCurrent: sameSHA(r.TargetSHA, pr.HeadSHA),
 			Status: string(r.Status), Verdict: string(r.Verdict), TriggerSource: string(r.TriggerSource),
@@ -305,6 +307,10 @@ func (b stageBuilder) humanGate(pr domain.PullRequest, reviews []domain.PullRequ
 	switch {
 	case changes > 0:
 		return b.make(domain.RoadmapStageHumanGate, domain.RoadmapStatusAttention, domain.RoadmapEvidenceCurrent, "human_changes_requested", obs, facts)
+	case approved > 0 && pr.Review == domain.ReviewRequired:
+		// The provider still counts the gate as outstanding (for example one
+		// of two required approvals).
+		return b.make(domain.RoadmapStageHumanGate, domain.RoadmapStatusAttention, domain.RoadmapEvidenceCurrent, "approval_insufficient", obs, facts)
 	case approved > 0:
 		return b.make(domain.RoadmapStageHumanGate, domain.RoadmapStatusPassed, domain.RoadmapEvidenceCurrent, "human_approved", obs, facts)
 	case olderApproved > 0:
