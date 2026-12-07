@@ -860,6 +860,7 @@ func TestPausedSessionIsAttentionNotActive(t *testing.T) {
 		domain.ActivityWaitingInput: "waiting_for_input",
 		domain.ActivityBlocked:      "blocked_on_decision",
 		domain.ActivityIdle:         "session_running",
+		domain.ActivityExited:       "ended_without_pull_request",
 	} {
 		g, st := scenario()
 		st.prs["s-102-codex"] = nil

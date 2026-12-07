@@ -334,7 +334,8 @@ func implementation(rec domain.SessionRecord, hasPR bool, prErr error, updated *
 		ev.Status, ev.Reason = domain.RoadmapStatusPassed, "pull_request_opened"
 	case rec.OutputType.HasArtifact():
 		ev.Status, ev.Reason = domain.RoadmapStatusPassed, "artifact_delivered"
-	case rec.IsTerminated:
+	case rec.IsTerminated || rec.Activity.State == domain.ActivityExited:
+		// An explicit agent exit ends the attempt even if the row is not terminated.
 		ev.Status, ev.Reason = domain.RoadmapStatusAttention, "ended_without_pull_request"
 	case rec.Activity.State == domain.ActivityWaitingInput:
 		ev.Status, ev.Reason = domain.RoadmapStatusAttention, "waiting_for_input"
