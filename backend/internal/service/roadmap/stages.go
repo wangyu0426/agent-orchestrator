@@ -72,7 +72,7 @@ func (b stageBuilder) buildTest(pr domain.PullRequest, checks []domain.PullReque
 	if len(checks) == 0 {
 		return b.make(domain.RoadmapStageBuildTest, domain.RoadmapStatusUnknown, domain.RoadmapEvidenceUnknown, "no_checks_observed", time.Time{}, nil)
 	}
-	var onHead, other, unattributed, passed, failed, pending, cancelled int
+	var onHead, other, unattributed, passed, failed, pending, cancelled, skipped, unknown int
 	for _, c := range checks {
 		switch {
 		case c.CommitHash == "":
@@ -93,9 +93,14 @@ func (b stageBuilder) buildTest(pr domain.PullRequest, checks []domain.PullReque
 			pending++
 		case domain.PRCheckCancelled:
 			cancelled++
+		case domain.PRCheckSkipped:
+			skipped++
+		default:
+			// Unknown or unrecognized: never assume it is non-blocking.
+			unknown++
 		}
 	}
-	facts := map[string]int{"checks_on_head": onHead, "checks_other_head": other, "checks_unattributed": unattributed, "passed": passed, "failed": failed, "pending": pending, "cancelled": cancelled}
+	facts := map[string]int{"checks_on_head": onHead, "checks_other_head": other, "checks_unattributed": unattributed, "passed": passed, "failed": failed, "pending": pending, "cancelled": cancelled, "skipped": skipped, "unknown": unknown}
 	if obs.IsZero() {
 		for _, c := range checks {
 			obs = latest(obs, c.CreatedAt)
@@ -114,6 +119,8 @@ func (b stageBuilder) buildTest(pr domain.PullRequest, checks []domain.PullReque
 		// A cancellation beside passing checks is inconclusive: AO cannot tell
 		// whether a later run superseded it.
 		return b.make(domain.RoadmapStageBuildTest, domain.RoadmapStatusUnknown, domain.RoadmapEvidenceCurrent, "checks_cancelled", obs, facts)
+	case unknown > 0:
+		return b.make(domain.RoadmapStageBuildTest, domain.RoadmapStatusUnknown, domain.RoadmapEvidenceCurrent, "checks_unknown_status", obs, facts)
 	case passed > 0:
 		return b.make(domain.RoadmapStageBuildTest, domain.RoadmapStatusPassed, domain.RoadmapEvidenceCurrent, "checks_passed", obs, facts)
 	}
@@ -372,15 +379,16 @@ func rollup(view domain.TrackerDependencyGraphView, issue domain.TrackerDependen
 		}
 		return res
 	}
+	// An unreadable or resolver-truncated linked attempt may own a newer PR (or
+	// the only one), so what is visible is only a partial answer.
+	incomplete := unreadable != "" || issue.SessionIDsTruncated
+	for _, a := range attempts {
+		incomplete = incomplete || a.Implementation.EvidenceState == domain.RoadmapEvidenceError
+	}
 	switch {
 	case owner != nil:
-		// An unreadable linked attempt may own a newer PR, so the visible PR is
-		// only a partial answer. Copy before degrading: the detail keeps the
-		// per-attempt evidence untouched.
-		incomplete := unreadable != ""
-		for _, a := range attempts {
-			incomplete = incomplete || a.Implementation.EvidenceState == domain.RoadmapEvidenceError
-		}
+		// Copy before degrading: the detail keeps the per-attempt evidence
+		// untouched.
 		stages := append([]domain.RoadmapStageEvidence{owner.Implementation}, cur.Stages...)
 		if incomplete {
 			for i := range stages {
@@ -404,6 +412,8 @@ func rollup(view domain.TrackerDependencyGraphView, issue domain.TrackerDependen
 		}
 		if readFailed {
 			out = append(out, none("evidence_read_failed", domain.RoadmapStatusError, domain.RoadmapEvidenceError)...)
+		} else if incomplete {
+			out = append(out, none("no_pull_request_among_readable_attempts", domain.RoadmapStatusPending, domain.RoadmapEvidencePartial)...)
 		} else {
 			out = append(out, none("no_pull_request", domain.RoadmapStatusPending, domain.RoadmapEvidenceCurrent)...)
 		}

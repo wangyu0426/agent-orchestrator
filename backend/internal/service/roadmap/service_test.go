@@ -675,3 +675,44 @@ func TestReviewStageUsesRunsBeyondTheListCap(t *testing.T) {
 	}
 	want(t, stage(t, pr.Stages, domain.RoadmapStageReview), domain.RoadmapStatusAttention, domain.RoadmapEvidenceCurrent, "changes_requested_on_head")
 }
+
+func TestUnknownCheckStatusIsNotPassed(t *testing.T) {
+	g, st := scenario()
+	const merged = "https://example.invalid/demo/pull/201"
+	st.checks[merged] = append(st.checks[merged], domain.PullRequestCheck{Name: "lint", CommitHash: "m1", Status: domain.PRCheckUnknown, CreatedAt: t0})
+	d, _ := roadmap.New(g, st).Issue(context.Background(), "demo", 101)
+	bt := stage(t, d.Attempts[0].PullRequests[0].Stages, domain.RoadmapStageBuildTest)
+	want(t, bt, domain.RoadmapStatusUnknown, domain.RoadmapEvidenceCurrent, "checks_unknown_status")
+	// Skipped checks stay non-blocking.
+	st.checks[merged][1].Status = domain.PRCheckSkipped
+	d, _ = roadmap.New(g, st).Issue(context.Background(), "demo", 101)
+	want(t, stage(t, d.Attempts[0].PullRequests[0].Stages, domain.RoadmapStageBuildTest), domain.RoadmapStatusPassed, domain.RoadmapEvidenceCurrent, "checks_passed")
+}
+
+func TestResolverTruncatedSessionsMakeRollupPartial(t *testing.T) {
+	g, st := scenario()
+	for i := range g.view.Issues {
+		if g.view.Issues[i].Number == 102 {
+			g.view.Issues[i].SessionIDsTruncated = true
+		}
+	}
+	out, _ := roadmap.New(g, st).Snapshot(context.Background(), "demo", roadmap.SnapshotQuery{})
+	for _, i := range out.Issues {
+		if i.Number == 102 {
+			want(t, stage(t, i.Stages, domain.RoadmapStageCI), domain.RoadmapStatusActive, domain.RoadmapEvidencePartial, "ci_pending")
+		}
+	}
+}
+
+func TestNoPRAmongReadableAttemptsIsPartialWhenAnotherIsMissing(t *testing.T) {
+	g, st := scenario()
+	// 102 links two sessions: drop the claude row, and give codex no PR.
+	st.sessions = []domain.SessionRecord{st.sessions[0], st.sessions[2]}
+	st.prs["s-102-codex"] = nil
+	out, _ := roadmap.New(g, st).Snapshot(context.Background(), "demo", roadmap.SnapshotQuery{})
+	for _, i := range out.Issues {
+		if i.Number == 102 {
+			want(t, stage(t, i.Stages, domain.RoadmapStageCI), domain.RoadmapStatusPending, domain.RoadmapEvidencePartial, "no_pull_request_among_readable_attempts")
+		}
+	}
+}

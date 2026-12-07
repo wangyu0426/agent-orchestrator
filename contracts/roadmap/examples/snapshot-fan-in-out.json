@@ -135,7 +135,9 @@
             "checks_unattributed": 0,
             "failed": 0,
             "passed": 1,
-            "pending": 0
+            "pending": 0,
+            "skipped": 0,
+            "unknown": 0
           }
         },
         {
@@ -239,7 +241,9 @@
             "checks_unattributed": 0,
             "failed": 0,
             "passed": 1,
-            "pending": 1
+            "pending": 1,
+            "skipped": 0,
+            "unknown": 0
           }
         },
         {
