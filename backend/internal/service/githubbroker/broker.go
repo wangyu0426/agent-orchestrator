@@ -64,6 +64,42 @@ var (
 	ErrPullRequestConflict = errors.New("githubbroker: pull request already exists in a non-open state")
 )
 
+const (
+	// AuthRejectReasonMissingCredentials indicates the request omitted a session
+	// ID or broker bearer token.
+	AuthRejectReasonMissingCredentials = "missing_credentials"
+	// AuthRejectReasonMissingGrant indicates no active broker grant is registered
+	// for the requested session ID.
+	AuthRejectReasonMissingGrant = "missing_grant"
+	// AuthRejectReasonRevokedGrant indicates the session's broker grant was revoked.
+	AuthRejectReasonRevokedGrant = "revoked_grant"
+	// AuthRejectReasonVerifierMismatch indicates the presented broker token does
+	// not match the session's current persisted verifier (for example, a stale or
+	// foreign-session credential).
+	AuthRejectReasonVerifierMismatch = "verifier_mismatch"
+	// AuthRejectReasonInactiveSession indicates the session is no longer active
+	// in durable state and its grant was revoked.
+	AuthRejectReasonInactiveSession = "inactive_session"
+)
+
+// AuthRejectionError wraps ErrUnauthorized with a sanitized diagnostic reason
+// code suitable for structured logs and error responses. It never carries raw
+// tokens, verifiers, or Authorization headers.
+type AuthRejectionError struct {
+	Reason string
+}
+
+func (e *AuthRejectionError) Error() string {
+	if e == nil || e.Reason == "" {
+		return ErrUnauthorized.Error()
+	}
+	return fmt.Sprintf("%s (%s)", ErrUnauthorized.Error(), e.Reason)
+}
+
+func (e *AuthRejectionError) Unwrap() error {
+	return ErrUnauthorized
+}
+
 // DefaultWorkerPermissions defines the least-privilege GitHub App permissions
 // minted for worker git push and generic gh/API operations. The durable session
 // policy narrows Actions read to Worker sessions and may add workflows:write for
@@ -553,7 +589,7 @@ func (b *Broker) IssueToken(ctx context.Context, req IssueRequest) (IssueRespons
 	if b == nil {
 		return IssueResponse{}, ErrDisabled
 	}
-	projectID, fullRepo, repoName, err := b.authorize(req)
+	projectID, fullRepo, repoName, err := b.authorize("issue_token", req)
 	if err != nil {
 		return IssueResponse{}, err
 	}
@@ -566,8 +602,9 @@ func (b *Broker) IssueToken(ctx context.Context, req IssueRequest) (IssueRespons
 			return IssueResponse{}, fmt.Errorf("githubbroker: verify session state: %w", checkErr)
 		}
 		if !active {
+			b.logAuthRejected("issue_token", req.SessionID, projectID, AuthRejectReasonInactiveSession)
 			b.RevokeSession(req.SessionID)
-			return IssueResponse{}, ErrUnauthorized
+			return IssueResponse{}, &AuthRejectionError{Reason: AuthRejectReasonInactiveSession}
 		}
 	}
 	permissions, err := b.workerPermissions(ctx, req.SessionID, projectID, fullRepo)
@@ -609,7 +646,7 @@ func (b *Broker) InvalidateToken(ctx context.Context, req IssueRequest) error {
 	if b == nil {
 		return ErrDisabled
 	}
-	projectID, fullRepo, repoName, err := b.authorize(req)
+	projectID, fullRepo, repoName, err := b.authorize("invalidate_token", req)
 	if err != nil {
 		return err
 	}
@@ -661,9 +698,22 @@ func workerPermissionGrantError(permissions map[string]string) error {
 	return fmt.Errorf("%w: github rejected the requested Worker App token scope; confirm the installation has access to this repository and has approved %s, then retry", ErrPermissionGrantRequired, strings.Join(requested, " and "))
 }
 
-func (b *Broker) authorize(req IssueRequest) (projectID domain.ProjectID, fullRepo, repoName string, err error) {
+func (b *Broker) logAuthRejected(operation string, sessionID domain.SessionID, projectID domain.ProjectID, reason string) {
+	if b == nil || b.logger == nil {
+		return
+	}
+	b.logger.Warn("githubbroker: rejected session authorization",
+		"operation", operation,
+		"session", sessionID,
+		"project", projectID,
+		"reason", reason,
+	)
+}
+
+func (b *Broker) authorize(operation string, req IssueRequest) (projectID domain.ProjectID, fullRepo, repoName string, err error) {
 	if strings.TrimSpace(string(req.SessionID)) == "" || strings.TrimSpace(req.BrokerToken) == "" {
-		return "", "", "", ErrUnauthorized
+		b.logAuthRejected(operation, req.SessionID, "", AuthRejectReasonMissingCredentials)
+		return "", "", "", &AuthRejectionError{Reason: AuthRejectReasonMissingCredentials}
 	}
 
 	host := strings.ToLower(strings.TrimSpace(req.Host))
@@ -673,9 +723,16 @@ func (b *Broker) authorize(req IssueRequest) (projectID domain.ProjectID, fullRe
 
 	b.mu.RLock()
 	grant, ok := b.grants[req.SessionID]
-	if !ok || grant.revoked || grant.verifier == "" {
+	if !ok {
 		b.mu.RUnlock()
-		return "", "", "", ErrUnauthorized
+		b.logAuthRejected(operation, req.SessionID, "", AuthRejectReasonMissingGrant)
+		return "", "", "", &AuthRejectionError{Reason: AuthRejectReasonMissingGrant}
+	}
+	if grant.revoked || grant.verifier == "" {
+		projectID = grant.projectID
+		b.mu.RUnlock()
+		b.logAuthRejected(operation, req.SessionID, projectID, AuthRejectReasonRevokedGrant)
+		return "", "", "", &AuthRejectionError{Reason: AuthRejectReasonRevokedGrant}
 	}
 	expected := grant.verifier
 	projectID = grant.projectID
@@ -685,7 +742,8 @@ func (b *Broker) authorize(req IssueRequest) (projectID domain.ProjectID, fullRe
 
 	presented := tokenVerifier(req.SessionID, req.BrokerToken)
 	if !hmac.Equal([]byte(expected), []byte(presented)) {
-		return "", "", "", ErrUnauthorized
+		b.logAuthRejected(operation, req.SessionID, projectID, AuthRejectReasonVerifierMismatch)
+		return "", "", "", &AuthRejectionError{Reason: AuthRejectReasonVerifierMismatch}
 	}
 
 	rawRepo := strings.TrimSpace(req.Repository)

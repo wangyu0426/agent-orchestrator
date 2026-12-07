@@ -591,12 +591,13 @@ func (m *Manager) resumeChatController(
 			return RestoreResult{}, relaunchFailed("browser capability", fmt.Errorf("%s %s: browser capability: %w", operation, rec.ID, err))
 		}
 	} else {
+		// Chat Service retains this unprivileged base environment. Launch-only
+		// credentials (GitHub broker grant and browser capability) are issued
+		// inside PrepareControllerEnv only when a fresh host is actually
+		// launched, never when reconnecting to a surviving persistent host.
 		env = m.runtimeEnvForHarness(rec.ID, rec.ProjectID, rec.IssueID, project.Config.Env, rec.Harness)
 		if err := m.applySessionTempEnv(ctx, rec.ID, env); err != nil {
 			return RestoreResult{}, relaunchFailed("temporary directory", fmt.Errorf("%s %s: %w", operation, rec.ID, err))
-		}
-		if err := m.applyGitHubBrokerEnv(ctx, rec.ID, rec.ProjectID, env); err != nil {
-			return RestoreResult{}, relaunchFailed("github credential broker", fmt.Errorf("%s %s: %w", operation, rec.ID, err))
 		}
 	}
 	if agent, ok := m.agents.Agent(rec.Harness); ok {

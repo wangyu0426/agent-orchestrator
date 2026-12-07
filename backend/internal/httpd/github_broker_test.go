@@ -240,3 +240,56 @@ func TestMountGitHubBroker_PRCreateFailsClosedWhenBrokerMissing(t *testing.T) {
 		t.Fatalf("missing broker response status=%d body=%q", rec.Code, rec.Body.String())
 	}
 }
+
+func TestMountGitHubBroker_UnauthorizedEnvelopeIncludesSanitizedReason(t *testing.T) {
+	minter := &stubTokenMinter{
+		token:     "ghs_http_diag_token_1234567890",
+		expiresAt: time.Date(2026, 12, 7, 15, 0, 0, 0, time.UTC),
+	}
+	broker, err := githubbroker.New(githubbroker.Config{
+		Provider:     minter,
+		AllowedRepos: []string{"wangyu0426/agent-orchestrator"},
+	})
+	if err != nil {
+		t.Fatalf("githubbroker.New: %v", err)
+	}
+	tok, err := broker.RegisterSession("sess-http-diag", "proj-1", []string{"wangyu0426/agent-orchestrator"})
+	if err != nil {
+		t.Fatalf("RegisterSession: %v", err)
+	}
+	r := chi.NewRouter()
+	mountGitHubBroker(r, broker)
+
+	assertUnauthorized := func(name, authHeader, body, wantReason, secret string) {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:4242/internal/github/broker/token", bytes.NewBufferString(body))
+		req.Host = "127.0.0.1:4242"
+		if authHeader != "" {
+			req.Header.Set("Authorization", authHeader)
+		}
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("%s: expected 401, got %d body=%s", name, rec.Code, rec.Body.String())
+		}
+		var payload map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+			t.Fatalf("%s: decode response: %v", name, err)
+		}
+		if payload["code"] != "GITHUB_BROKER_UNAUTHORIZED" || payload["reason"] != wantReason {
+			t.Fatalf("%s: unexpected payload %+v (want reason=%q)", name, payload, wantReason)
+		}
+		if secret != "" && strings.Contains(rec.Body.String(), secret) {
+			t.Fatalf("%s: response leaked secret %q: %s", name, secret, rec.Body.String())
+		}
+	}
+
+	assertUnauthorized("missing bearer", "", `{"session_id":"sess-http-diag"}`, githubbroker.AuthRejectReasonMissingCredentials, "")
+	assertUnauthorized("missing grant", "Bearer unknown-secret-value", `{"session_id":"sess-missing"}`, githubbroker.AuthRejectReasonMissingGrant, "unknown-secret-value")
+	assertUnauthorized("verifier mismatch", "Bearer wrong-secret-value", `{"session_id":"sess-http-diag"}`, githubbroker.AuthRejectReasonVerifierMismatch, "wrong-secret-value")
+
+	broker.SetSessionActiveChecker(func(context.Context, domain.SessionID) (bool, error) {
+		return false, nil
+	})
+	assertUnauthorized("inactive session", "Bearer "+tok, `{"session_id":"sess-http-diag"}`, githubbroker.AuthRejectReasonInactiveSession, tok)
+}

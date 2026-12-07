@@ -146,7 +146,7 @@ func (b *Broker) CreatePullRequest(ctx context.Context, req PullRequestCreateReq
 	b.createPRMu.Lock()
 	defer b.createPRMu.Unlock()
 
-	_, fullRepo, repoName, err := b.authorize(IssueRequest{
+	projectID, fullRepo, repoName, err := b.authorize("create_pull_request", IssueRequest{
 		SessionID: req.SessionID, BrokerToken: req.BrokerToken, Host: req.Host, Repository: req.Repository,
 	})
 	logFields.repository = fullRepo
@@ -166,8 +166,9 @@ func (b *Broker) CreatePullRequest(ctx context.Context, req PullRequestCreateReq
 			return reject("session_state", "GITHUB_BROKER_SESSION_LOOKUP_FAILED", fmt.Errorf("githubbroker: verify session state: %w", checkErr))
 		}
 		if !active {
+			b.logAuthRejected("create_pull_request", req.SessionID, projectID, AuthRejectReasonInactiveSession)
 			b.RevokeSession(req.SessionID)
-			return reject("session_state", "GITHUB_BROKER_UNAUTHORIZED", ErrUnauthorized)
+			return reject("session_state", "GITHUB_BROKER_UNAUTHORIZED", &AuthRejectionError{Reason: AuthRejectReasonInactiveSession})
 		}
 	}
 
@@ -483,7 +484,8 @@ func (b *Broker) workerAPI(ctx context.Context, token, method, apiPath string, p
 }
 
 func (b *Broker) revalidatePRSession(ctx context.Context, req PullRequestCreateRequest, fullRepo string) (stage, code string, err error) {
-	if _, _, _, err = b.authorize(IssueRequest{
+	var projectID domain.ProjectID
+	if projectID, _, _, err = b.authorize("create_pull_request_revalidate", IssueRequest{
 		SessionID: req.SessionID, BrokerToken: req.BrokerToken, Host: req.Host, Repository: fullRepo,
 	}); err != nil {
 		return "auth", authErrorCode(err), err
@@ -495,8 +497,9 @@ func (b *Broker) revalidatePRSession(ctx context.Context, req PullRequestCreateR
 			return "session_state", "GITHUB_BROKER_SESSION_LOOKUP_FAILED", fmt.Errorf("githubbroker: verify session state: %w", checkErr)
 		}
 		if !active {
+			b.logAuthRejected("create_pull_request_revalidate", req.SessionID, projectID, AuthRejectReasonInactiveSession)
 			b.RevokeSession(req.SessionID)
-			return "session_state", "GITHUB_BROKER_UNAUTHORIZED", ErrUnauthorized
+			return "session_state", "GITHUB_BROKER_UNAUTHORIZED", &AuthRejectionError{Reason: AuthRejectReasonInactiveSession}
 		}
 	}
 	return "", "", nil
