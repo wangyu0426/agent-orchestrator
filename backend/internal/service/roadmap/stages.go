@@ -72,6 +72,10 @@ func (b stageBuilder) buildTest(pr domain.PullRequest, checks []domain.PullReque
 	if len(checks) == 0 {
 		return b.make(domain.RoadmapStageBuildTest, domain.RoadmapStatusUnknown, domain.RoadmapEvidenceUnknown, "no_checks_observed", time.Time{}, nil)
 	}
+	if pr.HeadSHA == "" {
+		// Nothing to compare against: checks are not evidence of an older head.
+		return b.make(domain.RoadmapStageBuildTest, domain.RoadmapStatusUnknown, domain.RoadmapEvidenceUnknown, "pr_head_unknown", obs, map[string]int{"checks_total": len(checks)})
+	}
 	var onHead, other, unattributed, passed, failed, pending, cancelled, skipped, unknown int
 	for _, c := range checks {
 		switch {
@@ -139,7 +143,7 @@ func (b stageBuilder) ci(pr domain.PullRequest, checks []domain.PullRequestCheck
 	state := domain.RoadmapEvidenceCurrent
 	other := 0
 	for _, c := range checks {
-		if c.CommitHash != "" && !sameSHA(c.CommitHash, pr.HeadSHA) {
+		if c.CommitHash != "" && pr.HeadSHA != "" && !sameSHA(c.CommitHash, pr.HeadSHA) {
 			other++
 		}
 	}
@@ -187,6 +191,9 @@ func (b stageBuilder) review(rec domain.SessionRecord, pr domain.PullRequest, ru
 			return b.make(domain.RoadmapStageReview, domain.RoadmapStatusPending, domain.RoadmapEvidenceCurrent, "no_review_run", time.Time{}, facts)
 		}
 		return b.make(domain.RoadmapStageReview, domain.RoadmapStatusNotApplicable, domain.RoadmapEvidenceCurrent, "auto_review_disabled", time.Time{}, facts)
+	}
+	if pr.HeadSHA == "" {
+		return b.make(domain.RoadmapStageReview, domain.RoadmapStatusUnknown, domain.RoadmapEvidenceUnknown, "pr_head_unknown", o, facts)
 	}
 	if onHead == 0 {
 		return b.make(domain.RoadmapStageReview, domain.RoadmapStatusPending, domain.RoadmapEvidenceStale, "reviewed_older_head", o, facts)
@@ -238,7 +245,8 @@ func (b stageBuilder) comments(pr domain.PullRequest, reviews []domain.PullReque
 			continue
 		}
 		switch {
-		case r.TargetSHA == "":
+		case r.TargetSHA == "" || pr.HeadSHA == "":
+			// Either side has no head, so the request cannot be placed.
 			unattributedChanges++
 		case sameSHA(r.TargetSHA, pr.HeadSHA):
 			headChanges++
@@ -296,7 +304,7 @@ func (b stageBuilder) humanGate(pr domain.PullRequest, reviews []domain.PullRequ
 		}
 		attr := 1
 		switch {
-		case r.TargetSHA == "":
+		case r.TargetSHA == "" || pr.HeadSHA == "":
 			attr = 2
 		case sameSHA(r.TargetSHA, pr.HeadSHA):
 			attr = 0
@@ -424,7 +432,11 @@ func rollup(view domain.TrackerDependencyGraphView, issue domain.TrackerDependen
 		out = append(out, impl)
 		out = append(out, none(unreadable, domain.RoadmapStatusError, domain.RoadmapEvidenceError)...)
 	case len(attempts) > 0:
-		out = append(out, attempts[len(attempts)-1].Implementation)
+		impl := attempts[len(attempts)-1].Implementation
+		if incomplete && impl.EvidenceState != domain.RoadmapEvidenceError {
+			impl.EvidenceState = domain.RoadmapEvidencePartial
+		}
+		out = append(out, impl)
 		// An unreadable PR list is not evidence that no PR exists.
 		readFailed := false
 		for _, a := range attempts {

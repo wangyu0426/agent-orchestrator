@@ -111,6 +111,10 @@ detail's per-attempt evidence is unchanged.
 On the issue summary, `attemptCount` and `pullRequestCount` are lower bounds when
 `attemptsTruncated` or `pullRequestsTruncated` is true.
 
+When a stored PR has no head SHA there is nothing to compare evidence against:
+`build_test` and `review` report `unknown` (`pr_head_unknown`) and review verdicts
+are treated as unattributed, rather than being called stale.
+
 ## Attempts, pull requests, and providers
 
 `attempts` lists every session linked to the issue, oldest first, each with its

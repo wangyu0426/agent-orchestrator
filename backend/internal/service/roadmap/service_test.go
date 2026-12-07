@@ -793,3 +793,27 @@ func TestSkippedOnlyChecksAreNonBlocking(t *testing.T) {
 		t.Fatalf("facts: %+v", bt.Facts)
 	}
 }
+
+func TestImplementationRollupIsPartialWhenAttemptsIncomplete(t *testing.T) {
+	g, st := scenario()
+	st.sessions = []domain.SessionRecord{st.sessions[0], st.sessions[2]} // claude row gone
+	st.prs["s-102-codex"] = nil
+	out, _ := roadmap.New(g, st).Snapshot(context.Background(), "demo", roadmap.SnapshotQuery{})
+	for _, i := range out.Issues {
+		if i.Number == 102 {
+			want(t, stage(t, i.Stages, domain.RoadmapStageImplementation), domain.RoadmapStatusActive, domain.RoadmapEvidencePartial, "session_running")
+		}
+	}
+}
+
+func TestUnknownPRHeadIsNotTreatedAsOlderHead(t *testing.T) {
+	g, st := scenario()
+	st.prs["s-102-codex"][0].HeadSHA = ""
+	st.prs["s-102-codex"][0].Review = domain.ReviewNone
+	d, _ := roadmap.New(g, st).Issue(context.Background(), "demo", 102)
+	stages := d.Attempts[1].PullRequests[0].Stages
+	want(t, stage(t, stages, domain.RoadmapStageBuildTest), domain.RoadmapStatusUnknown, domain.RoadmapEvidenceUnknown, "pr_head_unknown")
+	want(t, stage(t, stages, domain.RoadmapStageReview), domain.RoadmapStatusUnknown, domain.RoadmapEvidenceUnknown, "pr_head_unknown")
+	want(t, stage(t, stages, domain.RoadmapStageCI), domain.RoadmapStatusActive, domain.RoadmapEvidenceCurrent, "ci_pending")
+	want(t, stage(t, stages, domain.RoadmapStageHumanGate), domain.RoadmapStatusUnknown, domain.RoadmapEvidenceUnknown, "reviews_not_attributed_to_head")
+}
