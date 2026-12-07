@@ -75,7 +75,11 @@ a stage can be satisfied while another is not. Each carries:
 - `evidenceState`: `current`, `stale`, `partial`, `unknown`, `error`.
 - `reason`: a stable machine code (for example `checks_for_older_head`).
 - `headSha`: the exact PR head the evidence was judged against.
-- `observedAt`: when AO stored the evidence (absent when unknown).
+- `observedAt`: when AO stored the evidence (absent when unknown): the PR
+  observation for PR-evidenced stages; for `review`, the completion time (start
+  time while running) of the runs that decided the stage, never runs for other
+  heads; the session row's update time only for `implementation` when no PR
+  exists.
 - `facts`: small named counters only.
 
 | Stage | Evidence |
