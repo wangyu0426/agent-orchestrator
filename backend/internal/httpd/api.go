@@ -40,6 +40,7 @@ type APIDeps struct {
 	DependencyGraphPlans controllers.DependencyGraphPlannerService
 	ScheduledIntakes     controllers.ScheduledIntakeService
 	IntakeOwnerDigest    [32]byte
+	ReviewOwnerDigest    [32]byte
 	Sessions             controllers.SessionService
 	ArtifactVersions     controllers.ArtifactVersionService
 	Automations          controllers.AutomationService
@@ -247,7 +248,7 @@ func newAPIWithLogger(cfg config.Config, deps APIDeps, log *slog.Logger) *API {
 		desktop:       &controllers.DesktopWorkspaceController{Svc: deps.DesktopWorkspaces},
 		usage:         &controllers.UsageController{Svc: deps.UsageSummary, Log: loggerOrDefault(log), Memory: deps.SessionMemory, Steps: deps.SessionSteps, Pressure: memoryPressure(deps.SessionMemory), Report: deps.UsageReport, LimitHistory: deps.UsageLimitHistory, LimitHistorySetting: deps.UsageLimitSetting, Prices: deps.UsagePrices, CodexEfficiency: deps.CodexEfficiency},
 		prs:           &controllers.PRsController{Svc: deps.PRs},
-		reviews:       &controllers.ReviewsController{Svc: deps.Reviews},
+		reviews:       &controllers.ReviewsController{Svc: deps.Reviews, ReviewOwnerDigest: deps.ReviewOwnerDigest},
 		notifications: &controllers.NotificationsController{Svc: deps.Notifications, Stream: deps.NotificationStream},
 		reports:       &controllers.ReportsController{Svc: deps.Reports},
 		push:          &controllers.PushController{Registry: deps.Push, Devices: deps.AccessDevices},

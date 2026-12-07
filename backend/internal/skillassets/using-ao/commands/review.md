@@ -63,6 +63,9 @@ ao review ls mer-3
 
 Set or inherit one PR's automatic review round limit and record an owner reason.
 Raising an exhausted limit explicitly resumes automatic review for that PR.
+This command must run from a local operator shell with
+`AO_AUTO_REVIEW_ROUND_OWNER_TOKEN` set; managed worker sessions cannot
+authorize a cap change.
 
 **Syntax:**
 ```

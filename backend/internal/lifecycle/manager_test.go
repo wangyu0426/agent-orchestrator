@@ -2611,20 +2611,21 @@ func TestPRObservation_MixedPersistedCommentDecisions(t *testing.T) {
 	}
 }
 
-func TestPRObservation_ExhaustedAutomaticReviewBudgetKeepsFindingsVisibleButStopsAutoFeedback(t *testing.T) {
+func TestPRObservation_ExhaustedAutomaticReviewBudgetPreservesOtherReviewFeedback(t *testing.T) {
 	m, st, msg := newManager()
 	st.sessions["mer-1"] = working("mer-1")
 	st.roundBudget = domain.AutoReviewRoundBudget{
 		RoundsUsed: 3, EffectiveLimit: 3, Exhausted: true, NeedsHuman: true,
 		Reason: "Automatic reviews are paused after 3 of 3 rounds. Set a higher per-PR limit to authorize continuation.",
 	}
-	st.reviews["pr1"] = []domain.PullRequestReview{{ID: "review-3", State: domain.ReviewChangesRequest, Body: "Please correct the finding.", AutoInjectReview: true}}
-	st.comments["pr1"] = []domain.PullRequestComment{{ID: "comment-3", ReviewID: "review-3", Body: "Fix the nil check.", AutoInjectReview: true}}
+	st.reviews["pr1"] = []domain.PullRequestReview{{ID: "human-review", Author: "alice", State: domain.ReviewChangesRequest, Body: "Please correct the finding.", AutoInjectReview: true}}
+	st.comments["pr1"] = []domain.PullRequestComment{{ID: "third-party-comment", Author: "review-bot[bot]", IsBot: true, File: "worker.go", Line: 12, Body: "Check the nil handling.", AutoInjectReview: true}}
 	if err := m.ApplyPRObservation(ctx, "mer-1", ports.PRObservation{Fetched: true, URL: "pr1", Review: domain.ReviewChangesRequest}); err != nil {
 		t.Fatal(err)
 	}
-	if len(msg.msgs) != 0 {
-		t.Fatalf("exhausted automatic review budget still dispatched feedback: %v", msg.msgs)
+	joined := strings.Join(msg.msgs, "\n")
+	if !strings.Contains(joined, "Please correct the finding") || !strings.Contains(joined, "Check the nil handling") {
+		t.Fatalf("exhaustion suppressed unrelated human or third-party feedback: %v", msg.msgs)
 	}
 	if len(st.reviews["pr1"]) != 1 || len(st.comments["pr1"]) != 1 {
 		t.Fatalf("budget gate discarded stored findings: reviews=%v comments=%v", st.reviews["pr1"], st.comments["pr1"])

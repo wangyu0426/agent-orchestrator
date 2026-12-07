@@ -230,24 +230,6 @@ func (m *Manager) ApplyPRObservation(ctx context.Context, id domain.SessionID, o
 		o.Comments = prCommentObservations(withoutPRAuthorReplies(comments, prAuthor))
 
 		reviews, o.Comments, nativeFeedbackErr = m.withoutNativeReviewFeedback(ctx, o.URL, reviews, o.Comments)
-		if nativeFeedbackErr == nil {
-			if budgetStore, ok := m.store.(interface {
-				GetStoredAutoReviewRoundBudget(context.Context, string, string) (domain.AutoReviewRoundBudget, error)
-			}); ok {
-				budget, budgetErr := budgetStore.GetStoredAutoReviewRoundBudget(ctx, o.URL, prHeadSHA)
-				if budgetErr != nil {
-					nativeFeedbackErr = fmt.Errorf("read automatic review round budget for %s: %w", o.URL, budgetErr)
-				} else if budget.NeedsHuman {
-					for i := range reviews {
-						reviews[i].AutoInjectReview = false
-					}
-					for i := range o.Comments {
-						o.Comments[i].AutoInjectReview = false
-					}
-				}
-			}
-		}
-
 		if o.CI == domain.CIFailing {
 			pr, ok, err := m.store.GetPR(ctx, o.URL)
 			switch {

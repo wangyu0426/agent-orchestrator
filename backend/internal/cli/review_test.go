@@ -13,23 +13,37 @@ import (
 	"testing"
 	"testing/iotest"
 	"time"
+
+	"github.com/aoagents/agent-orchestrator/backend/internal/daemonmeta"
 )
 
 // reviewCapture records the method/path/body of the request the CLI made.
 type reviewCapture struct {
-	method string
-	path   string
-	body   string
+	method        string
+	path          string
+	body          string
+	authorization string
 }
 
 func reviewServer(t *testing.T, status int, respBody string) (*httptest.Server, *reviewCapture) {
 	t.Helper()
 	capture := &reviewCapture{}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/healthz" {
+			_ = json.NewEncoder(w).Encode(map[string]any{"service": daemonmeta.ServiceName, "pid": os.Getpid()})
+			return
+		}
+		if strings.HasPrefix(r.URL.Path, "/internal/") {
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
 		body, _ := io.ReadAll(r.Body)
-		capture.method = r.Method
-		capture.path = r.URL.Path
-		capture.body = string(body)
+		if strings.HasPrefix(r.URL.Path, "/api/v1/") {
+			capture.method = r.Method
+			capture.path = r.URL.Path
+			capture.body = string(body)
+			capture.authorization = r.Header.Get("Authorization")
+		}
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(status)
 		_, _ = io.WriteString(w, respBody)
@@ -48,6 +62,8 @@ func setReviewEnv(t *testing.T) testConfig {
 	cfg := setConfigEnv(t)
 	t.Setenv("AO_SESSION_ID", "")
 	t.Setenv("AO_REVIEW_SESSION_ID", "")
+	t.Setenv("AO_SHELL_TERMINAL", "")
+	t.Setenv("AO_AUTO_REVIEW_ROUND_OWNER_TOKEN", "")
 	return cfg
 }
 
@@ -653,6 +669,7 @@ func TestReviewActionCommandNames(t *testing.T) {
 
 func TestReviewBudgetWritesAuditedOwnerOverride(t *testing.T) {
 	cfg := setReviewEnv(t)
+	t.Setenv("AO_AUTO_REVIEW_ROUND_OWNER_TOKEN", "test-review-round-owner-capability-123456")
 	response := `{"budget":{"roundsUsed":3,"effectiveLimit":5,"limitSource":"pull_request","limitOverride":5,"exhausted":false,"needsHuman":false,"latestAuthorizationReason":"Owner approved two more rounds"}}`
 	srv, capture := reviewServer(t, http.StatusOK, response)
 	writeRunFileFor(t, cfg, srv)
@@ -662,6 +679,9 @@ func TestReviewBudgetWritesAuditedOwnerOverride(t *testing.T) {
 	}
 	if capture.method != http.MethodPut || capture.path != "/api/v1/sessions/mer-1/reviews/round-budget" {
 		t.Fatalf("request = %s %s, want PUT /api/v1/sessions/mer-1/reviews/round-budget", capture.method, capture.path)
+	}
+	if capture.authorization != "Bearer test-review-round-owner-capability-123456" {
+		t.Fatalf("authorization = %q, want configured owner capability", capture.authorization)
 	}
 	var body map[string]any
 	if err := json.Unmarshal([]byte(capture.body), &body); err != nil {
@@ -679,6 +699,7 @@ func TestReviewBudgetWritesAuditedOwnerOverride(t *testing.T) {
 
 func TestReviewBudgetRequiresExplicitPositiveLimitOrInheritanceAndReason(t *testing.T) {
 	cfg := setReviewEnv(t)
+	t.Setenv("AO_AUTO_REVIEW_ROUND_OWNER_TOKEN", "test-review-round-owner-capability-123456")
 	srv, capture := reviewServer(t, http.StatusOK, `{}`)
 	writeRunFileFor(t, cfg, srv)
 	for _, args := range [][]string{
@@ -693,6 +714,21 @@ func TestReviewBudgetRequiresExplicitPositiveLimitOrInheritanceAndReason(t *test
 	}
 	if capture.path == "/api/v1/sessions/mer-1/reviews/round-budget" {
 		t.Fatalf("invalid CLI request reached round-budget route: %+v", capture)
+	}
+}
+
+func TestReviewBudgetRejectsManagedWorkerBeforeDaemonRequest(t *testing.T) {
+	cfg := setReviewEnv(t)
+	t.Setenv("AO_AUTO_REVIEW_ROUND_OWNER_TOKEN", "test-review-round-owner-capability-123456")
+	t.Setenv("AO_SESSION_ID", "worker-1")
+	srv, capture := reviewServer(t, http.StatusOK, `{}`)
+	writeRunFileFor(t, cfg, srv)
+	_, _, err := executeCLI(t, aliveDeps(), "review", "budget", "worker-1", "--pr", "https://github.com/o/r/pull/1", "--limit", "5", "--reason", "owner")
+	if err == nil || ExitCode(err) != 2 || !strings.Contains(err.Error(), "owner-only") {
+		t.Fatalf("managed worker error = %v, want owner-only usage error", err)
+	}
+	if capture.method != "" {
+		t.Fatalf("managed worker reached daemon: %+v", capture)
 	}
 }
 

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"net/url"
 	"os"
 	"strings"
@@ -14,6 +15,8 @@ import (
 
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
+
+	"github.com/aoagents/agent-orchestrator/backend/internal/config"
 )
 
 const (
@@ -213,6 +216,16 @@ func newReviewBudgetCommand(ctx *commandContext) *cobra.Command {
 		Long:  "Record an owner-authored per-PR round limit and reason. Raising an exhausted budget explicitly resumes automatic review for that PR.",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if callerSession() != "" {
+				return usageError{errors.New("automatic review round authorization is owner-only; run it from a local operator shell")}
+			}
+			token, err := config.AutoReviewRoundOwnerToken()
+			if err != nil {
+				return err
+			}
+			if token == "" {
+				return usageError{errors.New("configure AO_AUTO_REVIEW_ROUND_OWNER_TOKEN in the daemon and local operator shell to authorize this change")}
+			}
 			session := strings.TrimSpace(args[0])
 			if session == "" || strings.TrimSpace(opts.prURL) == "" {
 				return usageError{errors.New("worker session id and --pr are required")}
@@ -236,8 +249,9 @@ func newReviewBudgetCommand(ctx *commandContext) *cobra.Command {
 				Reason         string `json:"reason"`
 			}{PullRequestURL: strings.TrimSpace(opts.prURL), Limit: limit, Reason: strings.TrimSpace(opts.reason)}
 			var res reviewBudgetResponse
-			path := "sessions/" + url.PathEscape(session) + "/reviews/round-budget"
-			if err := ctx.putJSON(cmd.Context(), path, body, &res); err != nil {
+			path := "/api/v1/sessions/" + url.PathEscape(session) + "/reviews/round-budget"
+			if err := ctx.doJSONPathWithHeadersAndTimeout(cmd.Context(), http.MethodPut, path, body, &res,
+				map[string]string{"Authorization": "Bearer " + token}, commandTimeout, true); err != nil {
 				return err
 			}
 			if opts.json {

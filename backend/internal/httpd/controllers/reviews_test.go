@@ -2,6 +2,7 @@ package controllers_test
 
 import (
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"io"
 	"log/slog"
@@ -14,6 +15,7 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/httpd"
 	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/controllers"
+	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/requestscope"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 	reviewcore "github.com/aoagents/agent-orchestrator/backend/internal/review"
 	reviewsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/review"
@@ -49,6 +51,11 @@ type fakeReviewService struct {
 	resolvePRURL      string
 	resolveCommentURL string
 	resolveErr        error
+	budgetAuthCalls   int
+	budgetAuthSession domain.SessionID
+	budgetAuthPRURL   string
+	budgetAuthLimit   *int
+	budgetAuthReason  string
 }
 
 func (*fakeReviewService) RecoverChatReviewers(context.Context) error { return nil }
@@ -169,6 +176,15 @@ func (f *fakeReviewService) List(context.Context, domain.SessionID) (reviewcore.
 	return f.list, nil
 }
 
+func (f *fakeReviewService) AuthorizePRReviewRounds(_ context.Context, workerID domain.SessionID, prURL string, limit *int, reason string) (domain.AutoReviewRoundBudget, error) {
+	f.budgetAuthCalls++
+	f.budgetAuthSession = workerID
+	f.budgetAuthPRURL = prURL
+	f.budgetAuthLimit = limit
+	f.budgetAuthReason = reason
+	return domain.AutoReviewRoundBudget{EffectiveLimit: 5, LatestAuthorizationReason: reason}, nil
+}
+
 func newReviewTestServer(t *testing.T, svc reviewsvc.Manager) *httptest.Server {
 	t.Helper()
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -273,6 +289,51 @@ func TestReviewsListIncludesReviewStates(t *testing.T) {
 	}
 	if strings.Contains(string(body), `"items"`) || strings.Contains(string(body), `"reviewItems"`) || strings.Contains(string(body), `"reviewRuns"`) {
 		t.Fatalf("body contains deprecated review item aliases: %s", body)
+	}
+}
+
+func TestReviewRoundBudgetRequiresOwnerCapabilityAndRejectsManagedCaller(t *testing.T) {
+	const token = "test-review-round-owner-capability-123456"
+	svc := &fakeReviewService{}
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	router := httpd.NewRouterWithControl(config.Config{}, log, nil, httpd.APIDeps{
+		Reviews: svc, ReviewOwnerDigest: sha256.Sum256([]byte(token)),
+	}, httpd.ControlDeps{})
+
+	for _, tc := range []struct {
+		name       string
+		authority  string
+		caller     string
+		lan        bool
+		wantStatus int
+	}{
+		{name: "missing capability", wantStatus: http.StatusForbidden},
+		{name: "wrong capability", authority: "Bearer wrong", wantStatus: http.StatusForbidden},
+		{name: "managed caller", authority: "Bearer " + token, caller: "worker-1", wantStatus: http.StatusForbidden},
+		{name: "LAN request", authority: "Bearer " + token, lan: true, wantStatus: http.StatusForbidden},
+		{name: "owner capability", authority: "Bearer " + token, wantStatus: http.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPut, "/api/v1/sessions/mer-1/reviews/round-budget",
+				strings.NewReader(`{"pullRequestUrl":"https://github.com/o/r/pull/1","limit":5,"reason":"owner approved"}`))
+			if tc.authority != "" {
+				req.Header.Set("Authorization", tc.authority)
+			}
+			if tc.caller != "" {
+				req.Header.Set("X-AO-Caller-Session", tc.caller)
+			}
+			if tc.lan {
+				req = req.WithContext(requestscope.WithLAN(req.Context()))
+			}
+			res := httptest.NewRecorder()
+			router.ServeHTTP(res, req)
+			if res.Code != tc.wantStatus {
+				t.Fatalf("status=%d body=%s, want %d", res.Code, res.Body.String(), tc.wantStatus)
+			}
+		})
+	}
+	if svc.budgetAuthCalls != 1 || svc.budgetAuthSession != "mer-1" || svc.budgetAuthPRURL != "https://github.com/o/r/pull/1" || svc.budgetAuthLimit == nil || *svc.budgetAuthLimit != 5 || svc.budgetAuthReason != "owner approved" {
+		t.Fatalf("authorized calls=%d session=%q pr=%q limit=%v reason=%q", svc.budgetAuthCalls, svc.budgetAuthSession, svc.budgetAuthPRURL, svc.budgetAuthLimit, svc.budgetAuthReason)
 	}
 }
 

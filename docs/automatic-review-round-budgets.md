@@ -50,6 +50,16 @@ authorization; changing global or project configuration alone does not clear a
 known exhausted state. Existing manual review/rework commands remain available
 and are recorded as manual runs.
 
+This command is owner-only. Configure `AO_AUTO_REVIEW_ROUND_OWNER_TOKEN` with
+the same random value of at least 32 printable characters in the daemon and
+local operator shell environments. The daemon reads the capability at startup,
+keeps only its digest, and removes the environment variable before launching
+managed workers. The CLI refuses to run the authorization from a managed
+session, and the loopback API requires the bearer capability; a caller-supplied
+session ID or reason is not authorization. Changing the capability requires
+restarting the daemon and updating the operator shell environment. Do not add
+this capability to project or worker environment settings.
+
 ## Persistence and upgrade behavior
 
 Round identities, counts, the effective PR cap, active reservation, exhaustion,

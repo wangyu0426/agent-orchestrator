@@ -2,6 +2,8 @@ package controllers
 
 import (
 	"context"
+	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -9,9 +11,12 @@ import (
 
 	"github.com/go-chi/chi/v5"
 
+	"github.com/aoagents/agent-orchestrator/backend/internal/caller"
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/apierr"
 	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/apispec"
 	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/envelope"
+	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/requestscope"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 	reviewcore "github.com/aoagents/agent-orchestrator/backend/internal/review"
 	"github.com/aoagents/agent-orchestrator/backend/internal/service/githubreview"
@@ -114,7 +119,8 @@ type SubmitReviewInput struct {
 
 // ReviewsController owns the session-scoped /reviews routes. A nil Svc returns 501.
 type ReviewsController struct {
-	Svc reviewsvc.Manager
+	Svc               reviewsvc.Manager
+	ReviewOwnerDigest [32]byte
 }
 
 // Register mounts the review routes on the supplied router.
@@ -135,6 +141,21 @@ func (c *ReviewsController) Register(r chi.Router) {
 func (c *ReviewsController) authorizeRoundBudget(w http.ResponseWriter, r *http.Request) {
 	if c.Svc == nil {
 		apispec.NotImplemented(w, r, http.MethodPut, "/api/v1/sessions/{sessionId}/reviews/round-budget")
+		return
+	}
+	if requestscope.IsLAN(r.Context()) {
+		envelope.WriteError(w, r, apierr.Forbidden("LOOPBACK_ONLY", "automatic review round overrides are loopback-only"))
+		return
+	}
+	if caller.From(r.Context()) != "" {
+		envelope.WriteError(w, r, apierr.Forbidden("REVIEW_ROUND_OWNER_REQUIRED", "automatic review round overrides require an owner shell"))
+		return
+	}
+	token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+	digest := sha256.Sum256([]byte(token))
+	if !ok || token == "" || c.ReviewOwnerDigest == ([32]byte{}) ||
+		subtle.ConstantTimeCompare(digest[:], c.ReviewOwnerDigest[:]) != 1 {
+		envelope.WriteError(w, r, apierr.Forbidden("REVIEW_ROUND_OWNER_REQUIRED", "automatic review round overrides require the configured owner capability"))
 		return
 	}
 	authorizer, ok := c.Svc.(interface {
