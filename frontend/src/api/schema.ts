@@ -8675,6 +8675,7 @@ export interface components {
         RoadmapIssueDetail: {
             attempts: components["schemas"]["RoadmapAttempt"][];
             attemptsTruncated: boolean;
+            attemptsUnavailable: number;
             graph: components["schemas"]["RoadmapGraphStatus"];
             issue: components["schemas"]["RoadmapIssueSummary"];
             projectId: string;
@@ -8684,6 +8685,7 @@ export interface components {
         RoadmapIssueSummary: {
             attemptCount: number;
             attemptsTruncated: boolean;
+            attemptsUnavailable: number;
             blockedBy: number[];
             blockers: string[];
             /** @enum {string} */

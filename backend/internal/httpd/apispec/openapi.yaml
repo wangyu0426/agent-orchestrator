@@ -24852,6 +24852,8 @@ components:
           type: array
         attemptsTruncated:
           type: boolean
+        attemptsUnavailable:
+          type: integer
         graph:
           $ref: '#/components/schemas/RoadmapGraphStatus'
         issue:
@@ -24868,6 +24870,7 @@ components:
       - graph
       - issue
       - attempts
+      - attemptsUnavailable
       - attemptsTruncated
       type: object
     RoadmapIssueSummary:
@@ -24876,6 +24879,8 @@ components:
           type: integer
         attemptsTruncated:
           type: boolean
+        attemptsUnavailable:
+          type: integer
         blockedBy:
           items:
             type: integer
@@ -24937,6 +24942,7 @@ components:
       - dispatch
       - attemptCount
       - pullRequestCount
+      - attemptsUnavailable
       - attemptsTruncated
       - pullRequestsTruncated
       - stages

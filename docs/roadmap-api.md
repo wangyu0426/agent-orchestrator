@@ -98,6 +98,11 @@ response still succeeds. If the project's session list cannot be read, the graph
 is still returned and issues with linked sessions report `evidence_read_failed`
 (their detail `attempts` is empty); undispatched issues are unaffected.
 
+A linked session whose row no longer exists (for example deleted after the last
+graph scan) is not dropped silently: the issue stays `dispatched`,
+`attemptsUnavailable` counts such sessions, and when no readable attempt remains
+its stages report `linked_session_missing`.
+
 On the issue summary, `attemptCount` and `pullRequestCount` are lower bounds when
 `attemptsTruncated` or `pullRequestsTruncated` is true.
 

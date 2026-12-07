@@ -495,6 +495,9 @@ func TestSessionReadFailureKeepsGraphAndDegradesLinkedIssues(t *testing.T) {
 	for _, i := range out.Issues {
 		switch i.Number {
 		case 101, 102:
+			if i.AttemptsUnavailable != len(g.view.Issues[i.Number-100].SessionIDs) {
+				t.Fatalf("%d unavailable=%d", i.Number, i.AttemptsUnavailable)
+			}
 			wantIntake := "completed"
 			if i.Number == 102 {
 				wantIntake = "dispatched"
@@ -508,5 +511,34 @@ func TestSessionReadFailureKeepsGraphAndDegradesLinkedIssues(t *testing.T) {
 	}
 	if _, err := svc.Issue(context.Background(), "demo", 102); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestDeletedLinkedSessionIsUnavailableNotNoAttempt(t *testing.T) {
+	g, st := scenario()
+	// The graph still links s-101, but its row was deleted since the scan.
+	st.sessions = st.sessions[1:]
+	svc := roadmap.New(g, st)
+	out, err := svc.Snapshot(context.Background(), "demo", roadmap.SnapshotQuery{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, i := range out.Issues {
+		switch i.Number {
+		case 101:
+			if i.Dispatch != domain.RoadmapDispatched || i.AttemptCount != 0 || i.AttemptsUnavailable != 1 {
+				t.Fatalf("101: %+v", i)
+			}
+			want(t, stage(t, i.Stages, domain.RoadmapStageImplementation), domain.RoadmapStatusError, domain.RoadmapEvidenceError, "linked_session_missing")
+			want(t, stage(t, i.Stages, domain.RoadmapStageMerge), domain.RoadmapStatusError, domain.RoadmapEvidenceError, "linked_session_missing")
+		case 102:
+			if i.AttemptsUnavailable != 0 {
+				t.Fatalf("102: %+v", i)
+			}
+		}
+	}
+	d, _ := svc.Issue(context.Background(), "demo", 101)
+	if d.Issue.AttemptsUnavailable != 1 || len(d.Attempts) != 0 {
+		t.Fatalf("detail: %+v", d.Issue)
 	}
 }

@@ -173,8 +173,12 @@ type RoadmapIssueSummary struct {
 	// AttemptCount and PullRequestCount are lower bounds when the matching
 	// *Truncated flag is true: the resolver caps linked sessions and the
 	// roadmap caps pull requests per attempt.
-	AttemptCount          int                    `json:"attemptCount"`
-	PullRequestCount      int                    `json:"pullRequestCount"`
+	AttemptCount     int `json:"attemptCount"`
+	PullRequestCount int `json:"pullRequestCount"`
+	// AttemptsUnavailable counts linked sessions whose row could not be read
+	// (deleted since the graph scan, or the session read failed). They are not
+	// attempts in Stages or in the detail.
+	AttemptsUnavailable   int                    `json:"attemptsUnavailable"`
 	AttemptsTruncated     bool                   `json:"attemptsTruncated"`
 	PullRequestsTruncated bool                   `json:"pullRequestsTruncated"`
 	Stages                []RoadmapStageEvidence `json:"stages"`
@@ -229,5 +233,9 @@ type RoadmapIssueDetail struct {
 	Issue     RoadmapIssueSummary `json:"issue"`
 	Attempts  []RoadmapAttempt    `json:"attempts"`
 	// AttemptsTruncated is true when the resolver capped the linked sessions.
-	AttemptsTruncated bool `json:"attemptsTruncated"`
+	// AttemptsUnavailable counts linked sessions whose row could not be read
+	// (deleted since the graph scan, or the session read failed). They are not
+	// attempts in Stages or in the detail.
+	AttemptsUnavailable int  `json:"attemptsUnavailable"`
+	AttemptsTruncated   bool `json:"attemptsTruncated"`
 }

@@ -34,6 +34,7 @@
       "dispatch": "undispatched",
       "attemptCount": 0,
       "pullRequestCount": 0,
+      "attemptsUnavailable": 0,
       "attemptsTruncated": false,
       "pullRequestsTruncated": false,
       "stages": [
@@ -102,6 +103,7 @@
       "dispatch": "dispatched",
       "attemptCount": 1,
       "pullRequestCount": 1,
+      "attemptsUnavailable": 0,
       "attemptsTruncated": false,
       "pullRequestsTruncated": false,
       "stages": [
@@ -203,6 +205,7 @@
       "dispatch": "dispatched",
       "attemptCount": 2,
       "pullRequestCount": 2,
+      "attemptsUnavailable": 0,
       "attemptsTruncated": false,
       "pullRequestsTruncated": false,
       "stages": [
@@ -313,6 +316,7 @@
       "dispatch": "undispatched",
       "attemptCount": 0,
       "pullRequestCount": 0,
+      "attemptsUnavailable": 0,
       "attemptsTruncated": false,
       "pullRequestsTruncated": false,
       "stages": [
@@ -380,6 +384,7 @@
       "dispatch": "undispatched",
       "attemptCount": 0,
       "pullRequestCount": 0,
+      "attemptsUnavailable": 0,
       "attemptsTruncated": false,
       "pullRequestsTruncated": false,
       "stages": [
@@ -448,6 +453,7 @@
       "dispatch": "undispatched",
       "attemptCount": 0,
       "pullRequestCount": 0,
+      "attemptsUnavailable": 0,
       "attemptsTruncated": false,
       "pullRequestsTruncated": false,
       "stages": [

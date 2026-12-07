@@ -25,6 +25,7 @@
     "dispatch": "undispatched",
     "attemptCount": 0,
     "pullRequestCount": 0,
+    "attemptsUnavailable": 0,
     "attemptsTruncated": false,
     "pullRequestsTruncated": false,
     "stages": [
@@ -80,5 +81,6 @@
     ]
   },
   "attempts": [],
+  "attemptsUnavailable": 0,
   "attemptsTruncated": false
 }

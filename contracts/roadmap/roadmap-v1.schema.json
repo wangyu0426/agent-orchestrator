@@ -118,6 +118,9 @@
         "attemptsTruncated": {
           "type": "boolean"
         },
+        "attemptsUnavailable": {
+          "type": "integer"
+        },
         "graph": {
           "$ref": "#/$defs/RoadmapGraphStatus"
         },
@@ -140,6 +143,7 @@
         "graph",
         "issue",
         "attempts",
+        "attemptsUnavailable",
         "attemptsTruncated"
       ],
       "type": "object"
@@ -151,6 +155,9 @@
         },
         "attemptsTruncated": {
           "type": "boolean"
+        },
+        "attemptsUnavailable": {
+          "type": "integer"
         },
         "blockedBy": {
           "items": {
@@ -234,6 +241,7 @@
         "dispatch",
         "attemptCount",
         "pullRequestCount",
+        "attemptsUnavailable",
         "attemptsTruncated",
         "pullRequestsTruncated",
         "stages"

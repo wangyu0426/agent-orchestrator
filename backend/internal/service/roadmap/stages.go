@@ -321,7 +321,7 @@ func (b stageBuilder) merge(pr domain.PullRequest) domain.RoadmapStageEvidence {
 // rollup picks the issue's current pull request and reports its stages next to
 // the issue-level intake and implementation stages. Every attempt and PR is
 // still available in the issue detail.
-func rollup(view domain.TrackerDependencyGraphView, issue domain.TrackerDependencyGraphIssue, attempts []domain.RoadmapAttempt, sessionsUnreadable bool) []domain.RoadmapStageEvidence {
+func rollup(view domain.TrackerDependencyGraphView, issue domain.TrackerDependencyGraphIssue, attempts []domain.RoadmapAttempt, unreadable string) []domain.RoadmapStageEvidence {
 	out := []domain.RoadmapStageEvidence{intake(view, issue, len(issue.SessionIDs) > 0)}
 	var cur *domain.RoadmapPullRequest
 	var owner *domain.RoadmapAttempt
@@ -345,11 +345,11 @@ func rollup(view domain.TrackerDependencyGraphView, issue domain.TrackerDependen
 	case owner != nil:
 		out = append(out, owner.Implementation)
 		out = append(out, cur.Stages...)
-	case len(attempts) == 0 && sessionsUnreadable && len(issue.SessionIDs) > 0:
+	case len(attempts) == 0 && unreadable != "" && len(issue.SessionIDs) > 0:
 		// Sessions are linked but could not be read: not evidence of "no PR".
-		impl := domain.RoadmapStageEvidence{Stage: domain.RoadmapStageImplementation, Status: domain.RoadmapStatusError, EvidenceState: domain.RoadmapEvidenceError, Reason: "evidence_read_failed"}
+		impl := domain.RoadmapStageEvidence{Stage: domain.RoadmapStageImplementation, Status: domain.RoadmapStatusError, EvidenceState: domain.RoadmapEvidenceError, Reason: unreadable}
 		out = append(out, impl)
-		out = append(out, none("evidence_read_failed", domain.RoadmapStatusError, domain.RoadmapEvidenceError)...)
+		out = append(out, none(unreadable, domain.RoadmapStatusError, domain.RoadmapEvidenceError)...)
 	case len(attempts) > 0:
 		out = append(out, attempts[len(attempts)-1].Implementation)
 		// An unreadable PR list is not evidence that no PR exists.

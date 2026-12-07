@@ -209,9 +209,11 @@ func (s *Service) newEvidence(ctx context.Context, projectID domain.ProjectID) *
 // card builds the summary and the per-attempt detail for one issue.
 func (e *evidence) card(ctx context.Context, view domain.TrackerDependencyGraphView, issue domain.TrackerDependencyGraphIssue) (domain.RoadmapIssueSummary, []domain.RoadmapAttempt) {
 	attempts := make([]domain.RoadmapAttempt, 0, len(issue.SessionIDs))
+	unavailable := 0
 	for _, id := range issue.SessionIDs {
 		rec, ok := e.sessions[id]
 		if !ok {
+			unavailable++
 			continue
 		}
 		attempts = append(attempts, e.attempt(ctx, rec))
@@ -233,12 +235,19 @@ func (e *evidence) card(ctx context.Context, view domain.TrackerDependencyGraphV
 		ResolverState: issue.ResolverState, ReleaseEligible: issue.ReleaseEligible,
 		Reason: issue.Reason, Blockers: nonNilStrings(issue.Blockers),
 		Dispatch: domain.RoadmapUndispatched, AttemptCount: len(attempts), PullRequestCount: prCount,
-		AttemptsTruncated: issue.SessionIDsTruncated, PullRequestsTruncated: prTruncated,
+		AttemptsUnavailable: unavailable, AttemptsTruncated: issue.SessionIDsTruncated, PullRequestsTruncated: prTruncated,
 	}
 	if len(issue.SessionIDs) > 0 {
 		summary.Dispatch = domain.RoadmapDispatched
 	}
-	summary.Stages = rollup(view, issue, attempts, e.sessionsErr != nil)
+	unreadable := ""
+	switch {
+	case e.sessionsErr != nil:
+		unreadable = "evidence_read_failed"
+	case unavailable > 0:
+		unreadable = "linked_session_missing"
+	}
+	summary.Stages = rollup(view, issue, attempts, unreadable)
 	return summary, attempts
 }
 
