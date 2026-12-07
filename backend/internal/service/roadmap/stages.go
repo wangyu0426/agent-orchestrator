@@ -112,7 +112,9 @@ func (b stageBuilder) buildTest(pr domain.PullRequest, checks []domain.PullReque
 		}
 	}
 	switch {
-	case onHead == 0 && other == 0:
+	case onHead == 0 && (other == 0 || unattributed > 0):
+		// A targetless check could be for this head, so older-head checks beside
+		// it do not prove all evidence is old.
 		return b.make(domain.RoadmapStageBuildTest, domain.RoadmapStatusUnknown, domain.RoadmapEvidenceUnknown, "checks_not_attributed_to_head", obs, facts)
 	case onHead == 0:
 		return b.make(domain.RoadmapStageBuildTest, domain.RoadmapStatusUnknown, domain.RoadmapEvidenceStale, "checks_for_older_head", obs, facts)

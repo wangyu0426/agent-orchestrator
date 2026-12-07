@@ -980,3 +980,22 @@ func TestUnattributedCheckBesideHeadPassIsInconclusive(t *testing.T) {
 	d, _ := roadmap.New(g, st).Issue(context.Background(), "demo", 101)
 	want(t, stage(t, d.Attempts[0].PullRequests[0].Stages, domain.RoadmapStageBuildTest), domain.RoadmapStatusFailed, domain.RoadmapEvidenceCurrent, "checks_failed")
 }
+
+func TestOlderHeadChecksBesideUnattributedCheckAreUnknownNotStale(t *testing.T) {
+	g, st := scenario()
+	const merged = "https://example.invalid/demo/pull/201"
+	st.checks[merged] = []domain.PullRequestCheck{
+		{Name: "build", CommitHash: "older", Status: domain.PRCheckPassed, CreatedAt: t0},
+		{Name: "legacy", Status: domain.PRCheckPassed, CreatedAt: t0},
+	}
+	d, _ := roadmap.New(g, st).Issue(context.Background(), "demo", 101)
+	bt := stage(t, d.Attempts[0].PullRequests[0].Stages, domain.RoadmapStageBuildTest)
+	want(t, bt, domain.RoadmapStatusUnknown, domain.RoadmapEvidenceUnknown, "checks_not_attributed_to_head")
+	if bt.Facts["checks_other_head"] != 1 || bt.Facts["checks_unattributed"] != 1 {
+		t.Fatalf("facts: %+v", bt.Facts)
+	}
+	// Without the targetless row the older-head checks remain provably stale.
+	st.checks[merged] = st.checks[merged][:1]
+	d, _ = roadmap.New(g, st).Issue(context.Background(), "demo", 101)
+	want(t, stage(t, d.Attempts[0].PullRequests[0].Stages, domain.RoadmapStageBuildTest), domain.RoadmapStatusUnknown, domain.RoadmapEvidenceStale, "checks_for_older_head")
+}
