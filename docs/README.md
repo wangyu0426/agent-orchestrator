@@ -27,6 +27,7 @@ in [gemini-cli.md](gemini-cli.md).
 | [Public manual sources](../frontend/src/docs/content/index.mdx) | Existing user guides, configuration, capability catalog, CLI reference, and mobile access pages. |
 | [architecture.md](architecture.md)                     | Current backend model, package layout, status derivation, persistence/CDC, and load-bearing rules.                    |
 | [dependency-graph-api.md](dependency-graph-api.md) | Project-scoped resolver graph API, snapshot freshness, bounds, and dashboard gateway contract. |
+| [roadmap-api.md](roadmap-api.md) | Versioned roadmap read model: graph snapshot plus per-issue stage evidence, schema, and examples. |
 | [operator-gateway/README.md](../operator-gateway/README.md) | Read-only operator gateway route contract, tests, versioned deployment, rollback, and HTTPS smoke. |
 | [scm-observer.md](scm-observer.md)                     | SCM subsystem: polling pipeline, durable-state invariants, PR identity model, and the rename/transfer design.         |
 | [github-review-identities.md](github-review-identities.md) | Separate Worker and Reviewer GitHub Apps, native review events, permissions, ruleset effects, migration, and rollback. |

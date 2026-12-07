@@ -1,0 +1,346 @@
+{
+  "version": "roadmap.v1",
+  "projectId": "demo",
+  "graph": {
+    "freshness": "fresh",
+    "complete": true,
+    "snapshotId": "snap-1",
+    "observedAt": "2026-12-01T01:00:00Z",
+    "lastAttemptAt": "2026-12-01T01:00:00Z"
+  },
+  "issue": {
+    "number": 102,
+    "title": "Issue 102",
+    "issueState": "open",
+    "scope": "child",
+    "parentIssue": 100,
+    "blockedBy": [
+      104
+    ],
+    "resolverState": "RUNNING",
+    "releaseEligible": false,
+    "reason": "running",
+    "blockers": [],
+    "dispatch": "dispatched",
+    "attemptCount": 2,
+    "pullRequestCount": 2,
+    "stages": [
+      {
+        "stage": "intake",
+        "status": "passed",
+        "evidenceState": "current",
+        "reason": "dispatched",
+        "observedAt": "2026-12-01T01:00:00Z"
+      },
+      {
+        "stage": "implementation",
+        "status": "passed",
+        "evidenceState": "current",
+        "reason": "pull_request_opened",
+        "observedAt": "2026-12-01T08:00:00Z"
+      },
+      {
+        "stage": "build_test",
+        "status": "active",
+        "evidenceState": "current",
+        "reason": "checks_running",
+        "headSha": "head2",
+        "observedAt": "2026-12-01T08:00:00Z",
+        "facts": {
+          "cancelled": 0,
+          "checks_on_head": 2,
+          "checks_other_head": 1,
+          "failed": 0,
+          "passed": 1,
+          "pending": 1
+        }
+      },
+      {
+        "stage": "review",
+        "status": "passed",
+        "evidenceState": "current",
+        "reason": "approved_on_head",
+        "headSha": "head2",
+        "observedAt": "2026-12-01T08:00:00Z",
+        "facts": {
+          "review_runs": 3,
+          "review_runs_on_head": 2,
+          "reviewers_on_head": 1
+        }
+      },
+      {
+        "stage": "comments_rework",
+        "status": "attention",
+        "evidenceState": "partial",
+        "reason": "unresolved_comments",
+        "headSha": "head2",
+        "observedAt": "2026-12-01T08:00:00Z",
+        "facts": {
+          "changes_requested_older_heads": 1,
+          "changes_requested_on_head": 0,
+          "feedback_active": 0,
+          "threads_total": 2,
+          "threads_unresolved": 1
+        }
+      },
+      {
+        "stage": "ci",
+        "status": "active",
+        "evidenceState": "current",
+        "reason": "ci_pending",
+        "headSha": "head2",
+        "observedAt": "2026-12-01T08:00:00Z"
+      },
+      {
+        "stage": "human_gate",
+        "status": "pending",
+        "evidenceState": "stale",
+        "reason": "approval_on_older_head",
+        "headSha": "head2",
+        "observedAt": "2026-12-01T08:00:00Z",
+        "facts": {
+          "approved_older_head": 1,
+          "approved_on_head": 0,
+          "changes_requested_on_head": 0,
+          "human_reviewers": 2
+        }
+      },
+      {
+        "stage": "merge",
+        "status": "attention",
+        "evidenceState": "current",
+        "reason": "merge_blocked",
+        "headSha": "head2",
+        "observedAt": "2026-12-01T08:00:00Z"
+      }
+    ]
+  },
+  "attempts": [
+    {
+      "sessionId": "s-102-claude",
+      "harness": "claude-code",
+      "createdAt": "2026-12-01T01:00:00Z",
+      "isTerminated": true,
+      "implementation": {
+        "stage": "implementation",
+        "status": "passed",
+        "evidenceState": "current",
+        "reason": "pull_request_opened",
+        "observedAt": "2026-12-01T03:00:00Z"
+      },
+      "pullRequests": [
+        {
+          "number": 210,
+          "repository": "example/demo",
+          "state": "closed",
+          "headSha": "c1",
+          "baseBranch": "main",
+          "observedAt": "2026-12-01T03:00:00Z",
+          "stages": [
+            {
+              "stage": "build_test",
+              "status": "failed",
+              "evidenceState": "current",
+              "reason": "checks_failed",
+              "headSha": "c1",
+              "observedAt": "2026-12-01T00:00:00Z",
+              "facts": {
+                "cancelled": 0,
+                "checks_on_head": 1,
+                "checks_other_head": 0,
+                "failed": 1,
+                "passed": 0,
+                "pending": 0
+              }
+            },
+            {
+              "stage": "review",
+              "status": "pending",
+              "evidenceState": "current",
+              "reason": "no_review_run",
+              "headSha": "c1",
+              "facts": {
+                "review_runs": 0,
+                "review_runs_on_head": 0
+              }
+            },
+            {
+              "stage": "comments_rework",
+              "status": "unknown",
+              "evidenceState": "unknown",
+              "reason": "reviews_not_observed",
+              "headSha": "c1",
+              "facts": {
+                "changes_requested_older_heads": 0,
+                "changes_requested_on_head": 0,
+                "feedback_active": 0,
+                "threads_total": 0,
+                "threads_unresolved": 0
+              }
+            },
+            {
+              "stage": "ci",
+              "status": "failed",
+              "evidenceState": "current",
+              "reason": "ci_failing",
+              "headSha": "c1"
+            },
+            {
+              "stage": "human_gate",
+              "status": "not_applicable",
+              "evidenceState": "current",
+              "reason": "closed_unmerged",
+              "headSha": "c1"
+            },
+            {
+              "stage": "merge",
+              "status": "not_applicable",
+              "evidenceState": "current",
+              "reason": "closed_unmerged",
+              "headSha": "c1",
+              "observedAt": "2026-12-01T03:00:00Z"
+            }
+          ],
+          "reviewRuns": [],
+          "reviewRunsTruncated": false
+        }
+      ],
+      "pullRequestsTruncated": false
+    },
+    {
+      "sessionId": "s-102-codex",
+      "harness": "codex",
+      "createdAt": "2026-12-01T04:00:00Z",
+      "isTerminated": false,
+      "activityState": "active",
+      "implementation": {
+        "stage": "implementation",
+        "status": "passed",
+        "evidenceState": "current",
+        "reason": "pull_request_opened",
+        "observedAt": "2026-12-01T08:00:00Z"
+      },
+      "pullRequests": [
+        {
+          "number": 211,
+          "repository": "example/demo",
+          "state": "open",
+          "headSha": "head2",
+          "baseBranch": "main",
+          "observedAt": "2026-12-01T08:00:00Z",
+          "stages": [
+            {
+              "stage": "build_test",
+              "status": "active",
+              "evidenceState": "current",
+              "reason": "checks_running",
+              "headSha": "head2",
+              "observedAt": "2026-12-01T08:00:00Z",
+              "facts": {
+                "cancelled": 0,
+                "checks_on_head": 2,
+                "checks_other_head": 1,
+                "failed": 0,
+                "passed": 1,
+                "pending": 1
+              }
+            },
+            {
+              "stage": "review",
+              "status": "passed",
+              "evidenceState": "current",
+              "reason": "approved_on_head",
+              "headSha": "head2",
+              "observedAt": "2026-12-01T08:00:00Z",
+              "facts": {
+                "review_runs": 3,
+                "review_runs_on_head": 2,
+                "reviewers_on_head": 1
+              }
+            },
+            {
+              "stage": "comments_rework",
+              "status": "attention",
+              "evidenceState": "partial",
+              "reason": "unresolved_comments",
+              "headSha": "head2",
+              "observedAt": "2026-12-01T08:00:00Z",
+              "facts": {
+                "changes_requested_older_heads": 1,
+                "changes_requested_on_head": 0,
+                "feedback_active": 0,
+                "threads_total": 2,
+                "threads_unresolved": 1
+              }
+            },
+            {
+              "stage": "ci",
+              "status": "active",
+              "evidenceState": "current",
+              "reason": "ci_pending",
+              "headSha": "head2",
+              "observedAt": "2026-12-01T08:00:00Z"
+            },
+            {
+              "stage": "human_gate",
+              "status": "pending",
+              "evidenceState": "stale",
+              "reason": "approval_on_older_head",
+              "headSha": "head2",
+              "observedAt": "2026-12-01T08:00:00Z",
+              "facts": {
+                "approved_older_head": 1,
+                "approved_on_head": 0,
+                "changes_requested_on_head": 0,
+                "human_reviewers": 2
+              }
+            },
+            {
+              "stage": "merge",
+              "status": "attention",
+              "evidenceState": "current",
+              "reason": "merge_blocked",
+              "headSha": "head2",
+              "observedAt": "2026-12-01T08:00:00Z"
+            }
+          ],
+          "reviewRuns": [
+            {
+              "id": "run-3",
+              "reviewerHarness": "claude-code",
+              "targetSha": "head2",
+              "headCurrent": true,
+              "status": "complete",
+              "verdict": "approved",
+              "triggerSource": "manual",
+              "createdAt": "2026-12-01T08:00:00Z"
+            },
+            {
+              "id": "run-2",
+              "reviewerHarness": "claude-code",
+              "targetSha": "head2",
+              "headCurrent": true,
+              "status": "complete",
+              "verdict": "changes_requested",
+              "triggerSource": "auto",
+              "createdAt": "2026-12-01T07:00:00Z"
+            },
+            {
+              "id": "run-1",
+              "reviewerHarness": "codex",
+              "targetSha": "head1",
+              "headCurrent": false,
+              "status": "delivered",
+              "verdict": "changes_requested",
+              "triggerSource": "auto",
+              "createdAt": "2026-12-01T05:00:00Z"
+            }
+          ],
+          "reviewRunsTruncated": false
+        }
+      ],
+      "pullRequestsTruncated": false
+    }
+  ],
+  "attemptsTruncated": false
+}

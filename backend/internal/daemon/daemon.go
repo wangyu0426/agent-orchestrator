@@ -86,6 +86,7 @@ import (
 	prsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/pr"
 	projectsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/project"
 	reportsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/report"
+	roadmapsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/roadmap"
 	scheduledintakesvc "github.com/aoagents/agent-orchestrator/backend/internal/service/scheduledintake"
 	"github.com/aoagents/agent-orchestrator/backend/internal/service/sessionimport"
 	settingssvc "github.com/aoagents/agent-orchestrator/backend/internal/service/settings"
@@ -917,6 +918,7 @@ func Run(buildVersion string) (retErr error) {
 		Tracker:           tracker,
 	})
 	dependencyGraphSvc := dependencygraphsvc.New(store, 2*cfg.TrackerDependencyResolverInterval, cfg.ProjectDefaults)
+	roadmapSvc := roadmapsvc.New(dependencyGraphSvc, store)
 	scheduledIntakes := scheduledintakesvc.New(store, cfg.ProjectDefaults, nil)
 	var dependencyGraphPlanner *dependencygraphsvc.Planner
 	if graphWriter, ok := tracker.(ports.GitHubDependencyGraphWriter); ok {
@@ -1414,6 +1416,7 @@ func Run(buildVersion string) (retErr error) {
 		Projects:             projectSvc,
 		DependencyGraphs:     dependencyGraphSvc,
 		DependencyGraphPlans: dependencyGraphPlanner,
+		Roadmap:              roadmapSvc,
 		ScheduledIntakes:     scheduledIntakes,
 		IntakeOwnerDigest:    scheduledIntakeOwnerDigest,
 		ArtifactVersions:     lcStack.ArtifactVersions,

@@ -1,0 +1,402 @@
+package roadmap
+
+import (
+	"context"
+	"sort"
+	"time"
+
+	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+)
+
+type stageBuilder struct{ head string }
+
+func (b stageBuilder) make(stage domain.RoadmapStageName, status domain.RoadmapStageStatus, state domain.RoadmapEvidenceState, reason string, observed time.Time, facts map[string]int) domain.RoadmapStageEvidence {
+	ev := domain.RoadmapStageEvidence{Stage: stage, Status: status, EvidenceState: state, Reason: reason, HeadSha: b.head, Facts: facts}
+	ev.ObservedAt = timePtr(observed)
+	return ev
+}
+
+func (e *evidence) pullRequest(ctx context.Context, rec domain.SessionRecord, pr domain.PullRequest, runs []domain.ReviewRun, runErr error) domain.RoadmapPullRequest {
+	checks, checkErr := e.store.ListChecks(ctx, pr.URL)
+	reviews, reviewErr := e.store.ListPRReviews(ctx, pr.URL)
+	threads, threadErr := e.store.ListPRReviewThreads(ctx, pr.URL)
+	feedback, feedbackErr := e.store.ListActivePRConversationFeedback(ctx, pr.URL)
+
+	var prRuns []domain.ReviewRun
+	for _, r := range runs {
+		if r.PRURL == pr.URL {
+			prRuns = append(prRuns, r)
+		}
+	}
+	sort.SliceStable(prRuns, func(i, j int) bool { return prRuns[i].CreatedAt.After(prRuns[j].CreatedAt) })
+	out := domain.RoadmapPullRequest{
+		Number: pr.Number, Repository: pr.Repo, State: prState(pr), HeadSha: pr.HeadSHA,
+		BaseBranch: pr.TargetBranch, MergeCommitSha: pr.MergeCommitSHA, ObservedAt: timePtr(pr.ObservedAt),
+		ReviewRuns: []domain.RoadmapReviewRun{},
+	}
+	if len(prRuns) > domain.RoadmapMaxReviewRunsPerPR {
+		prRuns = prRuns[:domain.RoadmapMaxReviewRunsPerPR]
+		out.ReviewRunsTruncated = true
+	}
+	for _, r := range prRuns {
+		out.ReviewRuns = append(out.ReviewRuns, domain.RoadmapReviewRun{
+			ID: r.ID, ReviewerHarness: string(r.Harness), TargetSha: r.TargetSHA, HeadCurrent: sameSHA(r.TargetSHA, pr.HeadSHA),
+			Status: string(r.Status), Verdict: string(r.Verdict), TriggerSource: string(r.TriggerSource),
+			GithubState: r.GithubReviewState, CreatedAt: r.CreatedAt.UTC(), CompletedAt: r.CompletedAt,
+		})
+	}
+
+	b := stageBuilder{head: pr.HeadSHA}
+	out.Stages = []domain.RoadmapStageEvidence{
+		b.buildTest(pr, checks, checkErr),
+		b.review(rec, pr, prRuns, runErr),
+		b.comments(pr, reviews, threads, feedback, reviewErr, threadErr, feedbackErr),
+		b.ci(pr, checks, checkErr),
+		b.humanGate(pr, reviews, reviewErr),
+		b.merge(pr),
+	}
+	return out
+}
+
+func errStage(b stageBuilder, name domain.RoadmapStageName) domain.RoadmapStageEvidence {
+	return b.make(name, domain.RoadmapStatusError, domain.RoadmapEvidenceError, "evidence_read_failed", time.Time{}, nil)
+}
+
+func (b stageBuilder) buildTest(pr domain.PullRequest, checks []domain.PullRequestCheck, err error) domain.RoadmapStageEvidence {
+	if err != nil {
+		return errStage(b, domain.RoadmapStageBuildTest)
+	}
+	obs := pr.CIObservedAt
+	if len(checks) == 0 {
+		return b.make(domain.RoadmapStageBuildTest, domain.RoadmapStatusUnknown, domain.RoadmapEvidenceUnknown, "no_checks_observed", time.Time{}, nil)
+	}
+	var onHead, other, passed, failed, pending, cancelled int
+	for _, c := range checks {
+		if c.CommitHash != "" && !sameSHA(c.CommitHash, pr.HeadSHA) {
+			other++
+			continue
+		}
+		onHead++
+		switch c.Status {
+		case domain.PRCheckPassed:
+			passed++
+		case domain.PRCheckFailed:
+			failed++
+		case domain.PRCheckQueued, domain.PRCheckInProgress:
+			pending++
+		case domain.PRCheckCancelled:
+			cancelled++
+		}
+	}
+	facts := map[string]int{"checks_on_head": onHead, "checks_other_head": other, "passed": passed, "failed": failed, "pending": pending, "cancelled": cancelled}
+	if obs.IsZero() {
+		for _, c := range checks {
+			obs = latest(obs, c.CreatedAt)
+		}
+	}
+	switch {
+	case onHead == 0:
+		return b.make(domain.RoadmapStageBuildTest, domain.RoadmapStatusUnknown, domain.RoadmapEvidenceStale, "checks_for_older_head", obs, facts)
+	case failed > 0:
+		return b.make(domain.RoadmapStageBuildTest, domain.RoadmapStatusFailed, domain.RoadmapEvidenceCurrent, "checks_failed", obs, facts)
+	case pending > 0:
+		return b.make(domain.RoadmapStageBuildTest, domain.RoadmapStatusActive, domain.RoadmapEvidenceCurrent, "checks_running", obs, facts)
+	case passed > 0:
+		return b.make(domain.RoadmapStageBuildTest, domain.RoadmapStatusPassed, domain.RoadmapEvidenceCurrent, "checks_passed", obs, facts)
+	}
+	return b.make(domain.RoadmapStageBuildTest, domain.RoadmapStatusUnknown, domain.RoadmapEvidenceCurrent, "no_conclusive_checks", obs, facts)
+}
+
+func (b stageBuilder) ci(pr domain.PullRequest, checks []domain.PullRequestCheck, err error) domain.RoadmapStageEvidence {
+	if err != nil {
+		return errStage(b, domain.RoadmapStageCI)
+	}
+	obs := pr.CIObservedAt
+	state := domain.RoadmapEvidenceCurrent
+	other := 0
+	for _, c := range checks {
+		if c.CommitHash != "" && !sameSHA(c.CommitHash, pr.HeadSHA) {
+			other++
+		}
+	}
+	if len(checks) > 0 && other == len(checks) {
+		state = domain.RoadmapEvidenceStale
+	}
+	switch pr.CI {
+	case domain.CIPassing:
+		return b.make(domain.RoadmapStageCI, domain.RoadmapStatusPassed, state, "ci_passing", obs, nil)
+	case domain.CIFailing:
+		return b.make(domain.RoadmapStageCI, domain.RoadmapStatusFailed, state, "ci_failing", obs, nil)
+	case domain.CIPending:
+		return b.make(domain.RoadmapStageCI, domain.RoadmapStatusActive, state, "ci_pending", obs, nil)
+	}
+	return b.make(domain.RoadmapStageCI, domain.RoadmapStatusUnknown, domain.RoadmapEvidenceUnknown, "ci_not_observed", obs, nil)
+}
+
+func (b stageBuilder) review(rec domain.SessionRecord, pr domain.PullRequest, runs []domain.ReviewRun, err error) domain.RoadmapStageEvidence {
+	if err != nil {
+		return errStage(b, domain.RoadmapStageReview)
+	}
+	// Newest-first runs: keep the newest on-head run per reviewer harness.
+	latestByHarness := map[domain.ReviewerHarness]domain.ReviewRun{}
+	var obs time.Time
+	onHead := 0
+	for _, r := range runs {
+		obs = latest(obs, r.CreatedAt)
+		if !sameSHA(r.TargetSHA, pr.HeadSHA) {
+			continue
+		}
+		onHead++
+		if _, ok := latestByHarness[r.Harness]; !ok {
+			latestByHarness[r.Harness] = r
+		}
+	}
+	facts := map[string]int{"review_runs": len(runs), "review_runs_on_head": onHead}
+	o := obs
+	if len(runs) == 0 {
+		if rec.AutoReviewEnabled {
+			return b.make(domain.RoadmapStageReview, domain.RoadmapStatusPending, domain.RoadmapEvidenceCurrent, "no_review_run", time.Time{}, facts)
+		}
+		return b.make(domain.RoadmapStageReview, domain.RoadmapStatusNotApplicable, domain.RoadmapEvidenceCurrent, "auto_review_disabled", time.Time{}, facts)
+	}
+	if onHead == 0 {
+		return b.make(domain.RoadmapStageReview, domain.RoadmapStatusPending, domain.RoadmapEvidenceStale, "reviewed_older_head", o, facts)
+	}
+	var changes, failed, running, approved, other int
+	for _, r := range latestByHarness {
+		switch {
+		case r.Status == domain.ReviewRunRunning:
+			running++
+		case r.Status == domain.ReviewRunFailed:
+			failed++
+		case r.Status == domain.ReviewRunCancelled:
+			other++
+		case r.Verdict == domain.VerdictChangesRequested:
+			changes++
+		case r.Verdict == domain.VerdictApproved:
+			approved++
+		default:
+			other++
+		}
+	}
+	facts["reviewers_on_head"] = len(latestByHarness)
+	switch {
+	case changes > 0:
+		return b.make(domain.RoadmapStageReview, domain.RoadmapStatusAttention, domain.RoadmapEvidenceCurrent, "changes_requested_on_head", o, facts)
+	case failed > 0:
+		return b.make(domain.RoadmapStageReview, domain.RoadmapStatusFailed, domain.RoadmapEvidenceCurrent, "review_failed", o, facts)
+	case running > 0:
+		return b.make(domain.RoadmapStageReview, domain.RoadmapStatusActive, domain.RoadmapEvidenceCurrent, "review_running", o, facts)
+	case approved > 0 && other == 0:
+		return b.make(domain.RoadmapStageReview, domain.RoadmapStatusPassed, domain.RoadmapEvidenceCurrent, "approved_on_head", o, facts)
+	}
+	return b.make(domain.RoadmapStageReview, domain.RoadmapStatusUnknown, domain.RoadmapEvidenceCurrent, "no_conclusive_verdict", o, facts)
+}
+
+func (b stageBuilder) comments(pr domain.PullRequest, reviews []domain.PullRequestReview, threads []domain.PullRequestReviewThread, feedback []domain.PullRequestConversationFeedback, reviewErr, threadErr, feedbackErr error) domain.RoadmapStageEvidence {
+	if reviewErr != nil || threadErr != nil || feedbackErr != nil {
+		return errStage(b, domain.RoadmapStageCommentsRework)
+	}
+	unresolved := 0
+	for _, t := range threads {
+		if domain.IsActionableReviewComment(t.Resolved, t.IsBot, t.Path, t.Line) {
+			unresolved++
+		}
+	}
+	var olderChanges, headChanges int
+	for _, r := range reviews {
+		if r.State != domain.ReviewChangesRequest {
+			continue
+		}
+		if r.TargetSHA != "" && !sameSHA(r.TargetSHA, pr.HeadSHA) {
+			olderChanges++
+		} else {
+			headChanges++
+		}
+	}
+	facts := map[string]int{
+		"threads_total": len(threads), "threads_unresolved": unresolved, "feedback_active": len(feedback),
+		"changes_requested_on_head": headChanges, "changes_requested_older_heads": olderChanges,
+	}
+	obs := pr.ReviewObservedAt
+	state := domain.RoadmapEvidenceCurrent
+	if pr.ReviewPartial {
+		state = domain.RoadmapEvidencePartial
+	}
+	switch {
+	case unresolved > 0 || len(feedback) > 0:
+		return b.make(domain.RoadmapStageCommentsRework, domain.RoadmapStatusAttention, state, "unresolved_comments", obs, facts)
+	case pr.ReviewObservedAt.IsZero():
+		return b.make(domain.RoadmapStageCommentsRework, domain.RoadmapStatusUnknown, domain.RoadmapEvidenceUnknown, "reviews_not_observed", time.Time{}, facts)
+	case pr.ReviewPartial:
+		return b.make(domain.RoadmapStageCommentsRework, domain.RoadmapStatusUnknown, state, "review_threads_partial", obs, facts)
+	}
+	return b.make(domain.RoadmapStageCommentsRework, domain.RoadmapStatusPassed, state, "no_unresolved_comments", obs, facts)
+}
+
+func (b stageBuilder) humanGate(pr domain.PullRequest, reviews []domain.PullRequestReview, err error) domain.RoadmapStageEvidence {
+	if err != nil {
+		return errStage(b, domain.RoadmapStageHumanGate)
+	}
+	obs := pr.ReviewObservedAt
+	switch {
+	case pr.Merged:
+		return b.make(domain.RoadmapStageHumanGate, domain.RoadmapStatusPassed, domain.RoadmapEvidenceCurrent, "merged", obs, nil)
+	case pr.Closed:
+		return b.make(domain.RoadmapStageHumanGate, domain.RoadmapStatusNotApplicable, domain.RoadmapEvidenceCurrent, "closed_unmerged", obs, nil)
+	case pr.Draft:
+		return b.make(domain.RoadmapStageHumanGate, domain.RoadmapStatusPending, domain.RoadmapEvidenceCurrent, "draft", obs, nil)
+	}
+	type verdict struct {
+		at    time.Time
+		state domain.ReviewDecision
+		head  bool
+	}
+	latestByAuthor := map[string]verdict{}
+	for _, r := range reviews {
+		if r.IsBot {
+			continue
+		}
+		head := r.TargetSHA == "" || sameSHA(r.TargetSHA, pr.HeadSHA)
+		cur, ok := latestByAuthor[r.Author]
+		if !ok || r.SubmittedAt.After(cur.at) {
+			latestByAuthor[r.Author] = verdict{r.SubmittedAt, r.State, head}
+		}
+	}
+	var changes, approved, olderApproved int
+	for _, v := range latestByAuthor {
+		switch {
+		case v.head && v.state == domain.ReviewChangesRequest:
+			changes++
+		case v.head && v.state == domain.ReviewApproved:
+			approved++
+		case !v.head && v.state == domain.ReviewApproved:
+			olderApproved++
+		}
+	}
+	facts := map[string]int{"human_reviewers": len(latestByAuthor), "approved_on_head": approved, "changes_requested_on_head": changes, "approved_older_head": olderApproved}
+	switch {
+	case changes > 0:
+		return b.make(domain.RoadmapStageHumanGate, domain.RoadmapStatusAttention, domain.RoadmapEvidenceCurrent, "human_changes_requested", obs, facts)
+	case approved > 0:
+		return b.make(domain.RoadmapStageHumanGate, domain.RoadmapStatusPassed, domain.RoadmapEvidenceCurrent, "human_approved", obs, facts)
+	case olderApproved > 0:
+		return b.make(domain.RoadmapStageHumanGate, domain.RoadmapStatusPending, domain.RoadmapEvidenceStale, "approval_on_older_head", obs, facts)
+	case pr.Review == domain.ReviewRequired:
+		return b.make(domain.RoadmapStageHumanGate, domain.RoadmapStatusAttention, domain.RoadmapEvidenceCurrent, "awaiting_human_review", obs, facts)
+	case pr.ReviewObservedAt.IsZero():
+		return b.make(domain.RoadmapStageHumanGate, domain.RoadmapStatusUnknown, domain.RoadmapEvidenceUnknown, "reviews_not_observed", time.Time{}, facts)
+	}
+	return b.make(domain.RoadmapStageHumanGate, domain.RoadmapStatusPending, domain.RoadmapEvidenceCurrent, "no_human_review", obs, facts)
+}
+
+func (b stageBuilder) merge(pr domain.PullRequest) domain.RoadmapStageEvidence {
+	obs := pr.ObservedAt
+	cur := domain.RoadmapEvidenceCurrent
+	switch {
+	case pr.Merged:
+		return b.make(domain.RoadmapStageMerge, domain.RoadmapStatusPassed, cur, "merged", obs, nil)
+	case pr.Closed:
+		return b.make(domain.RoadmapStageMerge, domain.RoadmapStatusNotApplicable, cur, "closed_unmerged", obs, nil)
+	case pr.Draft:
+		return b.make(domain.RoadmapStageMerge, domain.RoadmapStatusPending, cur, "draft", obs, nil)
+	}
+	switch pr.Mergeability {
+	case domain.MergeMergeable:
+		return b.make(domain.RoadmapStageMerge, domain.RoadmapStatusPending, cur, "mergeable", obs, nil)
+	case domain.MergeConflicting:
+		return b.make(domain.RoadmapStageMerge, domain.RoadmapStatusAttention, cur, "merge_conflicts", obs, nil)
+	case domain.MergeBlocked:
+		return b.make(domain.RoadmapStageMerge, domain.RoadmapStatusAttention, cur, "merge_blocked", obs, nil)
+	case domain.MergeUnstable:
+		return b.make(domain.RoadmapStageMerge, domain.RoadmapStatusAttention, cur, "merge_unstable", obs, nil)
+	}
+	return b.make(domain.RoadmapStageMerge, domain.RoadmapStatusUnknown, domain.RoadmapEvidenceUnknown, "mergeability_unknown", obs, nil)
+}
+
+// rollup picks the issue's current pull request and reports its stages next to
+// the issue-level intake and implementation stages. Every attempt and PR is
+// still available in the issue detail.
+func rollup(view domain.TrackerDependencyGraphView, issue domain.TrackerDependencyGraphIssue, attempts []domain.RoadmapAttempt) []domain.RoadmapStageEvidence {
+	out := []domain.RoadmapStageEvidence{intake(view, issue, len(attempts) > 0)}
+	var cur *domain.RoadmapPullRequest
+	var owner *domain.RoadmapAttempt
+	for i := range attempts {
+		for j := range attempts[i].PullRequests {
+			pr := &attempts[i].PullRequests[j]
+			if cur == nil || betterCurrent(pr, cur) {
+				cur, owner = pr, &attempts[i]
+			}
+		}
+	}
+	none := func(reason string, status domain.RoadmapStageStatus) []domain.RoadmapStageEvidence {
+		names := []domain.RoadmapStageName{domain.RoadmapStageBuildTest, domain.RoadmapStageReview, domain.RoadmapStageCommentsRework, domain.RoadmapStageCI, domain.RoadmapStageHumanGate, domain.RoadmapStageMerge}
+		res := make([]domain.RoadmapStageEvidence, 0, len(names))
+		for _, n := range names {
+			res = append(res, domain.RoadmapStageEvidence{Stage: n, Status: status, EvidenceState: domain.RoadmapEvidenceCurrent, Reason: reason})
+		}
+		return res
+	}
+	switch {
+	case owner != nil:
+		out = append(out, owner.Implementation)
+		out = append(out, cur.Stages...)
+	case len(attempts) > 0:
+		out = append(out, attempts[len(attempts)-1].Implementation)
+		out = append(out, none("no_pull_request", domain.RoadmapStatusPending)...)
+	default:
+		impl := domain.RoadmapStageEvidence{Stage: domain.RoadmapStageImplementation, EvidenceState: domain.RoadmapEvidenceCurrent}
+		reason, status := "not_started", domain.RoadmapStatusPending
+		switch {
+		case issue.Scope == domain.TrackerDependencyGraphRootScope:
+			reason, status = "discovery_root", domain.RoadmapStatusNotApplicable
+		case issue.ResolverState == domain.TrackerDependencyGraphDone:
+			reason, status = "completed_without_pull_request", domain.RoadmapStatusNotApplicable
+		}
+		impl.Status, impl.Reason = status, reason
+		out = append(out, impl)
+		out = append(out, none(reason, status)...)
+	}
+	return out
+}
+
+// betterCurrent prefers an unfinished pull request over a closed one, then the
+// most recently observed.
+func betterCurrent(a, b *domain.RoadmapPullRequest) bool {
+	if (a.State == "closed") != (b.State == "closed") {
+		return a.State != "closed"
+	}
+	switch {
+	case a.ObservedAt == nil:
+		return false
+	case b.ObservedAt == nil:
+		return true
+	}
+	return a.ObservedAt.After(*b.ObservedAt)
+}
+
+func intake(view domain.TrackerDependencyGraphView, issue domain.TrackerDependencyGraphIssue, dispatched bool) domain.RoadmapStageEvidence {
+	ev := domain.RoadmapStageEvidence{Stage: domain.RoadmapStageIntake, EvidenceState: domain.RoadmapEvidenceCurrent, ObservedAt: view.ObservedAt}
+	if view.Freshness != domain.TrackerDependencyGraphFresh {
+		ev.EvidenceState = domain.RoadmapEvidenceStale
+	}
+	switch {
+	case issue.ResolverState == domain.TrackerDependencyGraphError:
+		ev.Status, ev.EvidenceState, ev.Reason = domain.RoadmapStatusError, domain.RoadmapEvidenceError, "resolver_error"
+	case issue.ResolverState == domain.TrackerDependencyGraphDone:
+		ev.Status, ev.Reason = domain.RoadmapStatusPassed, "completed"
+	case dispatched:
+		ev.Status, ev.Reason = domain.RoadmapStatusPassed, "dispatched"
+	case issue.Scope == domain.TrackerDependencyGraphRootScope:
+		ev.Status, ev.Reason = domain.RoadmapStatusNotApplicable, "discovery_root"
+	case issue.ResolverState == domain.TrackerDependencyGraphBlocked:
+		ev.Status, ev.Reason = domain.RoadmapStatusPending, "blocked_by_prerequisites"
+	case issue.ResolverState == domain.TrackerDependencyGraphRunning:
+		ev.Status, ev.Reason = domain.RoadmapStatusActive, "running_without_linked_session"
+	case issue.ReleaseEligible:
+		ev.Status, ev.Reason = domain.RoadmapStatusPending, "awaiting_dispatch"
+	default:
+		ev.Status, ev.Reason = domain.RoadmapStatusPending, "not_release_eligible"
+	}
+	return ev
+}

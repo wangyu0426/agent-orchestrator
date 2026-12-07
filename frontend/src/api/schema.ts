@@ -2217,6 +2217,40 @@ export interface paths {
         patch: operations["setProjectPermissions"];
         trace?: never;
     };
+    "/api/v1/projects/{id}/roadmap": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Read the bounded, versioned roadmap snapshot for one project */
+        get: operations["getProjectRoadmap"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/projects/{id}/roadmap/issues/{number}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Read one roadmap issue with attempts, pull requests, and stage evidence */
+        get: operations["getProjectRoadmapIssue"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/projects/{id}/scheduled-intakes": {
         parameters: {
             query?: never;
@@ -8608,6 +8642,121 @@ export interface components {
             review: components["schemas"]["ReviewRun"];
             reviewerHandleId: string;
             reviews: components["schemas"]["ReviewRun"][];
+        };
+        RoadmapAttempt: {
+            activityState?: string;
+            /** Format: date-time */
+            createdAt: string;
+            harness?: string;
+            implementation: components["schemas"]["RoadmapStageEvidence"];
+            isTerminated: boolean;
+            pullRequests: components["schemas"]["RoadmapPullRequest"][];
+            pullRequestsTruncated: boolean;
+            sessionId: string;
+        };
+        RoadmapBounds: {
+            limit: number;
+            returnedIssues: number;
+            totalIssues: number;
+            truncated: boolean;
+        };
+        RoadmapGraphStatus: {
+            complete: boolean;
+            /** @enum {string} */
+            freshness: "fresh" | "stale" | "unavailable";
+            /** Format: date-time */
+            lastAttemptAt?: null | string;
+            lastScanError?: string;
+            /** Format: date-time */
+            observedAt?: null | string;
+            snapshotId?: string;
+            staleReason?: string;
+        };
+        RoadmapIssueDetail: {
+            attempts: components["schemas"]["RoadmapAttempt"][];
+            attemptsTruncated: boolean;
+            graph: components["schemas"]["RoadmapGraphStatus"];
+            issue: components["schemas"]["RoadmapIssueSummary"];
+            projectId: string;
+            /** @enum {string} */
+            version: "roadmap.v1";
+        };
+        RoadmapIssueSummary: {
+            attemptCount: number;
+            blockedBy: number[];
+            blockers: string[];
+            /** @enum {string} */
+            dispatch: "undispatched" | "dispatched";
+            issueState: string;
+            number: number;
+            parentIssue?: number;
+            pullRequestCount: number;
+            reason: string;
+            releaseEligible: boolean;
+            /** @enum {string} */
+            resolverState: "READY" | "BLOCKED" | "RUNNING" | "DONE" | "ERROR";
+            /** @enum {string} */
+            scope: "child" | "prerequisite" | "root";
+            stages: components["schemas"]["RoadmapStageEvidence"][];
+            title?: string;
+        };
+        RoadmapPullRequest: {
+            baseBranch?: string;
+            headSha?: string;
+            mergeCommitSha?: string;
+            number: number;
+            /** Format: date-time */
+            observedAt?: null | string;
+            repository?: string;
+            reviewRuns: components["schemas"]["RoadmapReviewRun"][];
+            reviewRunsTruncated: boolean;
+            stages: components["schemas"]["RoadmapStageEvidence"][];
+            /** @enum {string} */
+            state: "draft" | "open" | "merged" | "closed";
+        };
+        RoadmapReviewRun: {
+            /** Format: date-time */
+            completedAt?: null | string;
+            /** Format: date-time */
+            createdAt: string;
+            githubReviewState?: string;
+            headCurrent: boolean;
+            id: string;
+            reviewerHarness: string;
+            status: string;
+            targetSha: string;
+            triggerSource: string;
+            verdict?: string;
+        };
+        RoadmapRoot: {
+            inSnapshot: boolean;
+            issue: number;
+        };
+        RoadmapSnapshot: {
+            bounds: components["schemas"]["RoadmapBounds"];
+            edges: components["schemas"]["TrackerDependencyGraphEdge"][];
+            graph: components["schemas"]["RoadmapGraphStatus"];
+            issues: components["schemas"]["RoadmapIssueSummary"][];
+            projectId: string;
+            roots: components["schemas"]["RoadmapRoot"][];
+            selectedRoot?: null | number;
+            /** @enum {string} */
+            version: "roadmap.v1";
+        };
+        RoadmapStageEvidence: {
+            /** @enum {string} */
+            evidenceState: "current" | "stale" | "partial" | "unknown" | "error";
+            facts?: {
+                [key: string]: number;
+            };
+            headSha?: string;
+            /** Format: date-time */
+            observedAt?: null | string;
+            reason: string;
+            /** @enum {string} */
+            stage: "intake" | "implementation" | "build_test" | "review" | "comments_rework" | "ci" | "human_gate" | "merge";
+            /** @enum {string} */
+            status: "not_applicable" | "unknown" | "pending" | "active" | "passed" | "attention" | "failed" | "error";
         };
         RoleOverride: {
             agent?: string;
@@ -18008,6 +18157,113 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ProjectResponse"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+        };
+    };
+    getProjectRoadmap: {
+        parameters: {
+            query?: {
+                /** @description Restrict to this issue and everything reachable from it through parent and blocked_by edges. */
+                root?: number;
+                /** @description Maximum issues returned (default 100). */
+                limit?: number;
+            };
+            header?: never;
+            path: {
+                /** @description Project identifier (registry key). */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RoadmapSnapshot"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+        };
+    };
+    getProjectRoadmapIssue: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Project identifier (registry key). */
+                id: string;
+                /** @description GitHub issue number present in the stored dependency graph. */
+                number: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RoadmapIssueDetail"];
                 };
             };
             /** @description Bad Request */

@@ -1,0 +1,516 @@
+{
+  "$defs": {
+    "RoadmapAttempt": {
+      "properties": {
+        "activityState": {
+          "type": "string"
+        },
+        "createdAt": {
+          "format": "date-time",
+          "type": "string"
+        },
+        "harness": {
+          "type": "string"
+        },
+        "implementation": {
+          "$ref": "#/$defs/RoadmapStageEvidence"
+        },
+        "isTerminated": {
+          "type": "boolean"
+        },
+        "pullRequests": {
+          "items": {
+            "$ref": "#/$defs/RoadmapPullRequest"
+          },
+          "type": "array"
+        },
+        "pullRequestsTruncated": {
+          "type": "boolean"
+        },
+        "sessionId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "sessionId",
+        "createdAt",
+        "isTerminated",
+        "implementation",
+        "pullRequests",
+        "pullRequestsTruncated"
+      ],
+      "type": "object"
+    },
+    "RoadmapBounds": {
+      "properties": {
+        "limit": {
+          "type": "integer"
+        },
+        "returnedIssues": {
+          "type": "integer"
+        },
+        "totalIssues": {
+          "type": "integer"
+        },
+        "truncated": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "limit",
+        "totalIssues",
+        "returnedIssues",
+        "truncated"
+      ],
+      "type": "object"
+    },
+    "RoadmapGraphStatus": {
+      "properties": {
+        "complete": {
+          "type": "boolean"
+        },
+        "freshness": {
+          "enum": [
+            "fresh",
+            "stale",
+            "unavailable"
+          ],
+          "type": "string"
+        },
+        "lastAttemptAt": {
+          "format": "date-time",
+          "type": [
+            "null",
+            "string"
+          ]
+        },
+        "lastScanError": {
+          "type": "string"
+        },
+        "observedAt": {
+          "format": "date-time",
+          "type": [
+            "null",
+            "string"
+          ]
+        },
+        "snapshotId": {
+          "type": "string"
+        },
+        "staleReason": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "freshness",
+        "complete"
+      ],
+      "type": "object"
+    },
+    "RoadmapIssueDetail": {
+      "properties": {
+        "attempts": {
+          "items": {
+            "$ref": "#/$defs/RoadmapAttempt"
+          },
+          "type": "array"
+        },
+        "attemptsTruncated": {
+          "type": "boolean"
+        },
+        "graph": {
+          "$ref": "#/$defs/RoadmapGraphStatus"
+        },
+        "issue": {
+          "$ref": "#/$defs/RoadmapIssueSummary"
+        },
+        "projectId": {
+          "type": "string"
+        },
+        "version": {
+          "enum": [
+            "roadmap.v1"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "version",
+        "projectId",
+        "graph",
+        "issue",
+        "attempts",
+        "attemptsTruncated"
+      ],
+      "type": "object"
+    },
+    "RoadmapIssueSummary": {
+      "properties": {
+        "attemptCount": {
+          "type": "integer"
+        },
+        "blockedBy": {
+          "items": {
+            "type": "integer"
+          },
+          "type": "array"
+        },
+        "blockers": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "dispatch": {
+          "enum": [
+            "undispatched",
+            "dispatched"
+          ],
+          "type": "string"
+        },
+        "issueState": {
+          "type": "string"
+        },
+        "number": {
+          "minimum": 1,
+          "type": "integer"
+        },
+        "parentIssue": {
+          "minimum": 1,
+          "type": "integer"
+        },
+        "pullRequestCount": {
+          "type": "integer"
+        },
+        "reason": {
+          "type": "string"
+        },
+        "releaseEligible": {
+          "type": "boolean"
+        },
+        "resolverState": {
+          "enum": [
+            "READY",
+            "BLOCKED",
+            "RUNNING",
+            "DONE",
+            "ERROR"
+          ],
+          "type": "string"
+        },
+        "scope": {
+          "enum": [
+            "child",
+            "prerequisite",
+            "root"
+          ],
+          "type": "string"
+        },
+        "stages": {
+          "items": {
+            "$ref": "#/$defs/RoadmapStageEvidence"
+          },
+          "type": "array"
+        },
+        "title": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "number",
+        "issueState",
+        "scope",
+        "blockedBy",
+        "resolverState",
+        "releaseEligible",
+        "reason",
+        "blockers",
+        "dispatch",
+        "attemptCount",
+        "pullRequestCount",
+        "stages"
+      ],
+      "type": "object"
+    },
+    "RoadmapPullRequest": {
+      "properties": {
+        "baseBranch": {
+          "type": "string"
+        },
+        "headSha": {
+          "type": "string"
+        },
+        "mergeCommitSha": {
+          "type": "string"
+        },
+        "number": {
+          "minimum": 1,
+          "type": "integer"
+        },
+        "observedAt": {
+          "format": "date-time",
+          "type": [
+            "null",
+            "string"
+          ]
+        },
+        "repository": {
+          "type": "string"
+        },
+        "reviewRuns": {
+          "items": {
+            "$ref": "#/$defs/RoadmapReviewRun"
+          },
+          "type": "array"
+        },
+        "reviewRunsTruncated": {
+          "type": "boolean"
+        },
+        "stages": {
+          "items": {
+            "$ref": "#/$defs/RoadmapStageEvidence"
+          },
+          "type": "array"
+        },
+        "state": {
+          "enum": [
+            "draft",
+            "open",
+            "merged",
+            "closed"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "number",
+        "state",
+        "stages",
+        "reviewRuns",
+        "reviewRunsTruncated"
+      ],
+      "type": "object"
+    },
+    "RoadmapReviewRun": {
+      "properties": {
+        "completedAt": {
+          "format": "date-time",
+          "type": [
+            "null",
+            "string"
+          ]
+        },
+        "createdAt": {
+          "format": "date-time",
+          "type": "string"
+        },
+        "githubReviewState": {
+          "type": "string"
+        },
+        "headCurrent": {
+          "type": "boolean"
+        },
+        "id": {
+          "type": "string"
+        },
+        "reviewerHarness": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string"
+        },
+        "targetSha": {
+          "type": "string"
+        },
+        "triggerSource": {
+          "type": "string"
+        },
+        "verdict": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "reviewerHarness",
+        "targetSha",
+        "headCurrent",
+        "status",
+        "triggerSource",
+        "createdAt"
+      ],
+      "type": "object"
+    },
+    "RoadmapRoot": {
+      "properties": {
+        "inSnapshot": {
+          "type": "boolean"
+        },
+        "issue": {
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "issue",
+        "inSnapshot"
+      ],
+      "type": "object"
+    },
+    "RoadmapSnapshot": {
+      "properties": {
+        "bounds": {
+          "$ref": "#/$defs/RoadmapBounds"
+        },
+        "edges": {
+          "items": {
+            "$ref": "#/$defs/TrackerDependencyGraphEdge"
+          },
+          "type": "array"
+        },
+        "graph": {
+          "$ref": "#/$defs/RoadmapGraphStatus"
+        },
+        "issues": {
+          "items": {
+            "$ref": "#/$defs/RoadmapIssueSummary"
+          },
+          "type": "array"
+        },
+        "projectId": {
+          "type": "string"
+        },
+        "roots": {
+          "items": {
+            "$ref": "#/$defs/RoadmapRoot"
+          },
+          "type": "array"
+        },
+        "selectedRoot": {
+          "type": [
+            "null",
+            "integer"
+          ]
+        },
+        "version": {
+          "enum": [
+            "roadmap.v1"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "version",
+        "projectId",
+        "graph",
+        "roots",
+        "bounds",
+        "issues",
+        "edges"
+      ],
+      "type": "object"
+    },
+    "RoadmapStageEvidence": {
+      "properties": {
+        "evidenceState": {
+          "enum": [
+            "current",
+            "stale",
+            "partial",
+            "unknown",
+            "error"
+          ],
+          "type": "string"
+        },
+        "facts": {
+          "additionalProperties": {
+            "type": "integer"
+          },
+          "type": "object"
+        },
+        "headSha": {
+          "type": "string"
+        },
+        "observedAt": {
+          "format": "date-time",
+          "type": [
+            "null",
+            "string"
+          ]
+        },
+        "reason": {
+          "type": "string"
+        },
+        "stage": {
+          "enum": [
+            "intake",
+            "implementation",
+            "build_test",
+            "review",
+            "comments_rework",
+            "ci",
+            "human_gate",
+            "merge"
+          ],
+          "type": "string"
+        },
+        "status": {
+          "enum": [
+            "not_applicable",
+            "unknown",
+            "pending",
+            "active",
+            "passed",
+            "attention",
+            "failed",
+            "error"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "stage",
+        "status",
+        "evidenceState",
+        "reason"
+      ],
+      "type": "object"
+    },
+    "TrackerDependencyGraphEdge": {
+      "properties": {
+        "fromIssue": {
+          "minimum": 1,
+          "type": "integer"
+        },
+        "kind": {
+          "enum": [
+            "parent",
+            "blocked_by"
+          ],
+          "type": "string"
+        },
+        "toIssue": {
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "fromIssue",
+        "toIssue",
+        "kind"
+      ],
+      "type": "object"
+    }
+  },
+  "$id": "https://schemas.agent-orchestrator.invalid/roadmap/v1.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Response bodies of GET /api/v1/projects/{id}/roadmap (RoadmapSnapshot) and GET /api/v1/projects/{id}/roadmap/issues/{number} (RoadmapIssueDetail). Generated from backend/internal/httpd/apispec/openapi.yaml; do not edit by hand.",
+  "oneOf": [
+    {
+      "$ref": "#/$defs/RoadmapSnapshot"
+    },
+    {
+      "$ref": "#/$defs/RoadmapIssueDetail"
+    }
+  ],
+  "title": "AO roadmap read model v1"
+}
