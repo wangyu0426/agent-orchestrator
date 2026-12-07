@@ -70,9 +70,14 @@ func (b stageBuilder) buildTest(pr domain.PullRequest, checks []domain.PullReque
 	if len(checks) == 0 {
 		return b.make(domain.RoadmapStageBuildTest, domain.RoadmapStatusUnknown, domain.RoadmapEvidenceUnknown, "no_checks_observed", time.Time{}, nil)
 	}
-	var onHead, other, passed, failed, pending, cancelled int
+	var onHead, other, unattributed, passed, failed, pending, cancelled int
 	for _, c := range checks {
-		if c.CommitHash != "" && !sameSHA(c.CommitHash, pr.HeadSHA) {
+		switch {
+		case c.CommitHash == "":
+			// No recorded commit: cannot be evidence for this exact head.
+			unattributed++
+			continue
+		case !sameSHA(c.CommitHash, pr.HeadSHA):
 			other++
 			continue
 		}
@@ -88,13 +93,15 @@ func (b stageBuilder) buildTest(pr domain.PullRequest, checks []domain.PullReque
 			cancelled++
 		}
 	}
-	facts := map[string]int{"checks_on_head": onHead, "checks_other_head": other, "passed": passed, "failed": failed, "pending": pending, "cancelled": cancelled}
+	facts := map[string]int{"checks_on_head": onHead, "checks_other_head": other, "checks_unattributed": unattributed, "passed": passed, "failed": failed, "pending": pending, "cancelled": cancelled}
 	if obs.IsZero() {
 		for _, c := range checks {
 			obs = latest(obs, c.CreatedAt)
 		}
 	}
 	switch {
+	case onHead == 0 && other == 0:
+		return b.make(domain.RoadmapStageBuildTest, domain.RoadmapStatusUnknown, domain.RoadmapEvidenceUnknown, "checks_not_attributed_to_head", obs, facts)
 	case onHead == 0:
 		return b.make(domain.RoadmapStageBuildTest, domain.RoadmapStatusUnknown, domain.RoadmapEvidenceStale, "checks_for_older_head", obs, facts)
 	case failed > 0:
@@ -230,6 +237,8 @@ func (b stageBuilder) comments(pr domain.PullRequest, reviews []domain.PullReque
 	switch {
 	case unresolved > 0 || len(feedback) > 0:
 		return b.make(domain.RoadmapStageCommentsRework, domain.RoadmapStatusAttention, state, "unresolved_comments", obs, facts)
+	case headChanges > 0:
+		return b.make(domain.RoadmapStageCommentsRework, domain.RoadmapStatusAttention, state, "changes_requested_on_head", obs, facts)
 	case pr.ReviewObservedAt.IsZero():
 		return b.make(domain.RoadmapStageCommentsRework, domain.RoadmapStatusUnknown, domain.RoadmapEvidenceUnknown, "reviews_not_observed", time.Time{}, facts)
 	case pr.ReviewPartial:

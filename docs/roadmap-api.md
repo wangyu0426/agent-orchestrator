@@ -82,10 +82,10 @@ a stage can be satisfied while another is not. Each carries:
 | --- | --- |
 | `intake` | Resolver state and linked sessions (`awaiting_dispatch`, `blocked_by_prerequisites`, `dispatched`, `completed`). Stale when the graph is not fresh. |
 | `implementation` | Per attempt: PR opened, artifact delivered, running, or ended without a PR. |
-| `build_test` | Individual check runs recorded for the exact head. Checks for another head are counted separately (`checks_other_head`) and never satisfy the current head. |
+| `build_test` | Individual check runs recorded for the exact head. Checks for another head are counted separately (`checks_other_head`) and never satisfy the current head. Checks stored without a commit hash are counted as `checks_unattributed` and are not head evidence (`checks_not_attributed_to_head`). |
 | `ci` | The provider's aggregate CI state and its observation time; `stale` when every stored check is for another head. |
 | `review` | AO review passes (`reviewRuns`). The newest pass per reviewer harness on the current head decides; passes on older heads yield `stale`/`reviewed_older_head`. |
-| `comments_rework` | Unresolved actionable review threads and active `/ao review-feedback` items; changes-requested reviews on current vs older heads. `partial` when the provider thread window was capped. |
+| `comments_rework` | Unresolved actionable review threads and active `/ao review-feedback` items; a changes-requested review on the current head keeps the stage at `attention` (`changes_requested_on_head`) even with no open thread; those on older heads are only counted. `partial` when the provider thread window was capped. |
 | `human_gate` | Latest non-bot review per author on the current head; an approval on an older head is `stale`. |
 | `merge` | Merged, closed, draft, or the stored mergeability. |
 

@@ -53,6 +53,7 @@
           "cancelled": 0,
           "checks_on_head": 2,
           "checks_other_head": 1,
+          "checks_unattributed": 0,
           "failed": 0,
           "passed": 1,
           "pending": 1
@@ -151,6 +152,7 @@
                 "cancelled": 0,
                 "checks_on_head": 1,
                 "checks_other_head": 0,
+                "checks_unattributed": 0,
                 "failed": 1,
                 "passed": 0,
                 "pending": 0
@@ -243,6 +245,7 @@
                 "cancelled": 0,
                 "checks_on_head": 2,
                 "checks_other_head": 1,
+                "checks_unattributed": 0,
                 "failed": 0,
                 "passed": 1,
                 "pending": 1

@@ -542,3 +542,32 @@ func TestDeletedLinkedSessionIsUnavailableNotNoAttempt(t *testing.T) {
 		t.Fatalf("detail: %+v", d.Issue)
 	}
 }
+
+func TestChangesRequestedReviewOnHeadBlocksCommentsStage(t *testing.T) {
+	g, st := scenario()
+	const open = "https://example.invalid/demo/pull/211"
+	st.threads[open] = nil // body-only review: no thread, no feedback
+	st.reviews[open] = []domain.PullRequestReview{{ID: "r9", Author: "dan", State: domain.ReviewChangesRequest, TargetSHA: "head2", SubmittedAt: t0.Add(9 * time.Hour)}}
+	d, _ := roadmap.New(g, st).Issue(context.Background(), "demo", 102)
+	cm := stage(t, d.Attempts[1].PullRequests[0].Stages, domain.RoadmapStageCommentsRework)
+	want(t, cm, domain.RoadmapStatusAttention, domain.RoadmapEvidencePartial, "changes_requested_on_head")
+	// On an older head the review is history, not a current block.
+	st.reviews[open][0].TargetSHA = "head1"
+	d, _ = roadmap.New(g, st).Issue(context.Background(), "demo", 102)
+	cm = stage(t, d.Attempts[1].PullRequests[0].Stages, domain.RoadmapStageCommentsRework)
+	if cm.Reason == "changes_requested_on_head" || cm.Facts["changes_requested_older_heads"] != 1 {
+		t.Fatalf("older-head review must not block: %+v", cm)
+	}
+}
+
+func TestChecksWithoutCommitHashAreNotHeadEvidence(t *testing.T) {
+	g, st := scenario()
+	const merged = "https://example.invalid/demo/pull/201"
+	st.checks[merged] = []domain.PullRequestCheck{{Name: "build", Status: domain.PRCheckPassed, CreatedAt: t0}}
+	d, _ := roadmap.New(g, st).Issue(context.Background(), "demo", 101)
+	bt := stage(t, d.Attempts[0].PullRequests[0].Stages, domain.RoadmapStageBuildTest)
+	want(t, bt, domain.RoadmapStatusUnknown, domain.RoadmapEvidenceUnknown, "checks_not_attributed_to_head")
+	if bt.Facts["checks_unattributed"] != 1 || bt.Facts["checks_on_head"] != 0 {
+		t.Fatalf("facts: %+v", bt.Facts)
+	}
+}
