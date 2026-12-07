@@ -326,9 +326,9 @@ func (b stageBuilder) humanGate(pr domain.PullRequest, reviews []domain.PullRequ
 		// A change request with no recorded head may still apply to this head,
 		// so an approval elsewhere cannot clear the gate.
 		return b.make(domain.RoadmapStageHumanGate, domain.RoadmapStatusUnknown, domain.RoadmapEvidenceUnknown, "reviews_not_attributed_to_head", obs, facts)
-	case approved > 0 && pr.Review == domain.ReviewChangesRequest:
+	case pr.Review == domain.ReviewChangesRequest:
 		// The provider's aggregate decision still blocks (for example a request
-		// on an older head remains active); an approval does not clear it.
+		// on an older head remains active), with or without a current approval.
 		return b.make(domain.RoadmapStageHumanGate, domain.RoadmapStatusAttention, domain.RoadmapEvidenceCurrent, "provider_changes_requested", obs, facts)
 	case approved > 0 && pr.Review == domain.ReviewRequired:
 		// The provider still counts the gate as outstanding (for example one

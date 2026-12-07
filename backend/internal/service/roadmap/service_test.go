@@ -763,3 +763,18 @@ func TestProviderChangesRequestedBlocksCurrentHeadApproval(t *testing.T) {
 	d, _ := roadmap.New(g, st).Issue(context.Background(), "demo", 102)
 	want(t, stage(t, d.Attempts[1].PullRequests[0].Stages, domain.RoadmapStageHumanGate), domain.RoadmapStatusAttention, domain.RoadmapEvidenceCurrent, "provider_changes_requested")
 }
+
+func TestProviderChangesRequestedBlocksWithoutAnyCurrentApproval(t *testing.T) {
+	g, st := scenario()
+	const open = "https://example.invalid/demo/pull/211"
+	st.prs["s-102-codex"][0].Review = domain.ReviewChangesRequest
+	for _, rv := range [][]domain.PullRequestReview{
+		nil, // no stored rows at all
+		{{ID: "c", Author: "carol", State: domain.ReviewChangesRequest, TargetSHA: "head1", SubmittedAt: t0}}, // older head only
+		{{ID: "a", Author: "bob", State: domain.ReviewApproved, TargetSHA: "head1", SubmittedAt: t0}},         // stale approval
+	} {
+		st.reviews[open] = rv
+		d, _ := roadmap.New(g, st).Issue(context.Background(), "demo", 102)
+		want(t, stage(t, d.Attempts[1].PullRequests[0].Stages, domain.RoadmapStageHumanGate), domain.RoadmapStatusAttention, domain.RoadmapEvidenceCurrent, "provider_changes_requested")
+	}
+}
