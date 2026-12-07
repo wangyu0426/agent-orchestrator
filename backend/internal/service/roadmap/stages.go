@@ -124,6 +124,10 @@ func (b stageBuilder) buildTest(pr domain.PullRequest, checks []domain.PullReque
 	case passed > 0:
 		return b.make(domain.RoadmapStageBuildTest, domain.RoadmapStatusPassed, domain.RoadmapEvidenceCurrent, "checks_passed", obs, facts)
 	}
+	if skipped > 0 {
+		// Skipped checks are non-blocking; nothing failed, ran, or is unknown.
+		return b.make(domain.RoadmapStageBuildTest, domain.RoadmapStatusPassed, domain.RoadmapEvidenceCurrent, "checks_skipped", obs, facts)
+	}
 	return b.make(domain.RoadmapStageBuildTest, domain.RoadmapStatusUnknown, domain.RoadmapEvidenceCurrent, "no_conclusive_checks", obs, facts)
 }
 

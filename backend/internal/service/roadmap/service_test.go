@@ -778,3 +778,18 @@ func TestProviderChangesRequestedBlocksWithoutAnyCurrentApproval(t *testing.T) {
 		want(t, stage(t, d.Attempts[1].PullRequests[0].Stages, domain.RoadmapStageHumanGate), domain.RoadmapStatusAttention, domain.RoadmapEvidenceCurrent, "provider_changes_requested")
 	}
 }
+
+func TestSkippedOnlyChecksAreNonBlocking(t *testing.T) {
+	g, st := scenario()
+	const merged = "https://example.invalid/demo/pull/201"
+	st.checks[merged] = []domain.PullRequestCheck{
+		{Name: "docs", CommitHash: "m1", Status: domain.PRCheckSkipped, CreatedAt: t0},
+		{Name: "deploy", CommitHash: "m1", Status: domain.PRCheckSkipped, CreatedAt: t0},
+	}
+	d, _ := roadmap.New(g, st).Issue(context.Background(), "demo", 101)
+	bt := stage(t, d.Attempts[0].PullRequests[0].Stages, domain.RoadmapStageBuildTest)
+	want(t, bt, domain.RoadmapStatusPassed, domain.RoadmapEvidenceCurrent, "checks_skipped")
+	if bt.Facts["skipped"] != 2 || bt.Facts["passed"] != 0 {
+		t.Fatalf("facts: %+v", bt.Facts)
+	}
+}
