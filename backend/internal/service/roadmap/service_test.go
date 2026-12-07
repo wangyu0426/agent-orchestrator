@@ -892,3 +892,29 @@ func TestReviewRunsWithoutTargetAreUnattributedNotStale(t *testing.T) {
 	d, _ = roadmap.New(g, st).Issue(context.Background(), "demo", 102)
 	want(t, stage(t, d.Attempts[1].PullRequests[0].Stages, domain.RoadmapStageReview), domain.RoadmapStatusUnknown, domain.RoadmapEvidenceUnknown, "reviews_not_attributed_to_head")
 }
+
+func TestMixedOlderHeadAndTargetlessRunsStayUnknown(t *testing.T) {
+	g, st := scenario()
+	const open = "https://example.invalid/demo/pull/211"
+	st.runs["s-102-codex"] = []domain.ReviewRun{
+		{ID: "old", Harness: "codex", PRURL: open, TargetSHA: "head1", Status: domain.ReviewRunComplete, Verdict: domain.VerdictApproved, CreatedAt: t0},
+		{ID: "legacy", Harness: "codex", PRURL: open, Status: domain.ReviewRunComplete, Verdict: domain.VerdictApproved, CreatedAt: t0.Add(time.Hour)},
+	}
+	d, _ := roadmap.New(g, st).Issue(context.Background(), "demo", 102)
+	want(t, stage(t, d.Attempts[1].PullRequests[0].Stages, domain.RoadmapStageReview), domain.RoadmapStatusUnknown, domain.RoadmapEvidenceUnknown, "reviews_not_attributed_to_head")
+}
+
+func TestRootFilterOnUnavailableGraphIsEmpty200(t *testing.T) {
+	st := &fakeStore{}
+	g := fakeGraph{domain.TrackerDependencyGraphView{
+		ProjectID: "demo", Freshness: domain.TrackerDependencyGraphAbsent,
+		ConfiguredRoots: []domain.TrackerDependencyRoot{{Issue: 100, ReleaseAssignee: "alice"}},
+	}}
+	out, err := roadmap.New(g, st).Snapshot(context.Background(), "demo", roadmap.SnapshotQuery{Root: 100})
+	if err != nil || len(out.Issues) != 0 || out.SelectedRoot == nil || *out.SelectedRoot != 100 || out.Graph.Complete {
+		t.Fatalf("out=%+v err=%v", out, err)
+	}
+	if st.calls != 0 {
+		t.Fatalf("no evidence reads expected, got %d", st.calls)
+	}
+}

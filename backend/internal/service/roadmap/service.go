@@ -76,7 +76,7 @@ func (s *Service) Snapshot(ctx context.Context, projectID domain.ProjectID, q Sn
 		root := q.Root
 		out.SelectedRoot = &root
 		selected = reachable(view, root)
-		if len(selected) == 0 {
+		if len(selected) == 0 && view.Complete {
 			return domain.RoadmapSnapshot{}, apierr.NotFound("ROADMAP_ROOT_NOT_FOUND", "Root issue is not in the stored graph")
 		}
 	}

@@ -20,7 +20,7 @@ Project selection reuses the existing catalog: list projects with
 `GET /api/v1/projects`, then pass the project ID. Root selection uses the roots
 the response lists (`roots`) and the `root` query parameter, which returns that
 issue plus everything reachable through `parent` and `blocked_by` edges (a
-shared prerequisite appears once). An unknown root or issue is `404`; a
+shared prerequisite appears once). An unknown root or issue is `404` once a complete graph exists (with no complete graph, a root-filtered snapshot is the same empty `200`); a
 malformed query is `400` (`INVALID_ROADMAP_QUERY`).
 
 Authorization is the daemon's existing rule for project GETs: the primary
@@ -84,7 +84,7 @@ a stage can be satisfied while another is not. Each carries:
 | `implementation` | Per attempt: PR opened, artifact delivered, running, paused on the user (`waiting_for_input`, `blocked_on_decision`; `attention`), or ended without a PR. |
 | `build_test` | Individual check runs recorded for the exact head. Checks for another head are counted separately (`checks_other_head`) and never satisfy the current head. A check with an unknown status keeps the stage `unknown` (`checks_unknown_status`); skipped checks are non-blocking (a head whose checks are all skipped reports `passed` / `checks_skipped`). Checks stored without a commit hash are counted as `checks_unattributed` and are not head evidence (`checks_not_attributed_to_head`). |
 | `ci` | The provider's aggregate CI state and its observation time; `stale` when every stored check is for another head. |
-| `review` | AO review passes (`reviewRuns`). The newest pass per reviewer harness on the current head decides; the stage is computed from every stored run (only the listed `reviewRuns` are capped); passes with no recorded target are unattributed (`reviews_not_attributed_to_head`), not stale; passes on older heads yield `stale`/`reviewed_older_head`. |
+| `review` | AO review passes (`reviewRuns`). The newest pass per reviewer harness on the current head decides; the stage is computed from every stored run (only the listed `reviewRuns` are capped); passes with no recorded target are unattributed (`reviews_not_attributed_to_head`), not stale; passes on older heads alone yield `stale`/`reviewed_older_head`. |
 | `comments_rework` | Unresolved actionable review threads and active `/ao review-feedback` items; only each reviewer's latest approve/request-changes decision counts, and a changes-requested review on the current head keeps the stage at `attention` (`changes_requested_on_head`) even with no open thread; those on older heads are only counted. `partial` when the provider thread window was capped. |
 | `human_gate` | Latest non-bot review per author on the current head; an approval on an older head is `stale`. Approvals do not pass the gate while the provider's aggregate review state is still `required` (`approval_insufficient`) or `changes_requested` (`provider_changes_requested`). A review stored without a head SHA is never current evidence (`reviews_not_attributed_to_head`); the same holds for `comments_rework`. |
 | `merge` | Merged, closed, draft, or the stored mergeability. |

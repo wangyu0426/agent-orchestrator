@@ -205,7 +205,9 @@ func (b stageBuilder) review(rec domain.SessionRecord, pr domain.PullRequest, ru
 	if len(runs) == 0 {
 		return b.make(domain.RoadmapStageReview, domain.RoadmapStatusPending, domain.RoadmapEvidenceCurrent, "no_review_run", time.Time{}, facts)
 	}
-	if onHead == 0 && unattributed == len(runs) {
+	if onHead == 0 && unattributed > 0 {
+		// A targetless run could be for the current head, so older-head runs
+		// beside it do not prove the head is unreviewed.
 		return b.make(domain.RoadmapStageReview, domain.RoadmapStatusUnknown, domain.RoadmapEvidenceUnknown, "reviews_not_attributed_to_head", o, facts)
 	}
 	if onHead == 0 {
