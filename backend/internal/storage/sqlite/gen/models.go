@@ -670,6 +670,43 @@ type PRReview struct {
 	TargetSha        string
 }
 
+type PRReviewRound struct {
+	PRURL       string
+	RoundNumber int64
+	ReviewRunID string
+	TargetSha   string
+	Verdict     string
+	CreatedAt   time.Time
+}
+
+type PRReviewRoundAuthorization struct {
+	ID             string
+	PRURL          string
+	PreviousLimit  sql.NullInt64
+	RequestedLimit sql.NullInt64
+	RoundsUsed     int64
+	Reason         string
+	Actor          string
+	CreatedAt      time.Time
+}
+
+type PRReviewRoundBudget struct {
+	PRURL             string
+	RoundsUsed        int64
+	LimitOverride     sql.NullInt64
+	EffectiveLimit    int64
+	LimitSource       string
+	Exhausted         int64
+	ExhaustionReason  string
+	LatestRunID       string
+	LatestHeadSha     string
+	LatestVerdict     string
+	ActiveRunID       string
+	ActiveHeadSha     string
+	ActiveRoundNumber int64
+	UpdatedAt         time.Time
+}
+
 type PRReviewThread struct {
 	PRURL        string
 	ThreadID     string

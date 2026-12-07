@@ -22,13 +22,14 @@ import (
 var ctx = context.Background()
 
 type fakeStore struct {
-	sessions   map[domain.SessionID]domain.SessionRecord
-	projects   map[string]domain.ProjectRecord
-	prs        map[domain.SessionID][]domain.PullRequest
-	reviews    map[string][]domain.PullRequestReview
-	comments   map[string][]domain.PullRequestComment
-	prPolicies map[string]bool
-	signatures map[string]string
+	sessions    map[domain.SessionID]domain.SessionRecord
+	projects    map[string]domain.ProjectRecord
+	prs         map[domain.SessionID][]domain.PullRequest
+	reviews     map[string][]domain.PullRequestReview
+	comments    map[string][]domain.PullRequestComment
+	prPolicies  map[string]bool
+	signatures  map[string]string
+	roundBudget domain.AutoReviewRoundBudget
 
 	listPRsErr        error
 	listReviewsErr    error
@@ -88,6 +89,10 @@ func (f *fakeStore) ListPRReviews(_ context.Context, prURL string) ([]domain.Pul
 		return nil, f.listReviewsErr
 	}
 	return append([]domain.PullRequestReview(nil), f.reviews[prURL]...), nil
+}
+
+func (f *fakeStore) GetStoredAutoReviewRoundBudget(_ context.Context, _ string, _ string) (domain.AutoReviewRoundBudget, error) {
+	return f.roundBudget, nil
 }
 
 func (f *fakeStore) GetProject(_ context.Context, id string) (domain.ProjectRecord, bool, error) {
@@ -2603,6 +2608,27 @@ func TestPRObservation_MixedPersistedCommentDecisions(t *testing.T) {
 	}
 	if !strings.Contains(msg.msgs[0], "captured while enabled") || strings.Contains(msg.msgs[0], "captured while disabled") {
 		t.Fatalf("nudge did not honor per-comment persisted decisions: %q", msg.msgs[0])
+	}
+}
+
+func TestPRObservation_ExhaustedAutomaticReviewBudgetPreservesOtherReviewFeedback(t *testing.T) {
+	m, st, msg := newManager()
+	st.sessions["mer-1"] = working("mer-1")
+	st.roundBudget = domain.AutoReviewRoundBudget{
+		RoundsUsed: 3, EffectiveLimit: 3, Exhausted: true, NeedsHuman: true,
+		Reason: "Automatic reviews are paused after 3 of 3 rounds. Set a higher per-PR limit to authorize continuation.",
+	}
+	st.reviews["pr1"] = []domain.PullRequestReview{{ID: "human-review", Author: "alice", State: domain.ReviewChangesRequest, Body: "Please correct the finding.", AutoInjectReview: true}}
+	st.comments["pr1"] = []domain.PullRequestComment{{ID: "third-party-comment", Author: "review-bot[bot]", IsBot: true, File: "worker.go", Line: 12, Body: "Check the nil handling.", AutoInjectReview: true}}
+	if err := m.ApplyPRObservation(ctx, "mer-1", ports.PRObservation{Fetched: true, URL: "pr1", Review: domain.ReviewChangesRequest}); err != nil {
+		t.Fatal(err)
+	}
+	joined := strings.Join(msg.msgs, "\n")
+	if !strings.Contains(joined, "Please correct the finding") || !strings.Contains(joined, "Check the nil handling") {
+		t.Fatalf("exhaustion suppressed unrelated human or third-party feedback: %v", msg.msgs)
+	}
+	if len(st.reviews["pr1"]) != 1 || len(st.comments["pr1"]) != 1 {
+		t.Fatalf("budget gate discarded stored findings: reviews=%v comments=%v", st.reviews["pr1"], st.comments["pr1"])
 	}
 }
 

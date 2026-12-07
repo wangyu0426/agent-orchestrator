@@ -479,6 +479,7 @@ func startSession(ctx context.Context, cfg config.Config, ghAuth githubAuthWirin
 		reviewsvc.WithTelemetry(telemetry),
 		reviewsvc.WithNotificationSink(notifications),
 		reviewsvc.WithCodexAccountOperationGate(codexOperationGate),
+		reviewsvc.WithProjectDefaults(cfg.ProjectDefaults),
 	}
 	if ghAuth.nativeReviewer != nil {
 		reviewOpts = append(reviewOpts, reviewsvc.WithNativeReviewSubmitter(ghAuth.nativeReviewer),

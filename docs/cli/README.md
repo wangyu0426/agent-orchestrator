@@ -90,6 +90,7 @@ See the [command reference](../../backend/internal/skillassets/using-ao/commands
 | `ao project dependency-graph operation <id>` | `GET /api/v1/projects/{id}/dependency-graph/operations/{operationID}` or `GET /api/v1/projects/{id}/dependency-graph/operations/by-key/{idempotencyKey}` (inspect a durable operation by exact ID or preview key) |
 | `ao project dependency-graph recover <id>` | `POST /api/v1/projects/{id}/dependency-graph/operations/{operationID}/recover` (explicit no-write cancellation or quarantine) |
 | `ao project set-config <id>`        | `PUT /api/v1/projects/{id}/config`             |
+| `ao review budget <session-id>`     | `PUT /api/v1/sessions/{sessionId}/reviews/round-budget` (audited per-PR owner limit) |
 | `ao project rm <id>`                | `DELETE /api/v1/projects/{id}`                 |
 | `ao agent ls`                       | `POST /api/v1/agents/readiness/ensure` (`display`) |
 | `ao agent ls --refresh`             | `POST /api/v1/agents/refresh` (forced checks) |

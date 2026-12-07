@@ -89,6 +89,7 @@ type Manager interface {
 type Service struct {
 	engine             *reviewcore.Engine
 	store              Store
+	projectDefaults    domain.ProjectDefaults
 	requester          ports.SCMReviewRequester
 	resolver           ports.SCMReviewResolver
 	clock              func() time.Time
@@ -172,6 +173,12 @@ type Option func(*Service)
 // requested review, so the pass covers the commit actually on the PR.
 func WithPRRefresher(r PRRefresher) Option {
 	return func(s *Service) { s.prRefresher = r }
+}
+
+// WithProjectDefaults supplies the daemon-wide inherited review policy for
+// explicit per-PR owner authorizations.
+func WithProjectDefaults(defaults domain.ProjectDefaults) Option {
+	return func(s *Service) { s.projectDefaults = defaults }
 }
 
 // ThreadRefresher asks SCM observation to read one PR's review threads now
@@ -325,6 +332,65 @@ func (s *Service) RequestRereview(ctx context.Context, workerID domain.SessionID
 		"provider": pr.Provider,
 	})
 	return nil
+}
+
+type autoReviewRoundAuthorizer interface {
+	SetPRReviewRoundLimit(context.Context, string, *int, int, string, string, time.Time) (domain.AutoReviewRoundBudget, error)
+}
+
+type projectDefaultsReader interface {
+	GetProject(context.Context, string) (domain.ProjectRecord, bool, error)
+}
+
+// AuthorizePRReviewRounds records an owner-authored per-PR cap change. A
+// higher cap is the explicit, audited authorization that resumes automation.
+func (s *Service) AuthorizePRReviewRounds(ctx context.Context, workerID domain.SessionID, prURL string, limit *int, reason string) (domain.AutoReviewRoundBudget, error) {
+	if workerID == "" || strings.TrimSpace(prURL) == "" || strings.TrimSpace(reason) == "" {
+		return domain.AutoReviewRoundBudget{}, fmt.Errorf("%w: worker session, pull request URL, and authorization reason are required", ErrInvalid)
+	}
+	if limit != nil && *limit < 1 {
+		return domain.AutoReviewRoundBudget{}, fmt.Errorf("%w: automatic review round limit must be a positive integer", ErrInvalid)
+	}
+	authorizer, ok := s.store.(autoReviewRoundAuthorizer)
+	if !ok {
+		return domain.AutoReviewRoundBudget{}, fmt.Errorf("%w: automatic review round budget storage is unavailable", ErrInvalid)
+	}
+	prs, err := s.store.ListPRsBySession(ctx, workerID)
+	if err != nil {
+		return domain.AutoReviewRoundBudget{}, err
+	}
+	pr, found := selectRereviewPR(prs, strings.TrimSpace(prURL))
+	if !found {
+		return domain.AutoReviewRoundBudget{}, fmt.Errorf("%w: pull request is not tracked for worker %q", ErrNotFound, workerID)
+	}
+	session, found, err := s.store.GetSession(ctx, workerID)
+	if err != nil {
+		return domain.AutoReviewRoundBudget{}, err
+	}
+	if !found {
+		return domain.AutoReviewRoundBudget{}, fmt.Errorf("%w: worker session %q", ErrNotFound, workerID)
+	}
+	projectConfig := domain.ProjectConfig{}
+	if projects, ok := s.store.(projectDefaultsReader); ok && session.ProjectID != "" {
+		project, projectFound, projectErr := projects.GetProject(ctx, string(session.ProjectID))
+		if projectErr != nil {
+			return domain.AutoReviewRoundBudget{}, projectErr
+		}
+		if projectFound {
+			projectConfig = project.Config
+		}
+	}
+	baseLimit, source := projectConfig.EffectiveAutoReviewRoundLimit(s.projectDefaults, nil)
+	budget, err := authorizer.SetPRReviewRoundLimit(ctx, pr.URL, limit, baseLimit, source, strings.TrimSpace(reason), s.clock())
+	if err != nil {
+		return domain.AutoReviewRoundBudget{}, err
+	}
+	s.emit(ctx, "ao.review.round_budget.authorized", workerID, map[string]any{
+		"limit_source":    budget.LimitSource,
+		"effective_limit": budget.EffectiveLimit,
+		"rounds_used":     budget.RoundsUsed,
+	})
+	return budget, nil
 }
 
 func selectRereviewPR(prs []domain.PullRequest, prURL string) (domain.PullRequest, bool) {

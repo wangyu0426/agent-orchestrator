@@ -177,6 +177,17 @@ func Run(buildVersion string) (retErr error) {
 	// A schedule mutates future admission. Keep its operator capability in
 	// the daemon only, never in the environment inherited by launched agents.
 	var scheduledIntakeOwnerDigest [32]byte
+	var autoReviewRoundOwnerDigest [32]byte
+	autoReviewRoundOwnerToken, roundTokenErr := config.AutoReviewRoundOwnerToken()
+	if err := os.Unsetenv(config.AutoReviewRoundOwnerTokenEnv); err != nil {
+		return fmt.Errorf("scrub automatic review round owner capability: %w", err)
+	}
+	if roundTokenErr != nil {
+		return roundTokenErr
+	}
+	if autoReviewRoundOwnerToken != "" {
+		autoReviewRoundOwnerDigest = sha256.Sum256([]byte(autoReviewRoundOwnerToken))
+	}
 	ownerToken, tokenErr := config.ScheduledIntakeOwnerToken(cfg.DataDir)
 	if err := os.Unsetenv(config.ScheduledIntakeOwnerTokenEnv); err != nil {
 		return fmt.Errorf("scrub scheduled intake operator capability: %w", err)
@@ -1416,6 +1427,7 @@ func Run(buildVersion string) (retErr error) {
 		DependencyGraphPlans: dependencyGraphPlanner,
 		ScheduledIntakes:     scheduledIntakes,
 		IntakeOwnerDigest:    scheduledIntakeOwnerDigest,
+		ReviewOwnerDigest:    autoReviewRoundOwnerDigest,
 		ArtifactVersions:     lcStack.ArtifactVersions,
 		HostID:               hostIdentity.HostID,
 		Endpoints:            bs,

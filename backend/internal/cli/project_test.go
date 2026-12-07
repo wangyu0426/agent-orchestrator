@@ -195,6 +195,37 @@ func TestBuildProjectConfigArchiveOnMergeProjectDefaultPreservesFalseAndInherita
 	}
 }
 
+func TestBuildProjectConfigAutoReviewRoundLimit(t *testing.T) {
+	current := func() (projectConfig, error) { return projectConfig{}, nil }
+	changed := func(names ...string) func(string) bool {
+		set := map[string]bool{}
+		for _, name := range names {
+			set[name] = true
+		}
+		return func(name string) bool { return set[name] }
+	}
+	got, err := buildProjectConfig(projectSetConfigOptions{autoReviewRoundLimit: 5}, changed("auto-review-round-limit"), current)
+	if err != nil || got.AutoReviewRoundLimit == nil || *got.AutoReviewRoundLimit != 5 {
+		t.Fatalf("project round limit = %#v, %v; want 5", got.AutoReviewRoundLimit, err)
+	}
+	got, err = buildProjectConfig(projectSetConfigOptions{inheritAutoReviewRoundLimit: true}, changed("inherit-auto-review-round-limit"), func() (projectConfig, error) {
+		return projectConfig{AutoReviewRoundLimit: intPointer(5)}, nil
+	})
+	if err != nil || got.AutoReviewRoundLimit != nil {
+		t.Fatalf("inherited project round limit = %#v, %v; want nil", got.AutoReviewRoundLimit, err)
+	}
+	_, err = buildProjectConfig(projectSetConfigOptions{}, changed("auto-review-round-limit", "inherit-auto-review-round-limit"), current)
+	if err == nil || ExitCode(err) != 2 {
+		t.Fatalf("conflicting project round limit flags error = %v, want usage error", err)
+	}
+	_, err = buildProjectConfig(projectSetConfigOptions{autoReviewRoundLimit: 0}, changed("auto-review-round-limit"), current)
+	if err == nil || ExitCode(err) != 2 {
+		t.Fatalf("zero project round limit error = %v, want usage error", err)
+	}
+}
+
+func intPointer(v int) *int { return &v }
+
 // TestProjectConfigMirrorsDomainJSONKeys fails when the CLI's hand-written
 // projectConfig drifts from domain.ProjectConfig. A key the CLI does not model
 // is silently dropped by every set-config round trip.

@@ -12,6 +12,7 @@ func TestLoadProjectDefaults(t *testing.T) {
 	t.Setenv("AO_DEFAULT_ORCHESTRATOR_AGENT", "codex")
 	t.Setenv("AO_DEFAULT_REVIEWERS", "claude-code,agy")
 	t.Setenv("AO_DEFAULT_AUTO_REVIEW", "on")
+	t.Setenv("AO_DEFAULT_AUTO_REVIEW_ROUND_LIMIT", "5")
 	t.Setenv("AO_DEFAULT_TRACKER_INTAKE_ENABLED", "on")
 	t.Setenv("AO_DEFAULT_TRACKER_INTAKE_PROVIDER", "github")
 	t.Setenv("AO_DEFAULT_TRACKER_INTAKE_ASSIGNEE", "octocat")
@@ -35,6 +36,9 @@ func TestLoadProjectDefaults(t *testing.T) {
 	if !d.AutoReviewSet || !d.AutoReview {
 		t.Fatalf("AutoReview = (%v, set=%v), want (true, true)", d.AutoReview, d.AutoReviewSet)
 	}
+	if d.AutoReviewRoundLimit != 5 {
+		t.Fatalf("AutoReviewRoundLimit = %d, want 5", d.AutoReviewRoundLimit)
+	}
 	if !d.TrackerIntakeSet || !d.TrackerIntakeEnabled {
 		t.Fatalf("TrackerIntake = (%v, set=%v), want (true, true)", d.TrackerIntakeEnabled, d.TrackerIntakeSet)
 	}
@@ -54,6 +58,8 @@ func TestLoadProjectDefaultsValidation(t *testing.T) {
 		{"unknown orchestrator", "AO_DEFAULT_ORCHESTRATOR_AGENT", "nope"},
 		{"unknown reviewer", "AO_DEFAULT_REVIEWERS", "nope"},
 		{"bad auto review toggle", "AO_DEFAULT_AUTO_REVIEW", "maybe"},
+		{"zero auto review round limit", "AO_DEFAULT_AUTO_REVIEW_ROUND_LIMIT", "0"},
+		{"invalid auto review round limit", "AO_DEFAULT_AUTO_REVIEW_ROUND_LIMIT", "unlimited"},
 		{"bad tracker provider", "AO_DEFAULT_TRACKER_INTAKE_PROVIDER", "jira"},
 		{"whitespace assignee", "AO_DEFAULT_TRACKER_INTAKE_ASSIGNEE", "alice bob"},
 	}

@@ -34,13 +34,14 @@ func WithNativeReviewHandoff(deliver NativeReviewHandoff) Option {
 }
 
 const (
-	handoffPending       = "pending"
-	handoffDisabled      = "disabled"
-	handoffNotRequired   = "not_required"
-	handoffDelivered     = "delivered"
-	handoffUnconfirmed   = "terminal_delivery_unconfirmed"
-	handoffTargetChanged = "target_changed"
-	handoffInvalidTarget = "invalid_target"
+	handoffPending        = "pending"
+	handoffDisabled       = "disabled"
+	handoffNotRequired    = "not_required"
+	handoffDelivered      = "delivered"
+	handoffUnconfirmed    = "terminal_delivery_unconfirmed"
+	handoffTargetChanged  = "target_changed"
+	handoffInvalidTarget  = "invalid_target"
+	handoffRoundExhausted = "round_limit_exhausted"
 )
 
 var (
@@ -256,6 +257,20 @@ func (s *Service) reconcileHandoff(ctx context.Context, store nativeReviewStore,
 			}
 		}
 		return updated, err
+	}
+	if run.TriggerSource == domain.ReviewTriggerAuto {
+		if budgetReader, ok := s.store.(interface {
+			GetStoredAutoReviewRoundBudget(context.Context, string, string) (domain.AutoReviewRoundBudget, error)
+		}); ok {
+			budget, err := budgetReader.GetStoredAutoReviewRoundBudget(ctx, run.PRURL, run.TargetSHA)
+			if err != nil {
+				return err
+			}
+			if budget.NeedsHuman {
+				_, err := setState(ctx, handoffRoundExhausted, false)
+				return err
+			}
+		}
 	}
 	pr, err := s.nativeTarget(ctx, *run)
 	if errors.Is(err, errReviewTargetChanged) {

@@ -272,6 +272,7 @@ type projectConfig struct {
 	Orchestrator          roleOverride         `json:"orchestrator,omitempty"`
 	TrackerIntake         trackerIntakeConfig  `json:"trackerIntake,omitempty"`
 	AutoReview            bool                 `json:"autoReview,omitempty"`
+	AutoReviewRoundLimit  *int                 `json:"autoReviewRoundLimit,omitempty"`
 	AutoReviewOverride    *bool                `json:"autoReviewOverride,omitempty"`
 	TerminateOnPRMerge    *bool                `json:"terminateOnPrMerge,omitempty"`
 	// WorkersRequestReview must round-trip through set-config so a CLI edit
@@ -288,30 +289,32 @@ type setConfigRequest struct {
 }
 
 type projectSetConfigOptions struct {
-	canonicalRepoURL      string
-	defaultBranch         string
-	sessionPrefix         string
-	model                 string
-	permission            string
-	workerAgent           string
-	orchestratorAgent     string
-	agentRules            string
-	agentRulesFile        string
-	orchestratorRules     string
-	orchestratorRulesFile string
-	env                   []string
-	symlink               []string
-	postCreate            []string
-	preRemove             []string
-	trackerIntake         bool
-	trackerRepo           string
-	trackerAssignee       string
-	reviewers             []string
-	archiveOnMergeDefault bool
-	inheritArchiveOnMerge bool
-	configJSON            string
-	clear                 bool
-	json                  bool
+	canonicalRepoURL            string
+	defaultBranch               string
+	sessionPrefix               string
+	model                       string
+	permission                  string
+	workerAgent                 string
+	orchestratorAgent           string
+	agentRules                  string
+	agentRulesFile              string
+	orchestratorRules           string
+	orchestratorRulesFile       string
+	env                         []string
+	symlink                     []string
+	postCreate                  []string
+	preRemove                   []string
+	trackerIntake               bool
+	trackerRepo                 string
+	trackerAssignee             string
+	reviewers                   []string
+	archiveOnMergeDefault       bool
+	inheritArchiveOnMerge       bool
+	autoReviewRoundLimit        int
+	inheritAutoReviewRoundLimit bool
+	configJSON                  string
+	clear                       bool
+	json                        bool
 }
 
 type projectListResult struct {
@@ -960,7 +963,7 @@ func newProjectSetConfigCommand(ctx *commandContext) *cobra.Command {
 		Use:   "set-config <id>",
 		Short: "Set the per-project config",
 		Long: "Update a project's per-project config (branch, session prefix, env, " +
-			"symlinks, post-create, pre-remove, rules, agent model/permissions, role overrides, tracker intake, reviewers). The config " +
+			"symlinks, post-create, pre-remove, rules, agent model/permissions, role overrides, tracker intake, reviewers, auto-review round limit). The config " +
 			"is resolved when a session spawns.\n\n" +
 			"Field flags change only the fields they name and keep the rest of the saved config; " +
 			"a repeatable flag replaces that whole list or map. Field flags refuse a degraded " +
@@ -1018,6 +1021,8 @@ func newProjectSetConfigCommand(ctx *commandContext) *cobra.Command {
 	f.StringArrayVar(&opts.reviewers, "reviewer", nil, "Reviewer harness that reviews worker PRs (repeatable; e.g. claude-code)")
 	f.BoolVar(&opts.archiveOnMergeDefault, "archive-on-merge-default", false, "Default new worker sessions to archive after all tracked PRs close with at least one merged; pass =false to opt out")
 	f.BoolVar(&opts.inheritArchiveOnMerge, "inherit-archive-on-merge-default", false, "Remove this project's archive-on-merge default and follow the user default")
+	f.IntVar(&opts.autoReviewRoundLimit, "auto-review-round-limit", 0, "Positive automatic review verdict-round cap for each PR; overrides the daemon default")
+	f.BoolVar(&opts.inheritAutoReviewRoundLimit, "inherit-auto-review-round-limit", false, "Remove this project's automatic review round cap and inherit the daemon default")
 	f.StringVar(&opts.configJSON, "config-json", "", "Full config as a JSON object (overrides field flags)")
 	f.BoolVar(&opts.clear, "clear", false, "Clear all config")
 	f.BoolVar(&opts.json, "json", false, "Output the updated project as JSON")
@@ -1031,6 +1036,7 @@ var projectConfigFlags = []string{
 	"orchestrator-rules", "orchestrator-rules-file", "env", "symlink", "post-create",
 	"pre-remove", "tracker-intake", "tracker-repo", "tracker-assignee", "reviewer",
 	"archive-on-merge-default", "inherit-archive-on-merge-default",
+	"auto-review-round-limit", "inherit-auto-review-round-limit",
 }
 
 // buildProjectConfig turns the set-config flags into the typed config sent to
@@ -1041,6 +1047,12 @@ var projectConfigFlags = []string{
 func buildProjectConfig(opts projectSetConfigOptions, changed func(name string) bool, current func() (projectConfig, error)) (projectConfig, error) {
 	if changed("archive-on-merge-default") && changed("inherit-archive-on-merge-default") {
 		return projectConfig{}, usageError{errors.New("--archive-on-merge-default and --inherit-archive-on-merge-default cannot be used together")}
+	}
+	if changed("auto-review-round-limit") && changed("inherit-auto-review-round-limit") {
+		return projectConfig{}, usageError{errors.New("--auto-review-round-limit and --inherit-auto-review-round-limit cannot be used together")}
+	}
+	if changed("auto-review-round-limit") && opts.autoReviewRoundLimit < 1 {
+		return projectConfig{}, usageError{errors.New("--auto-review-round-limit must be a positive integer")}
 	}
 	if opts.clear {
 		return projectConfig{}, nil
@@ -1113,6 +1125,13 @@ func buildProjectConfig(opts projectSetConfigOptions, changed func(name string) 
 	}
 	if changed("inherit-archive-on-merge-default") {
 		cfg.TerminateOnPRMerge = nil
+	}
+	if changed("auto-review-round-limit") {
+		value := opts.autoReviewRoundLimit
+		cfg.AutoReviewRoundLimit = &value
+	}
+	if changed("inherit-auto-review-round-limit") {
+		cfg.AutoReviewRoundLimit = nil
 	}
 	return cfg, nil
 }

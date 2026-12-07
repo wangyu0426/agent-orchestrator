@@ -199,6 +199,7 @@ var legacyActorlessUserCLICommands = map[string]struct{}{
 	"ao remote-host require-device-credentials": {},
 	"ao render":                                 {},
 	"ao review":                                 {},
+	"ao review budget":                          {},
 	"ao review cancel":                          {},
 	"ao review ls":                              {},
 	"ao review submit":                          {},

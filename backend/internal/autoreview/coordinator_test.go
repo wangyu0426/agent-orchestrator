@@ -32,6 +32,15 @@ func (f *fakeStore) ListReviewRunsBySession(context.Context, domain.SessionID) (
 	return f.runs, nil
 }
 
+type budgetFakeStore struct {
+	*fakeStore
+	budget domain.AutoReviewRoundBudget
+}
+
+func (f *budgetFakeStore) GetAutoReviewRoundBudget(context.Context, string, string, int, string) (domain.AutoReviewRoundBudget, error) {
+	return f.budget, nil
+}
+
 type fakeTrigger struct {
 	calls   int
 	harness domain.ReviewerHarness
@@ -125,6 +134,27 @@ func TestEvaluateSessionEligibility(t *testing.T) {
 				t.Fatalf("harness=%q, want codex", trigger.harness)
 			}
 		})
+	}
+}
+
+func TestEvaluateSessionPausesThirdChangesRequestedRound(t *testing.T) {
+	now := time.Date(2026, 8, 5, 12, 0, 0, 0, time.UTC)
+	store := &budgetFakeStore{
+		fakeStore: &fakeStore{
+			session: domain.SessionRecord{ID: "s1", ProjectID: "p1", Kind: domain.KindWorker, Harness: domain.AgentHarness("codex"), AutoReviewEnabled: true, Activity: domain.Activity{State: domain.ActivityIdle, LastActivityAt: now.Add(-time.Minute)}},
+			project: domain.ProjectRecord{ID: "p1"},
+			prs:     []domain.PullRequest{{URL: "pr1", Number: 1, HeadSHA: "sha1"}},
+			runs:    []domain.ReviewRun{{ID: "third", PRURL: "pr1", TargetSHA: "sha1", Status: domain.ReviewRunComplete, Verdict: domain.VerdictChangesRequested, TriggerSource: domain.ReviewTriggerAuto, CreatedAt: now}},
+		},
+		budget: domain.AutoReviewRoundBudget{RoundsUsed: 3, EffectiveLimit: 3, NeedsHuman: true, Reason: "round cap reached"},
+	}
+	trigger := &fakeTrigger{}
+	result, err := New(store, trigger, Config{Clock: func() time.Time { return now }}).EvaluateSession(context.Background(), "s1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Triggered || trigger.calls != 0 || result.Reason != "automatic_review_round_limit_reached" || result.Detail != "round cap reached" {
+		t.Fatalf("result=%+v calls=%d; want no dispatch and an actionable round-cap reason", result, trigger.calls)
 	}
 }
 

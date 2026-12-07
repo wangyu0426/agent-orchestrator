@@ -14,6 +14,10 @@ import (
 // instead of surfacing a raw storage error after a reviewer may have launched.
 var ErrDuplicateReviewRun = errors.New("domain: review run already exists for session and target sha")
 
+// ErrAutomaticReviewRoundLimitReached means the daemon declined a new auto
+// review because the PR has no remaining authorized verdict rounds.
+var ErrAutomaticReviewRoundLimitReached = errors.New("domain: automatic review round limit reached")
+
 // Review is the per-worker, per-reviewer-harness code-review record. A repeat
 // trigger for the same harness reuses this row; the per-pass facts live on
 // ReviewRun.
@@ -115,6 +119,23 @@ type ReviewRun struct {
 	// AutoInjectReview snapshots the session policy when this result is first
 	// recorded. Later toggle changes must not rewrite or deliver this run.
 	AutoInjectReview bool `json:"autoInjectReview"`
+}
+
+// AutoReviewRoundBudget is the durable per-PR convergence summary shown to
+// owners. Automatic verdict rounds are counted across sessions and heads.
+type AutoReviewRoundBudget struct {
+	RoundsUsed                int           `json:"roundsUsed"`
+	EffectiveLimit            int           `json:"effectiveLimit"`
+	LimitSource               string        `json:"limitSource"`
+	LimitOverride             *int          `json:"limitOverride,omitempty"`
+	Exhausted                 bool          `json:"exhausted"`
+	NeedsHuman                bool          `json:"needsHuman"`
+	Reason                    string        `json:"reason,omitempty"`
+	LatestHeadSHA             string        `json:"latestHeadSha,omitempty"`
+	LatestVerdict             ReviewVerdict `json:"latestVerdict,omitempty"`
+	LatestReviewRunID         string        `json:"latestReviewRunId,omitempty"`
+	LatestAuthorizationReason string        `json:"latestAuthorizationReason,omitempty"`
+	LatestAuthorizationAt     *time.Time    `json:"latestAuthorizationAt,omitempty"`
 }
 
 // Provider review states are observations from the SCM submission path. They

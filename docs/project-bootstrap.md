@@ -43,6 +43,7 @@ Configure daemon-wide defaults via environment variables on the daemon process. 
 | `AO_DEFAULT_ORCHESTRATOR_AGENT` | Default orchestrator harness when neither project config nor `AO_ORCHESTRATOR_QUOTA_PRIMARY` sets one. |
 | `AO_DEFAULT_REVIEWERS` | Comma-separated default reviewer harnesses (e.g. `claude-code,agy`). |
 | `AO_DEFAULT_AUTO_REVIEW` | `on` / `off` — daemon-wide default for automatic PR review on new worker sessions. |
+| `AO_DEFAULT_AUTO_REVIEW_ROUND_LIMIT` | Positive integer (default `3`) — maximum completed automatic verdict rounds per PR; a project or per-PR owner override can take precedence. |
 | `AO_DEFAULT_TRACKER_INTAKE_ENABLED` | `on` / `off` — daemon-wide default for per-project tracker intake (still gated by `AO_TRACKER_INTAKE=on`). |
 | `AO_DEFAULT_TRACKER_INTAKE_PROVIDER` | Default tracker provider (`github` or `gitlab`) when unset on a project. |
 | `AO_DEFAULT_TRACKER_INTAKE_ASSIGNEE` | Default tracker intake assignee rule (e.g. `wangyu0426` or `*`). |
