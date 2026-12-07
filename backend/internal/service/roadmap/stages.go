@@ -302,7 +302,7 @@ func (b stageBuilder) humanGate(pr domain.PullRequest, reviews []domain.PullRequ
 			latestByAuthor[r.Author] = verdict{r.SubmittedAt, r.State, attr}
 		}
 	}
-	var changes, approved, olderApproved, unattributed int
+	var changes, approved, olderApproved, unattributed, unattributedChanges int
 	for _, v := range latestByAuthor {
 		switch {
 		case v.attr == 0 && v.state == domain.ReviewChangesRequest:
@@ -313,12 +313,19 @@ func (b stageBuilder) humanGate(pr domain.PullRequest, reviews []domain.PullRequ
 			olderApproved++
 		case v.attr == 2 && (v.state == domain.ReviewApproved || v.state == domain.ReviewChangesRequest):
 			unattributed++
+			if v.state == domain.ReviewChangesRequest {
+				unattributedChanges++
+			}
 		}
 	}
-	facts := map[string]int{"human_reviewers": len(latestByAuthor), "approved_on_head": approved, "changes_requested_on_head": changes, "approved_older_head": olderApproved, "verdicts_unattributed": unattributed}
+	facts := map[string]int{"human_reviewers": len(latestByAuthor), "approved_on_head": approved, "changes_requested_on_head": changes, "approved_older_head": olderApproved, "verdicts_unattributed": unattributed, "changes_requested_unattributed": unattributedChanges}
 	switch {
 	case changes > 0:
 		return b.make(domain.RoadmapStageHumanGate, domain.RoadmapStatusAttention, domain.RoadmapEvidenceCurrent, "human_changes_requested", obs, facts)
+	case unattributedChanges > 0:
+		// A change request with no recorded head may still apply to this head,
+		// so an approval elsewhere cannot clear the gate.
+		return b.make(domain.RoadmapStageHumanGate, domain.RoadmapStatusUnknown, domain.RoadmapEvidenceUnknown, "reviews_not_attributed_to_head", obs, facts)
 	case approved > 0 && pr.Review == domain.ReviewRequired:
 		// The provider still counts the gate as outstanding (for example one
 		// of two required approvals).

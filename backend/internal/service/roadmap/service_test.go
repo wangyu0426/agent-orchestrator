@@ -737,3 +737,20 @@ func TestObservedAtTracksTheEvidenceNotTheSessionRow(t *testing.T) {
 		t.Fatalf("review observedAt = %v, want completion %v", rv.ObservedAt, done)
 	}
 }
+
+func TestUnattributedChangeRequestBlocksHumanApproval(t *testing.T) {
+	g, st := scenario()
+	const open = "https://example.invalid/demo/pull/211"
+	st.prs["s-102-codex"][0].Review = domain.ReviewApproved
+	st.reviews[open] = []domain.PullRequestReview{
+		{ID: "a", Author: "bob", State: domain.ReviewApproved, TargetSHA: "head2", SubmittedAt: t0},
+		{ID: "b", Author: "carol", State: domain.ReviewChangesRequest, SubmittedAt: t0},
+	}
+	d, _ := roadmap.New(g, st).Issue(context.Background(), "demo", 102)
+	hg := stage(t, d.Attempts[1].PullRequests[0].Stages, domain.RoadmapStageHumanGate)
+	want(t, hg, domain.RoadmapStatusUnknown, domain.RoadmapEvidenceUnknown, "reviews_not_attributed_to_head")
+	// An unattributed approval alone does not block an attributed one.
+	st.reviews[open][1].State = domain.ReviewApproved
+	d, _ = roadmap.New(g, st).Issue(context.Background(), "demo", 102)
+	want(t, stage(t, d.Attempts[1].PullRequests[0].Stages, domain.RoadmapStageHumanGate), domain.RoadmapStatusPassed, domain.RoadmapEvidenceCurrent, "human_approved")
+}

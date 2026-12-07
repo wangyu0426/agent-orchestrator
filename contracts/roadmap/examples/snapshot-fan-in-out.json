@@ -294,6 +294,7 @@
             "approved_older_head": 1,
             "approved_on_head": 0,
             "changes_requested_on_head": 0,
+            "changes_requested_unattributed": 0,
             "human_reviewers": 2,
             "verdicts_unattributed": 0
           }
