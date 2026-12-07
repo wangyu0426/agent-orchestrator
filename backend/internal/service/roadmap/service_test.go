@@ -918,3 +918,40 @@ func TestRootFilterOnUnavailableGraphIsEmpty200(t *testing.T) {
 		t.Fatalf("no evidence reads expected, got %d", st.calls)
 	}
 }
+
+func TestTruncatedRootFilterKeepsTheRoot(t *testing.T) {
+	g, st := scenario()
+	// Root 105 reaches only itself in the scenario; build a deeper case: 105
+	// blocked-by 101..104 so the root sorts after its prerequisites.
+	g.view.Edges = append(g.view.Edges,
+		domain.TrackerDependencyGraphEdge{FromIssue: 105, ToIssue: 101, Kind: domain.TrackerDependencyGraphBlockedByEdge},
+		domain.TrackerDependencyGraphEdge{FromIssue: 105, ToIssue: 102, Kind: domain.TrackerDependencyGraphBlockedByEdge},
+		domain.TrackerDependencyGraphEdge{FromIssue: 105, ToIssue: 104, Kind: domain.TrackerDependencyGraphBlockedByEdge},
+	)
+	out, err := roadmap.New(g, st).Snapshot(context.Background(), "demo", roadmap.SnapshotQuery{Root: 105, Limit: 2})
+	if err != nil || len(out.Issues) != 2 || !out.Bounds.Truncated {
+		t.Fatalf("%+v %v", out.Bounds, err)
+	}
+	found := false
+	for i, is := range out.Issues {
+		found = found || is.Number == 105
+		if i > 0 && out.Issues[i-1].Number > is.Number {
+			t.Fatal("issues must stay in issue order")
+		}
+	}
+	if !found {
+		t.Fatalf("selected root dropped: %+v", out.Issues)
+	}
+}
+
+func TestLaterCommentOnlyReviewKeepsApproval(t *testing.T) {
+	g, st := scenario()
+	const open = "https://example.invalid/demo/pull/211"
+	st.prs["s-102-codex"][0].Review = domain.ReviewApproved
+	st.reviews[open] = []domain.PullRequestReview{
+		{ID: "1", Author: "bob", State: domain.ReviewApproved, TargetSHA: "head2", SubmittedAt: t0},
+		{ID: "2", Author: "bob", State: domain.ReviewNone, TargetSHA: "head2", SubmittedAt: t0.Add(time.Hour)},
+	}
+	d, _ := roadmap.New(g, st).Issue(context.Background(), "demo", 102)
+	want(t, stage(t, d.Attempts[1].PullRequests[0].Stages, domain.RoadmapStageHumanGate), domain.RoadmapStatusPassed, domain.RoadmapEvidenceCurrent, "human_approved")
+}

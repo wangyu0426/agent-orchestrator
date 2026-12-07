@@ -59,7 +59,7 @@ edges are the resolver's, including blocked issues AO has not dispatched
 (`dispatch: "undispatched"`).
 
 `bounds` reports `limit`, `totalIssues`, `returnedIssues`, and `truncated`.
-Truncation keeps the lowest issue numbers; `edges` only joins returned issues.
+Truncation keeps the lowest issue numbers (a requested `root` is always kept); `edges` only joins returned issues.
 Per issue, detail caps pull requests per attempt at 10 (unfinished first, then merged, then closed, newest first within each, so the rollup's current PR is never the one cut) and review runs per PR at
 20, newest first, flagging `pullRequestsTruncated` / `reviewRunsTruncated`; the
 resolver already caps linked sessions at 20 (`attemptsTruncated`).
@@ -86,7 +86,7 @@ a stage can be satisfied while another is not. Each carries:
 | `ci` | The provider's aggregate CI state and its observation time; `stale` when every stored check is for another head. |
 | `review` | AO review passes (`reviewRuns`). The newest pass per reviewer harness on the current head decides; the stage is computed from every stored run (only the listed `reviewRuns` are capped); passes with no recorded target are unattributed (`reviews_not_attributed_to_head`), not stale; passes on older heads alone yield `stale`/`reviewed_older_head`. |
 | `comments_rework` | Unresolved actionable review threads and active `/ao review-feedback` items; only each reviewer's latest approve/request-changes decision counts, and a changes-requested review on the current head keeps the stage at `attention` (`changes_requested_on_head`) even with no open thread; those on older heads are only counted. `partial` when the provider thread window was capped. |
-| `human_gate` | Latest non-bot review per author on the current head; an approval on an older head is `stale`. Approvals do not pass the gate while the provider's aggregate review state is still `required` (`approval_insufficient`) or `changes_requested` (`provider_changes_requested`). A review stored without a head SHA is never current evidence (`reviews_not_attributed_to_head`); the same holds for `comments_rework`. |
+| `human_gate` | Latest non-bot approve/request-changes decision per author (comment-only reviews are ignored) on the current head; an approval on an older head is `stale`. Approvals do not pass the gate while the provider's aggregate review state is still `required` (`approval_insufficient`) or `changes_requested` (`provider_changes_requested`). A review stored without a head SHA is never current evidence (`reviews_not_attributed_to_head`); the same holds for `comments_rework`. |
 | `merge` | Merged, closed, draft, or the stored mergeability. |
 
 A cancelled check on the current head keeps `build_test` at `unknown`

@@ -82,7 +82,7 @@ func (s *Service) Snapshot(ctx context.Context, projectID domain.ProjectID, q Sn
 	}
 	out.Bounds.TotalIssues = len(selected)
 	if len(selected) > limit {
-		selected = selected[:limit]
+		selected = bound(selected, limit, q.Root)
 		out.Bounds.Truncated = true
 	}
 	out.Bounds.ReturnedIssues = len(selected)
@@ -131,6 +131,28 @@ func (s *Service) Issue(ctx context.Context, projectID domain.ProjectID, number 
 		Attempts:            attempts,
 		AttemptsTruncated:   found.SessionIDsTruncated,
 	}, nil
+}
+
+// bound keeps the first limit issues in issue order, but never drops the
+// requested root: it takes the place of the last slot when it would be cut.
+func bound(issues []domain.TrackerDependencyGraphIssue, limit, root int) []domain.TrackerDependencyGraphIssue {
+	kept := issues[:limit:limit]
+	if root == 0 {
+		return kept
+	}
+	for _, i := range kept {
+		if i.Number == root {
+			return kept
+		}
+	}
+	for _, i := range issues[limit:] {
+		if i.Number == root {
+			out := append(append([]domain.TrackerDependencyGraphIssue{}, kept[:limit-1]...), i)
+			sort.SliceStable(out, func(a, b int) bool { return out[a].Number < out[b].Number })
+			return out
+		}
+	}
+	return kept
 }
 
 func graphStatus(v domain.TrackerDependencyGraphView) domain.RoadmapGraphStatus {

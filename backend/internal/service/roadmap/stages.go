@@ -328,7 +328,9 @@ func (b stageBuilder) humanGate(pr domain.PullRequest, reviews []domain.PullRequ
 	}
 	latestByAuthor := map[string]verdict{}
 	for _, r := range reviews {
-		if r.IsBot {
+		// Comment-only reviews are not decisions: they must not replace an
+		// author's earlier approval or change request.
+		if r.IsBot || (r.State != domain.ReviewApproved && r.State != domain.ReviewChangesRequest) {
 			continue
 		}
 		attr := 1
