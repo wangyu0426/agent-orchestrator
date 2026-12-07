@@ -69,12 +69,13 @@ func (b stageBuilder) buildTest(pr domain.PullRequest, checks []domain.PullReque
 		return errStage(b, domain.RoadmapStageBuildTest)
 	}
 	obs := pr.CIObservedAt
+	if pr.HeadSHA == "" {
+		// Nothing to compare against: checks are not evidence of an older head,
+		// and an empty set is not evidence of "no checks" for a head.
+		return b.make(domain.RoadmapStageBuildTest, domain.RoadmapStatusUnknown, domain.RoadmapEvidenceUnknown, "pr_head_unknown", obs, map[string]int{"checks_total": len(checks)})
+	}
 	if len(checks) == 0 {
 		return b.make(domain.RoadmapStageBuildTest, domain.RoadmapStatusUnknown, domain.RoadmapEvidenceUnknown, "no_checks_observed", time.Time{}, nil)
-	}
-	if pr.HeadSHA == "" {
-		// Nothing to compare against: checks are not evidence of an older head.
-		return b.make(domain.RoadmapStageBuildTest, domain.RoadmapStatusUnknown, domain.RoadmapEvidenceUnknown, "pr_head_unknown", obs, map[string]int{"checks_total": len(checks)})
 	}
 	var onHead, other, unattributed, passed, failed, pending, cancelled, skipped, unknown int
 	for _, c := range checks {
@@ -186,14 +187,15 @@ func (b stageBuilder) review(rec domain.SessionRecord, pr domain.PullRequest, ru
 	}
 	facts := map[string]int{"review_runs": len(runs), "review_runs_on_head": onHead}
 	o := obs
-	if len(runs) == 0 {
-		if rec.AutoReviewEnabled {
-			return b.make(domain.RoadmapStageReview, domain.RoadmapStatusPending, domain.RoadmapEvidenceCurrent, "no_review_run", time.Time{}, facts)
-		}
+	if len(runs) == 0 && !rec.AutoReviewEnabled {
 		return b.make(domain.RoadmapStageReview, domain.RoadmapStatusNotApplicable, domain.RoadmapEvidenceCurrent, "auto_review_disabled", time.Time{}, facts)
 	}
 	if pr.HeadSHA == "" {
+		// There is no head to have reviewed, or to be missing a review.
 		return b.make(domain.RoadmapStageReview, domain.RoadmapStatusUnknown, domain.RoadmapEvidenceUnknown, "pr_head_unknown", o, facts)
+	}
+	if len(runs) == 0 {
+		return b.make(domain.RoadmapStageReview, domain.RoadmapStatusPending, domain.RoadmapEvidenceCurrent, "no_review_run", time.Time{}, facts)
 	}
 	if onHead == 0 {
 		return b.make(domain.RoadmapStageReview, domain.RoadmapStatusPending, domain.RoadmapEvidenceStale, "reviewed_older_head", o, facts)
@@ -239,8 +241,19 @@ func (b stageBuilder) comments(pr domain.PullRequest, reviews []domain.PullReque
 			unresolved++
 		}
 	}
-	var olderChanges, headChanges, unattributedChanges int
+	// Only each author's latest decisive review counts: a later approval clears
+	// that author's earlier request (a comment-only review does not).
+	latestDecision := map[string]domain.PullRequestReview{}
 	for _, r := range reviews {
+		if r.State != domain.ReviewChangesRequest && r.State != domain.ReviewApproved {
+			continue
+		}
+		if cur, ok := latestDecision[r.Author]; !ok || r.SubmittedAt.After(cur.SubmittedAt) {
+			latestDecision[r.Author] = r
+		}
+	}
+	var olderChanges, headChanges, unattributedChanges int
+	for _, r := range latestDecision {
 		if r.State != domain.ReviewChangesRequest {
 			continue
 		}

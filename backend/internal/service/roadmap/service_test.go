@@ -817,3 +817,40 @@ func TestUnknownPRHeadIsNotTreatedAsOlderHead(t *testing.T) {
 	want(t, stage(t, stages, domain.RoadmapStageCI), domain.RoadmapStatusActive, domain.RoadmapEvidenceCurrent, "ci_pending")
 	want(t, stage(t, stages, domain.RoadmapStageHumanGate), domain.RoadmapStatusUnknown, domain.RoadmapEvidenceUnknown, "reviews_not_attributed_to_head")
 }
+
+func TestHeadlessPRWithNoEvidenceIsUnknownNotPendingOrMissing(t *testing.T) {
+	g, st := scenario()
+	const open = "https://example.invalid/demo/pull/211"
+	st.prs["s-102-codex"][0].HeadSHA = ""
+	st.checks[open] = nil
+	st.runs["s-102-codex"] = nil
+	d, _ := roadmap.New(g, st).Issue(context.Background(), "demo", 102)
+	stages := d.Attempts[1].PullRequests[0].Stages
+	want(t, stage(t, stages, domain.RoadmapStageBuildTest), domain.RoadmapStatusUnknown, domain.RoadmapEvidenceUnknown, "pr_head_unknown")
+	want(t, stage(t, stages, domain.RoadmapStageReview), domain.RoadmapStatusUnknown, domain.RoadmapEvidenceUnknown, "pr_head_unknown")
+	// A session that never reviews stays not applicable even without a head.
+	st.sessions[2].AutoReviewEnabled = false
+	d, _ = roadmap.New(g, st).Issue(context.Background(), "demo", 102)
+	want(t, stage(t, d.Attempts[1].PullRequests[0].Stages, domain.RoadmapStageReview), domain.RoadmapStatusNotApplicable, domain.RoadmapEvidenceCurrent, "auto_review_disabled")
+}
+
+func TestLaterApprovalClearsEarlierChangeRequestInCommentsStage(t *testing.T) {
+	g, st := scenario()
+	const open = "https://example.invalid/demo/pull/211"
+	st.threads[open] = nil
+	st.prs["s-102-codex"][0].ReviewPartial = false
+	st.reviews[open] = []domain.PullRequestReview{
+		{ID: "1", Author: "carol", State: domain.ReviewChangesRequest, TargetSHA: "head2", SubmittedAt: t0},
+		{ID: "2", Author: "carol", State: domain.ReviewApproved, TargetSHA: "head2", SubmittedAt: t0.Add(time.Hour)},
+	}
+	d, _ := roadmap.New(g, st).Issue(context.Background(), "demo", 102)
+	cm := stage(t, d.Attempts[1].PullRequests[0].Stages, domain.RoadmapStageCommentsRework)
+	want(t, cm, domain.RoadmapStatusPassed, domain.RoadmapEvidenceCurrent, "no_unresolved_comments")
+	// A comment-only review after the request does not clear it.
+	st.reviews[open] = []domain.PullRequestReview{
+		{ID: "1", Author: "carol", State: domain.ReviewChangesRequest, TargetSHA: "head2", SubmittedAt: t0},
+		{ID: "2", Author: "carol", State: domain.ReviewNone, TargetSHA: "head2", SubmittedAt: t0.Add(time.Hour)},
+	}
+	d, _ = roadmap.New(g, st).Issue(context.Background(), "demo", 102)
+	want(t, stage(t, d.Attempts[1].PullRequests[0].Stages, domain.RoadmapStageCommentsRework), domain.RoadmapStatusAttention, domain.RoadmapEvidenceCurrent, "changes_requested_on_head")
+}
