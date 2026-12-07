@@ -169,13 +169,21 @@ func (b stageBuilder) review(rec domain.SessionRecord, pr domain.PullRequest, ru
 	// Newest-first runs: keep the newest on-head run per reviewer harness.
 	latestByHarness := map[domain.ReviewerHarness]domain.ReviewRun{}
 	var obs time.Time
-	onHead := 0
+	onHead, unattributed, unattributedChanges := 0, 0, 0
 	for _, r := range runs {
 		// A finished pass is evidence from when it completed, not when it began.
 		if r.CompletedAt != nil && !r.CompletedAt.IsZero() {
 			obs = latest(obs, *r.CompletedAt)
 		} else {
 			obs = latest(obs, r.CreatedAt)
+		}
+		if r.TargetSHA == "" {
+			// No recorded target: not proof of an older head.
+			unattributed++
+			if r.Verdict == domain.VerdictChangesRequested {
+				unattributedChanges++
+			}
+			continue
 		}
 		if !sameSHA(r.TargetSHA, pr.HeadSHA) {
 			continue
@@ -185,7 +193,7 @@ func (b stageBuilder) review(rec domain.SessionRecord, pr domain.PullRequest, ru
 			latestByHarness[r.Harness] = r
 		}
 	}
-	facts := map[string]int{"review_runs": len(runs), "review_runs_on_head": onHead}
+	facts := map[string]int{"review_runs": len(runs), "review_runs_on_head": onHead, "review_runs_unattributed": unattributed}
 	o := obs
 	if len(runs) == 0 && !rec.AutoReviewEnabled {
 		return b.make(domain.RoadmapStageReview, domain.RoadmapStatusNotApplicable, domain.RoadmapEvidenceCurrent, "auto_review_disabled", time.Time{}, facts)
@@ -196,6 +204,9 @@ func (b stageBuilder) review(rec domain.SessionRecord, pr domain.PullRequest, ru
 	}
 	if len(runs) == 0 {
 		return b.make(domain.RoadmapStageReview, domain.RoadmapStatusPending, domain.RoadmapEvidenceCurrent, "no_review_run", time.Time{}, facts)
+	}
+	if onHead == 0 && unattributed == len(runs) {
+		return b.make(domain.RoadmapStageReview, domain.RoadmapStatusUnknown, domain.RoadmapEvidenceUnknown, "reviews_not_attributed_to_head", o, facts)
 	}
 	if onHead == 0 {
 		return b.make(domain.RoadmapStageReview, domain.RoadmapStatusPending, domain.RoadmapEvidenceStale, "reviewed_older_head", o, facts)
@@ -225,6 +236,9 @@ func (b stageBuilder) review(rec domain.SessionRecord, pr domain.PullRequest, ru
 		return b.make(domain.RoadmapStageReview, domain.RoadmapStatusFailed, domain.RoadmapEvidenceCurrent, "review_failed", o, facts)
 	case running > 0:
 		return b.make(domain.RoadmapStageReview, domain.RoadmapStatusActive, domain.RoadmapEvidenceCurrent, "review_running", o, facts)
+	case unattributedChanges > 0:
+		// A change request with no recorded head may apply to this one.
+		return b.make(domain.RoadmapStageReview, domain.RoadmapStatusUnknown, domain.RoadmapEvidenceUnknown, "reviews_not_attributed_to_head", o, facts)
 	case approved > 0 && other == 0:
 		return b.make(domain.RoadmapStageReview, domain.RoadmapStatusPassed, domain.RoadmapEvidenceCurrent, "approved_on_head", o, facts)
 	}

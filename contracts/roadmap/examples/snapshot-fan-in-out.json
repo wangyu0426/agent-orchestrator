@@ -148,7 +148,8 @@
           "headSha": "m1",
           "facts": {
             "review_runs": 0,
-            "review_runs_on_head": 0
+            "review_runs_on_head": 0,
+            "review_runs_unattributed": 0
           }
         },
         {
@@ -256,6 +257,7 @@
           "facts": {
             "review_runs": 3,
             "review_runs_on_head": 2,
+            "review_runs_unattributed": 0,
             "reviewers_on_head": 1
           }
         },
