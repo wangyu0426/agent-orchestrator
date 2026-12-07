@@ -96,7 +96,7 @@ func (s *Service) Snapshot(ctx context.Context, projectID domain.ProjectID, q Sn
 	included := make(map[int]bool, len(selected))
 	for _, issue := range selected {
 		included[issue.Number] = true
-		summary, _, _ := ev.card(ctx, view, issue)
+		summary, _ := ev.card(ctx, view, issue)
 		out.Issues = append(out.Issues, summary)
 	}
 	for _, edge := range view.Edges {
@@ -127,7 +127,7 @@ func (s *Service) Issue(ctx context.Context, projectID domain.ProjectID, number 
 	if err != nil {
 		return domain.RoadmapIssueDetail{}, err
 	}
-	summary, attempts, _ := ev.card(ctx, view, *found)
+	summary, attempts := ev.card(ctx, view, *found)
 	return domain.RoadmapIssueDetail{
 		Version:           domain.RoadmapContractVersion,
 		ProjectID:         projectID,
@@ -213,7 +213,7 @@ func (s *Service) newEvidence(ctx context.Context, projectID domain.ProjectID) (
 }
 
 // card builds the summary and the per-attempt detail for one issue.
-func (e *evidence) card(ctx context.Context, view domain.TrackerDependencyGraphView, issue domain.TrackerDependencyGraphIssue) (domain.RoadmapIssueSummary, []domain.RoadmapAttempt, bool) {
+func (e *evidence) card(ctx context.Context, view domain.TrackerDependencyGraphView, issue domain.TrackerDependencyGraphIssue) (domain.RoadmapIssueSummary, []domain.RoadmapAttempt) {
 	attempts := make([]domain.RoadmapAttempt, 0, len(issue.SessionIDs))
 	for _, id := range issue.SessionIDs {
 		rec, ok := e.sessions[id]
@@ -243,7 +243,7 @@ func (e *evidence) card(ctx context.Context, view domain.TrackerDependencyGraphV
 		summary.Dispatch = domain.RoadmapDispatched
 	}
 	summary.Stages = rollup(view, issue, attempts)
-	return summary, attempts, len(attempts) > 0
+	return summary, attempts
 }
 
 func nonNilInts(v []int) []int {

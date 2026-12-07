@@ -208,7 +208,7 @@ func validate(root map[string]any, schema map[string]any, v any, path string) []
 		if !ok {
 			return append(errs, path+": want number")
 		}
-		if min, ok := schema["minimum"].(float64); ok && n < min {
+		if lo, ok := schema["minimum"].(float64); ok && n < lo {
 			errs = append(errs, fmt.Sprintf("%s: %v below minimum", path, n))
 		}
 	}
