@@ -311,6 +311,63 @@ func (f *fakeStore) ListReviewRunsBySession(_ context.Context, _ domain.SessionI
 	f.listAllReviewRunHits++
 	return f.runs, nil
 }
+
+func (f *fakeStore) GetAutoReviewRoundBudget(_ context.Context, prURL, currentHead string, baseLimit int, source string) (domain.AutoReviewRoundBudget, error) {
+	if baseLimit < 1 {
+		baseLimit = domain.DefaultAutoReviewRoundLimit
+	}
+	budget := domain.AutoReviewRoundBudget{EffectiveLimit: baseLimit, LimitSource: source}
+	var latestTime time.Time
+	for _, run := range f.runs {
+		if run.PRURL != prURL || run.TriggerSource != domain.ReviewTriggerAuto ||
+			(run.Status != domain.ReviewRunComplete && run.Status != domain.ReviewRunDelivered) ||
+			(run.Verdict != domain.VerdictApproved && run.Verdict != domain.VerdictChangesRequested) {
+			continue
+		}
+		budget.RoundsUsed++
+		if budget.LatestReviewRunID == "" || run.CreatedAt.After(latestTime) {
+			budget.LatestReviewRunID = run.ID
+			budget.LatestHeadSHA = run.TargetSHA
+			budget.LatestVerdict = run.Verdict
+			latestTime = run.CreatedAt
+		}
+	}
+	budget.Exhausted = budget.RoundsUsed >= budget.EffectiveLimit
+	budget.NeedsHuman = budget.Exhausted && (currentHead == "" || currentHead != budget.LatestHeadSHA || budget.LatestVerdict != domain.VerdictApproved)
+	if budget.NeedsHuman {
+		budget.Reason = fmt.Sprintf("automatic review round limit reached (%d/%d)", budget.RoundsUsed, budget.EffectiveLimit)
+	}
+	return budget, nil
+}
+
+func (f *fakeStore) TryInsertAutomaticReviewRun(ctx context.Context, run domain.ReviewRun, baseLimit int, source string) (domain.AutoReviewRoundBudget, bool, string, error) {
+	budget, err := f.GetAutoReviewRoundBudget(ctx, run.PRURL, run.TargetSHA, baseLimit, source)
+	if err != nil {
+		return budget, false, "", err
+	}
+	for _, existing := range f.runs {
+		if existing.PRURL != run.PRURL || existing.TargetSHA != run.TargetSHA || existing.TriggerSource != domain.ReviewTriggerAuto {
+			continue
+		}
+		if existing.Status == domain.ReviewRunRunning {
+			return budget, false, "review_running", nil
+		}
+		if (existing.Status == domain.ReviewRunComplete || existing.Status == domain.ReviewRunDelivered) &&
+			(existing.Verdict == domain.VerdictApproved || existing.Verdict == domain.VerdictChangesRequested) {
+			return budget, false, "already_reviewed_same_head", nil
+		}
+	}
+	if budget.NeedsHuman || budget.RoundsUsed >= budget.EffectiveLimit {
+		budget.Exhausted = true
+		budget.NeedsHuman = true
+		return budget, false, "automatic_review_round_limit_reached", nil
+	}
+	if err := f.InsertReviewRun(ctx, run); err != nil {
+		return budget, false, "", err
+	}
+	return budget, true, "", nil
+}
+
 func (f *fakeStore) ListRunningReviewRunsBySession(_ context.Context, sessionID domain.SessionID) ([]domain.ReviewRun, error) {
 	out := make([]domain.ReviewRun, 0)
 	for _, run := range f.runs {

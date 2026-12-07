@@ -13640,6 +13640,57 @@ paths:
       summary: Restore a worker's reviewer terminal session
       tags:
       - reviews
+  /api/v1/sessions/{sessionId}/reviews/round-budget:
+    put:
+      operationId: authorizePRReviewRounds
+      parameters:
+      - description: Session identifier, e.g. project-1.
+        in: path
+        name: sessionId
+        required: true
+        schema:
+          description: Session identifier, e.g. project-1.
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AuthorizePRReviewRoundsRequest'
+        required: true
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthorizePRReviewRoundsResponse'
+          description: OK
+        "400":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Bad Request
+        "404":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Found
+        "422":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Unprocessable Entity
+        "501":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Implemented
+      summary: Set or inherit a pull request's automatic review round limit
+      tags:
+      - reviews
   /api/v1/sessions/{sessionId}/reviews/submit:
     post:
       operationId: submitReview
@@ -17445,6 +17496,70 @@ components:
           type: string
       required:
       - data
+      type: object
+    AuthorizePRReviewRoundsRequest:
+      properties:
+        limit:
+          description: Positive per-PR automatic verdict-round limit. Omit to inherit
+            the project/global limit.
+          type:
+          - "null"
+          - integer
+        pullRequestUrl:
+          description: Tracked pull request URL whose automatic review budget is being
+            changed.
+          type: string
+        reason:
+          description: Required owner-authored reason recorded with the authorization.
+          type: string
+      required:
+      - pullRequestUrl
+      - reason
+      type: object
+    AuthorizePRReviewRoundsResponse:
+      properties:
+        budget:
+          $ref: '#/components/schemas/AutoReviewRoundBudget'
+      required:
+      - budget
+      type: object
+    AutoReviewRoundBudget:
+      properties:
+        effectiveLimit:
+          type: integer
+        exhausted:
+          type: boolean
+        latestAuthorizationAt:
+          format: date-time
+          type:
+          - "null"
+          - string
+        latestAuthorizationReason:
+          type: string
+        latestHeadSha:
+          type: string
+        latestReviewRunId:
+          type: string
+        latestVerdict:
+          type: string
+        limitOverride:
+          type:
+          - "null"
+          - integer
+        limitSource:
+          type: string
+        needsHuman:
+          type: boolean
+        reason:
+          type: string
+        roundsUsed:
+          type: integer
+      required:
+      - roundsUsed
+      - effectiveLimit
+      - limitSource
+      - exhausted
+      - needsHuman
       type: object
     AutoSpawnPause:
       properties:
@@ -23600,6 +23715,8 @@ components:
           type: string
         previousRun:
           $ref: '#/components/schemas/ReviewRun'
+        roundBudget:
+          $ref: '#/components/schemas/AutoReviewRoundBudget'
         status:
           enum:
           - needs_review
@@ -23870,6 +23987,10 @@ components:
           type:
           - "null"
           - boolean
+        autoReviewRoundLimit:
+          type:
+          - "null"
+          - integer
         canonicalRepoURL:
           type: string
         containerReap:

@@ -2,6 +2,10 @@ package domain
 
 import "strings"
 
+// DefaultAutoReviewRoundLimit bounds completed automatic verdicts per PR when
+// no daemon, project, or per-PR owner override is configured.
+const DefaultAutoReviewRoundLimit = 3
+
 // ProjectDefaults holds daemon-wide default settings inherited by projects when
 // a project leaves the corresponding field unset. Secrets and account bindings
 // never live here and are never copied into per-project config.
@@ -29,6 +33,9 @@ type ProjectDefaults struct {
 	// from unset.
 	AutoReview    bool
 	AutoReviewSet bool
+	// AutoReviewRoundLimit is the daemon-wide per-PR automatic review cap.
+	// Zero in manually constructed configs uses DefaultAutoReviewRoundLimit.
+	AutoReviewRoundLimit int
 	// TrackerIntakeEnabled is the daemon-wide default for per-project tracker
 	// intake when a project does not explicitly enable or disable it.
 	// Still gated by the daemon-wide AO_TRACKER_INTAKE kill switch.
@@ -36,6 +43,21 @@ type ProjectDefaults struct {
 	TrackerIntakeSet      bool
 	TrackerIntakeProvider TrackerProvider
 	TrackerIntakeAssignee string
+}
+
+// EffectiveAutoReviewRoundLimit resolves pull request, project, and global
+// policy in that order and reports the winning source.
+func (c ProjectConfig) EffectiveAutoReviewRoundLimit(defaults ProjectDefaults, pullRequestOverride *int) (int, string) {
+	if pullRequestOverride != nil {
+		return *pullRequestOverride, "pull_request"
+	}
+	if c.AutoReviewRoundLimit != nil {
+		return *c.AutoReviewRoundLimit, "project"
+	}
+	if defaults.AutoReviewRoundLimit > 0 {
+		return defaults.AutoReviewRoundLimit, "global"
+	}
+	return DefaultAutoReviewRoundLimit, "default"
 }
 
 // EffectiveAutoReview resolves the effective auto-review setting for a project

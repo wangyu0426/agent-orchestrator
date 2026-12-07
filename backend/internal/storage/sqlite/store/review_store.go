@@ -265,18 +265,27 @@ func (s *Store) InsertReviewRun(ctx context.Context, r domain.ReviewRun) error {
 func (s *Store) UpdateReviewRunResult(ctx context.Context, id string, status domain.ReviewRunStatus, verdict domain.ReviewVerdict, body, githubReviewID string, autoInjectReview bool) (bool, error) {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	n, err := s.qw.UpdateReviewRunResult(ctx, gen.UpdateReviewRunResultParams{
-		Status:           status,
-		Verdict:          verdict,
-		Body:             body,
-		GithubReviewID:   githubReviewID,
-		AutoInjectReview: autoInjectReview,
-		ID:               id,
+	updated := false
+	err := s.reviewBudgetTx(ctx, "update review result", func(tx *sql.Tx, q *gen.Queries) error {
+		var run domain.ReviewRun
+		row, err := q.GetReviewRun(ctx, id)
+		if err == nil {
+			run = reviewRunFromRow(row)
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		n, err := q.UpdateReviewRunResult(ctx, gen.UpdateReviewRunResultParams{
+			Status: status, Verdict: verdict, Body: body, GithubReviewID: githubReviewID,
+			AutoInjectReview: autoInjectReview, ID: id,
+		})
+		if err != nil || n == 0 {
+			return err
+		}
+		updated = true
+		run.Status, run.Verdict = status, verdict
+		return recordAutomaticReviewVerdictTx(ctx, tx, run, status, verdict)
 	})
-	if err != nil {
-		return false, err
-	}
-	return n > 0, nil
+	return updated, err
 }
 
 // ClaimReviewRunForNativeSubmission persists the exact request before its
@@ -316,18 +325,31 @@ func (s *Store) ReleaseReviewRunNativeSubmissionClaim(ctx context.Context, id, f
 func (s *Store) UpdateReviewRunOutcome(ctx context.Context, id string, status domain.ReviewRunStatus, verdict domain.ReviewVerdict, body, githubReviewID, githubReviewState, githubReviewAuthor, githubReviewCommitSHA, githubReviewError, githubReviewRequestFingerprint string, autoInjectReview bool) (bool, error) {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	n, err := s.qw.UpdateReviewRunOutcome(ctx, gen.UpdateReviewRunOutcomeParams{
-		Status: status, Verdict: verdict, Body: body, GithubReviewID: githubReviewID,
-		GithubReviewState: githubReviewState, GithubReviewAuthor: githubReviewAuthor,
-		GithubReviewCommitSha: githubReviewCommitSHA, GithubReviewError: githubReviewError,
-		GithubReviewRequestFingerprint: githubReviewRequestFingerprint,
-		AutoInjectReview:               autoInjectReview, ID: id,
-		GithubReviewRequestFingerprint_2: githubReviewRequestFingerprint,
+	updated := false
+	err := s.reviewBudgetTx(ctx, "update review outcome", func(tx *sql.Tx, q *gen.Queries) error {
+		var run domain.ReviewRun
+		row, err := q.GetReviewRun(ctx, id)
+		if err == nil {
+			run = reviewRunFromRow(row)
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		n, err := q.UpdateReviewRunOutcome(ctx, gen.UpdateReviewRunOutcomeParams{
+			Status: status, Verdict: verdict, Body: body, GithubReviewID: githubReviewID,
+			GithubReviewState: githubReviewState, GithubReviewAuthor: githubReviewAuthor,
+			GithubReviewCommitSha: githubReviewCommitSHA, GithubReviewError: githubReviewError,
+			GithubReviewRequestFingerprint: githubReviewRequestFingerprint,
+			AutoInjectReview:               autoInjectReview, ID: id,
+			GithubReviewRequestFingerprint_2: githubReviewRequestFingerprint,
+		})
+		if err != nil || n == 0 {
+			return err
+		}
+		updated = true
+		run.Status, run.Verdict = status, verdict
+		return recordAutomaticReviewVerdictTx(ctx, tx, run, status, verdict)
 	})
-	if err != nil {
-		return false, err
-	}
-	return n > 0, nil
+	return updated, err
 }
 
 // SupersedeStaleRunningReviewRuns marks older running unverdicted passes for a
@@ -335,12 +357,18 @@ func (s *Store) UpdateReviewRunOutcome(ctx context.Context, id string, status do
 func (s *Store) SupersedeStaleRunningReviewRuns(ctx context.Context, sessionID domain.SessionID, prURL, targetSHA, body string) (int64, error) {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	return s.qw.SupersedeStaleRunningReviewRuns(ctx, gen.SupersedeStaleRunningReviewRunsParams{
-		Body:      body,
-		SessionID: sessionID,
-		PRURL:     prURL,
-		TargetSha: targetSHA,
+	var count int64
+	err := s.reviewBudgetTx(ctx, "supersede stale review runs", func(tx *sql.Tx, q *gen.Queries) error {
+		var err error
+		count, err = q.SupersedeStaleRunningReviewRuns(ctx, gen.SupersedeStaleRunningReviewRunsParams{
+			Body: body, SessionID: sessionID, PRURL: prURL, TargetSha: targetSHA,
+		})
+		if err != nil || count == 0 {
+			return err
+		}
+		return clearInactiveAutomaticReviewReservationsTx(ctx, tx)
 	})
+	return count, err
 }
 
 // CancelRunningReviewRunsBySession marks all currently running review passes
@@ -348,10 +376,18 @@ func (s *Store) SupersedeStaleRunningReviewRuns(ctx context.Context, sessionID d
 func (s *Store) CancelRunningReviewRunsBySession(ctx context.Context, sessionID domain.SessionID, body string) (int64, error) {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	return s.qw.CancelRunningReviewRunsBySession(ctx, gen.CancelRunningReviewRunsBySessionParams{
-		Body:      body,
-		SessionID: sessionID,
+	var count int64
+	err := s.reviewBudgetTx(ctx, "cancel running review runs", func(tx *sql.Tx, q *gen.Queries) error {
+		var err error
+		count, err = q.CancelRunningReviewRunsBySession(ctx, gen.CancelRunningReviewRunsBySessionParams{
+			Body: body, SessionID: sessionID,
+		})
+		if err != nil || count == 0 {
+			return err
+		}
+		return clearInactiveAutomaticReviewReservationsTx(ctx, tx)
 	})
+	return count, err
 }
 
 // CancelRunningReviewRunsBySessionAndHarness marks currently running review
@@ -359,11 +395,18 @@ func (s *Store) CancelRunningReviewRunsBySession(ctx context.Context, sessionID 
 func (s *Store) CancelRunningReviewRunsBySessionAndHarness(ctx context.Context, sessionID domain.SessionID, harness domain.ReviewerHarness, body string) (int64, error) {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	return s.qw.CancelRunningReviewRunsBySessionAndHarness(ctx, gen.CancelRunningReviewRunsBySessionAndHarnessParams{
-		Body:      body,
-		SessionID: sessionID,
-		Harness:   harness,
+	var count int64
+	err := s.reviewBudgetTx(ctx, "cancel running review runs by harness", func(tx *sql.Tx, q *gen.Queries) error {
+		var err error
+		count, err = q.CancelRunningReviewRunsBySessionAndHarness(ctx, gen.CancelRunningReviewRunsBySessionAndHarnessParams{
+			Body: body, SessionID: sessionID, Harness: harness,
+		})
+		if err != nil || count == 0 {
+			return err
+		}
+		return clearInactiveAutomaticReviewReservationsTx(ctx, tx)
 	})
+	return count, err
 }
 
 // GetReviewRun returns one review pass by id.
@@ -660,13 +703,27 @@ func (s *Store) ArchiveReviewsBySession(ctx context.Context, workerID domain.Ses
 func (s *Store) CommitNativeReviewVerdict(ctx context.Context, run domain.ReviewRun) (bool, error) {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	n, err := s.qw.CommitNativeReviewVerdict(ctx, gen.CommitNativeReviewVerdictParams{
-		ID: run.ID, Verdict: run.Verdict, Body: run.Body, Fingerprint: run.GithubReviewRequestFingerprint,
-		GithubReviewEvent: run.GithubReviewEvent, GithubReviewComments: run.GithubReviewComments,
-		GithubReviewExpectedActor: run.GithubReviewExpectedActor, GithubReviewPRAuthor: run.GithubReviewPRAuthor,
-		AutoInjectReview: run.AutoInjectReview, WorkerHandoff: run.WorkerHandoff,
+	updated := false
+	err := s.reviewBudgetTx(ctx, "commit native review verdict", func(tx *sql.Tx, q *gen.Queries) error {
+		row, err := q.GetReviewRun(ctx, run.ID)
+		if err != nil {
+			return err
+		}
+		stored := reviewRunFromRow(row)
+		n, err := q.CommitNativeReviewVerdict(ctx, gen.CommitNativeReviewVerdictParams{
+			ID: run.ID, Verdict: run.Verdict, Body: run.Body, Fingerprint: run.GithubReviewRequestFingerprint,
+			GithubReviewEvent: run.GithubReviewEvent, GithubReviewComments: run.GithubReviewComments,
+			GithubReviewExpectedActor: run.GithubReviewExpectedActor, GithubReviewPRAuthor: run.GithubReviewPRAuthor,
+			AutoInjectReview: run.AutoInjectReview, WorkerHandoff: run.WorkerHandoff,
+		})
+		if err != nil || n == 0 {
+			return err
+		}
+		updated = true
+		stored.Status, stored.Verdict = domain.ReviewRunComplete, run.Verdict
+		return recordAutomaticReviewVerdictTx(ctx, tx, stored, domain.ReviewRunComplete, run.Verdict)
 	})
-	return n > 0, err
+	return updated, err
 }
 
 // UpdateNativeReviewPublication records the provider outcome independently of delivery.

@@ -80,6 +80,8 @@ type ProjectConfig struct {
 	// AutoReviewOverride distinguishes an explicit project-level auto-review
 	// decision (true or false) from unset (nil, inherit daemon-wide default).
 	AutoReviewOverride *bool `json:"autoReviewOverride,omitempty"`
+	// AutoReviewRoundLimit overrides the daemon-wide per-PR verdict limit.
+	AutoReviewRoundLimit *int `json:"autoReviewRoundLimit,omitempty"`
 	// TerminateOnPRMerge is the optional project default for new worker sessions.
 	// Nil inherits the user's global default; explicit false opts this project out.
 	TerminateOnPRMerge *bool `json:"terminateOnPrMerge,omitempty"`
@@ -223,6 +225,9 @@ func (c ProjectConfig) IsZero() bool {
 // Validate rejects values outside the typed vocabulary so a bad config is
 // refused when it is set (CLI/API) rather than surfacing at spawn.
 func (c ProjectConfig) Validate() error {
+	if c.AutoReviewRoundLimit != nil && *c.AutoReviewRoundLimit < 1 {
+		return fmt.Errorf("autoReviewRoundLimit: must be a positive integer")
+	}
 	if c.CanonicalRepoURL != "" {
 		if err := c.ValidateCanonicalRepository(c.CanonicalRepoURL); err != nil {
 			return err

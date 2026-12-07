@@ -1,6 +1,7 @@
 package controllers
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -120,6 +121,7 @@ type ReviewsController struct {
 func (c *ReviewsController) Register(r chi.Router) {
 	r.Post("/reviews/{reviewSessionID}/activity", c.activity)
 	r.Get("/sessions/{sessionId}/reviews", c.list)
+	r.Put("/sessions/{sessionId}/reviews/round-budget", c.authorizeRoundBudget)
 	r.Post("/sessions/{sessionId}/reviews/trigger", c.trigger)
 	r.Post("/sessions/{sessionId}/reviews/rerequest", c.rerequest)
 	r.Post("/sessions/{sessionId}/reviews/comments/resolve", c.resolveComment)
@@ -128,6 +130,31 @@ func (c *ReviewsController) Register(r chi.Router) {
 	r.Post("/sessions/{sessionId}/reviews/restore", c.restore)
 	r.Post("/sessions/{sessionId}/reviews/switch", c.switchReviewer)
 	r.Post("/sessions/{sessionId}/reviews/submit", c.submit)
+}
+
+func (c *ReviewsController) authorizeRoundBudget(w http.ResponseWriter, r *http.Request) {
+	if c.Svc == nil {
+		apispec.NotImplemented(w, r, http.MethodPut, "/api/v1/sessions/{sessionId}/reviews/round-budget")
+		return
+	}
+	authorizer, ok := c.Svc.(interface {
+		AuthorizePRReviewRounds(context.Context, domain.SessionID, string, *int, string) (domain.AutoReviewRoundBudget, error)
+	})
+	if !ok {
+		envelope.WriteAPIError(w, r, http.StatusNotImplemented, "not_implemented", "REVIEW_BUDGET_UNAVAILABLE", "Automatic review budget controls are unavailable", nil)
+		return
+	}
+	var in AuthorizePRReviewRoundsRequest
+	if err := decodeJSON(r, &in); err != nil {
+		envelope.WriteAPIError(w, r, http.StatusBadRequest, "bad_request", "INVALID_JSON", "Invalid JSON body", nil)
+		return
+	}
+	budget, err := authorizer.AuthorizePRReviewRounds(r.Context(), sessionID(r), in.PullRequestURL, in.Limit, in.Reason)
+	if err != nil {
+		writeReviewError(w, r, err)
+		return
+	}
+	envelope.WriteJSON(w, http.StatusOK, AuthorizePRReviewRoundsResponse{Budget: budget})
 }
 
 func (c *ReviewsController) activity(w http.ResponseWriter, r *http.Request) {

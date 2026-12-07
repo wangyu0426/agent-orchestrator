@@ -32,6 +32,12 @@ type Store interface {
 	ListReviewRunsBySession(context.Context, domain.SessionID) ([]domain.ReviewRun, error)
 }
 
+// RoundBudgetReader is an optional durable per-PR admission read. The review
+// engine repeats this check atomically when it inserts an automatic run.
+type RoundBudgetReader interface {
+	GetAutoReviewRoundBudget(context.Context, string, string, int, string) (domain.AutoReviewRoundBudget, error)
+}
+
 // Trigger starts a source-tagged automatic review through the normal review
 // engine.
 type Trigger interface {
@@ -222,10 +228,24 @@ func (c *Coordinator) EvaluateSession(ctx context.Context, id domain.SessionID) 
 	if len(states) == 0 {
 		return Result{Reason: "no_pr"}, nil
 	}
+	if budgetStore, ok := c.store.(RoundBudgetReader); ok {
+		baseLimit, source := project.Config.EffectiveAutoReviewRoundLimit(c.projectDefaults, nil)
+		for i := range states {
+			if states[i].TargetSHA == "" || states[i].Status == reviewcore.ReviewStateIneligible {
+				continue
+			}
+			budget, budgetErr := budgetStore.GetAutoReviewRoundBudget(ctx, states[i].PRURL, states[i].TargetSHA, baseLimit, source)
+			if budgetErr != nil {
+				return Result{}, budgetErr
+			}
+			states[i].RoundBudget = &budget
+		}
+	}
 	eligible := false
 	hasRunning := false
 	reason := "planner_ineligible"
 	var blockedDecision domain.AutoReviewHeadDecision
+	budgetDetail := ""
 	quotaManaged := selectedRoute != nil
 	for _, state := range states {
 		switch state.Status {
@@ -235,10 +255,25 @@ func (c *Coordinator) EvaluateSession(ctx context.Context, id domain.SessionID) 
 		case reviewcore.ReviewStateUpToDate:
 			reason = "already_approved"
 		case reviewcore.ReviewStateChangesRequested:
-			reason = "changes_requested_same_sha"
+			if state.RoundBudget != nil && state.RoundBudget.NeedsHuman {
+				reason = "automatic_review_round_limit_reached"
+				budgetDetail = state.RoundBudget.Reason
+			} else {
+				reason = "changes_requested_same_sha"
+			}
 		case reviewcore.ReviewStateIneligible:
 			reason = ineligibleReason(prs, state.PRURL)
 		case reviewcore.ReviewStateNeedsReview:
+			if state.RoundBudget != nil && state.RoundBudget.NeedsHuman {
+				reason = "automatic_review_round_limit_reached"
+				budgetDetail = state.RoundBudget.Reason
+				c.logger.Info("auto-review: automatic round budget exhausted",
+					"session_id", id, "pr_url", state.PRURL,
+					"rounds_used", state.RoundBudget.RoundsUsed,
+					"effective_limit", state.RoundBudget.EffectiveLimit,
+					"reason", state.RoundBudget.Reason)
+				continue
+			}
 			if dec := existingHeadDecision(harnessRuns, state.PRURL, state.TargetSHA, now, quotaManaged); dec.Blocked {
 				reason = dec.Reason
 				blockedDecision = dec
@@ -265,11 +300,15 @@ func (c *Coordinator) EvaluateSession(ctx context.Context, id domain.SessionID) 
 				"attempt_count", blockedDecision.AttemptCount,
 				"detail", blockedDecision.Detail)
 		}
+		detail := blockedDecision.Detail
+		if budgetDetail != "" {
+			detail = budgetDetail
+		}
 		return Result{
 			Reason:       reason,
 			RetryAt:      blockedDecision.RetryAt,
 			AttemptCount: blockedDecision.AttemptCount,
-			Detail:       blockedDecision.Detail,
+			Detail:       detail,
 		}, nil
 	}
 	var result reviewcore.TriggerResult

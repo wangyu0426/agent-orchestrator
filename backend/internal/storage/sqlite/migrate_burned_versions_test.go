@@ -293,6 +293,7 @@ var shippedMigrations = map[int64]string{
 	20261201224140805: "20261201224140805_native_review_handoff.sql",
 	20261202020958787: "20261202020958787_codex_efficiency_delivery_native_index.sql",
 	20261202151720163: "20261202151720163_tracker_scheduled_intake_assignment.sql",
+	20261207092648580: "20261207092648580_auto_review_round_budget.sql",
 }
 
 // burnedVersion reports version numbers that must never be (re)used: they

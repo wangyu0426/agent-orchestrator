@@ -55,6 +55,10 @@ type nativeReviewDB struct {
 }
 
 func seedNativeReview(t *testing.T, autoInject bool) *nativeReviewDB {
+	return seedNativeReviewWithSource(t, autoInject, domain.ReviewTriggerManual, 0)
+}
+
+func seedNativeReviewWithSource(t *testing.T, autoInject bool, source domain.ReviewTriggerSource, roundLimit int) *nativeReviewDB {
 	t.Helper()
 	ctx := context.Background()
 	db := &nativeReviewDB{dir: t.TempDir()}
@@ -80,8 +84,14 @@ func seedNativeReview(t *testing.T, autoInject bool) *nativeReviewDB {
 		PRURL: handoffFixturePR, Harness: domain.ReviewerCodex, CreatedAt: now, UpdatedAt: now}
 	require.NoError(t, db.UpsertReview(ctx, reviewer))
 	db.run = domain.ReviewRun{ID: "d48f364b-39fc-4d9e-853c-e88c3aa739c2", ReviewID: reviewer.ID, SessionID: db.worker.ID,
-		Harness: reviewer.Harness, PRURL: handoffFixturePR, TargetSHA: handoffFixtureHead, Status: domain.ReviewRunRunning, CreatedAt: now}
-	require.NoError(t, db.InsertReviewRun(ctx, db.run))
+		Harness: reviewer.Harness, TriggerSource: source, PRURL: handoffFixturePR, TargetSHA: handoffFixtureHead, Status: domain.ReviewRunRunning, CreatedAt: now}
+	if source == domain.ReviewTriggerAuto {
+		_, admitted, reason, err := db.TryInsertAutomaticReviewRun(ctx, db.run, roundLimit, "project")
+		require.NoError(t, err)
+		require.True(t, admitted, "automatic test run was not admitted: %s", reason)
+	} else {
+		require.NoError(t, db.InsertReviewRun(ctx, db.run))
+	}
 	return db
 }
 
@@ -368,4 +378,45 @@ func TestNativeReviewReplaysPendingSideEffectsAfterCrash(t *testing.T) {
 	require.NoError(t, svc.ReconcileNativeReviews(ctx, false))
 	require.Equal(t, handoffDelivered, db.state(t).WorkerHandoff)
 	require.Equal(t, domain.GithubReviewStateChangesRequested, db.state(t).GithubReviewState)
+}
+
+func TestAuthorizePRReviewRoundsRequiresTrackedPRAndRecordsOwnerReason(t *testing.T) {
+	ctx := context.Background()
+	db := seedNativeReview(t, true)
+	service := New(nil, db.Store, WithProjectDefaults(domain.ProjectDefaults{AutoReviewRoundLimit: 3}))
+	limit := 5
+	reason := "Owner approved two additional review rounds for unresolved findings"
+	budget, err := service.AuthorizePRReviewRounds(ctx, db.worker.ID, handoffFixturePR, &limit, reason)
+	require.NoError(t, err)
+	require.Equal(t, 0, budget.RoundsUsed)
+	require.Equal(t, 5, budget.EffectiveLimit)
+	require.Equal(t, "pull_request", budget.LimitSource)
+	require.Equal(t, reason, budget.LatestAuthorizationReason)
+
+	_, err = service.AuthorizePRReviewRounds(ctx, db.other.ID, handoffFixturePR, &limit, reason)
+	require.ErrorIs(t, err, ErrNotFound)
+	_, err = service.AuthorizePRReviewRounds(ctx, db.worker.ID, handoffFixturePR, nil, " ")
+	require.ErrorIs(t, err, ErrInvalid)
+}
+
+func TestExhaustedAutomaticVerdictKeepsNativeReviewButSkipsWorkerHandoff(t *testing.T) {
+	ctx := context.Background()
+	db := seedNativeReviewWithSource(t, true, domain.ReviewTriggerAuto, 1)
+	deliveries := 0
+	svc := New(nil, db.Store, WithNativeReviewSubmitter(nativeReviewFixture{}), WithNativeReviewHandoff(
+		func(context.Context, domain.ReviewRun, string, func(context.Context, bool) error) (string, error) {
+			deliveries++
+			return handoffDelivered, nil
+		}))
+	runs, err := svc.SubmitMany(ctx, db.worker.ID, []SubmittedReview{db.changes()})
+	require.NoError(t, err)
+	require.Len(t, runs, 1)
+	require.Equal(t, domain.GithubReviewStateChangesRequested, runs[0].GithubReviewState)
+	require.Equal(t, handoffRoundExhausted, runs[0].WorkerHandoff)
+	require.Zero(t, deliveries)
+
+	budget, err := db.GetStoredAutoReviewRoundBudget(ctx, handoffFixturePR, handoffFixtureHead)
+	require.NoError(t, err)
+	require.Equal(t, 1, budget.RoundsUsed)
+	require.True(t, budget.NeedsHuman)
 }

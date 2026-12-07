@@ -4,13 +4,14 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 )
 
 func loadProjectDefaults() (domain.ProjectDefaults, error) {
-	var d domain.ProjectDefaults
+	d := domain.ProjectDefaults{AutoReviewRoundLimit: domain.DefaultAutoReviewRoundLimit}
 
 	if raw, ok := os.LookupEnv("AO_PROJECTS_ROOT"); ok && strings.TrimSpace(raw) != "" {
 		root := filepath.Clean(strings.TrimSpace(raw))
@@ -76,6 +77,14 @@ func loadProjectDefaults() (domain.ProjectDefaults, error) {
 		}
 		d.AutoReview = v
 		d.AutoReviewSet = true
+	}
+
+	if raw, ok := os.LookupEnv("AO_DEFAULT_AUTO_REVIEW_ROUND_LIMIT"); ok && strings.TrimSpace(raw) != "" {
+		limit, err := strconv.Atoi(strings.TrimSpace(raw))
+		if err != nil || limit < 1 {
+			return domain.ProjectDefaults{}, fmt.Errorf("invalid AO_DEFAULT_AUTO_REVIEW_ROUND_LIMIT %q: must be a positive integer", raw)
+		}
+		d.AutoReviewRoundLimit = limit
 	}
 
 	if raw, ok := os.LookupEnv("AO_DEFAULT_TRACKER_INTAKE_ENABLED"); ok && strings.TrimSpace(raw) != "" {

@@ -76,6 +76,13 @@ type Store interface {
 	RecordReviewChatControllerError(ctx stdctx.Context, id, message string, now time.Time) (bool, error)
 }
 
+// AutoReviewRoundStore is implemented by durable stores that atomically admit
+// per-PR automatic review rounds and expose their owner-facing state.
+type AutoReviewRoundStore interface {
+	GetAutoReviewRoundBudget(ctx stdctx.Context, prURL, currentHead string, baseLimit int, source string) (domain.AutoReviewRoundBudget, error)
+	TryInsertAutomaticReviewRun(ctx stdctx.Context, run domain.ReviewRun, baseLimit int, source string) (domain.AutoReviewRoundBudget, bool, string, error)
+}
+
 // Sessions resolves the worker session under review.
 type Sessions interface {
 	GetSession(ctx stdctx.Context, id domain.SessionID) (domain.SessionRecord, bool, error)
@@ -377,6 +384,20 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 	if err != nil {
 		return TriggerResult{}, err
 	}
+	autoRoundLimit, autoRoundLimitSource := domain.DefaultAutoReviewRoundLimit, "default"
+	if source == domain.ReviewTriggerAuto {
+		projectConfig := domain.ProjectConfig{}
+		if e.projects != nil {
+			project, found, projectErr := e.projects.GetProject(ctx, string(worker.ProjectID))
+			if projectErr != nil {
+				return TriggerResult{}, projectErr
+			}
+			if found {
+				projectConfig = project.Config
+			}
+		}
+		autoRoundLimit, autoRoundLimitSource = projectConfig.EffectiveAutoReviewRoundLimit(e.projectDefaults, nil)
+	}
 
 	if err := overrideConfig.Validate(); err != nil {
 		return TriggerResult{}, fmt.Errorf("%w: reviewer config: %w", ErrInvalid, err)
@@ -483,6 +504,7 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 	}
 	var pendingSupersedes []staleSupersede
 	var restarted []domain.ReviewRun
+	autoRoundLimitReason := ""
 	batchID := ""
 	for _, reviewState := range reviews {
 		// A PR that is already up to date has nothing due — unless the caller asked
@@ -541,8 +563,26 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 			// trigger-time value also makes a running pass truthful in the API.
 			AutoInjectReview: worker.AutoInjectReview,
 		}
-		if err := e.store.InsertReviewRun(ctx, run); err != nil {
-			if errors.Is(err, domain.ErrDuplicateReviewRun) {
+		var insertErr error
+		inserted := false
+		if source == domain.ReviewTriggerAuto {
+			if roundStore, ok := e.store.(AutoReviewRoundStore); ok {
+				budget, admitted, admissionReason, admissionErr := roundStore.TryInsertAutomaticReviewRun(ctx, run, autoRoundLimit, autoRoundLimitSource)
+				insertErr = admissionErr
+				inserted = admitted
+				if !admitted && admissionErr == nil {
+					autoRoundLimitReason = admissionReason
+					replaceReviewRoundBudget(reviews, reviewState.PRURL, budget)
+				}
+			} else {
+				insertErr = fmt.Errorf("%w: automatic review round budget storage is unavailable", ErrInvalid)
+			}
+		} else {
+			insertErr = e.store.InsertReviewRun(ctx, run)
+			inserted = insertErr == nil
+		}
+		if insertErr != nil {
+			if errors.Is(insertErr, domain.ErrDuplicateReviewRun) {
 				if existing, ok, getErr := e.store.GetReviewRunBySessionPRSHAAndHarness(ctx, workerID, reviewState.PRURL, reviewState.TargetSHA, harness); getErr != nil {
 					return TriggerResult{}, getErr
 				} else if ok {
@@ -550,7 +590,10 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 					continue
 				}
 			}
-			return TriggerResult{}, err
+			return TriggerResult{}, insertErr
+		}
+		if !inserted {
+			continue
 		}
 		created = append(created, run)
 		reviews = replaceReviewLatestRun(reviews, reviewState.PRURL, reviewState.TargetSHA, run)
@@ -574,6 +617,9 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 			reviewRow.AgentSessionID = ""
 			reviewRow.ProviderConversationID = ""
 			reviewRow.ControllerGeneration = ""
+		}
+		if autoRoundLimitReason != "" {
+			return TriggerResult{SkipReason: autoRoundLimitReason, Reviews: reviews, Runs: runs, ReviewerSurface: reviewerSurface(reviewRow)}, nil
 		}
 		if opts.RejectReviewedHead || (opts.Rerun && source == domain.ReviewTriggerAgent) {
 			return TriggerResult{}, nothingToReviewError(reviews, runs, harness, opts.Rerun, noOpenPR)
@@ -783,6 +829,16 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 	resultRun := launchRun
 	createdFlag := len(created) > 0 || len(restarted) > 0
 	return TriggerResult{Run: resultRun, ReviewerHandleID: legacyReviewerHandle(reviewRow), Created: createdFlag, Reviews: reviews, Runs: triggerRuns, CreatedRuns: created, ReviewerSurface: reviewerSurface(reviewRow)}, nil
+}
+
+func replaceReviewRoundBudget(reviews []PRReviewState, prURL string, budget domain.AutoReviewRoundBudget) {
+	for i := range reviews {
+		if reviews[i].PRURL != prURL {
+			continue
+		}
+		reviews[i].RoundBudget = &budget
+		return
+	}
 }
 
 func autoReviewSessionReason(worker domain.SessionRecord, now time.Time) string {
@@ -1541,7 +1597,31 @@ func (e *Engine) List(ctx stdctx.Context, workerID domain.SessionID) (SessionRev
 	if err != nil {
 		return SessionReviews{}, err
 	}
-	return e.listLocked(ctx, workerID, selectedHarness)
+	listed, err := e.listLocked(ctx, workerID, selectedHarness)
+	if err != nil {
+		return SessionReviews{}, err
+	}
+	if roundStore, ok := e.store.(AutoReviewRoundStore); ok {
+		projectConfig := domain.ProjectConfig{}
+		if e.projects != nil {
+			project, found, projectErr := e.projects.GetProject(ctx, string(worker.ProjectID))
+			if projectErr != nil {
+				return SessionReviews{}, projectErr
+			}
+			if found {
+				projectConfig = project.Config
+			}
+		}
+		baseLimit, source := projectConfig.EffectiveAutoReviewRoundLimit(e.projectDefaults, nil)
+		for i := range listed.Reviews {
+			budget, budgetErr := roundStore.GetAutoReviewRoundBudget(ctx, listed.Reviews[i].PRURL, listed.Reviews[i].TargetSHA, baseLimit, source)
+			if budgetErr != nil {
+				return SessionReviews{}, budgetErr
+			}
+			listed.Reviews[i].RoundBudget = &budget
+		}
+	}
+	return listed, nil
 }
 
 func (e *Engine) listLocked(ctx stdctx.Context, workerID domain.SessionID, selectedHarness domain.ReviewerHarness) (SessionReviews, error) {

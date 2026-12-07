@@ -3109,6 +3109,34 @@ function ReviewPanel({
 						onCheckedChange={onAutoReviewChange}
 						tooltipClassName="max-w-64"
 					/>
+					{openReviewStates.some((state) => state.roundBudget) ? (
+						<div className="space-y-1 rounded-md border border-border px-2.5 py-2 text-xs" aria-live="polite">
+							{openReviewStates.map((state) => {
+								const budget = state.roundBudget;
+								if (!budget) return null;
+								return (
+									<div className="min-w-0" key={state.prUrl}>
+										<p className="m-0 text-settings-muted">
+											#{state.prNumber}: {t("inspector.reviewRoundBudget", {
+												used: budget.roundsUsed,
+												limit: budget.effectiveLimit,
+												source: budget.limitSource,
+											})}
+										</p>
+										{budget.needsHuman ? (
+											<p className="mb-0 mt-1 text-error" role="status">
+												{t("inspector.reviewRoundBudgetNeedsHuman", { reason: budget.reason || "" })}
+											</p>
+										) : budget.latestAuthorizationReason ? (
+											<p className="mb-0 mt-1 text-settings-muted">
+												{t("inspector.reviewRoundBudgetLastAuthorization", { reason: budget.latestAuthorizationReason })}
+											</p>
+										) : null}
+									</div>
+								);
+							})}
+						</div>
+					) : null}
 					<div className="flex min-h-8 min-w-0 items-center justify-between gap-3 py-1">
 						<span className="text-sm text-settings-label">{t("inspector.review.session")}</span>
 						<div className="flex min-w-0 items-center justify-end gap-1.5">

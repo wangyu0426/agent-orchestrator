@@ -12,7 +12,7 @@ const initialValues: ProjectSettingsDraft = {
 	workerMode: "", orchestratorMode: "", reviewerMode: "",
 	workerEffort: "", orchestratorEffort: "", reviewerEffort: "",
 	workerPermissions: "auto", orchestratorPermissions: "auto", reviewerPermissions: "",
-	autoReview: true, intakeEnabled: false, intakeRepo: "", intakeAssignee: "",
+	autoReview: true, autoReviewRoundLimit: "", intakeEnabled: false, intakeRepo: "", intakeAssignee: "",
 };
 
 function setup(cloud: boolean, save = vi.fn().mockResolvedValue({})) {

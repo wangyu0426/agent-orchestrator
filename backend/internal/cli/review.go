@@ -44,13 +44,26 @@ type reviewRun struct {
 }
 
 type reviewState struct {
-	PRURL       string     `json:"prUrl"`
-	PRNumber    int        `json:"prNumber"`
-	Title       string     `json:"title"`
-	TargetSHA   string     `json:"targetSha"`
-	Status      string     `json:"status"`
-	LatestRun   *reviewRun `json:"latestRun,omitempty"`
-	PreviousRun *reviewRun `json:"previousRun,omitempty"`
+	PRURL       string             `json:"prUrl"`
+	PRNumber    int                `json:"prNumber"`
+	Title       string             `json:"title"`
+	TargetSHA   string             `json:"targetSha"`
+	Status      string             `json:"status"`
+	RoundBudget *reviewRoundBudget `json:"roundBudget,omitempty"`
+	LatestRun   *reviewRun         `json:"latestRun,omitempty"`
+	PreviousRun *reviewRun         `json:"previousRun,omitempty"`
+}
+
+type reviewRoundBudget struct {
+	RoundsUsed                int        `json:"roundsUsed"`
+	EffectiveLimit            int        `json:"effectiveLimit"`
+	LimitSource               string     `json:"limitSource"`
+	LimitOverride             *int       `json:"limitOverride,omitempty"`
+	Exhausted                 bool       `json:"exhausted"`
+	NeedsHuman                bool       `json:"needsHuman"`
+	Reason                    string     `json:"reason,omitempty"`
+	LatestAuthorizationReason string     `json:"latestAuthorizationReason,omitempty"`
+	LatestAuthorizationAt     *time.Time `json:"latestAuthorizationAt,omitempty"`
 }
 
 type listReviewsResponse struct {
@@ -167,6 +180,18 @@ type reviewListOptions struct {
 	json bool
 }
 
+type reviewBudgetOptions struct {
+	prURL   string
+	limit   int
+	reason  string
+	inherit bool
+	json    bool
+}
+
+type reviewBudgetResponse struct {
+	Budget reviewRoundBudget `json:"budget"`
+}
+
 func newReviewCommand(ctx *commandContext) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "review",
@@ -176,7 +201,72 @@ func newReviewCommand(ctx *commandContext) *cobra.Command {
 	cmd.AddCommand(newReviewSubmitCommand(ctx))
 	cmd.AddCommand(newReviewCancelCommand(ctx))
 	cmd.AddCommand(newReviewTriggerCommand(ctx))
+	cmd.AddCommand(newReviewBudgetCommand(ctx))
 	return cmd
+}
+
+func newReviewBudgetCommand(ctx *commandContext) *cobra.Command {
+	var opts reviewBudgetOptions
+	cmd := &cobra.Command{
+		Use:   "budget <worker-session-id>",
+		Short: "Authorize more automatic review rounds for one PR",
+		Long:  "Record an owner-authored per-PR round limit and reason. Raising an exhausted budget explicitly resumes automatic review for that PR.",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			session := strings.TrimSpace(args[0])
+			if session == "" || strings.TrimSpace(opts.prURL) == "" {
+				return usageError{errors.New("worker session id and --pr are required")}
+			}
+			if strings.TrimSpace(opts.reason) == "" {
+				return usageError{errors.New("--reason is required and is recorded with the authorization")}
+			}
+			if opts.inherit == cmd.Flags().Changed("limit") {
+				return usageError{errors.New("provide exactly one of --limit or --inherit")}
+			}
+			var limit *int
+			if !opts.inherit {
+				if opts.limit < 1 {
+					return usageError{errors.New("--limit must be a positive integer")}
+				}
+				limit = &opts.limit
+			}
+			body := struct {
+				PullRequestURL string `json:"pullRequestUrl"`
+				Limit          *int   `json:"limit,omitempty"`
+				Reason         string `json:"reason"`
+			}{PullRequestURL: strings.TrimSpace(opts.prURL), Limit: limit, Reason: strings.TrimSpace(opts.reason)}
+			var res reviewBudgetResponse
+			path := "sessions/" + url.PathEscape(session) + "/reviews/round-budget"
+			if err := ctx.putJSON(cmd.Context(), path, body, &res); err != nil {
+				return err
+			}
+			if opts.json {
+				return writeJSON(cmd.OutOrStdout(), res)
+			}
+			return writeReviewBudget(cmd, res.Budget)
+		},
+	}
+	cmd.Flags().StringVar(&opts.prURL, "pr", "", "Tracked pull request URL (required)")
+	cmd.Flags().IntVar(&opts.limit, "limit", 0, "New positive per-PR round limit")
+	cmd.Flags().BoolVar(&opts.inherit, "inherit", false, "Remove the per-PR override and inherit project/global config")
+	cmd.Flags().StringVar(&opts.reason, "reason", "", "Required owner reason recorded in the audit history")
+	cmd.Flags().BoolVar(&opts.json, "json", false, "Output the budget as JSON")
+	return cmd
+}
+
+func writeReviewBudget(cmd *cobra.Command, budget reviewRoundBudget) error {
+	if _, err := fmt.Fprintf(cmd.OutOrStdout(), "Automatic review rounds: %d/%d used (source: %s)\n", budget.RoundsUsed, budget.EffectiveLimit, budget.LimitSource); err != nil {
+		return err
+	}
+	if budget.NeedsHuman {
+		_, err := fmt.Fprintf(cmd.OutOrStdout(), "Needs owner action: %s\n", budget.Reason)
+		return err
+	}
+	if budget.LatestAuthorizationReason != "" {
+		_, err := fmt.Fprintf(cmd.OutOrStdout(), "Latest authorization: %s\n", budget.LatestAuthorizationReason)
+		return err
+	}
+	return nil
 }
 
 func newReviewListCommand(ctx *commandContext) *cobra.Command {
@@ -553,7 +643,7 @@ func writeReviewList(cmd *cobra.Command, session string, res listReviewsResponse
 	}
 
 	tw := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
-	if _, err := fmt.Fprintln(tw, "PR\tSTATUS\tVERDICT\tTITLE"); err != nil {
+	if _, err := fmt.Fprintln(tw, "PR\tSTATUS\tVERDICT\tROUNDS\tLIMIT SOURCE\tBUDGET STATUS\tTITLE"); err != nil {
 		return err
 	}
 	for _, review := range res.Reviews {
@@ -561,7 +651,15 @@ func writeReviewList(cmd *cobra.Command, session string, res listReviewsResponse
 		if review.LatestRun != nil && review.LatestRun.Verdict != "" {
 			verdict = review.LatestRun.Verdict
 		}
-		if _, err := fmt.Fprintf(tw, "#%d\t%s\t%s\t%s\n", review.PRNumber, review.Status, verdict, review.Title); err != nil {
+		rounds, limitSource, budgetStatus := "-", "-", ""
+		if review.RoundBudget != nil {
+			rounds = fmt.Sprintf("%d/%d", review.RoundBudget.RoundsUsed, review.RoundBudget.EffectiveLimit)
+			limitSource = review.RoundBudget.LimitSource
+			if review.RoundBudget.NeedsHuman {
+				budgetStatus = review.RoundBudget.Reason
+			}
+		}
+		if _, err := fmt.Fprintf(tw, "#%d\t%s\t%s\t%s\t%s\t%s\t%s\n", review.PRNumber, review.Status, verdict, rounds, limitSource, budgetStatus, review.Title); err != nil {
 			return err
 		}
 	}

@@ -651,6 +651,51 @@ func TestReviewActionCommandNames(t *testing.T) {
 	}
 }
 
+func TestReviewBudgetWritesAuditedOwnerOverride(t *testing.T) {
+	cfg := setReviewEnv(t)
+	response := `{"budget":{"roundsUsed":3,"effectiveLimit":5,"limitSource":"pull_request","limitOverride":5,"exhausted":false,"needsHuman":false,"latestAuthorizationReason":"Owner approved two more rounds"}}`
+	srv, capture := reviewServer(t, http.StatusOK, response)
+	writeRunFileFor(t, cfg, srv)
+	out, errOut, err := executeCLI(t, aliveDeps(), "review", "budget", "mer-1", "--pr", "https://github.com/acme/app/pull/4", "--limit", "5", "--reason", "Owner approved two more rounds")
+	if err != nil {
+		t.Fatalf("unexpected error: %v\nstderr=%s", err, errOut)
+	}
+	if capture.method != http.MethodPut || capture.path != "/api/v1/sessions/mer-1/reviews/round-budget" {
+		t.Fatalf("request = %s %s, want PUT /api/v1/sessions/mer-1/reviews/round-budget", capture.method, capture.path)
+	}
+	var body map[string]any
+	if err := json.Unmarshal([]byte(capture.body), &body); err != nil {
+		t.Fatalf("decode request %q: %v", capture.body, err)
+	}
+	if body["pullRequestUrl"] != "https://github.com/acme/app/pull/4" || body["limit"] != float64(5) || body["reason"] != "Owner approved two more rounds" {
+		t.Fatalf("request body = %v", body)
+	}
+	for _, want := range []string{"3/5 used", "pull_request", "Owner approved two more rounds"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("stdout = %q, want %q", out, want)
+		}
+	}
+}
+
+func TestReviewBudgetRequiresExplicitPositiveLimitOrInheritanceAndReason(t *testing.T) {
+	cfg := setReviewEnv(t)
+	srv, capture := reviewServer(t, http.StatusOK, `{}`)
+	writeRunFileFor(t, cfg, srv)
+	for _, args := range [][]string{
+		{"review", "budget", "mer-1", "--pr", "https://github.com/o/r/pull/1", "--reason", "owner"},
+		{"review", "budget", "mer-1", "--pr", "https://github.com/o/r/pull/1", "--limit", "0", "--reason", "owner"},
+		{"review", "budget", "mer-1", "--pr", "https://github.com/o/r/pull/1", "--inherit", "--reason", " "},
+	} {
+		_, _, err := executeCLI(t, aliveDeps(), args...)
+		if err == nil || ExitCode(err) != 2 {
+			t.Fatalf("args %v error = %v, want usage error", args, err)
+		}
+	}
+	if capture.path == "/api/v1/sessions/mer-1/reviews/round-budget" {
+		t.Fatalf("invalid CLI request reached round-budget route: %+v", capture)
+	}
+}
+
 func TestReviewTriggerDefaultsToCallingSessionAsAgent(t *testing.T) {
 	cfg := setReviewEnv(t)
 	t.Setenv("AO_SESSION_ID", "mer-9")

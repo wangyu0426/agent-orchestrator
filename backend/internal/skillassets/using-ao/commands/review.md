@@ -59,6 +59,39 @@ ao review ls mer-3
 
 ---
 
+### ao review budget
+
+Set or inherit one PR's automatic review round limit and record an owner reason.
+Raising an exhausted limit explicitly resumes automatic review for that PR.
+
+**Syntax:**
+```
+ao review budget <worker-session-id> --pr <pull-request-url> (--limit <n> | --inherit) --reason <text> [--json]
+```
+
+**Flags:**
+
+| Flag | Meaning | Default / Required |
+|---|---|---|
+| `--pr string` | Tracked pull request URL | Required |
+| `--limit int` | Positive per-PR automatic verdict-round limit | Required unless `--inherit` |
+| `--inherit` | Remove the PR override and use project/global configuration | Required unless `--limit` |
+| `--reason string` | Owner reason stored with the authorization | Required |
+| `--json` | Output the resulting budget as JSON | - |
+
+The review list shows used/effective rounds and an actionable exhaustion reason.
+See [automatic review round budgets](../../../../../docs/automatic-review-round-budgets.md)
+for precedence, manual recovery, and migration behavior.
+
+**Example:**
+
+```bash
+ao review budget mer-3 --pr https://github.com/acme/app/pull/4 --limit 5 \
+  --reason "Owner approved two additional review rounds"
+```
+
+---
+
 ### ao review submit
 
 Record a reviewer's result for a worker's PR.

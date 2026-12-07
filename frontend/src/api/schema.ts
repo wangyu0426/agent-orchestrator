@@ -4506,6 +4506,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/sessions/{sessionId}/reviews/round-budget": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /** Set or inherit a pull request's automatic review round limit */
+        put: operations["authorizePRReviewRounds"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/sessions/{sessionId}/reviews/submit": {
         parameters: {
             query?: never;
@@ -5858,6 +5875,32 @@ export interface components {
         AttachmentInput: {
             data: string;
             mimeType?: string;
+        };
+        AuthorizePRReviewRoundsRequest: {
+            /** @description Positive per-PR automatic verdict-round limit. Omit to inherit the project/global limit. */
+            limit?: null | number;
+            /** @description Tracked pull request URL whose automatic review budget is being changed. */
+            pullRequestUrl: string;
+            /** @description Required owner-authored reason recorded with the authorization. */
+            reason: string;
+        };
+        AuthorizePRReviewRoundsResponse: {
+            budget: components["schemas"]["AutoReviewRoundBudget"];
+        };
+        AutoReviewRoundBudget: {
+            effectiveLimit: number;
+            exhausted: boolean;
+            /** Format: date-time */
+            latestAuthorizationAt?: null | string;
+            latestAuthorizationReason?: string;
+            latestHeadSha?: string;
+            latestReviewRunId?: string;
+            latestVerdict?: string;
+            limitOverride?: null | number;
+            limitSource: string;
+            needsHuman: boolean;
+            reason?: string;
+            roundsUsed: number;
         };
         AutoSpawnPause: {
             effort?: string;
@@ -8184,6 +8227,7 @@ export interface components {
             prNumber: number;
             prUrl: string;
             previousRun?: components["schemas"]["ReviewRun"];
+            roundBudget?: components["schemas"]["AutoReviewRoundBudget"];
             /** @enum {string} */
             status: "needs_review" | "running" | "up_to_date" | "changes_requested" | "ineligible";
             targetSha: string;
@@ -8284,6 +8328,7 @@ export interface components {
             agentRulesFile?: string;
             autoReview?: boolean;
             autoReviewOverride?: null | boolean;
+            autoReviewRoundLimit?: null | number;
             canonicalRepoURL?: string;
             containerReap?: components["schemas"]["ContainerReapConfig"];
             defaultBranch?: string;
@@ -27378,6 +27423,69 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["RestoreReviewResponse"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Not Implemented */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+        };
+    };
+    authorizePRReviewRounds: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Session identifier, e.g. project-1. */
+                sessionId: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AuthorizePRReviewRoundsRequest"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AuthorizePRReviewRoundsResponse"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
                 };
             };
             /** @description Not Found */

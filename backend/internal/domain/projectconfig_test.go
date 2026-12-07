@@ -83,6 +83,8 @@ func TestProjectConfigValidate(t *testing.T) {
 		{"tracker intake assignee with whitespace", ProjectConfig{TrackerIntake: TrackerIntakeConfig{Enabled: true, Assignee: " alice"}}, true},
 		{"auto review enabled", ProjectConfig{AutoReview: true}, false},
 		{"auto review disabled", ProjectConfig{AutoReview: false}, false},
+		{"positive auto review round limit", ProjectConfig{AutoReviewRoundLimit: intPtr(5)}, false},
+		{"zero auto review round limit", ProjectConfig{AutoReviewRoundLimit: intPtr(0)}, true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -92,6 +94,37 @@ func TestProjectConfigValidate(t *testing.T) {
 		})
 	}
 }
+
+func TestEffectiveAutoReviewRoundLimitPrecedence(t *testing.T) {
+	global := ProjectDefaults{AutoReviewRoundLimit: 3}
+	projectLimit, pullRequestLimit := 5, 1
+	tests := []struct {
+		name       string
+		config     ProjectConfig
+		prOverride *int
+		want       int
+		source     string
+	}{
+		{name: "built in default", want: DefaultAutoReviewRoundLimit, source: "default"},
+		{name: "global", want: 3, source: "global"},
+		{name: "project", config: ProjectConfig{AutoReviewRoundLimit: &projectLimit}, want: 5, source: "project"},
+		{name: "per pull request", config: ProjectConfig{AutoReviewRoundLimit: &projectLimit}, prOverride: &pullRequestLimit, want: 1, source: "pull_request"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			defaults := ProjectDefaults{}
+			if tc.name != "built in default" {
+				defaults = global
+			}
+			got, source := tc.config.EffectiveAutoReviewRoundLimit(defaults, tc.prOverride)
+			if got != tc.want || source != tc.source {
+				t.Fatalf("EffectiveAutoReviewRoundLimit() = (%d, %q), want (%d, %q)", got, source, tc.want, tc.source)
+			}
+		})
+	}
+}
+
+func intPtr(v int) *int { return &v }
 
 func TestDefaultProjectConfig(t *testing.T) {
 	def := DefaultProjectConfig()

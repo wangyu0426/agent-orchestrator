@@ -257,6 +257,25 @@ describe("ProjectSettingsForm", () => {
 		})));
 	});
 
+	it("saves a positive project automatic review round limit", async () => {
+		mockProject({
+			id: "proj-1",
+			name: "Project One",
+			kind: "single_repo",
+			path: "/repo/project-one",
+			repo: "",
+			defaultBranch: "main",
+			config: { worker: { agent: "codex" }, orchestrator: { agent: "claude-code" } },
+		});
+		renderSettings();
+		const input = await beginEdit("Automatic review round limit");
+		fireEvent.change(input, { target: { value: "5" } });
+		await userEvent.keyboard("{Enter}");
+		await waitFor(() => expect(putMock).toHaveBeenCalledWith("/api/v1/projects/{id}", expect.objectContaining({
+			body: expect.objectContaining({ config: expect.objectContaining({ autoReviewRoundLimit: 5 }) }),
+		})));
+	});
+
 	it.each([
 		{ field: "Worker agent", selectedAgent: "codex", selectedLabel: "Codex" },
 		{ field: "Orchestrator agent", selectedAgent: "claude-code", selectedLabel: "Claude Code" },

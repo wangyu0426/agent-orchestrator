@@ -30,6 +30,7 @@ in [gemini-cli.md](gemini-cli.md).
 | [operator-gateway/README.md](../operator-gateway/README.md) | Read-only operator gateway route contract, tests, versioned deployment, rollback, and HTTPS smoke. |
 | [scm-observer.md](scm-observer.md)                     | SCM subsystem: polling pipeline, durable-state invariants, PR identity model, and the rename/transfer design.         |
 | [github-review-identities.md](github-review-identities.md) | Separate Worker and Reviewer GitHub Apps, native review events, permissions, ruleset effects, migration, and rollback. |
+| [automatic-review-round-budgets.md](automatic-review-round-budgets.md) | Per-PR automatic verdict limits, configuration precedence, owner authorization, and upgrade baseline. |
 | [worker-quota-failover.md](worker-quota-failover.md) | Daemon-wide worker quota routing, Quotum configuration, and session recovery. |
 | [codex-efficiency.md](codex-efficiency.md) | Local Codex token and duration comparison by model, reasoning effort, role, and project. |
 | [merged-session-archive-recovery.md](merged-session-archive-recovery.md) | Safe diagnostics and post-reboot smoke checks for merged session ownership reconciliation. |

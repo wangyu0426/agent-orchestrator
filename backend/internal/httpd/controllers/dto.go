@@ -4537,6 +4537,20 @@ type RequestRereviewResponse struct {
 	OK bool `json:"ok"`
 }
 
+// AuthorizePRReviewRoundsRequest is the body of PUT
+// /api/v1/sessions/{sessionId}/reviews/round-budget. A nil limit inherits the
+// configured global/project value and is still recorded as an owner decision.
+type AuthorizePRReviewRoundsRequest struct {
+	PullRequestURL string `json:"pullRequestUrl" description:"Tracked pull request URL whose automatic review budget is being changed."`
+	Limit          *int   `json:"limit,omitempty" description:"Positive per-PR automatic verdict-round limit. Omit to inherit the project/global limit."`
+	Reason         string `json:"reason" description:"Required owner-authored reason recorded with the authorization."`
+}
+
+// AuthorizePRReviewRoundsResponse returns the newly effective durable budget.
+type AuthorizePRReviewRoundsResponse struct {
+	Budget domain.AutoReviewRoundBudget `json:"budget"`
+}
+
 // MobileDeviceResponse is one row of the device list: a device with its own token,
 // a phone on the pairing password, or the account's devices.
 type MobileDeviceResponse struct {

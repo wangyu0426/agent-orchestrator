@@ -165,11 +165,13 @@ ao project set-config <id> [flags]
 |---|---|---|
 | `--agent-rules string` | Project-specific standing instructions appended to worker session prompts | - |
 | `--agent-rules-file string` | Repo-relative file containing project-specific worker standing instructions | - |
+| `--auto-review-round-limit int` | Positive per-PR automatic verdict-round limit for this project | - |
 | `--canonical-repo-url string` | Explicit upstream HTTPS repository URL used for PR claims (same provider, host, and port as `origin`) | - |
 | `--clear` | Clear all config | - |
 | `--config-json string` | Full config as a JSON object (overrides field flags) | - |
 | `--default-branch string` | Base branch new session worktrees are created from | - |
 | `--env stringArray` | Env var `KEY=VALUE` forwarded into sessions (repeatable) | - |
+| `--inherit-auto-review-round-limit` | Remove the project limit and inherit the daemon default | - |
 | `--json` | Output the updated project as JSON | - |
 | `--model string` | Agent model override (e.g. `claude-opus-4-5`) | - |
 | `--orchestrator-agent string` | Harness override for orchestrator sessions | - |
@@ -190,6 +192,11 @@ Use `--config-json` for fields without a dedicated flag, including
 `agentConfig.mode`, `worker.agentConfig.mode`,
 `orchestrator.agentConfig.mode`, and `effort` under any `agentConfig`. The
 full-config replacement warning above still applies.
+
+The automatic review limit defaults to three completed verdict rounds per PR.
+Set it with `--auto-review-round-limit`; use `--inherit-auto-review-round-limit`
+to inherit the daemon-wide setting. See [automatic review round budgets](../../../../../docs/automatic-review-round-budgets.md)
+for precedence and the audited per-PR owner override.
 
 **Examples:**
 
