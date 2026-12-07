@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 	"github.com/aoagents/agent-orchestrator/backend/internal/service/githubapp"
 	"github.com/aoagents/agent-orchestrator/backend/internal/service/githubbroker"
 )
@@ -364,5 +365,349 @@ func TestLaunchRuntimeEnvCodexAndAGYScrubAlternateGitHubTokensAndIsolateGH(t *te
 		if env["GH_CONFIG_DIR"] != wantGHConfigDir {
 			t.Fatalf("%s: expected GH_CONFIG_DIR=%q, got %q", harness, wantGHConfigDir, env["GH_CONFIG_DIR"])
 		}
+	}
+}
+
+// persistentHostBrokerLauncher mirrors persistenthost.Connect semantics for
+// AGY (ACP) and Codex (codexappserver): live reconnect adopts the existing host
+// without calling PrepareControllerEnv; cold launch invokes PrepareControllerEnv
+// to rotate launch-only credentials for the new process.
+type persistentHostBrokerLauncher struct {
+	recordingLauncher
+	liveReconnect bool
+	startErr      error
+	prepareCalls  int
+	lastStart     ChatStart
+	lastLaunchEnv map[string]string
+}
+
+func (l *persistentHostBrokerLauncher) StartChat(ctx context.Context, cfg ChatStart) (ChatStarted, error) {
+	l.lastStart = cfg
+	l.lastLaunchEnv = nil
+	if l.startErr != nil {
+		return ChatStarted{}, l.startErr
+	}
+	if !l.liveReconnect && cfg.PrepareControllerEnv != nil {
+		l.prepareCalls++
+		env, err := cfg.PrepareControllerEnv(ctx, cfg.ExpectedControllerOwner)
+		if err != nil {
+			return ChatStarted{}, err
+		}
+		l.lastLaunchEnv = env
+	}
+	started := ChatStarted{
+		LiveReconnect:          l.liveReconnect,
+		ProviderConversationID: cfg.ProviderConversationID,
+		ControllerGeneration:   cfg.ControllerGeneration,
+	}
+	if started.ProviderConversationID == "" {
+		started.ProviderConversationID = "conv-1"
+	}
+	if started.ControllerGeneration == "" {
+		started.ControllerGeneration = "gen-1"
+	}
+	if cfg.ControllerReady != nil {
+		if _, err := cfg.ControllerReady(started); err != nil {
+			return ChatStarted{}, err
+		}
+	}
+	return started, nil
+}
+func (l *persistentHostBrokerLauncher) HasLiveChatController(domain.SessionID) bool { return false }
+
+func readPersistedBrokerVerifier(t *testing.T, grantsPath string, sessionID domain.SessionID) string {
+	t.Helper()
+	data, err := os.ReadFile(grantsPath)
+	if err != nil {
+		t.Fatalf("read grants file %s: %v", grantsPath, err)
+	}
+	var records []struct {
+		SessionID domain.SessionID `json:"session_id"`
+		Verifier  string           `json:"verifier"`
+	}
+	if err := json.Unmarshal(data, &records); err != nil {
+		t.Fatalf("decode grants file: %v", err)
+	}
+	for _, rec := range records {
+		if rec.SessionID == sessionID {
+			return rec.Verifier
+		}
+	}
+	t.Fatalf("no persisted grant found for session %s", sessionID)
+	return ""
+}
+
+func newBrokerChatTestManager(store *fakeStore, chat ChatLauncher, dataDir string, broker *githubbroker.Broker) *Manager {
+	m := New(Deps{
+		Runtime:      &fakeRuntime{},
+		Agents:       fakeAgents{},
+		Workspace:    &fakeWorkspace{},
+		Store:        store,
+		Messenger:    &fakeMessenger{},
+		Chat:         chat,
+		Lifecycle:    &fakeLCM{store: store},
+		DataDir:      dataDir,
+		LookPath:     func(string) (string, error) { return "/bin/true", nil },
+		GitHubBroker: broker,
+	})
+	m.executable = func() (string, error) { return "/usr/local/bin/ao", nil }
+	return m
+}
+
+func TestResumeChatController_LiveReconnectPreservesGitHubBrokerGrantAcrossDaemonRestarts(t *testing.T) {
+	for _, harness := range []domain.AgentHarness{domain.HarnessAgy, domain.HarnessCodex} {
+		t.Run(string(harness), func(t *testing.T) {
+			ctx := context.Background()
+			dataDir := t.TempDir()
+			grantsPath := filepath.Join(dataDir, "github-broker-grants.json")
+			wsPath := filepath.Join(dataDir, "worktree")
+			if err := os.MkdirAll(wsPath, 0o700); err != nil {
+				t.Fatalf("mkdir worktree: %v", err)
+			}
+
+			newBroker := func() *githubbroker.Broker {
+				t.Helper()
+				b, err := githubbroker.New(githubbroker.Config{
+					Provider:     stubBrokerMinter{},
+					AllowedRepos: []string{"wangyu0426/agent-orchestrator"},
+					GrantsPath:   grantsPath,
+				})
+				if err != nil {
+					t.Fatalf("githubbroker.New: %v", err)
+				}
+				return b
+			}
+
+			sessID := domain.SessionID("sess-restart-" + string(harness))
+			projectID := domain.ProjectID("proj-1")
+			project := domain.ProjectRecord{
+				ID:            string(projectID),
+				RepoOriginURL: "https://github.com/wangyu0426/agent-orchestrator.git",
+				Config: domain.ProjectConfig{
+					Env: map[string]string{"GH_TOKEN": "ghp_personal_must_be_scrubbed"},
+				},
+			}
+			rec := domain.SessionRecord{
+				ID:             sessID,
+				ProjectID:      projectID,
+				Kind:           domain.KindWorker,
+				Mode:           domain.SessionModeChat,
+				Harness:        harness,
+				ProvisionState: domain.SessionProvisionReady,
+				Metadata: domain.SessionMetadata{
+					WorkspacePath:          wsPath,
+					Branch:                 "ao/restart-test",
+					DiffBaseRef:            "refs/remotes/origin/main",
+					ProviderConversationID: "conv-restart-1",
+					ControllerGeneration:   "gen-initial",
+				},
+			}
+
+			store := newFakeStore()
+			store.projects[project.ID] = project
+			store.sessions[sessID] = rec
+			store.worktrees[sessID] = []domain.SessionWorktreeRecord{{
+				SessionID: sessID,
+				RepoName:  domain.RootWorkspaceRepoName,
+				Branch:    "ao/restart-test",
+				BaseRef:   "refs/remotes/origin/main",
+			}}
+
+			// 1. Initial cold launch issues a broker token via PrepareControllerEnv.
+			broker1 := newBroker()
+			launcher1 := &persistentHostBrokerLauncher{liveReconnect: false}
+			mgr1 := newBrokerChatTestManager(store, launcher1, dataDir, broker1)
+
+			ws := ports.WorkspaceInfo{Path: wsPath, Branch: "ao/restart-test"}
+			if _, err := mgr1.resumeChatController(ctx, "initial launch", rec, project, ws, false, false, "gen-initial", domain.SessionInterfaceTransitionHistoryStrict); err != nil {
+				t.Fatalf("initial cold launch: %v", err)
+			}
+			if launcher1.prepareCalls != 1 {
+				t.Fatalf("expected 1 PrepareControllerEnv call on cold launch, got %d", launcher1.prepareCalls)
+			}
+			if launcher1.lastStart.Env[githubbroker.EnvBrokerToken] != "" {
+				t.Fatalf("base ChatStart.Env must not eagerly contain broker token")
+			}
+			origToken := launcher1.lastLaunchEnv[githubbroker.EnvBrokerToken]
+			if origToken == "" {
+				t.Fatalf("expected cold launch env to contain %s", githubbroker.EnvBrokerToken)
+			}
+			if launcher1.lastLaunchEnv["GH_TOKEN"] != "" {
+				t.Fatalf("expected GH_TOKEN scrubbed in cold launch env, got %q", launcher1.lastLaunchEnv["GH_TOKEN"])
+			}
+			origVerifier := readPersistedBrokerVerifier(t, grantsPath, sessID)
+
+			// Register a foreign session to verify cross-session isolation across restarts.
+			foreignToken, err := broker1.RegisterSession("sess-foreign", projectID, []string{"wangyu0426/agent-orchestrator"})
+			if err != nil {
+				t.Fatalf("RegisterSession foreign: %v", err)
+			}
+
+			// 2. Repeated daemon restarts with live persistent host reconnect (both
+			// startup health reconnectOnly=true and ordinary resume reconnectOnly=false)
+			// must NEVER rotate the verifier or invalidate the surviving worker's token.
+			for restartIdx, reconnectOnly := range []bool{true, false, true} {
+				restartedBroker := newBroker()
+				reconnectLauncher := &persistentHostBrokerLauncher{liveReconnect: true}
+				restartedMgr := newBrokerChatTestManager(store, reconnectLauncher, dataDir, restartedBroker)
+
+				if _, err := restartedMgr.resumeChatController(ctx, "daemon restart reconnect", rec, project, ws, false, reconnectOnly, "", domain.SessionInterfaceTransitionHistoryStrict); err != nil {
+					t.Fatalf("restart %d (reconnectOnly=%v): %v", restartIdx+1, reconnectOnly, err)
+				}
+				if reconnectLauncher.prepareCalls != 0 {
+					t.Fatalf("restart %d: live reconnect must not invoke PrepareControllerEnv, got %d", restartIdx+1, reconnectLauncher.prepareCalls)
+				}
+				if reconnectLauncher.lastStart.Env[githubbroker.EnvBrokerToken] != "" {
+					t.Fatalf("restart %d: base env must not contain broker token", restartIdx+1)
+				}
+				if gotVerifier := readPersistedBrokerVerifier(t, grantsPath, sessID); gotVerifier != origVerifier {
+					t.Fatalf("restart %d: persisted verifier rotated during live reconnect", restartIdx+1)
+				}
+				resp, err := restartedBroker.IssueToken(ctx, githubbroker.IssueRequest{
+					SessionID:   sessID,
+					BrokerToken: origToken,
+					Repository:  "wangyu0426/agent-orchestrator",
+				})
+				if err != nil || resp.Token != "ghs_session_mgr_token_1234567890" {
+					t.Fatalf("restart %d: surviving worker token rejected after reconnect: resp=%+v err=%v", restartIdx+1, resp, err)
+				}
+				if _, err := restartedBroker.IssueToken(ctx, githubbroker.IssueRequest{
+					SessionID:   sessID,
+					BrokerToken: foreignToken,
+					Repository:  "wangyu0426/agent-orchestrator",
+				}); !errors.Is(err, githubbroker.ErrUnauthorized) {
+					t.Fatalf("restart %d: foreign token must remain rejected, got %v", restartIdx+1, err)
+				}
+				if _, err := restartedBroker.IssueToken(ctx, githubbroker.IssueRequest{
+					SessionID:   sessID,
+					BrokerToken: origToken,
+					Repository:  "other/repo",
+				}); !errors.Is(err, githubbroker.ErrForbiddenRepo) {
+					t.Fatalf("restart %d: out-of-scope repo must remain rejected, got %v", restartIdx+1, err)
+				}
+			}
+
+			// 3. Inconclusive/failed reconnect must NOT invalidate the surviving host's grant.
+			brokerAfterInconclusive := newBroker()
+			inconclusiveLauncher := &persistentHostBrokerLauncher{
+				startErr: ports.ErrChatRecoveryInconclusive,
+			}
+			inconclusiveMgr := newBrokerChatTestManager(store, inconclusiveLauncher, dataDir, brokerAfterInconclusive)
+			if _, err := inconclusiveMgr.resumeChatController(ctx, "inconclusive reconnect", rec, project, ws, false, false, "", domain.SessionInterfaceTransitionHistoryStrict); err == nil {
+				t.Fatalf("expected inconclusive reconnect to return error")
+			}
+			if gotVerifier := readPersistedBrokerVerifier(t, grantsPath, sessID); gotVerifier != origVerifier {
+				t.Fatalf("inconclusive reconnect rotated persisted verifier")
+			}
+			if _, err := brokerAfterInconclusive.IssueToken(ctx, githubbroker.IssueRequest{
+				SessionID:   sessID,
+				BrokerToken: origToken,
+				Repository:  "wangyu0426/agent-orchestrator",
+			}); err != nil {
+				t.Fatalf("surviving worker token rejected after inconclusive reconnect: %v", err)
+			}
+
+			// 4. Stale controller-ownership CAS failure inside prepareChatControllerEnv
+			// must fail BEFORE rotating the surviving host's broker grant.
+			inconclusiveMgr.browserCapabilities = fixedBrowserCapability("cap-stale-cas")
+			staleOwner := domain.SessionControllerOwner{
+				Harness:                harness,
+				ProviderConversationID: "conv-stale",
+				ControllerGeneration:   "gen-stale",
+			}
+			if _, _, err := inconclusiveMgr.prepareChatControllerEnv(ctx, rec, project.Config.Env, staleOwner); err == nil {
+				t.Fatalf("expected prepareChatControllerEnv with stale owner to fail")
+			}
+			if gotVerifier := readPersistedBrokerVerifier(t, grantsPath, sessID); gotVerifier != origVerifier {
+				t.Fatalf("stale controller CAS failure rotated persisted verifier")
+			}
+			if _, err := brokerAfterInconclusive.IssueToken(ctx, githubbroker.IssueRequest{
+				SessionID:   sessID,
+				BrokerToken: origToken,
+				Repository:  "wangyu0426/agent-orchestrator",
+			}); err != nil {
+				t.Fatalf("surviving worker token rejected after stale CAS failure: %v", err)
+			}
+
+			// 5. Cold resume / failover launches a fresh host, injects a fresh token,
+			// and revokes the old capability immediately.
+			coldBroker := newBroker()
+			coldLauncher := &persistentHostBrokerLauncher{liveReconnect: false}
+			coldMgr := newBrokerChatTestManager(store, coldLauncher, dataDir, coldBroker)
+			if _, err := coldMgr.resumeChatController(ctx, "cold resume", rec, project, ws, false, false, "gen-cold-2", domain.SessionInterfaceTransitionHistoryStrict); err != nil {
+				t.Fatalf("cold resume: %v", err)
+			}
+			if coldLauncher.prepareCalls != 1 {
+				t.Fatalf("expected 1 PrepareControllerEnv call on cold resume, got %d", coldLauncher.prepareCalls)
+			}
+			newToken := coldLauncher.lastLaunchEnv[githubbroker.EnvBrokerToken]
+			if newToken == "" || newToken == origToken {
+				t.Fatalf("cold resume must issue a fresh broker token; got %q", newToken)
+			}
+			if coldLauncher.lastLaunchEnv["GH_TOKEN"] != "" {
+				t.Fatalf("cold resume must scrub GH_TOKEN; got %q", coldLauncher.lastLaunchEnv["GH_TOKEN"])
+			}
+			if _, err := coldBroker.IssueToken(ctx, githubbroker.IssueRequest{
+				SessionID:   sessID,
+				BrokerToken: newToken,
+				Repository:  "wangyu0426/agent-orchestrator",
+			}); err != nil {
+				t.Fatalf("fresh cold-resume token rejected: %v", err)
+			}
+			var authErr *githubbroker.AuthRejectionError
+			if _, err := coldBroker.IssueToken(ctx, githubbroker.IssueRequest{
+				SessionID:   sessID,
+				BrokerToken: origToken,
+				Repository:  "wangyu0426/agent-orchestrator",
+			}); !errors.Is(err, githubbroker.ErrUnauthorized) || !errors.As(err, &authErr) || authErr.Reason != githubbroker.AuthRejectReasonVerifierMismatch {
+				t.Fatalf("old token after cold replacement must fail with verifier_mismatch, got %v", err)
+			}
+		})
+	}
+}
+
+func TestTerminalResumesNatively_DoesNotRotateGitHubBrokerGrant(t *testing.T) {
+	ctx := context.Background()
+	broker, err := githubbroker.New(githubbroker.Config{
+		Provider:     stubBrokerMinter{},
+		AllowedRepos: []string{"wangyu0426/agent-orchestrator"},
+	})
+	if err != nil {
+		t.Fatalf("githubbroker.New: %v", err)
+	}
+	store := newFakeStore()
+	projectID := domain.ProjectID("proj-1")
+	project := domain.ProjectRecord{
+		ID:            string(projectID),
+		RepoOriginURL: "https://github.com/wangyu0426/agent-orchestrator.git",
+	}
+	rec := domain.SessionRecord{
+		ID:        "sess-term-probe",
+		ProjectID: projectID,
+		Harness:   domain.HarnessCodex,
+		Mode:      domain.SessionModeTUI,
+		Metadata: domain.SessionMetadata{
+			WorkspacePath:  t.TempDir(),
+			AgentSessionID: "native-1",
+		},
+	}
+	store.projects[project.ID] = project
+	store.sessions[rec.ID] = rec
+
+	origToken, err := broker.RegisterSession(rec.ID, projectID, []string{"wangyu0426/agent-orchestrator"})
+	if err != nil {
+		t.Fatalf("RegisterSession: %v", err)
+	}
+
+	mgr := newBrokerChatTestManager(store, nil, t.TempDir(), broker)
+
+	_ = mgr.terminalResumesNatively(ctx, rec)
+
+	if _, err := broker.IssueToken(ctx, githubbroker.IssueRequest{
+		SessionID:   rec.ID,
+		BrokerToken: origToken,
+		Repository:  "wangyu0426/agent-orchestrator",
+	}); err != nil {
+		t.Fatalf("terminalResumesNatively probe rotated live broker grant: %v", err)
 	}
 }

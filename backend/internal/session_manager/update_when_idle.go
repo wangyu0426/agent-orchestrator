@@ -149,12 +149,8 @@ func (m *Manager) terminalResumesNatively(ctx context.Context, rec domain.Sessio
 	if err != nil || !ok {
 		return false
 	}
-	env, _, err := m.launchRuntimeEnvForHarness(ctx, rec.ID, rec.ProjectID, rec.IssueID, project.Config.Env, rec.Harness)
-	if err != nil {
-		return false
-	}
-	m.augmentAgentRuntimeEnv(agent, env)
-	return !nativeConversationMissing(ctx, agent, ref, rec.Metadata.AgentSessionID, env)
+	m.augmentAgentRuntimeEnv(agent, probeEnv)
+	return !nativeConversationMissing(ctx, agent, ref, rec.Metadata.AgentSessionID, probeEnv)
 }
 
 // StopHarnessSessions stops every live session of harness without ending it:

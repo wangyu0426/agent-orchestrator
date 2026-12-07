@@ -1,6 +1,7 @@
 package githubbroker
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
@@ -9,6 +10,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -552,4 +554,105 @@ func TestBroker_PersistsGrantVerifiersAcrossDaemonRestart(t *testing.T) {
 	}); !errors.Is(err, ErrUnauthorized) {
 		t.Fatalf("expected ErrUnauthorized for out-of-band terminated session, got %v", err)
 	}
+}
+
+func TestBroker_AuthRejectionDiagnosticsAndNoSecretLeak(t *testing.T) {
+	now := time.Date(2026, 12, 7, 5, 0, 0, 0, time.UTC)
+	provider, _ := newMockGitHubProvider(t, func() time.Time { return now }, func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"token":        "ghs_diag_token_1234567890",
+			"expires_at":   now.Add(1 * time.Hour).Format(time.RFC3339),
+			"repositories": []map[string]string{{"full_name": "org/repo-a"}},
+		})
+	})
+
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelWarn}))
+	broker, err := New(Config{
+		Provider:     provider,
+		AllowedRepos: []string{"org/repo-a"},
+		Logger:       logger,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	tokA, err := broker.RegisterSession("sess-diag-a", "proj-diag", []string{"org/repo-a"})
+	if err != nil {
+		t.Fatalf("RegisterSession A: %v", err)
+	}
+	tokB, err := broker.RegisterSession("sess-diag-b", "proj-diag", []string{"org/repo-a"})
+	if err != nil {
+		t.Fatalf("RegisterSession B: %v", err)
+	}
+	verifierA := tokenVerifier("sess-diag-a", tokA)
+
+	checkRejection := func(name string, req IssueRequest, wantReason string) {
+		t.Helper()
+		logBuf.Reset()
+		_, err := broker.IssueToken(context.Background(), req)
+		if !errors.Is(err, ErrUnauthorized) {
+			t.Fatalf("%s: expected ErrUnauthorized, got %v", name, err)
+		}
+		var authErr *AuthRejectionError
+		if !errors.As(err, &authErr) || authErr.Reason != wantReason {
+			t.Fatalf("%s: expected AuthRejectionError reason=%q, got %v", name, wantReason, err)
+		}
+		logs := logBuf.String()
+		if !strings.Contains(logs, "reason="+wantReason) {
+			t.Fatalf("%s: expected log with reason=%s, got %q", name, wantReason, logs)
+		}
+		if req.SessionID != "" && !strings.Contains(logs, "session="+string(req.SessionID)) {
+			t.Fatalf("%s: expected log with session=%s, got %q", name, req.SessionID, logs)
+		}
+		for _, secret := range []string{tokA, tokB, verifierA, req.BrokerToken} {
+			if secret != "" && (strings.Contains(logs, secret) || strings.Contains(err.Error(), secret)) {
+				t.Fatalf("%s: leaked secret in diagnostics; logs=%q err=%v", name, logs, err)
+			}
+		}
+	}
+
+	checkRejection("missing credentials", IssueRequest{
+		SessionID:   "sess-diag-a",
+		BrokerToken: "",
+		Repository:  "org/repo-a",
+	}, AuthRejectReasonMissingCredentials)
+
+	checkRejection("missing grant", IssueRequest{
+		SessionID:   "sess-unknown",
+		BrokerToken: "secret-unknown-token-value",
+		Repository:  "org/repo-a",
+	}, AuthRejectReasonMissingGrant)
+
+	checkRejection("foreign token verifier mismatch", IssueRequest{
+		SessionID:   "sess-diag-a",
+		BrokerToken: tokB,
+		Repository:  "org/repo-a",
+	}, AuthRejectReasonVerifierMismatch)
+
+	// Rotate session A and confirm stale token reports verifier_mismatch without leaking token.
+	if _, err := broker.RegisterSession("sess-diag-a", "proj-diag", []string{"org/repo-a"}); err != nil {
+		t.Fatalf("rotate sess-diag-a: %v", err)
+	}
+	checkRejection("stale rotated token", IssueRequest{
+		SessionID:   "sess-diag-a",
+		BrokerToken: tokA,
+		Repository:  "org/repo-a",
+	}, AuthRejectReasonVerifierMismatch)
+
+	// Inactive session reports inactive_session and revokes the grant.
+	broker.SetSessionActiveChecker(func(_ context.Context, id domain.SessionID) (bool, error) {
+		return id != "sess-diag-b", nil
+	})
+	checkRejection("inactive session", IssueRequest{
+		SessionID:   "sess-diag-b",
+		BrokerToken: tokB,
+		Repository:  "org/repo-a",
+	}, AuthRejectReasonInactiveSession)
+	checkRejection("revoked after inactive", IssueRequest{
+		SessionID:   "sess-diag-b",
+		BrokerToken: tokB,
+		Repository:  "org/repo-a",
+	}, AuthRejectReasonMissingGrant)
 }

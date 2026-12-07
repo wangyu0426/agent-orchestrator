@@ -109,7 +109,11 @@ func mountGitHubBroker(r chi.Router, broker *githubbroker.Broker) {
 		}
 		token, ok := parseBrokerBearerToken(req.Header.Get("Authorization"))
 		if !ok {
-			envelope.WriteJSON(w, http.StatusUnauthorized, map[string]any{"error": "missing or invalid bearer token"})
+			envelope.WriteJSON(w, http.StatusUnauthorized, map[string]any{
+				"error":  "missing or invalid bearer token",
+				"code":   "GITHUB_BROKER_UNAUTHORIZED",
+				"reason": githubbroker.AuthRejectReasonMissingCredentials,
+			})
 			return
 		}
 		var body githubBrokerPRCreateRequest
@@ -141,7 +145,9 @@ func decodeBrokerRequest(w http.ResponseWriter, req *http.Request) (githubbroker
 	token, ok := parseBrokerBearerToken(req.Header.Get("Authorization"))
 	if !ok {
 		envelope.WriteJSON(w, http.StatusUnauthorized, map[string]any{
-			"error": "missing or invalid bearer token",
+			"error":  "missing or invalid bearer token",
+			"code":   "GITHUB_BROKER_UNAUTHORIZED",
+			"reason": githubbroker.AuthRejectReasonMissingCredentials,
 		})
 		return githubbroker.IssueRequest{}, false
 	}
@@ -197,6 +203,10 @@ func writeBrokerError(w http.ResponseWriter, err error) {
 	payload := map[string]any{
 		"error": githubapp.Redact(err.Error()),
 		"code":  code,
+	}
+	var authErr *githubbroker.AuthRejectionError
+	if errors.As(err, &authErr) && authErr.Reason != "" {
+		payload["reason"] = authErr.Reason
 	}
 	var prErr *githubbroker.PRCreateError
 	if errors.As(err, &prErr) {

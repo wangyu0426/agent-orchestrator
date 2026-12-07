@@ -159,6 +159,17 @@ When a worker hits `publication-blocked`:
 2. Report the exact branch and commit SHA to the operator.
 3. **Operator-created PR handoff:** The operator may open the PR manually from the pushed branch/commit (via GitHub UI or their own local `gh pr create`) and attach it to the session with `ao session claim-pr <pr-url>` so Orchestrator tracks CI and review comments. Operator-created PRs are attributed to the operator's GitHub account rather than the Worker App; independent review and human merge requirements remain unchanged.
 
+## Daemon Restart, Live Reconnect, and Mismatch Recovery
+
+- **Launch-only credential rotation:** Persisted session grants (`github-broker-grants.json`) are loaded across daemon restarts without rotating capabilities. Ordinary Chat resume (`resumeChatController`) keeps the base environment unprivileged and defers `applyGitHubBrokerEnv` to `PrepareControllerEnv`, which `persistenthost.Connect` invokes only on an actual cold launch—never when adopting a surviving AGY (`acp`) or Codex (`codexappserver`) persistent host. Failed/inconclusive reconnects, stale controller-ownership CAS failures, and read-only update probes (`terminalResumesNatively`) never rotate or revoke an active host's grant. When a cold launch or failover replaces the host, a fresh capability is minted and the prior capability is immediately invalidated.
+- **Sanitized rejection diagnostics:** Unauthorized `/internal/github/broker/*` requests log a structured warning with `operation`, `session`, `project`, and `reason` (`missing_credentials`, `missing_grant`, `revoked_grant`, `verifier_mismatch`, `inactive_session`) and return HTTP 401 with `code=GITHUB_BROKER_UNAUTHORIZED` and `reason`. Raw broker tokens, verifiers, `Authorization` headers, and private keys are never logged or returned. This separates local capability mismatches (`401`) from installation permission denials (`403`, `GITHUB_BROKER_PERMISSION_GRANT_REQUIRED`), out-of-scope repositories (`403`, `GITHUB_BROKER_REPOSITORY_FORBIDDEN`), and upstream mint failures (`502`).
+- **Deterministic recovery for already-mismatched sessions:** If a surviving worker started before this fix (or whose runtime environment drifted out of sync with the persisted grant) fails with HTTP 401 `reason=verifier_mismatch`, replace only the agent process while preserving the session, worktree, local commits, native conversation, and PR binding:
+  1. `ao session exit-agent <session-id>`
+  2. `ao session resume-agent <session-id>`
+  3. Retry the blocked Git/GitHub operation (`gh pr view`, `git ls-remote`, or scoped `git push`).
+  Do not fall back to personal credentials or widen GitHub App permissions.
+- **Limitations:** Live OS processes cannot have their environment variables mutated in place. Persistent hosts keep their launch-time capability across daemon restarts; any process that already holds a stale capability (or non-persistent/external runtimes outside AO's launch boundary) requires the `exit-agent` + `resume-agent` relaunch above to receive a fresh capability.
+
 ## Operator-Approved Disposable-Repo Smoke Test (Codex and AGY)
 
 Run only against an operator-approved disposable test repository (no production deployment, no automatic merge, no permission broadening):

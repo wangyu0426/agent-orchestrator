@@ -7659,15 +7659,7 @@ func (m *Manager) prepareWorkerLaunchEnv(
 	rec domain.SessionRecord,
 	projectEnv map[string]string,
 ) (domain.SessionRecord, map[string]string, error) {
-	env, verifier, err := m.launchRuntimeEnvForHarness(ctx, rec.ID, rec.ProjectID, rec.IssueID, projectEnv, rec.Harness)
-	if err != nil {
-		return rec, nil, err
-	}
-	rec, err = m.persistBrowserCapabilityVerifier(ctx, rec, rec.ControllerOwner(), verifier)
-	if err != nil {
-		return rec, nil, fmt.Errorf("persist browser capability verifier: %w", err)
-	}
-	return rec, env, nil
+	return m.prepareOwnedLaunchEnv(ctx, rec, projectEnv, rec.ControllerOwner())
 }
 
 // prepareChatControllerEnv is the Chat launch variant: the service supplies the
@@ -7679,13 +7671,38 @@ func (m *Manager) prepareChatControllerEnv(
 	projectEnv map[string]string,
 	expected domain.SessionControllerOwner,
 ) (domain.SessionRecord, map[string]string, error) {
-	env, verifier, err := m.launchRuntimeEnvForHarness(ctx, rec.ID, rec.ProjectID, rec.IssueID, projectEnv, rec.Harness)
-	if err != nil {
-		return rec, nil, err
+	return m.prepareOwnedLaunchEnv(ctx, rec, projectEnv, expected)
+}
+
+// prepareOwnedLaunchEnv enforces the controller-ownership compare-and-swap
+// fence before rotating the session's GitHub broker capability so a stale or
+// losing launch attempt cannot invalidate a surviving host's active grant.
+func (m *Manager) prepareOwnedLaunchEnv(
+	ctx context.Context,
+	rec domain.SessionRecord,
+	projectEnv map[string]string,
+	expected domain.SessionControllerOwner,
+) (domain.SessionRecord, map[string]string, error) {
+	env := m.runtimeEnvForHarness(rec.ID, rec.ProjectID, rec.IssueID, projectEnv, rec.Harness)
+	if err := m.applySessionTempEnv(ctx, rec.ID, env); err != nil {
+		return rec, nil, fmt.Errorf("prepare session temporary directory: %w", err)
 	}
-	rec, err = m.persistBrowserCapabilityVerifier(ctx, rec, expected, verifier)
-	if err != nil {
-		return rec, nil, fmt.Errorf("persist browser capability verifier: %w", err)
+	if m.browserCapabilities != nil {
+		token, verifier, err := m.browserCapabilities.Issue(rec.ID)
+		if err != nil {
+			return rec, nil, err
+		}
+		if strings.TrimSpace(token) == "" || strings.TrimSpace(verifier) == "" {
+			return rec, nil, errors.New("browser capability issuer returned an empty credential")
+		}
+		rec, err = m.persistBrowserCapabilityVerifier(ctx, rec, expected, verifier)
+		if err != nil {
+			return rec, nil, fmt.Errorf("persist browser capability verifier: %w", err)
+		}
+		env[EnvBrowserCapability] = token
+	}
+	if err := m.applyGitHubBrokerEnv(ctx, rec.ID, rec.ProjectID, env); err != nil {
+		return rec, nil, fmt.Errorf("prepare github credential broker env: %w", err)
 	}
 	return rec, env, nil
 }
