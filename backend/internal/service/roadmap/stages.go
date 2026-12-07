@@ -162,7 +162,12 @@ func (b stageBuilder) review(rec domain.SessionRecord, pr domain.PullRequest, ru
 	var obs time.Time
 	onHead := 0
 	for _, r := range runs {
-		obs = latest(obs, r.CreatedAt)
+		// A finished pass is evidence from when it completed, not when it began.
+		if r.CompletedAt != nil && !r.CompletedAt.IsZero() {
+			obs = latest(obs, *r.CompletedAt)
+		} else {
+			obs = latest(obs, r.CreatedAt)
+		}
 		if !sameSHA(r.TargetSHA, pr.HeadSHA) {
 			continue
 		}

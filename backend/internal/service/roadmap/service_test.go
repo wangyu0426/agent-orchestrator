@@ -716,3 +716,24 @@ func TestNoPRAmongReadableAttemptsIsPartialWhenAnotherIsMissing(t *testing.T) {
 		}
 	}
 }
+
+func TestObservedAtTracksTheEvidenceNotTheSessionRow(t *testing.T) {
+	g, st := scenario()
+	done := t0.Add(8*time.Hour + 30*time.Minute)
+	st.runs["s-102-codex"][2].CompletedAt = &done
+	d, _ := roadmap.New(g, st).Issue(context.Background(), "demo", 102)
+	codex := d.Attempts[1]
+	// Session row updated at +8h; the PR was observed at +8h; make them differ.
+	if got := codex.Implementation.ObservedAt; got == nil || !got.Equal(t0.Add(8*time.Hour)) {
+		t.Fatalf("implementation observedAt = %v", got)
+	}
+	st.sessions[2].UpdatedAt = t0.Add(30 * time.Hour)
+	d, _ = roadmap.New(g, st).Issue(context.Background(), "demo", 102)
+	if got := d.Attempts[1].Implementation.ObservedAt; !got.Equal(t0.Add(8 * time.Hour)) {
+		t.Fatalf("session update must not age the PR evidence: %v", got)
+	}
+	rv := stage(t, d.Attempts[1].PullRequests[0].Stages, domain.RoadmapStageReview)
+	if rv.ObservedAt == nil || !rv.ObservedAt.Equal(done) {
+		t.Fatalf("review observedAt = %v, want completion %v", rv.ObservedAt, done)
+	}
+}

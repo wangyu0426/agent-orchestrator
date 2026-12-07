@@ -290,7 +290,16 @@ func (e *evidence) attempt(ctx context.Context, rec domain.SessionRecord) domain
 	for _, pr := range prs {
 		a.PullRequests = append(a.PullRequests, e.pullRequest(ctx, rec, pr, runs, runErr))
 	}
-	a.Implementation = implementation(rec, len(a.PullRequests) > 0, prErr, &updated)
+	// A PR-evidenced stage is as old as the PR observation, not the session row.
+	observed := updated
+	if len(prs) > 0 {
+		var newest time.Time
+		for _, pr := range prs {
+			newest = latest(newest, pr.ObservedAt)
+		}
+		observed = newest.UTC()
+	}
+	a.Implementation = implementation(rec, len(a.PullRequests) > 0, prErr, timePtr(observed))
 	return a
 }
 
