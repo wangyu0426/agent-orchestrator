@@ -368,8 +368,22 @@ func rollup(view domain.TrackerDependencyGraphView, issue domain.TrackerDependen
 	}
 	switch {
 	case owner != nil:
-		out = append(out, owner.Implementation)
-		out = append(out, cur.Stages...)
+		// An unreadable linked attempt may own a newer PR, so the visible PR is
+		// only a partial answer. Copy before degrading: the detail keeps the
+		// per-attempt evidence untouched.
+		incomplete := unreadable != ""
+		for _, a := range attempts {
+			incomplete = incomplete || a.Implementation.EvidenceState == domain.RoadmapEvidenceError
+		}
+		stages := append([]domain.RoadmapStageEvidence{owner.Implementation}, cur.Stages...)
+		if incomplete {
+			for i := range stages {
+				if stages[i].EvidenceState != domain.RoadmapEvidenceError {
+					stages[i].EvidenceState = domain.RoadmapEvidencePartial
+				}
+			}
+		}
+		out = append(out, stages...)
 	case len(attempts) == 0 && unreadable != "" && len(issue.SessionIDs) > 0:
 		// Sessions are linked but could not be read: not evidence of "no PR".
 		impl := domain.RoadmapStageEvidence{Stage: domain.RoadmapStageImplementation, Status: domain.RoadmapStatusError, EvidenceState: domain.RoadmapEvidenceError, Reason: unreadable}

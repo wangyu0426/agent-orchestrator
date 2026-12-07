@@ -103,6 +103,11 @@ graph scan) is not dropped silently: the issue stays `dispatched`,
 `attemptsUnavailable` counts such sessions, and when no readable attempt remains
 its stages report `linked_session_missing`.
 
+When some linked attempt could not be read but another has a visible PR, the
+summary rollup still shows that PR but marks every rolled-up stage
+`evidenceState: partial`, since the unreadable attempt may own a newer PR. The
+detail's per-attempt evidence is unchanged.
+
 On the issue summary, `attemptCount` and `pullRequestCount` are lower bounds when
 `attemptsTruncated` or `pullRequestsTruncated` is true.
 

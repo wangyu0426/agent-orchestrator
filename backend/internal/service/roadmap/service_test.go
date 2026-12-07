@@ -615,3 +615,36 @@ func TestOlderOpenPRSurvivesCapAndDrivesRollup(t *testing.T) {
 		}
 	}
 }
+
+func TestRollupIsPartialWhenAnotherAttemptIsUnreadable(t *testing.T) {
+	g, st := scenario()
+	// s-102-claude's PR list fails; s-102-codex's open PR is still readable.
+	out, _ := roadmap.New(g, perSessionFail{st, "s-102-claude"}).Snapshot(context.Background(), "demo", roadmap.SnapshotQuery{})
+	for _, i := range out.Issues {
+		if i.Number == 102 {
+			want(t, stage(t, i.Stages, domain.RoadmapStageCI), domain.RoadmapStatusActive, domain.RoadmapEvidencePartial, "ci_pending")
+			want(t, stage(t, i.Stages, domain.RoadmapStageImplementation), domain.RoadmapStatusPassed, domain.RoadmapEvidencePartial, "pull_request_opened")
+		}
+		if i.Number == 101 {
+			want(t, stage(t, i.Stages, domain.RoadmapStageMerge), domain.RoadmapStatusPassed, domain.RoadmapEvidenceCurrent, "merged")
+		}
+	}
+	// A deleted linked session degrades the rollup the same way, and the
+	// per-attempt detail is not rewritten.
+	st.sessions = st.sessions[:2] // drop s-102-codex's row
+	d, _ := roadmap.New(g, st).Issue(context.Background(), "demo", 102)
+	want(t, stage(t, d.Issue.Stages, domain.RoadmapStageMerge), domain.RoadmapStatusNotApplicable, domain.RoadmapEvidencePartial, "closed_unmerged")
+	want(t, stage(t, d.Attempts[0].PullRequests[0].Stages, domain.RoadmapStageMerge), domain.RoadmapStatusNotApplicable, domain.RoadmapEvidenceCurrent, "closed_unmerged")
+}
+
+type perSessionFail struct {
+	*fakeStore
+	id domain.SessionID
+}
+
+func (f perSessionFail) ListPRsBySession(ctx context.Context, id domain.SessionID) ([]domain.PullRequest, error) {
+	if id == f.id {
+		return nil, errors.New("sqlite: busy")
+	}
+	return f.fakeStore.ListPRsBySession(ctx, id)
+}
