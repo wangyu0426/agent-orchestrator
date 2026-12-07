@@ -329,11 +329,11 @@ func rollup(view domain.TrackerDependencyGraphView, issue domain.TrackerDependen
 			}
 		}
 	}
-	none := func(reason string, status domain.RoadmapStageStatus) []domain.RoadmapStageEvidence {
+	none := func(reason string, status domain.RoadmapStageStatus, state domain.RoadmapEvidenceState) []domain.RoadmapStageEvidence {
 		names := []domain.RoadmapStageName{domain.RoadmapStageBuildTest, domain.RoadmapStageReview, domain.RoadmapStageCommentsRework, domain.RoadmapStageCI, domain.RoadmapStageHumanGate, domain.RoadmapStageMerge}
 		res := make([]domain.RoadmapStageEvidence, 0, len(names))
 		for _, n := range names {
-			res = append(res, domain.RoadmapStageEvidence{Stage: n, Status: status, EvidenceState: domain.RoadmapEvidenceCurrent, Reason: reason})
+			res = append(res, domain.RoadmapStageEvidence{Stage: n, Status: status, EvidenceState: state, Reason: reason})
 		}
 		return res
 	}
@@ -343,7 +343,16 @@ func rollup(view domain.TrackerDependencyGraphView, issue domain.TrackerDependen
 		out = append(out, cur.Stages...)
 	case len(attempts) > 0:
 		out = append(out, attempts[len(attempts)-1].Implementation)
-		out = append(out, none("no_pull_request", domain.RoadmapStatusPending)...)
+		// An unreadable PR list is not evidence that no PR exists.
+		readFailed := false
+		for _, a := range attempts {
+			readFailed = readFailed || a.Implementation.EvidenceState == domain.RoadmapEvidenceError
+		}
+		if readFailed {
+			out = append(out, none("evidence_read_failed", domain.RoadmapStatusError, domain.RoadmapEvidenceError)...)
+		} else {
+			out = append(out, none("no_pull_request", domain.RoadmapStatusPending, domain.RoadmapEvidenceCurrent)...)
+		}
 	default:
 		impl := domain.RoadmapStageEvidence{Stage: domain.RoadmapStageImplementation, EvidenceState: domain.RoadmapEvidenceCurrent}
 		reason, status := "not_started", domain.RoadmapStatusPending
@@ -355,16 +364,28 @@ func rollup(view domain.TrackerDependencyGraphView, issue domain.TrackerDependen
 		}
 		impl.Status, impl.Reason = status, reason
 		out = append(out, impl)
-		out = append(out, none(reason, status)...)
+		out = append(out, none(reason, status, domain.RoadmapEvidenceCurrent)...)
 	}
 	return out
 }
 
-// betterCurrent prefers an unfinished pull request over a closed one, then the
-// most recently observed.
+// currentRank orders pull requests for the rollup: unfinished (open or draft)
+// work outranks a merged PR, which outranks a closed one. A merged PR from an
+// older attempt must not hide a newer PR that is still in flight.
+func currentRank(state string) int {
+	switch state {
+	case "merged":
+		return 1
+	case "closed":
+		return 0
+	}
+	return 2
+}
+
+// betterCurrent prefers the higher rank, then the most recently observed.
 func betterCurrent(a, b *domain.RoadmapPullRequest) bool {
-	if (a.State == "closed") != (b.State == "closed") {
-		return a.State != "closed"
+	if ra, rb := currentRank(a.State), currentRank(b.State); ra != rb {
+		return ra > rb
 	}
 	switch {
 	case a.ObservedAt == nil:

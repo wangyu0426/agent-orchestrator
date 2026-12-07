@@ -255,6 +255,44 @@ func TestIssueDetailMultipleAttemptsProviderSwitchRepeatedReviewsAndStaleHead(t 
 	want(t, stage(t, open.Stages, domain.RoadmapStageMerge), domain.RoadmapStatusAttention, domain.RoadmapEvidenceCurrent, "merge_blocked")
 }
 
+func TestMergedOlderPRDoesNotHideOpenPR(t *testing.T) {
+	g, st := scenario()
+	// Older attempt's PR merges later (newer observation) than the open PR.
+	closed := st.prs["s-102-claude"][0]
+	closed.Closed, closed.Merged, closed.ObservedAt = false, true, t0.Add(20*time.Hour)
+	st.prs["s-102-claude"] = []domain.PullRequest{closed}
+	out, _ := roadmap.New(g, st).Snapshot(context.Background(), "demo", roadmap.SnapshotQuery{})
+	for _, i := range out.Issues {
+		if i.Number == 102 {
+			want(t, stage(t, i.Stages, domain.RoadmapStageCI), domain.RoadmapStatusActive, domain.RoadmapEvidenceCurrent, "ci_pending")
+			if stage(t, i.Stages, domain.RoadmapStageMerge).Reason == "merged" {
+				t.Fatal("merged PR hid the in-flight PR")
+			}
+		}
+	}
+}
+
+type failingPRs struct{ *fakeStore }
+
+func (f failingPRs) ListPRsBySession(context.Context, domain.SessionID) ([]domain.PullRequest, error) {
+	return nil, errors.New("sqlite: busy")
+}
+
+func TestPRListReadFailureIsNotReportedAsNoPullRequest(t *testing.T) {
+	g, st := scenario()
+	out, err := roadmap.New(g, failingPRs{st}).Snapshot(context.Background(), "demo", roadmap.SnapshotQuery{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, i := range out.Issues {
+		if i.Number == 102 {
+			for _, n := range []domain.RoadmapStageName{domain.RoadmapStageBuildTest, domain.RoadmapStageReview, domain.RoadmapStageCI, domain.RoadmapStageMerge} {
+				want(t, stage(t, i.Stages, n), domain.RoadmapStatusError, domain.RoadmapEvidenceError, "evidence_read_failed")
+			}
+		}
+	}
+}
+
 func TestStaleReviewAndCheckEvidenceOnNewHead(t *testing.T) {
 	g, st := scenario()
 	pr := st.prs["s-102-codex"][0]
