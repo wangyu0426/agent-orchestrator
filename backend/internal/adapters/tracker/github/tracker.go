@@ -87,6 +87,10 @@ type Tracker struct {
 	listCache   map[string]listCacheEntry
 
 	preflight httpkit.PreflightCache
+
+	// transientRetryDelay spaces the single retry of an idempotent dependency
+	// read after a gateway failure or connection error.
+	transientRetryDelay time.Duration
 }
 
 type listCacheEntry struct {
@@ -111,6 +115,8 @@ func New(opts Options) (*Tracker, error) {
 		baseURL:   opts.BaseURL,
 		userAgent: opts.UserAgent,
 		listCache: map[string]listCacheEntry{},
+
+		transientRetryDelay: time.Second,
 	}
 	if t.http == nil {
 		t.http = &http.Client{Timeout: 30 * time.Second}
@@ -419,6 +425,7 @@ func (t *Tracker) roundTrip(ctx context.Context, method, path string, body any, 
 	}
 	req.Header.Set("Authorization", "Bearer "+tok)
 
+	ports.CountTrackerRequest(ctx)
 	resp, err := t.http.Do(req)
 	if err != nil {
 		return nil, "", "", false, fmt.Errorf("github tracker: %s %s: %w", method, path, err)
@@ -477,8 +484,16 @@ func classifyError(resp *http.Response, body []byte) error {
 		}
 		return fmt.Errorf("%w: %s", ErrAuthFailed, msg)
 	}
-	return fmt.Errorf("github tracker: %d %s", resp.StatusCode, msg)
+	return &statusError{code: resp.StatusCode, msg: msg}
 }
+
+// statusError is an unclassified non-2xx GitHub response.
+type statusError struct {
+	code int
+	msg  string
+}
+
+func (e *statusError) Error() string { return fmt.Sprintf("github tracker: %d %s", e.code, e.msg) }
 
 func isRateLimited(resp *http.Response, msg string) bool {
 	if rem := resp.Header.Get("X-RateLimit-Remaining"); rem != "" {

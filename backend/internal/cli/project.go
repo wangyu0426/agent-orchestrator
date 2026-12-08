@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strings"
 	"text/tabwriter"
+	"time"
 
 	"github.com/spf13/cobra"
 )
@@ -119,6 +120,8 @@ type dependencyGraphResponse struct {
 	LastScanError   string                 `json:"lastScanError,omitempty"`
 	Issues          []dependencyGraphIssue `json:"issues"`
 	Edges           []dependencyGraphEdge  `json:"edges"`
+	// Scheduler mirrors the live release scheduler status, when present.
+	Scheduler *schedulerStatusResponse `json:"scheduler,omitempty"`
 }
 
 type dependencyGraphRoot struct {
@@ -738,6 +741,9 @@ func writeDependencyGraph(cmd *cobra.Command, response dependencyGraphResponse) 
 		if _, err := fmt.Fprintf(out, "Last scan error: %s\n", response.LastScanError); err != nil {
 			return err
 		}
+	}
+	if err := writeSchedulerDetail(out, response.Scheduler, time.Now()); err != nil {
+		return err
 	}
 	w := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
 	if _, err := fmt.Fprintln(w, "Configured roots:"); err != nil {

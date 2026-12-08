@@ -46,7 +46,11 @@ type daemonStatus struct {
 	Health         string     `json:"health,omitempty"`
 	Ready          string     `json:"ready,omitempty"`
 	Error          string     `json:"error,omitempty"`
-	owned          bool
+	// TrackerScheduler summarizes dependency release scheduler health per
+	// project. It is informational and never changes State.
+	TrackerScheduler      []projectSchedulerSummary `json:"trackerScheduler,omitempty"`
+	TrackerSchedulerError string                    `json:"trackerSchedulerError,omitempty"`
+	owned                 bool
 }
 
 type probeResult struct {
@@ -67,6 +71,13 @@ func newStatusCommand(ctx *commandContext) *cobra.Command {
 			st, err := ctx.inspectDaemon(cmd.Context())
 			if err != nil {
 				return err
+			}
+			if st.State == stateReady {
+				summaries, err := ctx.trackerSchedulerSummaries(cmd.Context())
+				if err != nil {
+					st.TrackerSchedulerError = err.Error()
+				}
+				st.TrackerScheduler = summaries
 			}
 			if opts.json {
 				return writeJSON(cmd.OutOrStdout(), st)
@@ -227,7 +238,7 @@ func writeStatus(cmd *cobra.Command, st daemonStatus) error {
 			return err
 		}
 	}
-	return nil
+	return writeSchedulerSummaries(out, st.TrackerScheduler, st.TrackerSchedulerError)
 }
 
 func formatUptime(d time.Duration) string {

@@ -48,6 +48,25 @@ func (e *RateLimitError) Is(target error) bool {
 	return e.Sentinel != nil && target == e.Sentinel
 }
 
+// RateLimitResume returns when the provider may be used again, combining the
+// reset timestamp and Retry-After hints. A zero time means no usable hint.
+// Schedulers match this method without importing adapter packages.
+func (e *RateLimitError) RateLimitResume(now time.Time) time.Time {
+	var resume time.Time
+	if e == nil {
+		return resume
+	}
+	if !e.ResetAt.IsZero() {
+		resume = e.ResetAt
+	}
+	if e.RetryAfter > 0 {
+		if after := now.Add(e.RetryAfter); after.After(resume) {
+			resume = after
+		}
+	}
+	return resume
+}
+
 // BuildRateLimitError constructs a *RateLimitError from HTTP response
 // headers. It checks both GitHub's X-RateLimit-Reset and GitLab's
 // RateLimit-Reset headers, plus Retry-After. Each provider only sends

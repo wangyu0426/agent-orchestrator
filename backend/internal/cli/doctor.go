@@ -187,11 +187,13 @@ func (c *commandContext) runDoctor(ctx context.Context) []doctorCheck {
 	// The running daemon's own binary, when one is reachable: it, not the CLI
 	// running this command, is the `ao` the app actually uses.
 	daemonExe := ""
+	daemonReady := false
 	st, err := c.inspectDaemon(ctx)
 	if err != nil {
 		checks = append(checks, doctorCheck{Level: doctorFail, Section: doctorSectionCore, Name: "daemon", Message: err.Error()})
 	} else {
 		daemonExe = st.ExecutablePath
+		daemonReady = st.State == stateReady
 		level := doctorPass
 		switch st.State {
 		case stateStale, stateNotReady:
@@ -232,6 +234,10 @@ func (c *commandContext) runDoctor(ctx context.Context) []doctorCheck {
 		}))
 	}
 	checks = append(checks, c.checkCodexLaunchFlags(ctx), c.checkGitHubToken(ctx), c.checkGitLabToken(ctx))
+	if daemonReady {
+		summaries, err := c.trackerSchedulerSummaries(ctx)
+		checks = append(checks, schedulerDoctorChecks(summaries, err)...)
+	}
 	return checks
 }
 

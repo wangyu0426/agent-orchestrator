@@ -50,6 +50,87 @@ snapshots larger than 4 MiB are not persisted. If a scan exceeds a bound, the
 last good snapshot remains available as stale data and the failed attempt is
 reported separately.
 
+## Scheduler status
+
+When tracker intake is enabled and the project has dependency roots, the
+response includes a `scheduler` block with the dependency release scheduler's
+live, in-memory state. It is read from the running daemon without calling
+GitHub and resets when the daemon restarts. It is absent when tracker intake is
+gated off or the project has no dependency roots. Scheduler health is separate
+from HTTP liveness: `/healthz` and `/readyz` do not change when the scheduler
+is degraded or failing.
+
+Each project cycle has two budgeted phases:
+
+- **Observation** (`budgets.observationTimeoutMillis`, default 4m) reads the
+  configured roots, validates release assignees, walks the sub-issue trees and
+  observes every node. A failed or expired observation fails the project
+  closed: no snapshot is published and nothing is released.
+- **Release** starts only after observation succeeds and is never charged to the
+  observation budget. At most `budgets.maxReleasesPerCycle` (default 3) pending
+  READY issues are attempted. Each gets its own
+  `budgets.candidateTimeoutMillis` (default 60s) for a strict, fresh
+  revalidation of its prerequisite closure and root membership before the
+  assignment write. Candidates run least-recently-attempted first, then by
+  issue number. A failed candidate backs off exponentially from
+  `candidateBackoffMinMillis` (1m) to `candidateBackoffMaxMillis` (15m) without
+  blocking other candidates. An assignment write failure or an unassignable
+  release assignee pauses only that root. A GitHub rate limit pauses the
+  scheduler until GitHub's reset.
+
+Cycles never overlap. The worst-case project cycle is the observation budget
+plus `maxReleasesPerCycle` candidate budgets (7m with defaults).
+
+Observation serves verified DONE history from a per-project cache. Only closed,
+completed issues with merged evidence into the expected base, or closed,
+completed issues under the `closed_completed` no-PR policy, are cached. Every
+cycle fully re-observes the `rollingRechecks` (default 5) oldest entries, evicts
+entries reported by GitHub's issue change feed, and replaces entries with the
+release phase's fresh reads. GitHub `updated_at` values are hints only. Cached
+evidence never authorizes an assignment: every release attempt re-reads its
+candidate, its whole prerequisite closure and its sub-issue parent chain from
+GitHub during that attempt. Nothing read for one candidate is reused for the
+next, so a change between two candidates' attempts is always seen.
+
+`scheduler` fields:
+
+- `health` is `healthy`, `degraded`, or `failing`. `reasons` lists stable
+  `code` values with a message and, when relevant, an `issue`. Failing reasons
+  come first.
+  - Failing: `observation_failed` (the last observation failed closed),
+    `cycle_overdue` (no cycle completed within two ticks beyond a worst-case
+    cycle), `release_stalled` (READY issues exist and every release attempt
+    failed for two consecutive cycles).
+  - Degraded: `release_failures` (every attempt failed in the last cycle),
+    `candidate_backoff` (an issue's last attempt failed), `root_suppressed`,
+    `provider_rate_limited`, `ready_waiting` (READY and unreleased for more
+    than three ticks), `observation_near_budget` (observation used over 75% of
+    its budget), `snapshot_incomplete` (the last cycle published no snapshot
+    because a root overlaps a fenced graph publication, or the snapshot could
+    not be stored; graph `freshness` is `stale` with `latest_scan_failed`),
+    `change_feed_failed`.
+- `running` is true while a cycle for this project is in progress.
+- `lastCycle` reports the last completed cycle: `outcome` (`ok`,
+  `observation_failed`, `release_failed`, or `partial` when observation and
+  releases completed but no snapshot was published), phase durations, GitHub requests per
+  phase, `ready`/`attempted`/`released`/`failed`/`deferred` counts,
+  `stalledCycles`, and `observationCache` statistics (`feedStatus` is always one of `ok`,
+  `unavailable`, `failed`, `overflow`, `skipped`; it is `skipped` when the cycle
+  failed before the cache was consulted).
+- `candidates` lists pending (unassigned) READY issues with `readySince`,
+  consecutive `failures`, `lastAttemptAt`, `nextAttemptAt`, `lastOutcome` and
+  a safe `lastError`.
+- `suppressedRoots` lists roots whose releases are paused and until when.
+- `providerBackoffUntil` is set while GitHub rate-limits the scheduler.
+- `budgets` reports the effective scheduler bounds.
+
+`ao status` prints one line per project with scheduler status, and `ao doctor`
+adds a "Tracker scheduler" section: `PASS` when healthy, `WARN` when degraded,
+and `FAIL` when failing, each reason with a suggested next step.
+`ao project dependency-graph <id>` prints the full block. The daemon also logs a
+`tracker dependency resolver: cycle summary` line per project cycle with the
+same measurements.
+
 ## Edges and states
 
 An edge with `kind: "parent"` runs from `fromIssue` (parent) to `toIssue`

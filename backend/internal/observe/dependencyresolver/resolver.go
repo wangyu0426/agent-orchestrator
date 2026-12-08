@@ -19,15 +19,7 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/subissuetree"
 )
 
-const (
-	// DefaultTickInterval is the default cadence for periodic dependency scans.
-	DefaultTickInterval = 5 * time.Minute
-	// DefaultScanTimeout bounds one project's complete graph observation.
-	DefaultScanTimeout = 4 * time.Minute
-	// DefaultFailureBackoff bounds retries after an incomplete scan or failed assignment.
-	DefaultFailureBackoff         = time.Minute
-	configuredRootDiscoveryReason = "configured root issues are discovery scopes and are not released"
-)
+const configuredRootDiscoveryReason = "configured root issues are discovery scopes and are not released"
 
 // State is the dependency resolver's conservative outcome for an issue.
 type State string
@@ -71,11 +63,24 @@ type TrackerResolver interface {
 	Resolve(provider domain.TrackerProvider) (ports.Tracker, error)
 }
 
-// Config controls the resolver's cadence, bounds, logging, and project defaults.
+// Config controls the resolver's cadence, bounds, logging, and project
+// defaults. Zero values use the defaults in scheduler.go.
 type Config struct {
-	Tick            time.Duration
-	ScanTimeout     time.Duration
-	FailureBackoff  time.Duration
+	Tick time.Duration
+	// ScanTimeout bounds one project's observation phase.
+	ScanTimeout time.Duration
+	// FailureBackoff suppresses a root's releases after a root-scoped failure.
+	FailureBackoff time.Duration
+	// CandidateTimeout bounds one candidate's revalidation and assignment.
+	CandidateTimeout time.Duration
+	// MaxReleasesPerCycle bounds release attempts per project per cycle.
+	MaxReleasesPerCycle int
+	// CandidateBackoffInitial and CandidateBackoffMax bound candidate retries.
+	CandidateBackoffInitial time.Duration
+	CandidateBackoffMax     time.Duration
+	// RollingRechecks is how many cached DONE observations are re-observed
+	// per project per cycle.
+	RollingRechecks int
 	Clock           func() time.Time
 	Logger          *slog.Logger
 	ProjectDefaults domain.ProjectDefaults
@@ -83,24 +88,50 @@ type Config struct {
 
 // Observer periodically reconciles configured GitHub dependency roots.
 type Observer struct {
-	pollMu          sync.Mutex
-	resolver        TrackerResolver
-	store           Store
-	tick            time.Duration
-	scanTimeout     time.Duration
-	failureBackoff  time.Duration
-	clock           func() time.Time
-	logger          *slog.Logger
-	projectDefaults domain.ProjectDefaults
-	backoffUntil    map[string]time.Time
+	pollMu                  sync.Mutex
+	resolver                TrackerResolver
+	store                   Store
+	tick                    time.Duration
+	scanTimeout             time.Duration
+	failureBackoff          time.Duration
+	candidateTimeout        time.Duration
+	maxReleases             int
+	candidateBackoffInitial time.Duration
+	candidateBackoffMax     time.Duration
+	rollingRechecks         int
+	clock                   func() time.Time
+	logger                  *slog.Logger
+	projectDefaults         domain.ProjectDefaults
+	// backoffUntil suppresses releases for a root after a root-scoped failure.
+	backoffUntil map[string]time.Time
+	// candidates holds per-READY-issue fairness and backoff state.
+	candidates map[string]*candidateState
+	// caches holds per-project verified DONE observations (observation only).
+	caches map[string]*projectObservationCache
+	// providerBackoffUntil pauses all dependency reconciliation after GitHub
+	// rate-limits a request. Written under statusMu by the poll goroutine.
+	providerBackoffUntil time.Time
+	// statusMu guards the published scheduler status (status, startedAt,
+	// providerBackoffUntil writes) read by status readers on other goroutines.
+	statusMu  sync.Mutex
+	status    map[string]*projectStatus
+	startedAt time.Time
+	// withTimeout derives bounded phase contexts. Tests substitute a
+	// virtual-clock implementation so budgets are deterministic.
+	withTimeout func(context.Context, time.Duration) (context.Context, context.CancelFunc)
 }
 
 // New creates a dependency observer with safe default scan bounds.
 func New(resolver TrackerResolver, store Store, cfg Config) *Observer {
 	o := &Observer{
 		resolver: resolver, store: store, tick: cfg.Tick, scanTimeout: cfg.ScanTimeout,
-		failureBackoff: cfg.FailureBackoff, clock: cfg.Clock, logger: cfg.Logger,
+		failureBackoff: cfg.FailureBackoff, candidateTimeout: cfg.CandidateTimeout,
+		maxReleases: cfg.MaxReleasesPerCycle, candidateBackoffInitial: cfg.CandidateBackoffInitial,
+		candidateBackoffMax: cfg.CandidateBackoffMax, rollingRechecks: cfg.RollingRechecks,
+		caches: make(map[string]*projectObservationCache), clock: cfg.Clock, logger: cfg.Logger,
 		projectDefaults: cfg.ProjectDefaults, backoffUntil: make(map[string]time.Time),
+		candidates: make(map[string]*candidateState), withTimeout: context.WithTimeout,
+		status: make(map[string]*projectStatus),
 	}
 	if o.tick <= 0 {
 		o.tick = DefaultTickInterval
@@ -110,6 +141,21 @@ func New(resolver TrackerResolver, store Store, cfg Config) *Observer {
 	}
 	if o.failureBackoff <= 0 {
 		o.failureBackoff = DefaultFailureBackoff
+	}
+	if o.candidateTimeout <= 0 {
+		o.candidateTimeout = DefaultCandidateTimeout
+	}
+	if o.maxReleases <= 0 {
+		o.maxReleases = DefaultMaxReleasesPerCycle
+	}
+	if o.rollingRechecks <= 0 {
+		o.rollingRechecks = DefaultRollingRechecks
+	}
+	if o.candidateBackoffInitial <= 0 {
+		o.candidateBackoffInitial = DefaultCandidateBackoffInitial
+	}
+	if o.candidateBackoffMax < o.candidateBackoffInitial {
+		o.candidateBackoffMax = max(DefaultCandidateBackoffMax, o.candidateBackoffInitial)
 	}
 	if o.clock == nil {
 		o.clock = time.Now
@@ -122,11 +168,14 @@ func New(resolver TrackerResolver, store Store, cfg Config) *Observer {
 
 // Start begins the immediate scan and periodic resolver loop.
 func (o *Observer) Start(ctx context.Context) <-chan struct{} {
+	o.markStarted(o.clock().UTC())
 	return observe.StartPollLoop(ctx, o.tick, o.Poll, o.logger, "tracker dependency resolver")
 }
 
-// Poll performs one project-wide observation and only then assigns any ready
-// issue. A failed root observation prevents writes for that project's scan.
+// Poll performs one reconciliation cycle: for each project, a bounded
+// observation phase and then a bounded release phase. A failed observation
+// prevents writes for that project's cycle; other projects still run. Poll is
+// single-flight, so cycles never overlap.
 func (o *Observer) Poll(ctx context.Context) error {
 	if !o.pollMu.TryLock() {
 		return nil
@@ -138,6 +187,7 @@ func (o *Observer) Poll(ctx context.Context) error {
 	if o.resolver == nil || o.store == nil {
 		return nil
 	}
+	o.markStarted(o.clock().UTC())
 	projects, err := o.store.ListProjects(ctx)
 	if err != nil {
 		return err
@@ -157,17 +207,25 @@ func (o *Observer) Poll(ctx context.Context) error {
 			continue
 		}
 		now := o.clock().UTC()
-		if err := o.pollProject(ctx, project, cfg, active, sessions, now); err != nil {
+		if now.Before(o.providerBackoffUntil) {
+			o.logger.Debug("tracker dependency resolver: GitHub rate-limit backoff", "project", project.ID, "until", o.providerBackoffUntil)
+			continue
+		}
+		projectCtx, cycle := o.beginProjectCycle(ctx, project.ID, now)
+		err := o.pollProject(projectCtx, project, cfg, active, sessions, now, cycle)
+		if err != nil {
+			o.noteRateLimit(err, o.clock().UTC())
 			if ctx.Err() == nil {
 				o.recordScanFailure(ctx, project.ID, o.clock().UTC(), err)
 			}
 			o.logger.Error("tracker dependency resolver: project scan failed", "project", project.ID, "err", err)
 		}
+		o.finishProjectCycle(ctx, project.ID, cycle, err)
 	}
 	return nil
 }
 
-func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord, cfg domain.TrackerIntakeConfig, active map[string]bool, sessions []domain.SessionRecord, now time.Time) error {
+func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord, cfg domain.TrackerIntakeConfig, active map[string]bool, sessions []domain.SessionRecord, now time.Time, cycle *cycleRecord) error {
 	if err := cfg.Validate(); err != nil {
 		return err
 	}
@@ -183,7 +241,9 @@ func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord
 	if !ok {
 		return errors.New("GitHub tracker does not support dependency resolution")
 	}
-	scanCtx, cancel := context.WithTimeout(ctx, o.scanTimeout)
+	// The observation budget covers only observation. The release phase below
+	// runs on fresh per-candidate contexts derived from ctx.
+	scanCtx, cancel := o.withTimeout(ctx, o.scanTimeout)
 	defer cancel()
 
 	expectedBase := strings.TrimSpace(project.Config.DefaultBranch)
@@ -202,12 +262,13 @@ func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord
 		issue  ports.GitHubDependencyIssue
 		fenced bool
 	}
+	// suppressed roots are still observed, so root membership and overlap
+	// checks stay complete, but release nothing this cycle.
+	suppressed := make(map[int]bool)
 	rootObservations := make([]configuredRootObservation, 0, len(cfg.DependencyRoots))
 	for _, root := range cfg.DependencyRoots {
 		rootIssue, err := dependencyTracker.GetDependencyIssue(scanCtx, repo, root.Issue)
 		if err != nil {
-			key := rootKey(project.ID, root.Issue)
-			o.backoffUntil[key] = now.Add(o.failureBackoff)
 			return fmt.Errorf("root #%d observation failed: read root issue: %w", root.Issue, err)
 		}
 		rootFenced := false
@@ -222,54 +283,139 @@ func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord
 		if !rootFenced {
 			key := rootKey(project.ID, root.Issue)
 			if until, ok := o.backoffUntil[key]; ok && now.Before(until) {
-				o.logger.Debug("tracker dependency resolver: project root is in failure backoff", "project", project.ID, "root", root.Issue, "until", until)
-				return nil
-			}
-			if err := dependencyTracker.ValidateAssignee(scanCtx, repo, root.ReleaseAssignee); err != nil {
+				o.logger.Debug("tracker dependency resolver: root releases in failure backoff", "project", project.ID, "root", root.Issue, "until", until)
+				suppressed[root.Issue] = true
+			} else if err := dependencyTracker.ValidateAssignee(scanCtx, repo, root.ReleaseAssignee); err != nil {
+				if _, limited := rateLimitResume(err, now); limited || scanCtx.Err() != nil {
+					return fmt.Errorf("root #%d release assignee validation failed: %w", root.Issue, err)
+				}
+				// Root-scoped: this root releases nothing, other roots continue.
 				o.backoffUntil[key] = now.Add(o.failureBackoff)
-				return fmt.Errorf("root #%d release assignee validation failed: %w", root.Issue, err)
+				suppressed[root.Issue] = true
+				o.logger.Error("tracker dependency resolver: release assignee validation failed", "project", project.ID, "root", root.Issue, "assignee", root.ReleaseAssignee, "scope", "root", "err", err)
 			}
 		}
 		rootObservations = append(rootObservations, configuredRootObservation{config: root, issue: rootIssue, fenced: rootFenced})
 	}
 
 	snapshotID := now.Format(time.RFC3339Nano)
-	snapshots := make([]rootSnapshot, 0, len(cfg.DependencyRoots))
-	fencedSnapshots := make([]rootSnapshot, 0, len(cfg.DependencyRoots))
-	projectIssueCount := 0
-	projectEdgeCount := 0
-	for _, root := range rootObservations {
-		key := rootKey(project.ID, root.config.Issue)
-		snapshot, err := buildRootSnapshot(scanCtx, dependencyTracker, repo, root.config.Issue, root.issue, expectedBase, snapshotID)
+	configuredRootIssues := make(map[int]bool, len(cfg.DependencyRoots))
+	for _, root := range cfg.DependencyRoots {
+		configuredRootIssues[root.Issue] = true
+	}
+	// Completed history is served from the observation cache; everything
+	// else is read live. Reads are also deduplicated across roots within this
+	// cycle, so a prerequisite shared by several roots is read once.
+	cache := o.observationCache(project.ID, observationCacheKey{
+		repository: strings.ToLower(repo.Native), expectedBase: expectedBase, policy: cfg.NoPRCompletionPolicy,
+	})
+	// Publish the cache's statistics on every return path, including failed
+	// cycles, so the status never reports a feed state outside its enum.
+	defer func() { cycle.cache = cache.stats }()
+	if err := cache.beginCycle(scanCtx, dependencyTracker, repo, o.rollingRechecks, now); err != nil {
+		return fmt.Errorf("observation change feed: %w", err)
+	}
+	cycleReads := make(map[int]ports.GitHubDependencyObservation)
+	walked := make(map[int][]ports.GitHubIssueReference)
+	usedCachedChildren := false
+	var source graphSource
+	source.observe = func(ctx context.Context, issue int) (ports.GitHubDependencyObservation, error) {
+		if observation, ok := cycleReads[issue]; ok {
+			return observation, nil
+		}
+		if observation, ok := cache.observation(issue); ok {
+			cycleReads[issue] = observation
+			return observation, nil
+		}
+		observation, err := dependencyTracker.ObserveDependencyIssue(ctx, repo, issue, expectedBase)
 		if err != nil {
-			if !root.fenced {
-				o.backoffUntil[key] = now.Add(o.failureBackoff)
+			return observation, err
+		}
+		cycleReads[issue] = observation
+		children, hasChildren := walked[issue]
+		cache.put(issue, observation, children, hasChildren, o.clock().UTC())
+		return observation, nil
+	}
+	source.listChildren = func(ctx context.Context, parent int) ([]ports.GitHubIssueReference, error) {
+		if !configuredRootIssues[parent] {
+			// Observe each tree node as the walk reaches it, so every read is
+			// cached as it happens and a cycle that exhausts its budget still
+			// makes progress toward a warm cache.
+			if _, err := source.observe(ctx, parent); err != nil {
+				return nil, fmt.Errorf("observe issue #%d: %w", parent, err)
 			}
-			return fmt.Errorf("root #%d observation failed: %w", root.config.Issue, err)
+			if refs, ok := cache.children(parent); ok {
+				usedCachedChildren = true
+				return refs, nil
+			}
 		}
-		if root.fenced {
-			// Reading a fenced root's current children and their blocker closure
-			// lets us rule out overlapping roots. The fenced root is never
-			// classified, published, or used to release its own children.
-			o.logger.Info("tracker dependency resolver: root fenced during graph publication", "project", project.ID, "root", root.config.Issue)
-			fencedSnapshots = append(fencedSnapshots, snapshot)
-		} else {
-			snapshots = append(snapshots, snapshot)
+		refs, err := dependencyTracker.ListSubIssues(ctx, repo, parent)
+		if err == nil {
+			walked[parent] = refs
+			cache.setChildren(parent, refs)
 		}
-		projectIssueCount += len(snapshot.graph) + 1
-		if projectIssueCount > domain.MaxTrackerDependencyIssuesPerProject {
-			o.backoffUntil[key] = now.Add(o.failureBackoff)
-			return fmt.Errorf("configured roots exceed maximum of %d observed issues per project", domain.MaxTrackerDependencyIssuesPerProject)
+		return refs, err
+	}
+	var snapshots, fencedSnapshots []rootSnapshot
+	buildSnapshots := func() error {
+		snapshots = make([]rootSnapshot, 0, len(cfg.DependencyRoots))
+		fencedSnapshots = make([]rootSnapshot, 0, len(cfg.DependencyRoots))
+		projectIssueCount := 0
+		projectEdgeCount := 0
+		for _, root := range rootObservations {
+			snapshot, err := buildRootSnapshotFrom(scanCtx, source, repo, root.config.Issue, root.issue, snapshotID)
+			if err != nil {
+				return fmt.Errorf("root #%d observation failed: %w", root.config.Issue, err)
+			}
+			if root.fenced {
+				// Reading a fenced root's current children and their blocker closure
+				// lets us rule out overlapping roots. The fenced root is never
+				// classified, published, or used to release its own children.
+				o.logger.Info("tracker dependency resolver: root fenced during graph publication", "project", project.ID, "root", root.config.Issue)
+				fencedSnapshots = append(fencedSnapshots, snapshot)
+			} else {
+				snapshots = append(snapshots, snapshot)
+			}
+			projectIssueCount += len(snapshot.graph) + 1
+			if projectIssueCount > domain.MaxTrackerDependencyIssuesPerProject {
+				return fmt.Errorf("configured roots exceed maximum of %d observed issues per project", domain.MaxTrackerDependencyIssuesPerProject)
+			}
+			projectEdgeCount += len(snapshot.children)
+			for _, observation := range snapshot.graph {
+				projectEdgeCount += len(observation.BlockedBy)
+			}
+			if projectEdgeCount > domain.MaxTrackerDependencyEdgesPerProject {
+				return fmt.Errorf("configured roots exceed maximum of %d dependency edges per project", domain.MaxTrackerDependencyEdgesPerProject)
+			}
 		}
-		projectEdgeCount += len(snapshot.children)
-		for _, observation := range snapshot.graph {
-			projectEdgeCount += len(observation.BlockedBy)
+		if usedCachedChildren && hasCrossRootMembership(append(append([]rootSnapshot{}, snapshots...), fencedSnapshots...)) {
+			// Possibly a stale cached child list; verify live before
+			// classifying the overlap as ambiguous ownership.
+			return &treeViolationError{msg: "issue appears under more than one configured root"}
 		}
-		if projectEdgeCount > domain.MaxTrackerDependencyEdgesPerProject {
-			o.backoffUntil[key] = now.Add(o.failureBackoff)
-			return fmt.Errorf("configured roots exceed maximum of %d dependency edges per project", domain.MaxTrackerDependencyEdgesPerProject)
+		return nil
+	}
+	if err := buildSnapshots(); err != nil {
+		var violation *treeViolationError
+		if !errors.As(err, &violation) || !usedCachedChildren {
+			return err
+		}
+		// A cached child list may be stale (for example, a sub-issue moved
+		// between parents). Re-walk once with live lists before failing.
+		cache.dropChildren()
+		cache.stats.structureRetry = true
+		usedCachedChildren = false
+		if err := buildSnapshots(); err != nil {
+			return err
 		}
 	}
+	observedIssues := make(map[int]bool)
+	for _, snapshot := range append(append([]rootSnapshot{}, snapshots...), fencedSnapshots...) {
+		for issue := range snapshot.graph {
+			observedIssues[issue] = true
+		}
+	}
+	cache.prune(observedIssues)
 
 	fencedIssues := make(map[int]bool)
 	for _, snapshot := range fencedSnapshots {
@@ -341,7 +487,6 @@ func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord
 		}
 	}
 
-	failedRoots := make(map[int]bool)
 	for _, snapshot := range snapshots {
 		counts := map[State]int{}
 		for _, issue := range sortedIssueNumbers(snapshot.children) {
@@ -375,46 +520,27 @@ func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord
 			NoPRCompletionPolicy: cfg.NoPRCompletionPolicy,
 		})
 		if err := snapshotStore.SaveTrackerDependencyGraphSnapshot(ctx, project.ID, stored); err != nil {
+			cycle.partialReason = "snapshot not persisted: " + safeScanError(err)
 			o.logger.Error("tracker dependency resolver: could not persist complete graph snapshot", "project", project.ID, "snapshot", snapshotID, "err", err)
 			o.recordScanFailure(ctx, project.ID, o.clock().UTC(), err)
 		}
 	}
 
-	for _, snapshot := range snapshots {
-		for _, issue := range sortedIssueNumbers(snapshot.children) {
-			if failedRoots[snapshot.root] || rootIDs[issue] || len(owners[issue]) != 1 {
-				continue
-			}
-			result := classify(issue, repo.Native, cfg.NoPRCompletionPolicy, snapshot.graph, active, map[int]bool{}, map[int]Result{})
-			if result.State != StateReady {
-				continue
-			}
-			if fence, ok := o.store.(interface {
-				IsTrackerDependencyGraphIssueFenced(context.Context, string, int, string) (bool, error)
-			}); ok {
-				fenced, err := fence.IsTrackerDependencyGraphIssueFenced(scanCtx, project.ID, issue, snapshot.graph[issue].Issue.Body)
-				if err != nil {
-					return fmt.Errorf("issue #%d publication fence unavailable: %w", issue, err)
-				}
-				if fenced {
-					o.logger.Info("tracker dependency resolver: issue fenced during graph publication", "project", project.ID, "issue", issue)
-					continue
-				}
-			}
-			rootCfg := rootConfig(cfg.DependencyRoots, snapshot.root)
-			if err := o.release(scanCtx, project, repo, dependencyTracker, expectedBase, issue, snapshot.graph[issue].Issue.Body, rootCfg.ReleaseAssignee, cfg.NoPRCompletionPolicy, active, snapshotID); err != nil {
-				o.backoffUntil[rootKey(project.ID, snapshot.root)] = now.Add(o.failureBackoff)
-				failedRoots[snapshot.root] = true
-				o.logger.Error("tracker dependency resolver: release assignment failed", "project", project.ID, "root", snapshot.root, "issue", issue, "assignee", rootCfg.ReleaseAssignee, "err", err)
-			}
-		}
-	}
-	for _, root := range cfg.DependencyRoots {
-		if !failedRoots[root.Issue] {
-			delete(o.backoffUntil, rootKey(project.ID, root.Issue))
-		}
+	// Observation is complete; its budget must not be charged to releases.
+	cancel()
+	cycle.markObserved(o.clock().UTC())
+	released, err := o.releasePhase(ctx, releaseInputs{
+		project: project, repo: repo, dependencies: dependencyTracker, expectedBase: expectedBase,
+		cfg: cfg, active: active, snapshotID: snapshotID, snapshots: snapshots, owners: owners,
+		rootIDs: rootIDs, suppressed: suppressed,
+	}, now)
+	cache.refreshFromRelease(released.fresh)
+	cycle.release, cycle.releaseErr = released, err
+	if err != nil {
+		return err
 	}
 	if hasFencedRoot {
+		cycle.partialReason = "a configured root overlaps a fenced dependency graph publication"
 		return errors.New("one or more configured roots overlap a fenced dependency graph; project snapshot is incomplete")
 	}
 	return nil
@@ -429,7 +555,31 @@ type rootSnapshot struct {
 	graph         map[int]ports.GitHubDependencyObservation
 }
 
+// observeFunc reads one issue's dependency observation.
+type observeFunc func(ctx context.Context, issue int) (ports.GitHubDependencyObservation, error)
+
+// graphSource supplies the sub-issue tree and node reads for one phase.
+type graphSource struct {
+	listChildren func(ctx context.Context, parent int) ([]ports.GitHubIssueReference, error)
+	observe      observeFunc
+}
+
+func directObserver(dependencies ports.GitHubDependencyTracker, repo domain.TrackerRepo, expectedBase string) observeFunc {
+	return func(ctx context.Context, issue int) (ports.GitHubDependencyObservation, error) {
+		return dependencies.ObserveDependencyIssue(ctx, repo, issue, expectedBase)
+	}
+}
+
 func buildRootSnapshot(ctx context.Context, dependencies ports.GitHubDependencyTracker, repo domain.TrackerRepo, root int, rootIssue ports.GitHubDependencyIssue, expectedBase, snapshot string) (rootSnapshot, error) {
+	return buildRootSnapshotFrom(ctx, graphSource{
+		listChildren: func(ctx context.Context, parent int) ([]ports.GitHubIssueReference, error) {
+			return dependencies.ListSubIssues(ctx, repo, parent)
+		},
+		observe: directObserver(dependencies, repo, expectedBase),
+	}, repo, root, rootIssue, snapshot)
+}
+
+func buildRootSnapshotFrom(ctx context.Context, source graphSource, repo domain.TrackerRepo, root int, rootIssue ports.GitHubDependencyIssue, snapshot string) (rootSnapshot, error) {
 	if rootIssue.IsPullRequest {
 		return rootSnapshot{}, fmt.Errorf("configured root #%d is a pull request", root)
 	}
@@ -442,7 +592,7 @@ func buildRootSnapshot(ctx context.Context, dependencies ports.GitHubDependencyT
 		RejectMultipleParents: true,
 	})
 	if err := walker.Walk(ctx, []int{root}, func(ctx context.Context, parent int) ([]ports.GitHubIssueReference, error) {
-		refs, err := dependencies.ListSubIssues(ctx, repo, parent)
+		refs, err := source.listChildren(ctx, parent)
 		if err != nil {
 			return nil, fmt.Errorf("list sub-issues under #%d: %w", parent, err)
 		}
@@ -454,17 +604,17 @@ func buildRootSnapshot(ctx context.Context, dependencies ports.GitHubDependencyT
 		}
 		switch {
 		case errors.Is(violation, subissuetree.ErrInvalidReference):
-			return rootSnapshot{}, fmt.Errorf("unsupported or malformed child reference %s#%d", violation.Repository, violation.Child)
+			return rootSnapshot{}, treeViolation("unsupported or malformed child reference %s#%d", violation.Repository, violation.Child)
 		case errors.Is(violation, subissuetree.ErrRootCycle):
-			return rootSnapshot{}, fmt.Errorf("sub-issue tree contains its own root #%d", root)
+			return rootSnapshot{}, treeViolation("sub-issue tree contains its own root #%d", root)
 		case errors.Is(violation, subissuetree.ErrDepthLimit):
-			return rootSnapshot{}, fmt.Errorf("sub-issue tree exceeds maximum depth %d", domain.MaxTrackerDependencyDepth)
+			return rootSnapshot{}, treeViolation("sub-issue tree exceeds maximum depth %d", domain.MaxTrackerDependencyDepth)
 		case errors.Is(violation, subissuetree.ErrMultipleParents):
-			return rootSnapshot{}, fmt.Errorf("issue #%d appears under multiple parents #%d and #%d", violation.Child, violation.PriorParent, violation.Parent)
+			return rootSnapshot{}, treeViolation("issue #%d appears under multiple parents #%d and #%d", violation.Child, violation.PriorParent, violation.Parent)
 		case errors.Is(violation, subissuetree.ErrNodeLimit):
-			return rootSnapshot{}, fmt.Errorf("sub-issue tree exceeds maximum of %d issues", domain.MaxTrackerDependencyIssuesPerRoot)
+			return rootSnapshot{}, treeViolation("sub-issue tree exceeds maximum of %d issues", domain.MaxTrackerDependencyIssuesPerRoot)
 		default:
-			return rootSnapshot{}, err
+			return rootSnapshot{}, &treeViolationError{msg: err.Error()}
 		}
 	}
 	tree := walker.Graph()
@@ -475,11 +625,34 @@ func buildRootSnapshot(ctx context.Context, dependencies ports.GitHubDependencyT
 		}
 	}
 	starts := sortedIssueNumbers(children)
-	graph, err := loadGraph(ctx, dependencies, repo, starts, expectedBase)
+	graph, err := loadGraph(ctx, source.observe, repo, starts)
 	if err != nil {
 		return rootSnapshot{}, err
 	}
 	return rootSnapshot{root: root, snapshot: snapshot, rootIssue: rootIssue, children: children, parentByChild: tree.ParentByChild, graph: graph}, nil
+}
+
+// treeViolationError is a sub-issue tree policy failure. Its message is the
+// stable diagnostic surfaced in scan errors.
+type treeViolationError struct{ msg string }
+
+func (e *treeViolationError) Error() string { return e.msg }
+
+func treeViolation(format string, args ...any) error {
+	return &treeViolationError{msg: fmt.Sprintf(format, args...)}
+}
+
+func hasCrossRootMembership(snapshots []rootSnapshot) bool {
+	seen := make(map[int]bool)
+	for _, snapshot := range snapshots {
+		for issue := range snapshot.children {
+			if seen[issue] {
+				return true
+			}
+			seen[issue] = true
+		}
+	}
+	return false
 }
 
 func sortedIssueNumbers(issues map[int]bool) []int {
@@ -519,7 +692,7 @@ func rootSnapshotIssueBody(snapshot rootSnapshot, issue int) string {
 	return ""
 }
 
-func loadGraph(ctx context.Context, dependencies ports.GitHubDependencyTracker, repo domain.TrackerRepo, starts []int, expectedBase string) (map[int]ports.GitHubDependencyObservation, error) {
+func loadGraph(ctx context.Context, observeIssue observeFunc, repo domain.TrackerRepo, starts []int) (map[int]ports.GitHubDependencyObservation, error) {
 	graph := make(map[int]ports.GitHubDependencyObservation)
 	edgeCount := 0
 	queued := make(map[int]bool)
@@ -539,7 +712,7 @@ func loadGraph(ctx context.Context, dependencies ports.GitHubDependencyTracker, 
 		if len(graph) >= domain.MaxTrackerDependencyIssuesPerRoot {
 			return nil, fmt.Errorf("dependency graph exceeds maximum of %d issues", domain.MaxTrackerDependencyIssuesPerRoot)
 		}
-		observation, err := dependencies.ObserveDependencyIssue(ctx, repo, issue, expectedBase)
+		observation, err := observeIssue(ctx, issue)
 		if err != nil {
 			return nil, fmt.Errorf("observe issue #%d: %w", issue, err)
 		}
@@ -714,58 +887,82 @@ func CheckAdmissionWithPolicy(ctx context.Context, dependencies ports.GitHubDepe
 			return Result{}, err
 		}
 	}
-	graph, err := loadGraph(ctx, dependencies, repo, []int{issue}, expectedBase)
+	graph, err := loadGraph(ctx, directObserver(dependencies, repo, expectedBase), repo, []int{issue})
 	if err != nil {
 		return Result{}, err
 	}
 	return classify(issue, repo.Native, noPRPolicy, graph, active, map[int]bool{}, map[int]Result{}), nil
 }
 
-func (o *Observer) release(ctx context.Context, project domain.ProjectRecord, repo domain.TrackerRepo, dependencies ports.GitHubDependencyTracker, expectedBase string, issue int, issueBody, login string, noPRPolicy domain.TrackerNoPRCompletionPolicy, active map[string]bool, snapshot string) error {
+// release strictly revalidates one candidate against GitHub: its root
+// membership (fresh parent chain) and its current prerequisite closure. Only
+// if it is still a member, READY, open and unowned does it add the release
+// assignee. Nothing read during observation, and nothing cached across
+// cycles, can authorize an assignment.
+func (o *Observer) release(ctx context.Context, project domain.ProjectRecord, repo domain.TrackerRepo, dependencies ports.GitHubDependencyTracker, memo *candidateMemo, expectedBase string, candidate releaseCandidate, configuredRoots map[int]bool, noPRPolicy domain.TrackerNoPRCompletionPolicy, active map[string]bool, snapshot string) (string, error) {
+	issue, issueBody, login := candidate.issue, candidate.body, candidate.assignee
 	if gate, ok := o.store.(interface {
 		AcquireTrackerDependencyGraphIssueGate(context.Context, string, int, string) (func(), bool, error)
 	}); ok {
 		release, allowed, err := gate.AcquireTrackerDependencyGraphIssueGate(ctx, project.ID, issue, issueBody)
 		if err != nil {
-			return fmt.Errorf("acquire issue #%d publication gate: %w", issue, err)
+			return "", fmt.Errorf("acquire issue #%d publication gate: %w", issue, err)
 		}
 		if !allowed {
 			o.logger.Info("tracker dependency resolver: issue fenced before release", "project", project.ID, "issue", issue)
-			return nil
+			return releaseOutcomeFenced, nil
 		}
 		defer release()
 	}
-	graph, err := loadGraph(ctx, dependencies, repo, []int{issue}, expectedBase)
+	reason, err := memo.verifyMembership(ctx, dependencies, repo, issue, candidate.root, configuredRoots)
 	if err != nil {
-		return fmt.Errorf("recheck current dependency graph: %w", err)
+		return "", fmt.Errorf("recheck root membership: %w", err)
+	}
+	if reason != "" {
+		o.logIssueResolution(project.ID, snapshot, candidate.root, issue, Result{State: StateError, Reason: reason})
+		return releaseOutcomeNotReady, nil
+	}
+	graph, err := loadGraph(ctx, memo.releaseObserver(dependencies, repo, expectedBase, issue), repo, []int{issue})
+	if err != nil {
+		return "", fmt.Errorf("recheck current dependency graph: %w", err)
 	}
 	result := classify(issue, repo.Native, noPRPolicy, graph, active, map[int]bool{}, map[int]Result{})
 	if result.State != StateReady {
 		o.logIssueResolution(project.ID, snapshot, 0, issue, result)
-		return nil
+		return releaseOutcomeNotReady, nil
 	}
 	current := graph[issue].Issue
 	if !strings.EqualFold(current.State, "open") {
-		return fmt.Errorf("issue state changed to %q before assignment", current.State)
+		return "", fmt.Errorf("issue state changed to %q before assignment", current.State)
 	}
 	if containsLogin(current.Assignees, login) {
 		o.logger.Info("tracker dependency resolver: release already assigned", "project", project.ID, "issue", issue, "assignee", login, "snapshot", snapshot)
-		return nil
+		return releaseOutcomeAlreadyAssigned, nil
 	}
 	if len(current.Assignees) > 0 {
 		reason := fmt.Sprintf("ownership conflict: issue is already assigned to %s; release assignee %s was not added", strings.Join(current.Assignees, ", "), login)
 		o.logIssueResolution(project.ID, snapshot, 0, issue, Result{State: StateError, Reason: reason})
-		return nil
+		return releaseOutcomeConflict, nil
 	}
+	if err := ctx.Err(); err != nil {
+		return "", fmt.Errorf("revalidation budget exhausted before assignment: %w", err)
+	}
+	memo.evict(issue)
 	updated, err := dependencies.AddAssignee(ctx, repo, issue, login)
 	if err != nil {
-		return err
+		if _, limited := rateLimitResume(err, o.clock()); limited || ctx.Err() != nil {
+			// Rate limits are provider-scoped; an expired candidate budget is
+			// candidate-scoped (an ambiguous write is reconciled next cycle by
+			// the idempotent already-assigned check).
+			return "", err
+		}
+		return "", &releaseWriteError{err: err}
 	}
 	if !containsStringFold(updated.Assignees, login) {
-		return errors.New("GitHub did not confirm the configured release assignee")
+		return "", &releaseWriteError{err: errors.New("GitHub did not confirm the configured release assignee")}
 	}
 	o.logger.Info("tracker dependency resolver: released ready issue", "project", project.ID, "issue", issue, "assignee", login, "snapshot", snapshot)
-	return nil
+	return releaseOutcomeReleased, nil
 }
 
 func (o *Observer) logIssueResolution(project, snapshot string, root, issue int, result Result) {

@@ -28812,6 +28812,8 @@ components:
           - string
         projectId:
           type: string
+        scheduler:
+          $ref: '#/components/schemas/TrackerDependencySchedulerStatus'
         snapshotId:
           type: string
         snapshotRoots:
@@ -28838,6 +28840,241 @@ components:
       required:
       - issue
       - releaseAssignee
+      type: object
+    TrackerDependencySchedulerBudgets:
+      properties:
+        candidateBackoffMaxMillis:
+          format: int64
+          type: integer
+        candidateBackoffMinMillis:
+          format: int64
+          type: integer
+        candidateTimeoutMillis:
+          format: int64
+          type: integer
+        maxReleasesPerCycle:
+          type: integer
+        observationTimeoutMillis:
+          format: int64
+          type: integer
+        rollingRechecks:
+          type: integer
+        tickIntervalMillis:
+          format: int64
+          type: integer
+      required:
+      - tickIntervalMillis
+      - observationTimeoutMillis
+      - candidateTimeoutMillis
+      - maxReleasesPerCycle
+      - candidateBackoffMinMillis
+      - candidateBackoffMaxMillis
+      - rollingRechecks
+      type: object
+    TrackerDependencySchedulerCacheStats:
+      properties:
+        entries:
+          type: integer
+        feedEvicted:
+          type: integer
+        feedStatus:
+          enum:
+          - ok
+          - unavailable
+          - failed
+          - overflow
+          - skipped
+          type: string
+        flushed:
+          type: boolean
+        hits:
+          type: integer
+        misses:
+          type: integer
+        releaseEvicted:
+          type: integer
+        rollingRechecked:
+          type: integer
+        structureRetry:
+          type: boolean
+      required:
+      - entries
+      - hits
+      - misses
+      - rollingRechecked
+      - feedEvicted
+      - releaseEvicted
+      - feedStatus
+      - structureRetry
+      - flushed
+      type: object
+    TrackerDependencySchedulerCandidate:
+      properties:
+        failures:
+          type: integer
+        issue:
+          type: integer
+        lastAttemptAt:
+          format: date-time
+          type:
+          - "null"
+          - string
+        lastError:
+          type: string
+        lastOutcome:
+          type: string
+        nextAttemptAt:
+          format: date-time
+          type:
+          - "null"
+          - string
+        readySince:
+          format: date-time
+          type: string
+        root:
+          type: integer
+      required:
+      - issue
+      - root
+      - readySince
+      - failures
+      type: object
+    TrackerDependencySchedulerCycle:
+      properties:
+        attempted:
+          type: integer
+        deferred:
+          type: integer
+        error:
+          type: string
+        failed:
+          type: integer
+        finishedAt:
+          format: date-time
+          type: string
+        observationCache:
+          $ref: '#/components/schemas/TrackerDependencySchedulerCacheStats'
+        observeMillis:
+          format: int64
+          type: integer
+        observeRequests:
+          format: int64
+          type: integer
+        outcome:
+          enum:
+          - ok
+          - observation_failed
+          - release_failed
+          - partial
+          type: string
+        ready:
+          type: integer
+        releaseMillis:
+          format: int64
+          type: integer
+        releaseRequests:
+          format: int64
+          type: integer
+        released:
+          type: integer
+        stalledCycles:
+          type: integer
+        startedAt:
+          format: date-time
+          type: string
+      required:
+      - startedAt
+      - finishedAt
+      - outcome
+      - observeMillis
+      - releaseMillis
+      - observeRequests
+      - releaseRequests
+      - ready
+      - attempted
+      - released
+      - failed
+      - deferred
+      - stalledCycles
+      - observationCache
+      type: object
+    TrackerDependencySchedulerReason:
+      properties:
+        code:
+          enum:
+          - observation_failed
+          - cycle_overdue
+          - release_stalled
+          - release_failures
+          - candidate_backoff
+          - root_suppressed
+          - provider_rate_limited
+          - ready_waiting
+          - observation_near_budget
+          - snapshot_incomplete
+          - change_feed_failed
+          type: string
+        issue:
+          type: integer
+        message:
+          type: string
+      required:
+      - code
+      - message
+      type: object
+    TrackerDependencySchedulerRootBackoff:
+      properties:
+        root:
+          type: integer
+        until:
+          format: date-time
+          type: string
+      required:
+      - root
+      - until
+      type: object
+    TrackerDependencySchedulerStatus:
+      properties:
+        budgets:
+          $ref: '#/components/schemas/TrackerDependencySchedulerBudgets'
+        candidates:
+          items:
+            $ref: '#/components/schemas/TrackerDependencySchedulerCandidate'
+          type: array
+        health:
+          enum:
+          - healthy
+          - degraded
+          - failing
+          type: string
+        lastCycle:
+          $ref: '#/components/schemas/TrackerDependencySchedulerCycle'
+        providerBackoffUntil:
+          format: date-time
+          type:
+          - "null"
+          - string
+        reasons:
+          items:
+            $ref: '#/components/schemas/TrackerDependencySchedulerReason'
+          type: array
+        running:
+          type: boolean
+        startedAt:
+          format: date-time
+          type: string
+        suppressedRoots:
+          items:
+            $ref: '#/components/schemas/TrackerDependencySchedulerRootBackoff'
+          type: array
+      required:
+      - health
+      - reasons
+      - running
+      - startedAt
+      - candidates
+      - suppressedRoots
+      - budgets
       type: object
     TrackerIntakeConfig:
       properties:

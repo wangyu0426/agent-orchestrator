@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
@@ -39,6 +40,7 @@ type ghDependencyIssue struct {
 	Repository  string           `json:"repository_url"`
 	Assignees   []ghUser         `json:"assignees"`
 	PullRequest *json.RawMessage `json:"pull_request,omitempty"`
+	UpdatedAt   time.Time        `json:"updated_at"`
 }
 
 type ghTimelineEvent struct {
@@ -72,7 +74,77 @@ type ghPullRequestReference struct {
 	linked     bool
 }
 
-var _ ports.GitHubDependencyTracker = (*Tracker)(nil)
+var (
+	_ ports.GitHubDependencyTracker = (*Tracker)(nil)
+	_ ports.GitHubIssueChangeFeed   = (*Tracker)(nil)
+)
+
+// ListIssueChangesSince pages GitHub's repository issue list (issues and pull
+// requests, oldest update first) from since. More than maxDependencyPages
+// pages returns ports.ErrIssueChangeFeedOverflow rather than a partial feed.
+func (t *Tracker) ListIssueChangesSince(ctx context.Context, repo domain.TrackerRepo, since time.Time) ([]ports.GitHubIssueChange, error) {
+	owner, repoName, err := trackerRepoParts(repo)
+	if err != nil {
+		return nil, err
+	}
+	query := url.Values{}
+	query.Set("state", "all")
+	query.Set("sort", "updated")
+	query.Set("direction", "asc")
+	query.Set("per_page", strconv.Itoa(dependencyPageSize))
+	query.Set("since", since.UTC().Format(time.RFC3339))
+	path := fmt.Sprintf("/repos/%s/%s/issues?%s", owner, repoName, query.Encode())
+	repository := owner + "/" + repoName
+	var out []ports.GitHubIssueChange
+	for page := 0; path != ""; page++ {
+		if page >= maxDependencyPages {
+			return nil, ports.ErrIssueChangeFeedOverflow
+		}
+		body, next, notModified, err := t.dependencyGET(ctx, path)
+		if err != nil {
+			return nil, fmt.Errorf("github tracker: list issue changes for %s: %w", repository, err)
+		}
+		if notModified {
+			return nil, fmt.Errorf("github tracker: unexpected 304 for uncached issue change feed")
+		}
+		var raw []ghDependencyIssue
+		if err := json.Unmarshal(body, &raw); err != nil {
+			return nil, fmt.Errorf("github tracker: decode issue change feed: %w", err)
+		}
+		for _, item := range raw {
+			if item.Number <= 0 {
+				return nil, fmt.Errorf("github tracker: issue change feed returned an incomplete item")
+			}
+			change := ports.GitHubIssueChange{Number: item.Number, IsPullRequest: item.PullRequest != nil, UpdatedAt: item.UpdatedAt}
+			if change.IsPullRequest {
+				change.ClosesIssues = closingIssueNumbersInRepo(item.Body, repository)
+			}
+			out = append(out, change)
+		}
+		path = next
+	}
+	return out, nil
+}
+
+// closingIssueNumbersInRepo returns same-repository issues a pull request body
+// references with a closing keyword.
+func closingIssueNumbersInRepo(body, repository string) []int {
+	seen := make(map[int]bool)
+	var out []int
+	for _, match := range closingIssueRef.FindAllStringSubmatch(body, -1) {
+		repoPart, numberPart, _ := strings.Cut(match[1], "#")
+		if repoPart != "" && !sameRepository(repoPart, repository) {
+			continue
+		}
+		number, err := strconv.Atoi(numberPart)
+		if err == nil && number > 0 && !seen[number] {
+			seen[number] = true
+			out = append(out, number)
+		}
+	}
+	sort.Ints(out)
+	return out
+}
 
 // ListSubIssues follows every page of GitHub's native sub-issue endpoint. A
 // page cap is an error rather than a partial tree because an incomplete tree
@@ -91,7 +163,7 @@ func (t *Tracker) ListSubIssues(ctx context.Context, repo domain.TrackerRepo, pa
 		if page >= maxDependencyPages {
 			return nil, fmt.Errorf("github tracker: sub-issue pagination exceeded %d pages", maxDependencyPages)
 		}
-		body, _, next, notModified, err := t.roundTrip(ctx, http.MethodGet, path, nil, "")
+		body, next, notModified, err := t.dependencyGET(ctx, path)
 		if err != nil {
 			return nil, fmt.Errorf("github tracker: list sub-issues for %s/%s#%d: %w", owner, repoName, parentIssue, err)
 		}
@@ -131,7 +203,7 @@ func (t *Tracker) getDependencyIssue(ctx context.Context, owner, repo string, is
 	if issue <= 0 {
 		return ghDependencyIssue{}, fmt.Errorf("github tracker: issue number must be positive")
 	}
-	body, err := t.do(ctx, http.MethodGet, fmt.Sprintf("/repos/%s/%s/issues/%d", owner, repo, issue), nil)
+	body, _, _, err := t.dependencyGET(ctx, fmt.Sprintf("/repos/%s/%s/issues/%d", owner, repo, issue))
 	if err != nil {
 		return ghDependencyIssue{}, err
 	}
@@ -186,6 +258,41 @@ func (t *Tracker) ObserveDependencyIssue(ctx context.Context, repo domain.Tracke
 	}, nil
 }
 
+// dependencyGET performs one idempotent dependency read. A gateway failure
+// (502/503/504) or connection error is retried exactly once after
+// transientRetryDelay. Rate limits, auth and permission failures, 404/410,
+// and context cancellation or expiry are never retried, so the request
+// stream stays bounded and the caller's budget is respected.
+func (t *Tracker) dependencyGET(ctx context.Context, path string) ([]byte, string, bool, error) {
+	body, _, next, notModified, err := t.roundTrip(ctx, http.MethodGet, path, nil, "")
+	if err == nil || !isTransientDependencyError(err) || ctx.Err() != nil {
+		return body, next, notModified, err
+	}
+	if t.transientRetryDelay > 0 {
+		timer := time.NewTimer(t.transientRetryDelay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, "", false, err
+		case <-timer.C:
+		}
+	}
+	body, _, next, notModified, err = t.roundTrip(ctx, http.MethodGet, path, nil, "")
+	return body, next, notModified, err
+}
+
+func isTransientDependencyError(err error) bool {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	var status *statusError
+	if errors.As(err, &status) {
+		return status.code == http.StatusBadGateway || status.code == http.StatusServiceUnavailable || status.code == http.StatusGatewayTimeout
+	}
+	var urlErr *url.Error
+	return errors.As(err, &urlErr)
+}
+
 func (t *Tracker) listBlockedBy(ctx context.Context, owner, repo string, issue int) ([]ports.GitHubIssueReference, error) {
 	path := fmt.Sprintf("/repos/%s/%s/issues/%d/dependencies/blocked_by?per_page=%d", owner, repo, issue, dependencyPageSize)
 	var out []ports.GitHubIssueReference
@@ -193,7 +300,7 @@ func (t *Tracker) listBlockedBy(ctx context.Context, owner, repo string, issue i
 		if page >= maxDependencyPages {
 			return nil, fmt.Errorf("github tracker: blocked-by pagination exceeded %d pages", maxDependencyPages)
 		}
-		body, _, next, notModified, err := t.roundTrip(ctx, http.MethodGet, path, nil, "")
+		body, next, notModified, err := t.dependencyGET(ctx, path)
 		if err != nil {
 			return nil, fmt.Errorf("github tracker: list blocked-by issues for %s/%s#%d: %w", owner, repo, issue, err)
 		}
@@ -303,7 +410,7 @@ func (t *Tracker) completionEvidence(ctx context.Context, owner, repo string, is
 		if err != nil {
 			return ports.GitHubCompletionEvidence{}, fmt.Errorf("github tracker: invalid pull request reference repository %q: %w", reference.repository, err)
 		}
-		body, err := t.do(ctx, http.MethodGet, fmt.Sprintf("/repos/%s/%s/pulls/%d", prOwner, prRepo, reference.number), nil)
+		body, _, _, err := t.dependencyGET(ctx, fmt.Sprintf("/repos/%s/%s/pulls/%d", prOwner, prRepo, reference.number))
 		if err != nil {
 			return ports.GitHubCompletionEvidence{}, fmt.Errorf("github tracker: read referenced pull request %s/%s#%d: %w", prOwner, prRepo, reference.number, err)
 		}
@@ -371,7 +478,7 @@ func (t *Tracker) pullRequestReferences(ctx context.Context, owner, repo string,
 		if page >= maxDependencyPages {
 			return nil, fmt.Errorf("github tracker: issue timeline pagination exceeded %d pages", maxDependencyPages)
 		}
-		body, _, next, notModified, err := t.roundTrip(ctx, http.MethodGet, path, nil, "")
+		body, next, notModified, err := t.dependencyGET(ctx, path)
 		if err != nil {
 			return nil, fmt.Errorf("github tracker: list timeline for %s/%s#%d: %w", owner, repo, issue, err)
 		}
@@ -517,7 +624,7 @@ func dependencyIssueFromGH(raw ghDependencyIssue) ports.GitHubDependencyIssue {
 			assignees = append(assignees, login)
 		}
 	}
-	return ports.GitHubDependencyIssue{Number: raw.Number, DatabaseID: raw.ID, Title: raw.Title, Body: raw.Body, State: raw.State, StateReason: raw.StateReason, Assignees: assignees, IsPullRequest: raw.PullRequest != nil}
+	return ports.GitHubDependencyIssue{Number: raw.Number, DatabaseID: raw.ID, Title: raw.Title, Body: raw.Body, State: raw.State, StateReason: raw.StateReason, Assignees: assignees, IsPullRequest: raw.PullRequest != nil, UpdatedAt: raw.UpdatedAt}
 }
 
 func trackerRepoParts(repo domain.TrackerRepo) (string, string, error) {

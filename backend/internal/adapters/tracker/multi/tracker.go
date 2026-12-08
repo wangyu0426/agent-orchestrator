@@ -9,6 +9,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
@@ -234,6 +235,20 @@ func (m *Tracker) AddAssignee(ctx context.Context, repo domain.TrackerRepo, issu
 		return ports.GitHubDependencyIssue{}, err
 	}
 	return dependencies.AddAssignee(ctx, repo, issue, login)
+}
+
+// ListIssueChangesSince delegates the GitHub repository change feed when the
+// configured GitHub tracker supports it.
+func (m *Tracker) ListIssueChangesSince(ctx context.Context, repo domain.TrackerRepo, since time.Time) ([]ports.GitHubIssueChange, error) {
+	t, err := m.resolve(string(domain.TrackerProviderGitHub))
+	if err != nil {
+		return nil, err
+	}
+	feed, ok := t.(ports.GitHubIssueChangeFeed)
+	if !ok {
+		return nil, ports.ErrIssueChangeFeedUnsupported
+	}
+	return feed.ListIssueChangesSince(ctx, repo, since)
 }
 
 // Statically assert Tracker satisfies the port.

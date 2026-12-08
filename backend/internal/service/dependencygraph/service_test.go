@@ -250,3 +250,47 @@ func graphSnapshot(observedAt time.Time) domain.TrackerDependencyGraphSnapshot {
 		},
 	}
 }
+
+type schedulerStatusFake struct {
+	status  domain.TrackerDependencySchedulerStatus
+	queried []domain.ProjectID
+}
+
+func (f *schedulerStatusFake) TrackerDependencySchedulerStatus(projectID domain.ProjectID) (domain.TrackerDependencySchedulerStatus, bool) {
+	f.queried = append(f.queried, projectID)
+	return f.status, true
+}
+
+func TestGetAttachesSchedulerStatusOnlyForProjectsWithDependencyRoots(t *testing.T) {
+	source := &schedulerStatusFake{status: domain.TrackerDependencySchedulerStatus{
+		Health:  domain.TrackerDependencySchedulerFailing,
+		Reasons: []domain.TrackerDependencySchedulerReason{{Code: domain.TrackerDependencySchedulerReleaseStalled, Message: "stalled"}},
+	}}
+	// Scheduler status is reported even before any snapshot exists: a
+	// scheduler that never completes a cycle is exactly what it must expose.
+	service := New(graphStoreFake{project: graphProject(), projectFound: true}, time.Minute, domain.ProjectDefaults{})
+	service.SetSchedulerStatusSource(source)
+	got, err := service.Get(context.Background(), "demo")
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if got.Scheduler == nil || got.Scheduler.Health != domain.TrackerDependencySchedulerFailing || got.Freshness != domain.TrackerDependencyGraphAbsent {
+		t.Fatalf("view = %+v, want failing scheduler status alongside an unavailable graph", got)
+	}
+
+	noRoots := graphProject()
+	noRoots.Config.TrackerIntake.DependencyRoots = nil
+	service = New(graphStoreFake{project: noRoots, projectFound: true}, time.Minute, domain.ProjectDefaults{})
+	service.SetSchedulerStatusSource(source)
+	if got, err := service.Get(context.Background(), "demo"); err != nil || got.Scheduler != nil {
+		t.Fatalf("no-roots view = %+v, %v; want no scheduler status", got.Scheduler, err)
+	}
+	if len(source.queried) != 1 {
+		t.Fatalf("scheduler queried for %v, want only the project with dependency roots", source.queried)
+	}
+
+	service = New(graphStoreFake{project: graphProject(), projectFound: true}, time.Minute, domain.ProjectDefaults{})
+	if got, err := service.Get(context.Background(), "demo"); err != nil || got.Scheduler != nil {
+		t.Fatalf("without a scheduler: %+v, %v; want no scheduler status", got.Scheduler, err)
+	}
+}
