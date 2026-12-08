@@ -345,55 +345,65 @@ func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord
 			delete(cache.lifecycle, root)
 		}
 	}
-	for _, root := range cfg.DependencyRoots {
-		if frozen, ok := o.retainRoot(scanCtx, cache, source, root.Issue, snapshotID, active, repo, now); ok {
-			fenced := false
+	// collectRoots is re-run after an ownership overlap reactivates retained
+	// roots, so each reactivated root is read, validated and walked live.
+	collectRoots := func() error {
+		rootObservations = rootObservations[:0]
+		for _, root := range cfg.DependencyRoots {
+			if frozen, ok := o.retainRoot(scanCtx, cache, source, root.Issue, snapshotID, active, repo, now); ok {
+				fenced := false
+				if fence, ok := o.store.(interface {
+					IsTrackerDependencyGraphRootFenced(context.Context, string, int, string) (bool, error)
+				}); ok {
+					var err error
+					if fenced, err = fence.IsTrackerDependencyGraphRootFenced(ctx, project.ID, root.Issue, frozen.rootIssue.Body); err != nil {
+						return fmt.Errorf("root #%d publication fence unavailable: %w", root.Issue, err)
+					}
+				}
+				if !fenced {
+					rootObservations = append(rootObservations, configuredRootObservation{config: root, issue: frozen.rootIssue, retained: &frozen})
+					continue
+				}
+				cache.reactivate(root.Issue, "publication_fence", now)
+			}
+			rootIssue, err := dependencyTracker.GetDependencyIssue(scanCtx, repo, root.Issue)
+			if err != nil {
+				return fmt.Errorf("root #%d observation failed: read root issue: %w", root.Issue, err)
+			}
+			rootFenced := false
 			if fence, ok := o.store.(interface {
 				IsTrackerDependencyGraphRootFenced(context.Context, string, int, string) (bool, error)
 			}); ok {
-				var err error
-				if fenced, err = fence.IsTrackerDependencyGraphRootFenced(ctx, project.ID, root.Issue, frozen.rootIssue.Body); err != nil {
+				rootFenced, err = fence.IsTrackerDependencyGraphRootFenced(ctx, project.ID, root.Issue, rootIssue.Body)
+				if err != nil {
 					return fmt.Errorf("root #%d publication fence unavailable: %w", root.Issue, err)
 				}
 			}
-			if !fenced {
-				rootObservations = append(rootObservations, configuredRootObservation{config: root, issue: frozen.rootIssue, retained: &frozen})
-				continue
-			}
-			cache.reactivate(root.Issue, "publication_fence", now)
-		}
-		rootIssue, err := dependencyTracker.GetDependencyIssue(scanCtx, repo, root.Issue)
-		if err != nil {
-			return fmt.Errorf("root #%d observation failed: read root issue: %w", root.Issue, err)
-		}
-		rootFenced := false
-		if fence, ok := o.store.(interface {
-			IsTrackerDependencyGraphRootFenced(context.Context, string, int, string) (bool, error)
-		}); ok {
-			rootFenced, err = fence.IsTrackerDependencyGraphRootFenced(ctx, project.ID, root.Issue, rootIssue.Body)
-			if err != nil {
-				return fmt.Errorf("root #%d publication fence unavailable: %w", root.Issue, err)
-			}
-		}
-		if !rootFenced {
-			key := rootKey(project.ID, root.Issue)
-			if until, ok := o.backoffUntil[key]; ok && now.Before(until) {
-				o.logger.Debug("tracker dependency resolver: root releases in failure backoff", "project", project.ID, "root", root.Issue, "until", until)
-				suppressed[root.Issue] = true
-			} else if err := dependencyTracker.ValidateAssignee(scanCtx, repo, root.ReleaseAssignee); err != nil {
-				if _, limited := rateLimitResume(err, now); limited || scanCtx.Err() != nil {
-					return fmt.Errorf("root #%d release assignee validation failed: %w", root.Issue, err)
+			if !rootFenced {
+				key := rootKey(project.ID, root.Issue)
+				if until, ok := o.backoffUntil[key]; ok && now.Before(until) {
+					o.logger.Debug("tracker dependency resolver: root releases in failure backoff", "project", project.ID, "root", root.Issue, "until", until)
+					suppressed[root.Issue] = true
+				} else if err := dependencyTracker.ValidateAssignee(scanCtx, repo, root.ReleaseAssignee); err != nil {
+					if _, limited := rateLimitResume(err, now); limited || scanCtx.Err() != nil {
+						return fmt.Errorf("root #%d release assignee validation failed: %w", root.Issue, err)
+					}
+					// Root-scoped: this root releases nothing, other roots continue.
+					o.backoffUntil[key] = now.Add(o.failureBackoff)
+					suppressed[root.Issue] = true
+					o.logger.Error("tracker dependency resolver: release assignee validation failed", "project", project.ID, "root", root.Issue, "assignee", root.ReleaseAssignee, "scope", "root", "err", err)
 				}
-				// Root-scoped: this root releases nothing, other roots continue.
-				o.backoffUntil[key] = now.Add(o.failureBackoff)
-				suppressed[root.Issue] = true
-				o.logger.Error("tracker dependency resolver: release assignee validation failed", "project", project.ID, "root", root.Issue, "assignee", root.ReleaseAssignee, "scope", "root", "err", err)
 			}
+			rootObservations = append(rootObservations, configuredRootObservation{config: root, issue: rootIssue, fenced: rootFenced})
 		}
-		rootObservations = append(rootObservations, configuredRootObservation{config: root, issue: rootIssue, fenced: rootFenced})
+		return nil
+	}
+	if err := collectRoots(); err != nil {
+		return err
 	}
 
 	var snapshots, fencedSnapshots []rootSnapshot
+	var implicated []int
 	buildSnapshots := func() error {
 		snapshots = make([]rootSnapshot, 0, len(cfg.DependencyRoots))
 		fencedSnapshots = make([]rootSnapshot, 0, len(cfg.DependencyRoots))
@@ -431,8 +441,28 @@ func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord
 				return fmt.Errorf("configured roots exceed maximum of %d dependency edges per project", domain.MaxTrackerDependencyEdgesPerProject)
 			}
 		}
-		if usedCachedChildren && hasCrossRootMembership(append(append([]rootSnapshot{}, snapshots...), fencedSnapshots...)) {
-			// Possibly a stale cached child list; verify live before
+		implicated = nil
+		all := append(append([]rootSnapshot{}, snapshots...), fencedSnapshots...)
+		if hasCrossRootMembership(all) {
+			// A retained (frozen) root may be stale ownership evidence: if a
+			// DONE child silently moved to another root, only a live rebuild
+			// of the retired root can reconcile it.
+			overlap := overlappingIssues(all)
+			for _, root := range rootObservations {
+				if root.retained == nil {
+					continue
+				}
+				for issue := range root.retained.children {
+					if overlap[issue] {
+						implicated = append(implicated, root.config.Issue)
+						break
+					}
+				}
+			}
+		}
+		if (usedCachedChildren || len(implicated) > 0) && hasCrossRootMembership(all) {
+			// Possibly a stale cached child list or frozen retired root;
+			// verify live before
 			// classifying the overlap as ambiguous ownership.
 			return &treeViolationError{msg: "issue appears under more than one configured root"}
 		}
@@ -440,8 +470,17 @@ func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord
 	}
 	if err := buildSnapshots(); err != nil {
 		var violation *treeViolationError
-		if !errors.As(err, &violation) || !usedCachedChildren {
+		if !errors.As(err, &violation) || (!usedCachedChildren && len(implicated) == 0) {
 			return err
+		}
+		for _, root := range implicated {
+			cache.reactivate(root, "ownership_overlap", now)
+			o.logger.Info("tracker dependency resolver: root reactivated", "root", root, "reason", "ownership_overlap")
+		}
+		if len(implicated) > 0 {
+			if err := collectRoots(); err != nil {
+				return err
+			}
 		}
 		// A cached child list may be stale (for example, a sub-issue moved
 		// between parents). Re-walk once with live lists before failing.

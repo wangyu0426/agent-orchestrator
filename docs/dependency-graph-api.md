@@ -134,7 +134,11 @@ same measurements.
 ### Dependency frontier and root lifecycle
 
 `lastCycle.frontier` separates the total historical graph from the active
-scheduling working set. It is derived each cycle and held in memory only.
+scheduling working set. It is a derived count and projection, not an
+incremental scheduler: every cycle still classifies and publishes the full
+graph, including retired roots' frozen history. Retirement only removes the
+per-cycle root reads; it does not eliminate historical work (see the measured
+~11% request reduction below). It is held in memory only.
 
 | Field | Meaning |
 | --- | --- |
@@ -166,7 +170,18 @@ the feed does not report, such as a sub-issue appended to a retired root),
 `change_feed` / `change_feed_overflow` (root or closure node reported changed),
 `evidence_invalidated` / `refresh_failed` (a rolling re-verification found a
 history node no longer verified DONE, or could not read it), `publication_fence`,
-and `child_not_done` (full observation found a child no longer DONE). An
+and `child_not_done` (full observation found a child no longer DONE), and
+`ownership_overlap` (a child of a retained root is also claimed by another root,
+for example after a silent move; the retained root is rebuilt live before the
+graph is classified, other roots keep releasing).
+
+**Audit contract.** Every reactivation drops the cached sub-issue lists of the
+root's members, so the following walk lists membership live, including nested
+parents; completion evidence stays cached. The audit is complete only when a
+cycle finishes that live walk: `lastVerifiedAt` advances then, and the root can
+re-retire only after another full retire window. An audit that fails or runs out
+of observation budget leaves the root active with `reactivationReason` set and
+`lastVerifiedAt` unchanged, and the lists stay dropped for the next cycle. An
 invalidated node reappears as ERROR/BLOCKED/RUNNING in the graph, so already
 running work stays visible; AO never kills or undoes it, and dependents of the
 invalidated node are re-blocked before any further release.

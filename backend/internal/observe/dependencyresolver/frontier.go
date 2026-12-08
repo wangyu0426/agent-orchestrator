@@ -74,6 +74,19 @@ func (c *projectObservationCache) reactivate(root int, reason string, now time.T
 	if lc.state == domain.TrackerDependencyRootRetired {
 		c.stats.reactivated++
 	}
+	// Cached sub-issue lists of the root's members may predate a silent
+	// append or move; the walk this cycle must list them live. Completion
+	// evidence stays cached. If the walk does not finish (budget, provider
+	// failure) the lists stay dropped, and the root cannot re-retire until a
+	// later cycle completes a full live observation: an unsuccessful audit is
+	// never recorded as a completed one (lastVerifiedAt only advances then).
+	if lc.frozen != nil {
+		for issue := range lc.frozen.children {
+			if node, ok := c.nodes[issue]; ok {
+				node.children, node.hasChildren = nil, false
+			}
+		}
+	}
 	lc.state, lc.frozen, lc.completeSince = domain.TrackerDependencyRootActive, nil, time.Time{}
 	lc.reason, lc.reactivatedAt = reason, now
 }
@@ -210,4 +223,18 @@ func (c *projectObservationCache) frontierRoot(snapshot rootSnapshot, counts map
 		root.ReactivatedAt = &at
 	}
 	return root
+}
+
+// overlappingIssues returns children claimed by more than one snapshot.
+func overlappingIssues(snapshots []rootSnapshot) map[int]bool {
+	seen, overlap := make(map[int]bool), make(map[int]bool)
+	for _, snapshot := range snapshots {
+		for issue := range snapshot.children {
+			if seen[issue] {
+				overlap[issue] = true
+			}
+			seen[issue] = true
+		}
+	}
+	return overlap
 }
