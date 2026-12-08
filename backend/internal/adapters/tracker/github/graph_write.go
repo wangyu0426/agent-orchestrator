@@ -151,7 +151,7 @@ func (t *Tracker) GetParentIssue(ctx context.Context, repo domain.TrackerRepo, i
 	if issue <= 0 {
 		return nil, errors.New("github tracker: issue number must be positive")
 	}
-	body, err := t.do(ctx, http.MethodGet, fmt.Sprintf("/repos/%s/%s/issues/%d/parent", owner, repoName, issue), nil)
+	body, _, _, err := t.dependencyGET(ctx, fmt.Sprintf("/repos/%s/%s/issues/%d/parent", owner, repoName, issue))
 	if errors.Is(err, ErrNotFound) {
 		return nil, nil
 	}

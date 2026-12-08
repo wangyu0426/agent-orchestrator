@@ -281,6 +281,11 @@ func TestStrictRevalidationRejectsChangesAfterObservation(t *testing.T) {
 		{name: "no-PR completion under never policy", policy: domain.TrackerNoPRCompletionNever, mutate: func(s *simTracker) { s.issues[400].prs = nil }, want: nil},
 		{name: "no-PR completion under closed-completed policy", policy: domain.TrackerNoPRCompletionClosedCompleted, mutate: func(s *simTracker) { s.issues[400].prs = nil }, want: incidentReady},
 		{name: "candidate assigned to someone else", mutate: func(s *simTracker) { s.issues[411].assignees = []string{"bob"} }, want: []int{410, 419}},
+		{name: "candidate removed from its root", mutate: func(s *simTracker) { s.issues[394].children = removeInt(s.issues[394].children, 411) }, want: []int{410, 419}},
+		{name: "candidate moved under another root", mutate: func(s *simTracker) {
+			s.issues[394].children = removeInt(s.issues[394].children, 411)
+			s.issues[213].children = append(s.issues[213].children, 411)
+		}, want: []int{410, 419}},
 		{name: "candidate closed", mutate: func(s *simTracker) { s.issues[419].state = "closed"; s.issues[419].stateReason = "not_planned" }, want: []int{410, 411}},
 	}
 	for _, tt := range tests {
@@ -317,4 +322,14 @@ func sortInts(values []int) {
 			values[j], values[j-1] = values[j-1], values[j]
 		}
 	}
+}
+
+func removeInt(values []int, drop int) []int {
+	out := values[:0:0]
+	for _, value := range values {
+		if value != drop {
+			out = append(out, value)
+		}
+	}
+	return out
 }

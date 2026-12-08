@@ -132,10 +132,72 @@ func (o *Observer) noteRateLimit(err error, now time.Time) bool {
 // successful assignment evicts the assigned issue.
 type phaseMemo struct {
 	byIssue map[int]ports.GitHubDependencyObservation
+	parents map[int]*ports.GitHubIssueReference
 }
 
 func newPhaseMemo() *phaseMemo {
-	return &phaseMemo{byIssue: make(map[int]ports.GitHubDependencyObservation)}
+	return &phaseMemo{byIssue: make(map[int]ports.GitHubDependencyObservation), parents: make(map[int]*ports.GitHubIssueReference)}
+}
+
+// parentReader is the optional capability used to verify root membership
+// from GitHub at release time. Without it releases fail closed.
+type parentReader interface {
+	GetParentIssue(ctx context.Context, repo domain.TrackerRepo, issue int) (*ports.GitHubIssueReference, error)
+}
+
+// maxMembershipChain bounds the fresh parent walk: a candidate sits at most
+// MaxTrackerDependencyDepth levels below its root, and the walk continues
+// above that root to detect a configured root nested under another one.
+const maxMembershipChain = 2*domain.MaxTrackerDependencyDepth + 1
+
+// verifyMembership re-reads the candidate's sub-issue parent chain from
+// GitHub and confirms it is still in exactly one configured root's tree, the
+// root it was observed under. Observation may use cached child lists of
+// completed parents, so membership is never taken from the snapshot alone.
+// A non-empty reason means the candidate must not be released.
+func (m *phaseMemo) verifyMembership(ctx context.Context, dependencies ports.GitHubDependencyTracker, repo domain.TrackerRepo, candidate, root int, configured map[int]bool) (string, error) {
+	reader, ok := dependencies.(parentReader)
+	if !ok {
+		return "root membership cannot be verified: GitHub sub-issue parent reads are unavailable", nil
+	}
+	var roots []int
+	current := candidate
+	for steps := 0; ; steps++ {
+		if steps >= maxMembershipChain {
+			return fmt.Sprintf("sub-issue parent chain exceeds %d levels", maxMembershipChain), nil
+		}
+		parent, cached := m.parents[current]
+		if !cached {
+			var err error
+			parent, err = reader.GetParentIssue(ctx, repo, current)
+			if err != nil {
+				return "", fmt.Errorf("read sub-issue parent of #%d: %w", current, err)
+			}
+			m.parents[current] = parent
+		}
+		if parent == nil {
+			break
+		}
+		if parent.Number <= 0 || !sameRepo(parent.Repository, repo.Native) {
+			return fmt.Sprintf("issue #%d has an unsupported parent %s#%d", current, parent.Repository, parent.Number), nil
+		}
+		if parent.Number == candidate {
+			return fmt.Sprintf("sub-issue parent chain of #%d is cyclic", candidate), nil
+		}
+		if configured[parent.Number] {
+			roots = append(roots, parent.Number)
+		}
+		current = parent.Number
+	}
+	switch {
+	case len(roots) == 0:
+		return fmt.Sprintf("root membership changed: issue is no longer under configured root #%d", root), nil
+	case len(roots) > 1:
+		return "issue belongs to more than one configured root", nil
+	case roots[0] != root:
+		return fmt.Sprintf("root membership changed: issue moved from configured root #%d to #%d", root, roots[0]), nil
+	}
+	return "", nil
 }
 
 // releaseObserver returns the strict revalidation reader for one candidate.
@@ -242,6 +304,8 @@ type releaseInputs struct {
 // releasePhaseResult summarizes one project's release phase.
 type releasePhaseResult struct {
 	ready, attempted, released, failed, deferred int
+	// fresh holds this phase's strict GitHub reads for cache write-through.
+	fresh map[int]ports.GitHubDependencyObservation
 }
 
 // releasePhase attempts bounded, fair, strictly revalidated releases. A
@@ -292,6 +356,7 @@ func (o *Observer) releasePhase(ctx context.Context, in releaseInputs, now time.
 		IsTrackerDependencyGraphIssueFenced(context.Context, string, int, string) (bool, error)
 	})
 	memo := newPhaseMemo()
+	result.fresh = memo.byIssue
 	stoppedRoots := make(map[int]bool)
 	for _, candidate := range eligible {
 		if result.attempted >= o.maxReleases {
@@ -320,7 +385,7 @@ func (o *Observer) releasePhase(ctx context.Context, in releaseInputs, now time.
 		state := o.candidateState(in.project.ID, candidate.issue)
 		state.lastAttemptAt = attemptAt
 		candidateCtx, cancel := o.withTimeout(ctx, o.candidateTimeout)
-		outcome, err := o.release(candidateCtx, in.project, in.repo, in.dependencies, memo, in.expectedBase, candidate.issue, candidate.body, candidate.assignee, in.cfg.NoPRCompletionPolicy, in.active, in.snapshotID)
+		outcome, err := o.release(candidateCtx, in.project, in.repo, in.dependencies, memo, in.expectedBase, candidate, in.rootIDs, in.cfg.NoPRCompletionPolicy, in.active, in.snapshotID)
 		cancel()
 		if err == nil {
 			state.failures = 0

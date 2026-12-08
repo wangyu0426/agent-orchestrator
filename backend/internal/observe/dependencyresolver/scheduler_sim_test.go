@@ -170,12 +170,18 @@ type simTracker struct {
 	onRelease func()
 	released  bool
 	invalid   map[string]bool
-	addCalls  map[int]int
-	assignErr func(issue int) error
+	// feedOff disables the change feed (ErrIssueChangeFeedUnsupported);
+	// feedOverflow reports ErrIssueChangeFeedOverflow.
+	feedOff      bool
+	feedOverflow bool
+	prChanges    []ports.GitHubIssueChange
+	observed     map[int]int
+	addCalls     map[int]int
+	assignErr    func(issue int) error
 }
 
 func newSimTracker(clock *vclock, latency time.Duration) *simTracker {
-	return &simTracker{clock: clock, latency: latency, repo: "acme/demo", issues: map[int]*simIssue{}, byKind: map[string]int{}, addCalls: map[int]int{}, invalid: map[string]bool{}}
+	return &simTracker{clock: clock, latency: latency, repo: "acme/demo", issues: map[int]*simIssue{}, byKind: map[string]int{}, addCalls: map[int]int{}, invalid: map[string]bool{}, observed: map[int]int{}}
 }
 
 func (s *simTracker) request(ctx context.Context, kind string, issue int) error {
@@ -232,6 +238,7 @@ func (s *simTracker) dependencyIssue(issue *simIssue) ports.GitHubDependencyIssu
 	return ports.GitHubDependencyIssue{
 		Number: issue.number, DatabaseID: int64(issue.number) * 10, Title: fmt.Sprintf("issue %d", issue.number),
 		State: issue.state, StateReason: issue.stateReason, Assignees: append([]string(nil), issue.assignees...),
+		UpdatedAt: issue.updatedAt,
 	}
 }
 
@@ -248,6 +255,21 @@ func (s *simTracker) ListSubIssues(ctx context.Context, _ domain.TrackerRepo, pa
 		out = append(out, s.ref(child))
 	}
 	return out, nil
+}
+
+func (s *simTracker) GetParentIssue(ctx context.Context, _ domain.TrackerRepo, number int) (*ports.GitHubIssueReference, error) {
+	if err := s.request(ctx, "parent", number); err != nil {
+		return nil, err
+	}
+	for parent, issue := range s.issues {
+		for _, child := range issue.children {
+			if child == number {
+				ref := s.ref(parent)
+				return &ref, nil
+			}
+		}
+	}
+	return nil, nil
 }
 
 func (s *simTracker) GetDependencyIssue(ctx context.Context, _ domain.TrackerRepo, number int) (ports.GitHubDependencyIssue, error) {
@@ -271,6 +293,7 @@ func (s *simTracker) ObserveDependencyIssue(ctx context.Context, _ domain.Tracke
 	if err != nil {
 		return ports.GitHubDependencyObservation{}, err
 	}
+	s.observed[number]++
 	for range issue.prs {
 		if err := s.request(ctx, "pull", number); err != nil {
 			return ports.GitHubDependencyObservation{}, err
@@ -318,6 +341,40 @@ func simCompletion(issue *simIssue, expectedBase string) ports.GitHubCompletionE
 	}
 	return ports.GitHubCompletionEvidence{Error: "linked pull request closed without merging", PRNumber: pr.number}
 }
+
+// ListIssueChangesSince models GitHub's issue list feed: one request per page
+// of 100 issues or pull requests updated at or after since.
+func (s *simTracker) ListIssueChangesSince(ctx context.Context, _ domain.TrackerRepo, since time.Time) ([]ports.GitHubIssueChange, error) {
+	if s.feedOff {
+		return nil, ports.ErrIssueChangeFeedUnsupported
+	}
+	if err := s.request(ctx, "feed", 0); err != nil {
+		return nil, err
+	}
+	if s.feedOverflow {
+		return nil, ports.ErrIssueChangeFeedOverflow
+	}
+	var out []ports.GitHubIssueChange
+	for number, issue := range s.issues {
+		if !issue.updatedAt.Before(since) {
+			out = append(out, ports.GitHubIssueChange{Number: number, UpdatedAt: issue.updatedAt})
+		}
+	}
+	for _, change := range s.prChanges {
+		if !change.UpdatedAt.Before(since) {
+			out = append(out, change)
+		}
+	}
+	for page := 100; page < len(out); page += 100 {
+		if err := s.request(ctx, "feed", 0); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
+// touch records a GitHub-visible update so the change feed reports it.
+func (s *simTracker) touch(number int) { s.issues[number].updatedAt = s.clock.Now() }
 
 func (s *simTracker) DefaultBranch(ctx context.Context, _ domain.TrackerRepo) (string, error) {
 	if err := s.request(ctx, "repo", 0); err != nil {
@@ -397,7 +454,7 @@ var (
 // children, historicalDone DONE nodes in total (45 in production), three
 // independent READY lanes, and 18 BLOCKED descendants of those lanes. Every
 // DONE node carries one merged pull request into main, and historical nodes
-// form per-root blocker chains as PoR's milestones do.
+// form short per-root blocker chains as PoR's milestones do.
 func newIncidentSim(clock *vclock, latency time.Duration, historicalDone int) *simTracker {
 	s := newSimTracker(clock, latency)
 	for _, root := range incidentRoots {
@@ -426,7 +483,9 @@ func newIncidentSim(clock *vclock, latency time.Duration, historicalDone int) *s
 	for _, root := range []int{213, 341, 363} {
 		previous := 0
 		for i := 0; i < sizes[root]; i++ {
-			if previous == 0 {
+			// Milestone chains stay short: restart every MaxTrackerDependencyDepth
+			// nodes. Request cost per node does not depend on chain shape.
+			if previous == 0 || i%domain.MaxTrackerDependencyDepth == 0 {
 				s.simDone(next)
 			} else {
 				s.simDone(next, previous)
@@ -592,19 +651,31 @@ func TestIncidentReleasesEveryIndependentReadyLane(t *testing.T) {
 	}
 }
 
-// TestObservationCostGrowsWithCompletedHistory records the pre-repair
-// amplification: every cycle re-observes every historical DONE node, so the
-// steady-state request count grows linearly with completed history.
-func TestObservationCostGrowsWithCompletedHistory(t *testing.T) {
-	var previous int
+// TestObservationCostIsBoundedAsCompletedHistoryGrows is the scalability
+// regression. Before the repair, steady-state cycles re-read all history:
+// 410 / 635 / 1085 requests (4m47s / 7m24.5s / 12m39.5s simulated) at
+// 45 / 90 / 180 DONE. Verified DONE observations are now served from the
+// observation cache, refreshed by a constant number of rolling rechecks, so
+// the steady-state cost no longer depends on completed history.
+func TestObservationCostIsBoundedAsCompletedHistoryGrows(t *testing.T) {
+	var baseline simCycle
 	for _, done := range []int{45, 90, 180} {
-		h := newSimHarness(t, done, Config{ScanTimeout: time.Hour})
-		cycles := h.runCycles(t, 3)
+		h := newSimHarness(t, done, Config{})
+		cycles := h.runCycles(t, 6)
 		steady := cycles[len(cycles)-1]
-		t.Logf("before-repair history done=%d steady-state requests=%d virtual=%s", done, steady.requests, steady.duration)
-		if previous != 0 && steady.requests <= previous {
-			t.Fatalf("done=%d requests=%d, want growth over %d", done, steady.requests, previous)
+		t.Logf("after-repair history done=%d cold=%d requests/%s steady=%d requests/%s", done, cycles[0].requests, cycles[0].duration, steady.requests, steady.duration)
+		if got := h.tracker.assigned(); !equalInts(got, incidentReady) {
+			t.Fatalf("done=%d assigned = %v, want every READY lane released", done, got)
 		}
-		previous = steady.requests
+		if baseline.requests == 0 {
+			baseline = steady
+			continue
+		}
+		if steady.requests != baseline.requests {
+			t.Fatalf("done=%d steady requests = %d, want history-independent %d", done, steady.requests, baseline.requests)
+		}
+	}
+	if baseline.duration >= DefaultScanTimeout/2 {
+		t.Fatalf("steady cycle = %s, want well inside the %s observation budget", baseline.duration, DefaultScanTimeout)
 	}
 }

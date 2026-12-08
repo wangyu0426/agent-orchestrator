@@ -206,6 +206,14 @@ func (f *porChainGitHubFixture) serveHTTP(w http.ResponseWriter, r *http.Request
 		writePoRFixtureJSON(w, f.issuePayload(issue))
 		return
 	}
+	if len(parts) == 6 && parts[5] == "parent" && r.Method == http.MethodGet {
+		if issue < 217 || issue > 219 {
+			http.NotFound(w, r)
+			return
+		}
+		writePoRFixtureJSON(w, f.childPayload(213))
+		return
+	}
 	if len(parts) == 6 && parts[5] == "sub_issues" && r.Method == http.MethodGet {
 		if issue == 213 {
 			writePoRFixtureJSON(w, []map[string]any{

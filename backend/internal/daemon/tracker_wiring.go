@@ -332,6 +332,18 @@ func (t *lazyTracker) AddAssignee(ctx context.Context, repo domain.TrackerRepo, 
 	return dependencies.AddAssignee(ctx, repo, issue, login)
 }
 
+func (t *lazyTracker) ListIssueChangesSince(ctx context.Context, repo domain.TrackerRepo, since time.Time) ([]ports.GitHubIssueChange, error) {
+	tracker, err := t.resolve()
+	if err != nil {
+		return nil, err
+	}
+	feed, ok := tracker.(ports.GitHubIssueChangeFeed)
+	if !ok {
+		return nil, ports.ErrIssueChangeFeedUnsupported
+	}
+	return feed.ListIssueChangesSince(ctx, repo, since)
+}
+
 func (t *lazyTracker) resolve() (ports.Tracker, error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()

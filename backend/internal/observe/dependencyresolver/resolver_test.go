@@ -872,6 +872,17 @@ func (f *resolverFakeTracker) ListSubIssues(_ context.Context, _ domain.TrackerR
 	return append([]ports.GitHubIssueReference(nil), f.children[parent]...), nil
 }
 
+func (f *resolverFakeTracker) GetParentIssue(_ context.Context, _ domain.TrackerRepo, issue int) (*ports.GitHubIssueReference, error) {
+	for parent, children := range f.children {
+		for _, child := range children {
+			if child.Number == issue {
+				return &ports.GitHubIssueReference{Repository: "acme/demo", Number: parent}, nil
+			}
+		}
+	}
+	return nil, nil
+}
+
 func (f *resolverFakeTracker) GetDependencyIssue(_ context.Context, _ domain.TrackerRepo, issue int) (ports.GitHubDependencyIssue, error) {
 	value, ok := f.issues[issue]
 	if !ok {

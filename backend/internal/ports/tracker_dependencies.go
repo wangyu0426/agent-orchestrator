@@ -2,6 +2,8 @@ package ports
 
 import (
 	"context"
+	"errors"
+	"time"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 )
@@ -25,6 +27,10 @@ type GitHubDependencyIssue struct {
 	StateReason   string
 	Assignees     []string
 	IsPullRequest bool
+	// UpdatedAt is GitHub's last-modified time for the issue. It is
+	// informational: dependency edges and linked pull requests can change
+	// without advancing it, so it is never a consistency guarantee.
+	UpdatedAt time.Time
 }
 
 // GitHubCompletionEvidence is conservative evidence for whether an issue can
@@ -57,6 +63,31 @@ type GitHubDependencyTracker interface {
 	DefaultBranch(ctx context.Context, repo domain.TrackerRepo) (string, error)
 	ValidateAssignee(ctx context.Context, repo domain.TrackerRepo, login string) error
 	AddAssignee(ctx context.Context, repo domain.TrackerRepo, issue int, login string) (GitHubDependencyIssue, error)
+}
+
+// GitHubIssueChange is one issue or pull request reported by the repository
+// change feed. ClosesIssues lists same-repository issues a pull request body
+// references with a closing keyword.
+type GitHubIssueChange struct {
+	Number        int
+	IsPullRequest bool
+	UpdatedAt     time.Time
+	ClosesIssues  []int
+}
+
+var (
+	// ErrIssueChangeFeedOverflow means more changes exist than the feed's page
+	// bound; callers must treat every cached observation as stale.
+	ErrIssueChangeFeedOverflow = errors.New("github tracker: issue change feed exceeded its page bound")
+	// ErrIssueChangeFeedUnsupported means the configured tracker has no feed.
+	ErrIssueChangeFeedUnsupported = errors.New("github tracker: issue change feed is unavailable")
+)
+
+// GitHubIssueChangeFeed is an optional capability listing repository issues
+// and pull requests updated since a time. It is an invalidation hint for
+// cached observations only, never evidence that something did not change.
+type GitHubIssueChangeFeed interface {
+	ListIssueChangesSince(ctx context.Context, repo domain.TrackerRepo, since time.Time) ([]GitHubIssueChange, error)
 }
 
 // GitHubDependencyGraphWriter is the deliberately narrow write capability
