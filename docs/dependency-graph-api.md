@@ -13,6 +13,9 @@ evidence such as a linked PR number or verified merge commit SHA. Issue bodies,
 assignee lists, credentials, and raw provider responses are omitted. No field
 specifies a next issue or release order.
 
+For a per-issue read model that joins this graph with PR, check, review, and
+session evidence, see [roadmap-api.md](roadmap-api.md).
+
 ## Snapshot and freshness fields
 
 - `snapshotId` and `observedAt` identify the last complete graph observation.

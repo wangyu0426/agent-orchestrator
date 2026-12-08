@@ -5739,6 +5739,109 @@ paths:
       summary: Remember project permissions for future sessions
       tags:
       - projects
+  /api/v1/projects/{id}/roadmap:
+    get:
+      operationId: getProjectRoadmap
+      parameters:
+      - description: Project identifier (registry key).
+        in: path
+        name: id
+        required: true
+        schema:
+          description: Project identifier (registry key).
+          type: string
+      - description: Restrict to this issue and everything reachable from it through
+          parent and blocked_by edges.
+        in: query
+        name: root
+        schema:
+          description: Restrict to this issue and everything reachable from it through
+            parent and blocked_by edges.
+          minimum: 1
+          type: integer
+      - description: Maximum issues returned (default 100).
+        in: query
+        name: limit
+        schema:
+          description: Maximum issues returned (default 100).
+          maximum: 200
+          minimum: 1
+          type: integer
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RoadmapSnapshot'
+          description: OK
+        "400":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Bad Request
+        "404":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Found
+        "500":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Internal Server Error
+      summary: Read the bounded, versioned roadmap snapshot for one project
+      tags:
+      - projects
+  /api/v1/projects/{id}/roadmap/issues/{number}:
+    get:
+      operationId: getProjectRoadmapIssue
+      parameters:
+      - description: Project identifier (registry key).
+        in: path
+        name: id
+        required: true
+        schema:
+          description: Project identifier (registry key).
+          type: string
+      - description: GitHub issue number present in the stored dependency graph.
+        in: path
+        name: number
+        required: true
+        schema:
+          description: GitHub issue number present in the stored dependency graph.
+          minimum: 1
+          type: integer
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RoadmapIssueDetail'
+          description: OK
+        "400":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Bad Request
+        "404":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Found
+        "500":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Internal Server Error
+      summary: Read one roadmap issue with attempts, pull requests, and stage evidence
+      tags:
+      - projects
   /api/v1/projects/{id}/scheduled-intakes:
     get:
       operationId: listProjectScheduledIntakes
@@ -24786,6 +24889,360 @@ components:
       - review
       - reviews
       - reviewerHandleId
+      type: object
+    RoadmapAttempt:
+      properties:
+        activityState:
+          type: string
+        createdAt:
+          format: date-time
+          type: string
+        harness:
+          type: string
+        implementation:
+          $ref: '#/components/schemas/RoadmapStageEvidence'
+        isTerminated:
+          type: boolean
+        pullRequests:
+          items:
+            $ref: '#/components/schemas/RoadmapPullRequest'
+          type: array
+        pullRequestsTruncated:
+          type: boolean
+        sessionId:
+          type: string
+      required:
+      - sessionId
+      - createdAt
+      - isTerminated
+      - implementation
+      - pullRequests
+      - pullRequestsTruncated
+      type: object
+    RoadmapBounds:
+      properties:
+        limit:
+          type: integer
+        returnedIssues:
+          type: integer
+        totalIssues:
+          type: integer
+        truncated:
+          type: boolean
+      required:
+      - limit
+      - totalIssues
+      - returnedIssues
+      - truncated
+      type: object
+    RoadmapGraphStatus:
+      properties:
+        complete:
+          type: boolean
+        freshness:
+          enum:
+          - fresh
+          - stale
+          - unavailable
+          type: string
+        lastAttemptAt:
+          format: date-time
+          type:
+          - "null"
+          - string
+        lastScanError:
+          type: string
+        observedAt:
+          format: date-time
+          type:
+          - "null"
+          - string
+        snapshotId:
+          type: string
+        staleReason:
+          type: string
+      required:
+      - freshness
+      - complete
+      type: object
+    RoadmapIssueDetail:
+      properties:
+        attempts:
+          items:
+            $ref: '#/components/schemas/RoadmapAttempt'
+          type: array
+        attemptsTruncated:
+          type: boolean
+        attemptsUnavailable:
+          type: integer
+        graph:
+          $ref: '#/components/schemas/RoadmapGraphStatus'
+        issue:
+          $ref: '#/components/schemas/RoadmapIssueSummary'
+        projectId:
+          type: string
+        version:
+          enum:
+          - roadmap.v1
+          type: string
+      required:
+      - version
+      - projectId
+      - graph
+      - issue
+      - attempts
+      - attemptsUnavailable
+      - attemptsTruncated
+      type: object
+    RoadmapIssueSummary:
+      properties:
+        attemptCount:
+          type: integer
+        attemptsTruncated:
+          type: boolean
+        attemptsUnavailable:
+          type: integer
+        blockedBy:
+          items:
+            type: integer
+          type: array
+        blockers:
+          items:
+            type: string
+          type: array
+        dispatch:
+          enum:
+          - undispatched
+          - dispatched
+          type: string
+        issueState:
+          type: string
+        number:
+          minimum: 1
+          type: integer
+        parentIssue:
+          minimum: 1
+          type: integer
+        pullRequestCount:
+          type: integer
+        pullRequestsTruncated:
+          type: boolean
+        reason:
+          type: string
+        releaseEligible:
+          type: boolean
+        resolverState:
+          enum:
+          - READY
+          - BLOCKED
+          - RUNNING
+          - DONE
+          - ERROR
+          type: string
+        scope:
+          enum:
+          - child
+          - prerequisite
+          - root
+          type: string
+        stages:
+          items:
+            $ref: '#/components/schemas/RoadmapStageEvidence'
+          type: array
+        title:
+          type: string
+      required:
+      - number
+      - issueState
+      - scope
+      - blockedBy
+      - resolverState
+      - releaseEligible
+      - reason
+      - blockers
+      - dispatch
+      - attemptCount
+      - pullRequestCount
+      - attemptsUnavailable
+      - attemptsTruncated
+      - pullRequestsTruncated
+      - stages
+      type: object
+    RoadmapPullRequest:
+      properties:
+        baseBranch:
+          type: string
+        headSha:
+          type: string
+        mergeCommitSha:
+          type: string
+        number:
+          minimum: 1
+          type: integer
+        observedAt:
+          format: date-time
+          type:
+          - "null"
+          - string
+        repository:
+          type: string
+        reviewRuns:
+          items:
+            $ref: '#/components/schemas/RoadmapReviewRun'
+          type: array
+        reviewRunsTruncated:
+          type: boolean
+        stages:
+          items:
+            $ref: '#/components/schemas/RoadmapStageEvidence'
+          type: array
+        state:
+          enum:
+          - draft
+          - open
+          - merged
+          - closed
+          type: string
+      required:
+      - number
+      - state
+      - stages
+      - reviewRuns
+      - reviewRunsTruncated
+      type: object
+    RoadmapReviewRun:
+      properties:
+        completedAt:
+          format: date-time
+          type:
+          - "null"
+          - string
+        createdAt:
+          format: date-time
+          type: string
+        githubReviewState:
+          type: string
+        headCurrent:
+          type: boolean
+        id:
+          type: string
+        reviewerHarness:
+          type: string
+        status:
+          type: string
+        targetSha:
+          type: string
+        triggerSource:
+          type: string
+        verdict:
+          type: string
+      required:
+      - id
+      - reviewerHarness
+      - targetSha
+      - headCurrent
+      - status
+      - triggerSource
+      - createdAt
+      type: object
+    RoadmapRoot:
+      properties:
+        inSnapshot:
+          type: boolean
+        issue:
+          minimum: 1
+          type: integer
+      required:
+      - issue
+      - inSnapshot
+      type: object
+    RoadmapSnapshot:
+      properties:
+        bounds:
+          $ref: '#/components/schemas/RoadmapBounds'
+        edges:
+          items:
+            $ref: '#/components/schemas/TrackerDependencyGraphEdge'
+          type: array
+        graph:
+          $ref: '#/components/schemas/RoadmapGraphStatus'
+        issues:
+          items:
+            $ref: '#/components/schemas/RoadmapIssueSummary'
+          type: array
+        projectId:
+          type: string
+        roots:
+          items:
+            $ref: '#/components/schemas/RoadmapRoot'
+          type: array
+        selectedRoot:
+          type:
+          - "null"
+          - integer
+        version:
+          enum:
+          - roadmap.v1
+          type: string
+      required:
+      - version
+      - projectId
+      - graph
+      - roots
+      - bounds
+      - issues
+      - edges
+      type: object
+    RoadmapStageEvidence:
+      properties:
+        evidenceState:
+          enum:
+          - current
+          - stale
+          - partial
+          - unknown
+          - error
+          type: string
+        facts:
+          additionalProperties:
+            type: integer
+          type: object
+        headSha:
+          type: string
+        observedAt:
+          format: date-time
+          type:
+          - "null"
+          - string
+        reason:
+          type: string
+        stage:
+          enum:
+          - intake
+          - implementation
+          - build_test
+          - review
+          - comments_rework
+          - ci
+          - human_gate
+          - merge
+          type: string
+        status:
+          enum:
+          - not_applicable
+          - unknown
+          - pending
+          - active
+          - passed
+          - attention
+          - failed
+          - error
+          type: string
+      required:
+      - stage
+      - status
+      - evidenceState
+      - reason
       type: object
     RoleOverride:
       properties:

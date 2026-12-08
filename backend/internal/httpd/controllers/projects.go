@@ -24,6 +24,7 @@ type ProjectsController struct {
 	Mgr                  projectsvc.Manager
 	DependencyGraphs     DependencyGraphService
 	DependencyGraphPlans DependencyGraphPlannerService
+	Roadmap              RoadmapService
 	ScheduledIntakes     ScheduledIntakeService
 	IntakeOwnerDigest    [32]byte
 }
@@ -45,6 +46,8 @@ func (c *ProjectsController) Register(r chi.Router) {
 	r.Get("/projects/{id}/dependency-graph/operations/by-key/{idempotencyKey}", c.dependencyGraphOperationByKey)
 	r.Get("/projects/{id}/dependency-graph/operations/{operationID}", c.dependencyGraphOperation)
 	r.Post("/projects/{id}/dependency-graph/operations/{operationID}/recover", c.recoverDependencyGraphOperation)
+	r.Get("/projects/{id}/roadmap", c.roadmap)
+	r.Get("/projects/{id}/roadmap/issues/{number}", c.roadmapIssue)
 	r.Get("/scheduled-intakes", c.listScheduledIntakes)
 	r.Get("/projects/{id}/scheduled-intakes", c.listProjectScheduledIntakes)
 	r.Post("/projects/{id}/scheduled-intakes", c.createScheduledIntake)

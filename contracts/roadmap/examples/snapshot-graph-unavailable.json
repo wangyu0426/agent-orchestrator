@@ -1,0 +1,22 @@
+{
+  "version": "roadmap.v1",
+  "projectId": "demo",
+  "graph": {
+    "freshness": "unavailable",
+    "complete": false
+  },
+  "roots": [
+    {
+      "issue": 100,
+      "inSnapshot": false
+    }
+  ],
+  "bounds": {
+    "limit": 100,
+    "totalIssues": 0,
+    "returnedIssues": 0,
+    "truncated": false
+  },
+  "issues": [],
+  "edges": []
+}

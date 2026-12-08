@@ -1,0 +1,561 @@
+{
+  "version": "roadmap.v1",
+  "projectId": "demo",
+  "graph": {
+    "freshness": "fresh",
+    "complete": true,
+    "snapshotId": "snap-1",
+    "observedAt": "2026-12-01T01:00:00Z",
+    "lastAttemptAt": "2026-12-01T01:00:00Z"
+  },
+  "roots": [
+    {
+      "issue": 100,
+      "inSnapshot": true
+    }
+  ],
+  "bounds": {
+    "limit": 100,
+    "totalIssues": 6,
+    "returnedIssues": 6,
+    "truncated": false
+  },
+  "issues": [
+    {
+      "number": 100,
+      "title": "Issue 100",
+      "issueState": "open",
+      "scope": "root",
+      "blockedBy": [],
+      "resolverState": "BLOCKED",
+      "releaseEligible": false,
+      "reason": "blocked",
+      "blockers": [],
+      "dispatch": "undispatched",
+      "attemptCount": 0,
+      "pullRequestCount": 0,
+      "attemptsUnavailable": 0,
+      "attemptsTruncated": false,
+      "pullRequestsTruncated": false,
+      "stages": [
+        {
+          "stage": "intake",
+          "status": "not_applicable",
+          "evidenceState": "current",
+          "reason": "discovery_root",
+          "observedAt": "2026-12-01T01:00:00Z"
+        },
+        {
+          "stage": "implementation",
+          "status": "not_applicable",
+          "evidenceState": "current",
+          "reason": "discovery_root"
+        },
+        {
+          "stage": "build_test",
+          "status": "not_applicable",
+          "evidenceState": "current",
+          "reason": "discovery_root"
+        },
+        {
+          "stage": "review",
+          "status": "not_applicable",
+          "evidenceState": "current",
+          "reason": "discovery_root"
+        },
+        {
+          "stage": "comments_rework",
+          "status": "not_applicable",
+          "evidenceState": "current",
+          "reason": "discovery_root"
+        },
+        {
+          "stage": "ci",
+          "status": "not_applicable",
+          "evidenceState": "current",
+          "reason": "discovery_root"
+        },
+        {
+          "stage": "human_gate",
+          "status": "not_applicable",
+          "evidenceState": "current",
+          "reason": "discovery_root"
+        },
+        {
+          "stage": "merge",
+          "status": "not_applicable",
+          "evidenceState": "current",
+          "reason": "discovery_root"
+        }
+      ]
+    },
+    {
+      "number": 101,
+      "title": "Issue 101",
+      "issueState": "open",
+      "scope": "child",
+      "parentIssue": 100,
+      "blockedBy": [],
+      "resolverState": "DONE",
+      "releaseEligible": false,
+      "reason": "done",
+      "blockers": [],
+      "dispatch": "dispatched",
+      "attemptCount": 1,
+      "pullRequestCount": 1,
+      "attemptsUnavailable": 0,
+      "attemptsTruncated": false,
+      "pullRequestsTruncated": false,
+      "stages": [
+        {
+          "stage": "intake",
+          "status": "passed",
+          "evidenceState": "current",
+          "reason": "completed",
+          "observedAt": "2026-12-01T01:00:00Z"
+        },
+        {
+          "stage": "implementation",
+          "status": "passed",
+          "evidenceState": "current",
+          "reason": "pull_request_opened",
+          "observedAt": "2026-12-01T02:00:00Z"
+        },
+        {
+          "stage": "build_test",
+          "status": "passed",
+          "evidenceState": "current",
+          "reason": "checks_passed",
+          "headSha": "m1",
+          "observedAt": "2026-12-01T02:00:00Z",
+          "facts": {
+            "cancelled": 0,
+            "checks_on_head": 1,
+            "checks_other_head": 0,
+            "checks_unattributed": 0,
+            "failed": 0,
+            "passed": 1,
+            "pending": 0,
+            "skipped": 0,
+            "unknown": 0
+          }
+        },
+        {
+          "stage": "review",
+          "status": "pending",
+          "evidenceState": "current",
+          "reason": "no_review_run",
+          "headSha": "m1",
+          "facts": {
+            "review_runs": 0,
+            "review_runs_on_head": 0,
+            "review_runs_unattributed": 0
+          }
+        },
+        {
+          "stage": "comments_rework",
+          "status": "passed",
+          "evidenceState": "current",
+          "reason": "no_unresolved_comments",
+          "headSha": "m1",
+          "observedAt": "2026-12-01T02:00:00Z",
+          "facts": {
+            "changes_requested_older_heads": 0,
+            "changes_requested_on_head": 0,
+            "changes_requested_unattributed": 0,
+            "feedback_active": 0,
+            "threads_total": 0,
+            "threads_unresolved": 0
+          }
+        },
+        {
+          "stage": "ci",
+          "status": "passed",
+          "evidenceState": "current",
+          "reason": "ci_passing",
+          "headSha": "m1",
+          "observedAt": "2026-12-01T02:00:00Z"
+        },
+        {
+          "stage": "human_gate",
+          "status": "passed",
+          "evidenceState": "current",
+          "reason": "merged",
+          "headSha": "m1",
+          "observedAt": "2026-12-01T02:00:00Z"
+        },
+        {
+          "stage": "merge",
+          "status": "passed",
+          "evidenceState": "current",
+          "reason": "merged",
+          "headSha": "m1",
+          "observedAt": "2026-12-01T02:00:00Z"
+        }
+      ]
+    },
+    {
+      "number": 102,
+      "title": "Issue 102",
+      "issueState": "open",
+      "scope": "child",
+      "parentIssue": 100,
+      "blockedBy": [
+        104
+      ],
+      "resolverState": "RUNNING",
+      "releaseEligible": false,
+      "reason": "running",
+      "blockers": [],
+      "dispatch": "dispatched",
+      "attemptCount": 2,
+      "pullRequestCount": 2,
+      "attemptsUnavailable": 0,
+      "attemptsTruncated": false,
+      "pullRequestsTruncated": false,
+      "stages": [
+        {
+          "stage": "intake",
+          "status": "passed",
+          "evidenceState": "current",
+          "reason": "dispatched",
+          "observedAt": "2026-12-01T01:00:00Z"
+        },
+        {
+          "stage": "implementation",
+          "status": "passed",
+          "evidenceState": "current",
+          "reason": "pull_request_opened",
+          "observedAt": "2026-12-01T08:00:00Z"
+        },
+        {
+          "stage": "build_test",
+          "status": "active",
+          "evidenceState": "current",
+          "reason": "checks_running",
+          "headSha": "head2",
+          "observedAt": "2026-12-01T08:00:00Z",
+          "facts": {
+            "cancelled": 0,
+            "checks_on_head": 2,
+            "checks_other_head": 1,
+            "checks_unattributed": 0,
+            "failed": 0,
+            "passed": 1,
+            "pending": 1,
+            "skipped": 0,
+            "unknown": 0
+          }
+        },
+        {
+          "stage": "review",
+          "status": "passed",
+          "evidenceState": "current",
+          "reason": "approved_on_head",
+          "headSha": "head2",
+          "observedAt": "2026-12-01T08:00:00Z",
+          "facts": {
+            "review_runs": 3,
+            "review_runs_on_head": 2,
+            "review_runs_unattributed": 0,
+            "reviewers_on_head": 1
+          }
+        },
+        {
+          "stage": "comments_rework",
+          "status": "attention",
+          "evidenceState": "partial",
+          "reason": "unresolved_comments",
+          "headSha": "head2",
+          "observedAt": "2026-12-01T08:00:00Z",
+          "facts": {
+            "changes_requested_older_heads": 1,
+            "changes_requested_on_head": 0,
+            "changes_requested_unattributed": 0,
+            "feedback_active": 0,
+            "threads_total": 2,
+            "threads_unresolved": 1
+          }
+        },
+        {
+          "stage": "ci",
+          "status": "active",
+          "evidenceState": "current",
+          "reason": "ci_pending",
+          "headSha": "head2",
+          "observedAt": "2026-12-01T08:00:00Z"
+        },
+        {
+          "stage": "human_gate",
+          "status": "pending",
+          "evidenceState": "stale",
+          "reason": "approval_on_older_head",
+          "headSha": "head2",
+          "observedAt": "2026-12-01T08:00:00Z",
+          "facts": {
+            "approved_older_head": 1,
+            "approved_on_head": 0,
+            "changes_requested_on_head": 0,
+            "changes_requested_unattributed": 0,
+            "human_reviewers": 2,
+            "verdicts_unattributed": 0
+          }
+        },
+        {
+          "stage": "merge",
+          "status": "attention",
+          "evidenceState": "current",
+          "reason": "merge_blocked",
+          "headSha": "head2",
+          "observedAt": "2026-12-01T08:00:00Z"
+        }
+      ]
+    },
+    {
+      "number": 103,
+      "title": "Issue 103",
+      "issueState": "open",
+      "scope": "child",
+      "parentIssue": 100,
+      "blockedBy": [
+        101,
+        102
+      ],
+      "resolverState": "BLOCKED",
+      "releaseEligible": false,
+      "reason": "blocked",
+      "blockers": [],
+      "dispatch": "undispatched",
+      "attemptCount": 0,
+      "pullRequestCount": 0,
+      "attemptsUnavailable": 0,
+      "attemptsTruncated": false,
+      "pullRequestsTruncated": false,
+      "stages": [
+        {
+          "stage": "intake",
+          "status": "pending",
+          "evidenceState": "current",
+          "reason": "blocked_by_prerequisites",
+          "observedAt": "2026-12-01T01:00:00Z"
+        },
+        {
+          "stage": "implementation",
+          "status": "pending",
+          "evidenceState": "current",
+          "reason": "not_started"
+        },
+        {
+          "stage": "build_test",
+          "status": "pending",
+          "evidenceState": "current",
+          "reason": "not_started"
+        },
+        {
+          "stage": "review",
+          "status": "pending",
+          "evidenceState": "current",
+          "reason": "not_started"
+        },
+        {
+          "stage": "comments_rework",
+          "status": "pending",
+          "evidenceState": "current",
+          "reason": "not_started"
+        },
+        {
+          "stage": "ci",
+          "status": "pending",
+          "evidenceState": "current",
+          "reason": "not_started"
+        },
+        {
+          "stage": "human_gate",
+          "status": "pending",
+          "evidenceState": "current",
+          "reason": "not_started"
+        },
+        {
+          "stage": "merge",
+          "status": "pending",
+          "evidenceState": "current",
+          "reason": "not_started"
+        }
+      ]
+    },
+    {
+      "number": 104,
+      "title": "Issue 104",
+      "issueState": "open",
+      "scope": "prerequisite",
+      "blockedBy": [],
+      "resolverState": "DONE",
+      "releaseEligible": false,
+      "reason": "done",
+      "blockers": [],
+      "dispatch": "undispatched",
+      "attemptCount": 0,
+      "pullRequestCount": 0,
+      "attemptsUnavailable": 0,
+      "attemptsTruncated": false,
+      "pullRequestsTruncated": false,
+      "stages": [
+        {
+          "stage": "intake",
+          "status": "passed",
+          "evidenceState": "current",
+          "reason": "completed",
+          "observedAt": "2026-12-01T01:00:00Z"
+        },
+        {
+          "stage": "implementation",
+          "status": "not_applicable",
+          "evidenceState": "current",
+          "reason": "completed_without_pull_request"
+        },
+        {
+          "stage": "build_test",
+          "status": "not_applicable",
+          "evidenceState": "current",
+          "reason": "completed_without_pull_request"
+        },
+        {
+          "stage": "review",
+          "status": "not_applicable",
+          "evidenceState": "current",
+          "reason": "completed_without_pull_request"
+        },
+        {
+          "stage": "comments_rework",
+          "status": "not_applicable",
+          "evidenceState": "current",
+          "reason": "completed_without_pull_request"
+        },
+        {
+          "stage": "ci",
+          "status": "not_applicable",
+          "evidenceState": "current",
+          "reason": "completed_without_pull_request"
+        },
+        {
+          "stage": "human_gate",
+          "status": "not_applicable",
+          "evidenceState": "current",
+          "reason": "completed_without_pull_request"
+        },
+        {
+          "stage": "merge",
+          "status": "not_applicable",
+          "evidenceState": "current",
+          "reason": "completed_without_pull_request"
+        }
+      ]
+    },
+    {
+      "number": 105,
+      "title": "Issue 105",
+      "issueState": "open",
+      "scope": "child",
+      "parentIssue": 100,
+      "blockedBy": [],
+      "resolverState": "READY",
+      "releaseEligible": true,
+      "reason": "ready",
+      "blockers": [],
+      "dispatch": "undispatched",
+      "attemptCount": 0,
+      "pullRequestCount": 0,
+      "attemptsUnavailable": 0,
+      "attemptsTruncated": false,
+      "pullRequestsTruncated": false,
+      "stages": [
+        {
+          "stage": "intake",
+          "status": "pending",
+          "evidenceState": "current",
+          "reason": "awaiting_dispatch",
+          "observedAt": "2026-12-01T01:00:00Z"
+        },
+        {
+          "stage": "implementation",
+          "status": "pending",
+          "evidenceState": "current",
+          "reason": "not_started"
+        },
+        {
+          "stage": "build_test",
+          "status": "pending",
+          "evidenceState": "current",
+          "reason": "not_started"
+        },
+        {
+          "stage": "review",
+          "status": "pending",
+          "evidenceState": "current",
+          "reason": "not_started"
+        },
+        {
+          "stage": "comments_rework",
+          "status": "pending",
+          "evidenceState": "current",
+          "reason": "not_started"
+        },
+        {
+          "stage": "ci",
+          "status": "pending",
+          "evidenceState": "current",
+          "reason": "not_started"
+        },
+        {
+          "stage": "human_gate",
+          "status": "pending",
+          "evidenceState": "current",
+          "reason": "not_started"
+        },
+        {
+          "stage": "merge",
+          "status": "pending",
+          "evidenceState": "current",
+          "reason": "not_started"
+        }
+      ]
+    }
+  ],
+  "edges": [
+    {
+      "fromIssue": 100,
+      "toIssue": 101,
+      "kind": "parent"
+    },
+    {
+      "fromIssue": 100,
+      "toIssue": 102,
+      "kind": "parent"
+    },
+    {
+      "fromIssue": 100,
+      "toIssue": 103,
+      "kind": "parent"
+    },
+    {
+      "fromIssue": 100,
+      "toIssue": 105,
+      "kind": "parent"
+    },
+    {
+      "fromIssue": 102,
+      "toIssue": 104,
+      "kind": "blocked_by"
+    },
+    {
+      "fromIssue": 103,
+      "toIssue": 101,
+      "kind": "blocked_by"
+    },
+    {
+      "fromIssue": 103,
+      "toIssue": 102,
+      "kind": "blocked_by"
+    }
+  ]
+}

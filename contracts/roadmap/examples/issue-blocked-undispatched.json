@@ -1,0 +1,86 @@
+{
+  "version": "roadmap.v1",
+  "projectId": "demo",
+  "graph": {
+    "freshness": "fresh",
+    "complete": true,
+    "snapshotId": "snap-1",
+    "observedAt": "2026-12-01T01:00:00Z",
+    "lastAttemptAt": "2026-12-01T01:00:00Z"
+  },
+  "issue": {
+    "number": 103,
+    "title": "Issue 103",
+    "issueState": "open",
+    "scope": "child",
+    "parentIssue": 100,
+    "blockedBy": [
+      101,
+      102
+    ],
+    "resolverState": "BLOCKED",
+    "releaseEligible": false,
+    "reason": "blocked",
+    "blockers": [],
+    "dispatch": "undispatched",
+    "attemptCount": 0,
+    "pullRequestCount": 0,
+    "attemptsUnavailable": 0,
+    "attemptsTruncated": false,
+    "pullRequestsTruncated": false,
+    "stages": [
+      {
+        "stage": "intake",
+        "status": "pending",
+        "evidenceState": "current",
+        "reason": "blocked_by_prerequisites",
+        "observedAt": "2026-12-01T01:00:00Z"
+      },
+      {
+        "stage": "implementation",
+        "status": "pending",
+        "evidenceState": "current",
+        "reason": "not_started"
+      },
+      {
+        "stage": "build_test",
+        "status": "pending",
+        "evidenceState": "current",
+        "reason": "not_started"
+      },
+      {
+        "stage": "review",
+        "status": "pending",
+        "evidenceState": "current",
+        "reason": "not_started"
+      },
+      {
+        "stage": "comments_rework",
+        "status": "pending",
+        "evidenceState": "current",
+        "reason": "not_started"
+      },
+      {
+        "stage": "ci",
+        "status": "pending",
+        "evidenceState": "current",
+        "reason": "not_started"
+      },
+      {
+        "stage": "human_gate",
+        "status": "pending",
+        "evidenceState": "current",
+        "reason": "not_started"
+      },
+      {
+        "stage": "merge",
+        "status": "pending",
+        "evidenceState": "current",
+        "reason": "not_started"
+      }
+    ]
+  },
+  "attempts": [],
+  "attemptsUnavailable": 0,
+  "attemptsTruncated": false
+}
