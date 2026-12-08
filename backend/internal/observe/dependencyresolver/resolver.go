@@ -309,6 +309,9 @@ func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord
 	cache := o.observationCache(project.ID, observationCacheKey{
 		repository: strings.ToLower(repo.Native), expectedBase: expectedBase, policy: cfg.NoPRCompletionPolicy,
 	})
+	// Publish the cache's statistics on every return path, including failed
+	// cycles, so the status never reports a feed state outside its enum.
+	defer func() { cycle.cache = cache.stats }()
 	if err := cache.beginCycle(scanCtx, dependencyTracker, repo, o.rollingRechecks, now); err != nil {
 		return fmt.Errorf("observation change feed: %w", err)
 	}
@@ -517,6 +520,7 @@ func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord
 			NoPRCompletionPolicy: cfg.NoPRCompletionPolicy,
 		})
 		if err := snapshotStore.SaveTrackerDependencyGraphSnapshot(ctx, project.ID, stored); err != nil {
+			cycle.partialReason = "snapshot not persisted: " + safeScanError(err)
 			o.logger.Error("tracker dependency resolver: could not persist complete graph snapshot", "project", project.ID, "snapshot", snapshotID, "err", err)
 			o.recordScanFailure(ctx, project.ID, o.clock().UTC(), err)
 		}
@@ -531,11 +535,12 @@ func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord
 		rootIDs: rootIDs, suppressed: suppressed,
 	}, now)
 	cache.refreshFromRelease(released.fresh)
-	cycle.release, cycle.releaseErr, cycle.cache = released, err, cache.stats
+	cycle.release, cycle.releaseErr = released, err
 	if err != nil {
 		return err
 	}
 	if hasFencedRoot {
+		cycle.partialReason = "a configured root overlaps a fenced dependency graph publication"
 		return errors.New("one or more configured roots overlap a fenced dependency graph; project snapshot is incomplete")
 	}
 	return nil
@@ -894,7 +899,7 @@ func CheckAdmissionWithPolicy(ctx context.Context, dependencies ports.GitHubDepe
 // if it is still a member, READY, open and unowned does it add the release
 // assignee. Nothing read during observation, and nothing cached across
 // cycles, can authorize an assignment.
-func (o *Observer) release(ctx context.Context, project domain.ProjectRecord, repo domain.TrackerRepo, dependencies ports.GitHubDependencyTracker, memo *phaseMemo, expectedBase string, candidate releaseCandidate, configuredRoots map[int]bool, noPRPolicy domain.TrackerNoPRCompletionPolicy, active map[string]bool, snapshot string) (string, error) {
+func (o *Observer) release(ctx context.Context, project domain.ProjectRecord, repo domain.TrackerRepo, dependencies ports.GitHubDependencyTracker, memo *candidateMemo, expectedBase string, candidate releaseCandidate, configuredRoots map[int]bool, noPRPolicy domain.TrackerNoPRCompletionPolicy, active map[string]bool, snapshot string) (string, error) {
 	issue, issueBody, login := candidate.issue, candidate.body, candidate.assignee
 	if gate, ok := o.store.(interface {
 		AcquireTrackerDependencyGraphIssueGate(context.Context, string, int, string) (func(), bool, error)

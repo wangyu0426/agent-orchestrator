@@ -38,9 +38,13 @@ type projectStatus struct {
 
 // cycleRecord collects one project cycle's measurements as it runs.
 type cycleRecord struct {
-	startedAt       time.Time
-	requests        *ports.TrackerRequestCounter
-	observed        bool
+	startedAt time.Time
+	requests  *ports.TrackerRequestCounter
+	observed  bool
+	// partial: observation and releases completed for unfenced roots, but no
+	// project snapshot was published because a root overlaps a fenced graph
+	// publication.
+	partialReason   string
 	observeDoneAt   time.Time
 	observeRequests int64
 	release         releasePhaseResult
@@ -98,6 +102,8 @@ func (o *Observer) finishProjectCycle(ctx context.Context, projectID string, cyc
 	}
 	if err != nil {
 		summary.Error = safeScanError(err)
+	} else if cycle.partialReason != "" {
+		summary.Error = cycle.partialReason
 	}
 	observeEnd := finishedAt
 	switch {
@@ -109,8 +115,13 @@ func (o *Observer) finishProjectCycle(ctx context.Context, projectID string, cyc
 		summary.ObserveRequests = cycle.observeRequests
 		summary.ReleaseRequests = cycle.requests.Load() - cycle.observeRequests
 		summary.ReleaseMillis = finishedAt.Sub(observeEnd).Milliseconds()
-		if cycle.releaseErr != nil {
+		switch {
+		case cycle.releaseErr != nil:
 			summary.Outcome = domain.TrackerDependencySchedulerCycleReleaseFailed
+		case cycle.partialReason != "" || err != nil:
+			// An error after a complete observation that is not a release
+			// failure still means the cycle did not complete cleanly.
+			summary.Outcome = domain.TrackerDependencySchedulerCyclePartial
 		}
 	}
 	summary.ObserveMillis = observeEnd.Sub(cycle.startedAt).Milliseconds()
@@ -119,6 +130,10 @@ func (o *Observer) finishProjectCycle(ctx context.Context, projectID string, cyc
 	summary.Released = cycle.release.released
 	summary.Failed = cycle.release.failed
 	summary.Deferred = cycle.release.deferred
+	if cycle.cache.feedStatus == "" {
+		// The cycle failed before the observation cache was consulted.
+		cycle.cache.feedStatus = feedStatusSkipped
+	}
 	summary.ObservationCache = domain.TrackerDependencySchedulerCacheStats{
 		Entries: cycle.cache.entries, Hits: cycle.cache.hits, Misses: cycle.cache.misses,
 		RollingRechecked: cycle.cache.rollingEvicted, FeedEvicted: cycle.cache.feedEvicted,
@@ -339,6 +354,9 @@ func (o *Observer) healthReasons(status domain.TrackerDependencySchedulerStatus,
 	if cycle != nil && cycle.Outcome != domain.TrackerDependencySchedulerCycleObservationFailed && o.scanTimeout > 0 &&
 		cycle.ObserveMillis*100 > o.scanTimeout.Milliseconds()*observationNearBudgetPercent {
 		add(domain.TrackerDependencySchedulerObservationNearBudget, 0, "observation took %s of its %s budget", (time.Duration(cycle.ObserveMillis) * time.Millisecond).Round(time.Second), o.scanTimeout)
+	}
+	if cycle != nil && cycle.Outcome == domain.TrackerDependencySchedulerCyclePartial {
+		add(domain.TrackerDependencySchedulerSnapshotIncomplete, 0, "the last cycle published no snapshot (graph freshness is stale): %s", cycle.Error)
 	}
 	if cycle != nil && cycle.ObservationCache.FeedStatus == feedStatusFailed {
 		add(domain.TrackerDependencySchedulerChangeFeedFailed, 0, "change feed failed; cached history relies on rolling rechecks and release revalidation")

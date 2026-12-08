@@ -235,6 +235,7 @@ var schedulerHints = map[string]string{
 	"provider_rate_limited":   "GitHub rate limit; reconciliation resumes automatically at the reset time",
 	"ready_waiting":           "a READY issue has waited several cycles; check per-cycle release capacity and candidate errors",
 	"observation_near_budget": "observation is close to its time budget; check GitHub latency and the cycle summary in the daemon log",
+	"snapshot_incomplete":     "a root overlaps a fenced graph publication; the snapshot resumes once the publication completes or is recovered (`ao project dependency-graph <id>`)",
 	"change_feed_failed":      "cached history falls back to rolling rechecks; releases still revalidate freshly",
 }
 

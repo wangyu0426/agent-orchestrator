@@ -87,8 +87,10 @@ completed issues under the `closed_completed` no-PR policy, are cached. Every
 cycle fully re-observes the `rollingRechecks` (default 5) oldest entries, evicts
 entries reported by GitHub's issue change feed, and replaces entries with the
 release phase's fresh reads. GitHub `updated_at` values are hints only. Cached
-evidence never authorizes an assignment: release always re-reads the candidate,
-its prerequisite closure and its sub-issue parent chain from GitHub.
+evidence never authorizes an assignment: every release attempt re-reads its
+candidate, its whole prerequisite closure and its sub-issue parent chain from
+GitHub during that attempt. Nothing read for one candidate is reused for the
+next, so a change between two candidates' attempts is always seen.
 
 `scheduler` fields:
 
@@ -103,12 +105,18 @@ its prerequisite closure and its sub-issue parent chain from GitHub.
     `candidate_backoff` (an issue's last attempt failed), `root_suppressed`,
     `provider_rate_limited`, `ready_waiting` (READY and unreleased for more
     than three ticks), `observation_near_budget` (observation used over 75% of
-    its budget), `change_feed_failed`.
+    its budget), `snapshot_incomplete` (the last cycle published no snapshot
+    because a root overlaps a fenced graph publication, or the snapshot could
+    not be stored; graph `freshness` is `stale` with `latest_scan_failed`),
+    `change_feed_failed`.
 - `running` is true while a cycle for this project is in progress.
 - `lastCycle` reports the last completed cycle: `outcome` (`ok`,
-  `observation_failed`, `release_failed`), phase durations, GitHub requests per
+  `observation_failed`, `release_failed`, or `partial` when observation and
+  releases completed but no snapshot was published), phase durations, GitHub requests per
   phase, `ready`/`attempted`/`released`/`failed`/`deferred` counts,
-  `stalledCycles`, and `observationCache` statistics.
+  `stalledCycles`, and `observationCache` statistics (`feedStatus` is always one of `ok`,
+  `unavailable`, `failed`, `overflow`, `skipped`; it is `skipped` when the cycle
+  failed before the cache was consulted).
 - `candidates` lists pending (unassigned) READY issues with `readySince`,
   consecutive `failures`, `lastAttemptAt`, `nextAttemptAt`, `lastOutcome` and
   a safe `lastError`.

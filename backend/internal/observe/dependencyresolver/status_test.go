@@ -3,6 +3,8 @@ package dependencyresolver
 import (
 	"context"
 	"errors"
+	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -264,4 +266,111 @@ func TestSchedulerStatusIsSafeToReadDuringPoll(t *testing.T) {
 	h.runCycles(t, 3)
 	close(stop)
 	wg.Wait()
+}
+
+var validFeedStatuses = []string{feedStatusOK, feedStatusUnavailable, feedStatusFailed, feedStatusOverflow, feedStatusSkipped}
+
+func TestFailedCyclesReportAValidFeedStatus(t *testing.T) {
+	tests := []struct {
+		name string
+		// fail returns the injected observation failure.
+		fail func(ctx context.Context, kind string, issue int) error
+		warm int
+		want string
+	}{
+		{
+			name: "root read fails before the cache is consulted",
+			fail: func(ctx context.Context, kind string, issue int) error {
+				if kind == "issue" && issue == 394 {
+					return errors.New("github tracker: 503 upstream connect error")
+				}
+				return nil
+			},
+			want: feedStatusSkipped,
+		},
+		{
+			name: "node read fails after a warm cache and a working feed",
+			warm: 2,
+			fail: func(ctx context.Context, kind string, issue int) error {
+				if kind == "issue" && issue == 410 && !inRelease(ctx) {
+					return errors.New("github tracker: 503 upstream connect error")
+				}
+				return nil
+			},
+			want: feedStatusOK,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			h := newSimHarness(t, 45, Config{})
+			if tt.warm > 0 {
+				h.runCycles(t, tt.warm)
+			}
+			h.tracker.fail = tt.fail
+			h.clock.Advance(DefaultTickInterval)
+			h.runCycles(t, 1)
+			status := h.status(t)
+			cycle := status.LastCycle
+			if cycle == nil || cycle.Outcome != domain.TrackerDependencySchedulerCycleObservationFailed {
+				t.Fatalf("last cycle = %+v, want observation_failed", cycle)
+			}
+			if !slices.Contains(validFeedStatuses, cycle.ObservationCache.FeedStatus) || cycle.ObservationCache.FeedStatus != tt.want {
+				t.Fatalf("feedStatus = %q, want %q (one of %v)", cycle.ObservationCache.FeedStatus, tt.want, validFeedStatuses)
+			}
+		})
+	}
+}
+
+// rootFencedStore reports one configured root as fenced for graph publication.
+type rootFencedStore struct {
+	*resolverFakeStore
+	root int
+}
+
+func (s rootFencedStore) IsTrackerDependencyGraphRootFenced(_ context.Context, _ string, root int, _ string) (bool, error) {
+	return root == s.root, nil
+}
+
+type failingSnapshotStore struct{ *resolverFakeStore }
+
+func (failingSnapshotStore) SaveTrackerDependencyGraphSnapshot(context.Context, string, domain.TrackerDependencyGraphSnapshot) error {
+	return errors.New("database is locked")
+}
+
+func TestPartialCycleIsNotReportedAsOK(t *testing.T) {
+	tests := []struct {
+		name  string
+		store func(h *simHarness) Store
+		want  string
+	}{
+		{"fenced root withholds the snapshot", func(h *simHarness) Store { return rootFencedStore{h.store, 213} }, "fenced"},
+		{"snapshot persistence fails", func(h *simHarness) Store { return failingSnapshotStore{h.store} }, "database is locked"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			h := newSimHarness(t, 45, Config{})
+			h.observer.store = tt.store(h)
+			h.runCycles(t, 1)
+
+			status := h.status(t)
+			cycle := status.LastCycle
+			if cycle.Outcome != domain.TrackerDependencySchedulerCyclePartial || !strings.Contains(cycle.Error, tt.want) {
+				t.Fatalf("last cycle = %s %q, want partial mentioning %q instead of ok", cycle.Outcome, cycle.Error, tt.want)
+			}
+			if cycle.Released == 0 {
+				t.Fatalf("last cycle = %+v, want the independent roots' lanes released despite the missing snapshot", cycle)
+			}
+			if status.Health != domain.TrackerDependencySchedulerDegraded || !hasReason(status, domain.TrackerDependencySchedulerSnapshotIncomplete, 0) {
+				t.Fatalf("health = %s %v, want degraded snapshot_incomplete (releases still progress)", status.Health, reasonCodes(status))
+			}
+			// The graph API must agree: the scan is recorded as failed, so the
+			// last snapshot is reported stale rather than fresh.
+			if observation := h.store.observations["path-of-reasoning"]; observation.LastScanError == "" {
+				t.Fatalf("graph observation = %+v, want the failed scan recorded for freshness", observation)
+			}
+			if !slices.Contains(validFeedStatuses, cycle.ObservationCache.FeedStatus) {
+				t.Fatalf("feedStatus = %q, want one of %v", cycle.ObservationCache.FeedStatus, validFeedStatuses)
+			}
+		})
+	}
 }

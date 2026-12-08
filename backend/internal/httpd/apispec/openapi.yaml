@@ -28965,6 +28965,7 @@ components:
           - ok
           - observation_failed
           - release_failed
+          - partial
           type: string
         ready:
           type: integer
@@ -29010,6 +29011,7 @@ components:
           - provider_rate_limited
           - ready_waiting
           - observation_near_budget
+          - snapshot_incomplete
           - change_feed_failed
           type: string
         issue:

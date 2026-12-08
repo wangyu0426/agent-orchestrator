@@ -172,7 +172,8 @@ func TestDoctorReportsSchedulerHealthWithHints(t *testing.T) {
 		domain.TrackerDependencySchedulerReleaseStalled, domain.TrackerDependencySchedulerReleaseFailures,
 		domain.TrackerDependencySchedulerCandidateBackoff, domain.TrackerDependencySchedulerRootSuppressed,
 		domain.TrackerDependencySchedulerRateLimited, domain.TrackerDependencySchedulerReadyWaiting,
-		domain.TrackerDependencySchedulerObservationNearBudget, domain.TrackerDependencySchedulerChangeFeedFailed,
+		domain.TrackerDependencySchedulerObservationNearBudget, domain.TrackerDependencySchedulerSnapshotIncomplete,
+		domain.TrackerDependencySchedulerChangeFeedFailed,
 	} {
 		if schedulerHints[string(code)] == "" {
 			t.Errorf("no doctor hint for reason %s", code)

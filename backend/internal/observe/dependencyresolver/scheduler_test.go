@@ -3,6 +3,8 @@ package dependencyresolver
 import (
 	"context"
 	"errors"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -332,4 +334,106 @@ func removeInt(values []int, drop int) []int {
 		}
 	}
 	return out
+}
+
+// Candidates are released in order #410, #411, #419 and share prerequisites
+// (#397 is in every closure; #394 is every candidate's parent). GitHub can
+// change between two candidates' attempts, so each attempt must read its own
+// evidence. These tests mutate GitHub inside #410's assignment, after #410 was
+// validated and before #411 and #419 are revalidated.
+func TestRevalidationIsFreshForEveryCandidateWithinOnePhase(t *testing.T) {
+	tests := []struct {
+		name   string
+		mutate func(s *simTracker)
+		// blocked lists the candidates that must not be assigned afterwards.
+		blocked []int
+	}{
+		{"shared prerequisite reopened", func(s *simTracker) {
+			s.issues[397].state, s.issues[397].stateReason = "open", "reopened"
+		}, []int{411, 419}},
+		{"shared prerequisite PR unmerged", func(s *simTracker) {
+			s.issues[397].prs[0].merged = false
+		}, []int{411, 419}},
+		{"shared prerequisite PR retargeted to another base", func(s *simTracker) {
+			s.issues[397].prs[0].base = "release"
+		}, []int{411, 419}},
+		{"shared prerequisite gains an open blocker", func(s *simTracker) {
+			s.simOpen(900)
+			s.issues[397].blockedBy = append(s.issues[397].blockedBy, 900)
+			s.issues[397].state, s.issues[397].stateReason = "open", ""
+		}, []int{411, 419}},
+		{"later candidate gains an open blocker", func(s *simTracker) {
+			s.simOpen(901)
+			s.issues[411].blockedBy = append(s.issues[411].blockedBy, 901)
+		}, []int{411}},
+		{"root #394 nested under another configured root", func(s *simTracker) {
+			s.issues[213].children = append(s.issues[213].children, 394)
+		}, []int{411, 419}},
+		{"later candidate moved under another root", func(s *simTracker) {
+			s.issues[394].children = removeInt(s.issues[394].children, 419)
+			s.issues[341].children = append(s.issues[341].children, 419)
+		}, []int{419}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			h := newSimHarness(t, 45, Config{})
+			mutated := false
+			h.tracker.assignErr = func(issue int) error {
+				if issue == 410 && !mutated {
+					mutated = true
+					tt.mutate(h.tracker)
+				}
+				return nil
+			}
+			h.runCycles(t, 1)
+			if !mutated {
+				t.Fatal("the between-candidate mutation never ran: #410 was not released first")
+			}
+			if got := h.tracker.addCalls[410]; got != 1 {
+				t.Fatalf("addCalls[410] = %d, want #410 validated and released before the mutation", got)
+			}
+			for _, candidate := range tt.blocked {
+				if h.tracker.addCalls[candidate] != 0 {
+					t.Fatalf("addCalls = %v, want #%d refused: GitHub changed after the earlier candidate and before its own revalidation", h.tracker.addCalls, candidate)
+				}
+			}
+			for _, candidate := range []int{411, 419} {
+				if !slices.Contains(tt.blocked, candidate) && h.tracker.addCalls[candidate] != 1 {
+					t.Fatalf("addCalls = %v, want unaffected #%d still released", h.tracker.addCalls, candidate)
+				}
+			}
+		})
+	}
+}
+
+func TestEveryCandidateRereadsSharedPrerequisitesAndParentChain(t *testing.T) {
+	h := newSimHarness(t, 45, Config{})
+	h.runCycles(t, 1) // warm the cache; releases the three lanes
+	for _, lane := range incidentReady {
+		h.tracker.issues[lane].assignees = nil // pending again, same graph
+	}
+	h.tracker.addCalls = map[int]int{}
+	reads := map[string]int{}
+	h.tracker.fail = func(ctx context.Context, kind string, issue int) error {
+		if inRelease(ctx) {
+			reads[kind+"#"+strconv.Itoa(issue)]++
+		}
+		return nil
+	}
+	h.clock.Advance(DefaultCandidateBackoffMax)
+	h.runCycles(t, 1)
+	if got := h.tracker.assigned(); !equalInts(got, incidentReady) {
+		t.Fatalf("assigned = %v, want all three lanes", got)
+	}
+	// #397 belongs to all three closures and #394 is every candidate's parent.
+	for _, key := range []string{"issue#397", "parent#394"} {
+		if reads[key] != len(incidentReady) {
+			t.Fatalf("release-phase reads of %s = %d, want one fresh read per candidate (%d); all reads: %v", key, reads[key], len(incidentReady), reads)
+		}
+	}
+	for _, lane := range incidentReady {
+		if reads["issue#"+strconv.Itoa(lane)] != 1 || reads["parent#"+strconv.Itoa(lane)] != 1 {
+			t.Fatalf("lane #%d reads: issue=%d parent=%d, want exactly one each", lane, reads["issue#"+strconv.Itoa(lane)], reads["parent#"+strconv.Itoa(lane)])
+		}
+	}
 }

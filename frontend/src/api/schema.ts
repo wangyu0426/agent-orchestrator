@@ -10234,7 +10234,7 @@ export interface components {
             /** Format: int64 */
             observeRequests: number;
             /** @enum {string} */
-            outcome: "ok" | "observation_failed" | "release_failed";
+            outcome: "ok" | "observation_failed" | "release_failed" | "partial";
             ready: number;
             /** Format: int64 */
             releaseMillis: number;
@@ -10247,7 +10247,7 @@ export interface components {
         };
         TrackerDependencySchedulerReason: {
             /** @enum {string} */
-            code: "observation_failed" | "cycle_overdue" | "release_stalled" | "release_failures" | "candidate_backoff" | "root_suppressed" | "provider_rate_limited" | "ready_waiting" | "observation_near_budget" | "change_feed_failed";
+            code: "observation_failed" | "cycle_overdue" | "release_stalled" | "release_failures" | "candidate_backoff" | "root_suppressed" | "provider_rate_limited" | "ready_waiting" | "observation_near_budget" | "snapshot_incomplete" | "change_feed_failed";
             issue?: number;
             message: string;
         };

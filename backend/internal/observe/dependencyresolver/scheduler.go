@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"sort"
 	"strings"
 	"time"
@@ -119,22 +120,25 @@ func (o *Observer) noteRateLimit(err error, now time.Time) bool {
 	return true
 }
 
-// phaseMemo deduplicates GitHub reads within one project's release phase.
+// candidateMemo deduplicates GitHub reads within ONE candidate's strict
+// revalidation.
 //
-// Freshness: every entry was read from GitHub during the current release
-// phase, which lasts at most MaxReleasesPerCycle*CandidateTimeout. The memo is
-// discarded when the phase ends and is never consulted by observation, intake,
-// or a later cycle. The candidate being released is always re-read from GitHub
-// immediately before its own assignment, even when an earlier candidate
-// already read it as a prerequisite. Failed reads are never memoized, and a
-// successful assignment evicts the assigned issue.
-type phaseMemo struct {
+// Freshness: a memo is created for each release attempt and discarded when it
+// ends, so every prerequisite, blocker and sub-issue parent consulted for a
+// candidate is read from GitHub during that candidate's own attempt. Nothing is
+// shared between candidates: a prerequisite that one candidate's revalidation
+// saw as DONE is read again for the next candidate, because GitHub may have
+// changed between the two attempts (including as a side effect of the previous
+// assignment). The memo only collapses repeated reads inside one attempt, such
+// as a prerequisite reachable through two blockers. It is never consulted by
+// observation, intake, or a later cycle, and failed reads are never memoized.
+type candidateMemo struct {
 	byIssue map[int]ports.GitHubDependencyObservation
 	parents map[int]*ports.GitHubIssueReference
 }
 
-func newPhaseMemo() *phaseMemo {
-	return &phaseMemo{byIssue: make(map[int]ports.GitHubDependencyObservation), parents: make(map[int]*ports.GitHubIssueReference)}
+func newCandidateMemo() *candidateMemo {
+	return &candidateMemo{byIssue: make(map[int]ports.GitHubDependencyObservation), parents: make(map[int]*ports.GitHubIssueReference)}
 }
 
 // parentReader is the optional capability used to verify root membership
@@ -153,7 +157,7 @@ const maxMembershipChain = 2*domain.MaxTrackerDependencyDepth + 1
 // root it was observed under. Observation may use cached child lists of
 // completed parents, so membership is never taken from the snapshot alone.
 // A non-empty reason means the candidate must not be released.
-func (m *phaseMemo) verifyMembership(ctx context.Context, dependencies ports.GitHubDependencyTracker, repo domain.TrackerRepo, candidate, root int, configured map[int]bool) (string, error) {
+func (m *candidateMemo) verifyMembership(ctx context.Context, dependencies ports.GitHubDependencyTracker, repo domain.TrackerRepo, candidate, root int, configured map[int]bool) (string, error) {
 	reader, ok := dependencies.(parentReader)
 	if !ok {
 		return "root membership cannot be verified: GitHub sub-issue parent reads are unavailable", nil
@@ -199,7 +203,7 @@ func (m *phaseMemo) verifyMembership(ctx context.Context, dependencies ports.Git
 }
 
 // releaseObserver returns the strict revalidation reader for one candidate.
-func (m *phaseMemo) releaseObserver(dependencies ports.GitHubDependencyTracker, repo domain.TrackerRepo, expectedBase string, candidate int) observeFunc {
+func (m *candidateMemo) releaseObserver(dependencies ports.GitHubDependencyTracker, repo domain.TrackerRepo, expectedBase string, candidate int) observeFunc {
 	return func(ctx context.Context, issue int) (ports.GitHubDependencyObservation, error) {
 		if issue != candidate {
 			if observation, ok := m.byIssue[issue]; ok {
@@ -215,7 +219,7 @@ func (m *phaseMemo) releaseObserver(dependencies ports.GitHubDependencyTracker, 
 	}
 }
 
-func (m *phaseMemo) evict(issue int) { delete(m.byIssue, issue) }
+func (m *candidateMemo) evict(issue int) { delete(m.byIssue, issue) }
 
 // trackReady records READY candidates for fairness and status, and forgets
 // candidates of this project that are no longer READY.
@@ -353,8 +357,7 @@ func (o *Observer) releasePhase(ctx context.Context, in releaseInputs, now time.
 	fence, hasFence := o.store.(interface {
 		IsTrackerDependencyGraphIssueFenced(context.Context, string, int, string) (bool, error)
 	})
-	memo := newPhaseMemo()
-	result.fresh = memo.byIssue
+	result.fresh = make(map[int]ports.GitHubDependencyObservation)
 	stoppedRoots := make(map[int]bool)
 	for _, candidate := range eligible {
 		if result.attempted >= o.maxReleases {
@@ -383,8 +386,12 @@ func (o *Observer) releasePhase(ctx context.Context, in releaseInputs, now time.
 		state := o.candidateState(in.project.ID, candidate.issue)
 		state.lastAttemptAt = attemptAt
 		candidateCtx, cancel := o.withTimeout(ctx, o.candidateTimeout)
+		memo := newCandidateMemo()
 		outcome, err := o.release(candidateCtx, in.project, in.repo, in.dependencies, memo, in.expectedBase, candidate, in.rootIDs, in.cfg.NoPRCompletionPolicy, in.active, in.snapshotID)
 		cancel()
+		// Each attempt's fresh reads refresh the observation cache. Later
+		// attempts never read them back.
+		maps.Copy(result.fresh, memo.byIssue)
 		if err == nil {
 			state.failures = 0
 			state.nextAttemptAt = time.Time{}

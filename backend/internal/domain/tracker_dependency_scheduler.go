@@ -42,6 +42,10 @@ const (
 	TrackerDependencySchedulerReadyWaiting TrackerDependencySchedulerReasonCode = "ready_waiting"
 	// TrackerDependencySchedulerObservationNearBudget means observation used most of its budget.
 	TrackerDependencySchedulerObservationNearBudget TrackerDependencySchedulerReasonCode = "observation_near_budget"
+	// TrackerDependencySchedulerSnapshotIncomplete means the last cycle released
+	// work for unfenced roots but published no snapshot because a configured
+	// root overlaps a fenced graph publication; graph freshness is stale.
+	TrackerDependencySchedulerSnapshotIncomplete TrackerDependencySchedulerReasonCode = "snapshot_incomplete"
 	// TrackerDependencySchedulerChangeFeedFailed means the change feed failed; freshness
 	// falls back to rolling rechecks and release revalidation.
 	TrackerDependencySchedulerChangeFeedFailed TrackerDependencySchedulerReasonCode = "change_feed_failed"
@@ -49,7 +53,7 @@ const (
 
 // TrackerDependencySchedulerReason is one health finding.
 type TrackerDependencySchedulerReason struct {
-	Code    TrackerDependencySchedulerReasonCode `json:"code" enum:"observation_failed,cycle_overdue,release_stalled,release_failures,candidate_backoff,root_suppressed,provider_rate_limited,ready_waiting,observation_near_budget,change_feed_failed"`
+	Code    TrackerDependencySchedulerReasonCode `json:"code" enum:"observation_failed,cycle_overdue,release_stalled,release_failures,candidate_backoff,root_suppressed,provider_rate_limited,ready_waiting,observation_near_budget,snapshot_incomplete,change_feed_failed"`
 	Message string                               `json:"message"`
 	Issue   int                                  `json:"issue,omitempty"`
 }
@@ -76,6 +80,9 @@ const (
 	TrackerDependencySchedulerCycleOK TrackerDependencySchedulerCycleOutcome = "ok"
 	// TrackerDependencySchedulerCycleObservationFailed means nothing was released.
 	TrackerDependencySchedulerCycleObservationFailed TrackerDependencySchedulerCycleOutcome = "observation_failed"
+	// TrackerDependencySchedulerCyclePartial means observation and releases
+	// completed for unfenced roots but no snapshot was published.
+	TrackerDependencySchedulerCyclePartial TrackerDependencySchedulerCycleOutcome = "partial"
 	// TrackerDependencySchedulerCycleReleaseFailed means the release phase stopped early.
 	TrackerDependencySchedulerCycleReleaseFailed TrackerDependencySchedulerCycleOutcome = "release_failed"
 )
@@ -84,7 +91,7 @@ const (
 type TrackerDependencySchedulerCycle struct {
 	StartedAt        time.Time                              `json:"startedAt"`
 	FinishedAt       time.Time                              `json:"finishedAt"`
-	Outcome          TrackerDependencySchedulerCycleOutcome `json:"outcome" enum:"ok,observation_failed,release_failed"`
+	Outcome          TrackerDependencySchedulerCycleOutcome `json:"outcome" enum:"ok,observation_failed,release_failed,partial"`
 	Error            string                                 `json:"error,omitempty"`
 	ObserveMillis    int64                                  `json:"observeMillis"`
 	ReleaseMillis    int64                                  `json:"releaseMillis"`
