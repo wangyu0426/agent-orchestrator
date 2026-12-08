@@ -1,0 +1,142 @@
+package domain
+
+import "time"
+
+// TrackerDependencySchedulerHealth summarizes whether the dependency release
+// scheduler is making progress for one project. It is independent of the
+// daemon's HTTP liveness and readiness probes.
+type TrackerDependencySchedulerHealth string
+
+const (
+	// TrackerDependencySchedulerHealthy means cycles complete and READY work is released.
+	TrackerDependencySchedulerHealthy TrackerDependencySchedulerHealth = "healthy"
+	// TrackerDependencySchedulerDegraded means the scheduler is progressing with
+	// isolated failures, backoff, or a shrinking budget margin.
+	TrackerDependencySchedulerDegraded TrackerDependencySchedulerHealth = "degraded"
+	// TrackerDependencySchedulerFailing means observation fails, cycles are
+	// overdue, or READY work is not being released.
+	TrackerDependencySchedulerFailing TrackerDependencySchedulerHealth = "failing"
+)
+
+// TrackerDependencySchedulerReasonCode identifies why health is not healthy.
+type TrackerDependencySchedulerReasonCode string
+
+const (
+	// TrackerDependencySchedulerObservationFailed means the last observation phase failed closed.
+	TrackerDependencySchedulerObservationFailed TrackerDependencySchedulerReasonCode = "observation_failed"
+	// TrackerDependencySchedulerCycleOverdue means no cycle completed within the expected cadence.
+	TrackerDependencySchedulerCycleOverdue TrackerDependencySchedulerReasonCode = "cycle_overdue"
+	// TrackerDependencySchedulerReleaseStalled means READY work exists but consecutive
+	// cycles attempted releases and none succeeded.
+	TrackerDependencySchedulerReleaseStalled TrackerDependencySchedulerReasonCode = "release_stalled"
+	// TrackerDependencySchedulerReleaseFailures means the last cycle's release attempts all failed.
+	TrackerDependencySchedulerReleaseFailures TrackerDependencySchedulerReasonCode = "release_failures"
+	// TrackerDependencySchedulerCandidateBackoff means a READY issue's last release
+	// attempt failed; it is retried with exponential backoff.
+	TrackerDependencySchedulerCandidateBackoff TrackerDependencySchedulerReasonCode = "candidate_backoff"
+	// TrackerDependencySchedulerRootSuppressed means a root's releases are paused after a root-scoped failure.
+	TrackerDependencySchedulerRootSuppressed TrackerDependencySchedulerReasonCode = "root_suppressed"
+	// TrackerDependencySchedulerRateLimited means GitHub rate-limited the scheduler.
+	TrackerDependencySchedulerRateLimited TrackerDependencySchedulerReasonCode = "provider_rate_limited"
+	// TrackerDependencySchedulerReadyWaiting means a READY issue has waited several cycles.
+	TrackerDependencySchedulerReadyWaiting TrackerDependencySchedulerReasonCode = "ready_waiting"
+	// TrackerDependencySchedulerObservationNearBudget means observation used most of its budget.
+	TrackerDependencySchedulerObservationNearBudget TrackerDependencySchedulerReasonCode = "observation_near_budget"
+	// TrackerDependencySchedulerChangeFeedFailed means the change feed failed; freshness
+	// falls back to rolling rechecks and release revalidation.
+	TrackerDependencySchedulerChangeFeedFailed TrackerDependencySchedulerReasonCode = "change_feed_failed"
+)
+
+// TrackerDependencySchedulerReason is one health finding.
+type TrackerDependencySchedulerReason struct {
+	Code    TrackerDependencySchedulerReasonCode `json:"code" enum:"observation_failed,cycle_overdue,release_stalled,release_failures,candidate_backoff,root_suppressed,provider_rate_limited,ready_waiting,observation_near_budget,change_feed_failed"`
+	Message string                               `json:"message"`
+	Issue   int                                  `json:"issue,omitempty"`
+}
+
+// TrackerDependencySchedulerStatus is the in-memory scheduler state for one
+// project. It resets when the daemon restarts.
+type TrackerDependencySchedulerStatus struct {
+	Health               TrackerDependencySchedulerHealth        `json:"health" enum:"healthy,degraded,failing"`
+	Reasons              []TrackerDependencySchedulerReason      `json:"reasons"`
+	Running              bool                                    `json:"running"`
+	StartedAt            time.Time                               `json:"startedAt"`
+	LastCycle            *TrackerDependencySchedulerCycle        `json:"lastCycle,omitempty"`
+	ProviderBackoffUntil *time.Time                              `json:"providerBackoffUntil,omitempty"`
+	Candidates           []TrackerDependencySchedulerCandidate   `json:"candidates"`
+	SuppressedRoots      []TrackerDependencySchedulerRootBackoff `json:"suppressedRoots"`
+	Budgets              TrackerDependencySchedulerBudgets       `json:"budgets"`
+}
+
+// TrackerDependencySchedulerCycleOutcome is how the last project cycle ended.
+type TrackerDependencySchedulerCycleOutcome string
+
+const (
+	// TrackerDependencySchedulerCycleOK means observation and release both completed.
+	TrackerDependencySchedulerCycleOK TrackerDependencySchedulerCycleOutcome = "ok"
+	// TrackerDependencySchedulerCycleObservationFailed means nothing was released.
+	TrackerDependencySchedulerCycleObservationFailed TrackerDependencySchedulerCycleOutcome = "observation_failed"
+	// TrackerDependencySchedulerCycleReleaseFailed means the release phase stopped early.
+	TrackerDependencySchedulerCycleReleaseFailed TrackerDependencySchedulerCycleOutcome = "release_failed"
+)
+
+// TrackerDependencySchedulerCycle summarizes the last completed project cycle.
+type TrackerDependencySchedulerCycle struct {
+	StartedAt        time.Time                              `json:"startedAt"`
+	FinishedAt       time.Time                              `json:"finishedAt"`
+	Outcome          TrackerDependencySchedulerCycleOutcome `json:"outcome" enum:"ok,observation_failed,release_failed"`
+	Error            string                                 `json:"error,omitempty"`
+	ObserveMillis    int64                                  `json:"observeMillis"`
+	ReleaseMillis    int64                                  `json:"releaseMillis"`
+	ObserveRequests  int64                                  `json:"observeRequests"`
+	ReleaseRequests  int64                                  `json:"releaseRequests"`
+	Ready            int                                    `json:"ready"`
+	Attempted        int                                    `json:"attempted"`
+	Released         int                                    `json:"released"`
+	Failed           int                                    `json:"failed"`
+	Deferred         int                                    `json:"deferred"`
+	StalledCycles    int                                    `json:"stalledCycles"`
+	ObservationCache TrackerDependencySchedulerCacheStats   `json:"observationCache"`
+}
+
+// TrackerDependencySchedulerCacheStats reports the observation cache for one cycle.
+type TrackerDependencySchedulerCacheStats struct {
+	Entries          int    `json:"entries"`
+	Hits             int    `json:"hits"`
+	Misses           int    `json:"misses"`
+	RollingRechecked int    `json:"rollingRechecked"`
+	FeedEvicted      int    `json:"feedEvicted"`
+	ReleaseEvicted   int    `json:"releaseEvicted"`
+	FeedStatus       string `json:"feedStatus" enum:"ok,unavailable,failed,overflow,skipped"`
+	StructureRetry   bool   `json:"structureRetry"`
+	Flushed          bool   `json:"flushed"`
+}
+
+// TrackerDependencySchedulerCandidate is one pending READY issue.
+type TrackerDependencySchedulerCandidate struct {
+	Issue         int        `json:"issue"`
+	Root          int        `json:"root"`
+	ReadySince    time.Time  `json:"readySince"`
+	Failures      int        `json:"failures"`
+	LastAttemptAt *time.Time `json:"lastAttemptAt,omitempty"`
+	NextAttemptAt *time.Time `json:"nextAttemptAt,omitempty"`
+	LastOutcome   string     `json:"lastOutcome,omitempty"`
+	LastError     string     `json:"lastError,omitempty"`
+}
+
+// TrackerDependencySchedulerRootBackoff is a root whose releases are paused.
+type TrackerDependencySchedulerRootBackoff struct {
+	Root  int       `json:"root"`
+	Until time.Time `json:"until"`
+}
+
+// TrackerDependencySchedulerBudgets are the effective scheduler bounds.
+type TrackerDependencySchedulerBudgets struct {
+	TickIntervalMillis        int64 `json:"tickIntervalMillis"`
+	ObservationTimeoutMillis  int64 `json:"observationTimeoutMillis"`
+	CandidateTimeoutMillis    int64 `json:"candidateTimeoutMillis"`
+	MaxReleasesPerCycle       int   `json:"maxReleasesPerCycle"`
+	CandidateBackoffMinMillis int64 `json:"candidateBackoffMinMillis"`
+	CandidateBackoffMaxMillis int64 `json:"candidateBackoffMaxMillis"`
+	RollingRechecks           int   `json:"rollingRechecks"`
+}

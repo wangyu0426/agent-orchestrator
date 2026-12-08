@@ -929,6 +929,10 @@ func Run(buildVersion string) (retErr error) {
 		Tracker:           tracker,
 	})
 	dependencyGraphSvc := dependencygraphsvc.New(store, 2*cfg.TrackerDependencyResolverInterval, cfg.ProjectDefaults)
+	dependencyResolver := newTrackerDependencyResolver(cfg, store, tracker, log)
+	if dependencyResolver != nil {
+		dependencyGraphSvc.SetSchedulerStatusSource(dependencyResolver)
+	}
 	roadmapSvc := roadmapsvc.New(dependencyGraphSvc, store)
 	scheduledIntakes := scheduledintakesvc.New(store, cfg.ProjectDefaults, nil)
 	var dependencyGraphPlanner *dependencygraphsvc.Planner
@@ -961,7 +965,7 @@ func Run(buildVersion string) (retErr error) {
 		<-reportDeliveryDone
 	}()
 	lcStack.trackerDone = startTrackerIntake(ctx, cfg, store, sessionSvc, tracker, log)
-	lcStack.dependencyDone = startTrackerDependencyResolver(ctx, cfg, store, tracker, log)
+	lcStack.dependencyDone = startTrackerDependencyResolver(ctx, dependencyResolver)
 
 	hostCommands := systemexec.New(cfg.DataDir)
 	systemChecks := systemcheck.NewWithCommandRunner(agentSvc, hostCommands, hostCommands)

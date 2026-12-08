@@ -114,9 +114,7 @@ func (o *Observer) noteRateLimit(err error, now time.Time) bool {
 	if !limited {
 		return false
 	}
-	if resume.After(o.providerBackoffUntil) {
-		o.providerBackoffUntil = resume
-	}
+	o.setProviderBackoff(resume)
 	o.logger.Warn("tracker dependency resolver: GitHub rate limited; pausing dependency reconciliation", "until", o.providerBackoffUntil, "err", err)
 	return true
 }

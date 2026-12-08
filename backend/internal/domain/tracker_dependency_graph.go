@@ -152,4 +152,7 @@ type TrackerDependencyGraphView struct {
 	LastScanError   string                          `json:"lastScanError,omitempty"`
 	Issues          []TrackerDependencyGraphIssue   `json:"issues"`
 	Edges           []TrackerDependencyGraphEdge    `json:"edges"`
+	// Scheduler is the live release scheduler state for this project. It is
+	// absent when tracker intake or the dependency resolver is not running.
+	Scheduler *TrackerDependencySchedulerStatus `json:"scheduler,omitempty"`
 }

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 )
 
 func TestListSubIssuesFollowsPages(t *testing.T) {
@@ -411,12 +412,16 @@ func TestDependencyReadsRetryTransientGatewayFailureOnce(t *testing.T) {
 			})
 			tracker := newTrackerForTest(t, f)
 			tracker.transientRetryDelay = 0
-			_, err := tracker.ListSubIssues(ctx(), testGitHubRepo(), 100)
+			counted, counter := ports.WithTrackerRequestCounter(ctx())
+			_, err := tracker.ListSubIssues(counted, testGitHubRepo(), 100)
 			if (err != nil) != tt.wantErr {
 				t.Fatalf("err = %v, wantErr %v", err, tt.wantErr)
 			}
 			if calls != tt.wantRequests {
 				t.Fatalf("requests = %d, want %d", calls, tt.wantRequests)
+			}
+			if got := counter.Load(); got != int64(calls) {
+				t.Fatalf("counted requests = %d, want every sent request (%d) counted", got, calls)
 			}
 		})
 	}

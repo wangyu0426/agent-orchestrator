@@ -193,6 +193,7 @@ func (s *simTracker) request(ctx context.Context, kind string, issue int) error 
 		s.released = true
 		s.onRelease()
 	}
+	ports.CountTrackerRequest(ctx) // as the GitHub adapter's roundTrip does
 	s.mu.Lock()
 	s.requests++
 	s.byKind[kind]++

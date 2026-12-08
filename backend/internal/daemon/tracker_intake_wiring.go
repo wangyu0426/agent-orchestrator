@@ -35,19 +35,27 @@ func startTrackerIntake(ctx context.Context, cfg config.Config, store *sqlite.St
 	return observer.Start(ctx)
 }
 
-// startTrackerDependencyResolver shares the normal tracker adapter and is
-// gated by the same daemon-wide kill switch as issue intake. The observer
-// itself reads project roots on every poll and starts with an immediate scan.
-func startTrackerDependencyResolver(ctx context.Context, cfg config.Config, store *sqlite.Store, tracker ports.Tracker, logger *slog.Logger) <-chan struct{} {
+// newTrackerDependencyResolver shares the normal tracker adapter and is gated
+// by the same daemon-wide kill switch as issue intake; it returns nil when that
+// switch is off. The observer reads project roots on every poll.
+func newTrackerDependencyResolver(cfg config.Config, store *sqlite.Store, tracker ports.Tracker, logger *slog.Logger) *dependencyresolver.Observer {
 	if !cfg.TrackerIntake {
 		return nil
 	}
 	resolver := trackerintake.SingleTrackerResolver{Adapter: tracker}
-	observer := dependencyresolver.New(resolver, store, dependencyresolver.Config{
+	return dependencyresolver.New(resolver, store, dependencyresolver.Config{
 		Tick:            cfg.TrackerDependencyResolverInterval,
 		Logger:          logger,
 		ProjectDefaults: cfg.ProjectDefaults,
 	})
+}
+
+// startTrackerDependencyResolver starts the resolver's poll loop, which begins
+// with an immediate scan. A nil observer (intake gated off) starts nothing.
+func startTrackerDependencyResolver(ctx context.Context, observer *dependencyresolver.Observer) <-chan struct{} {
+	if observer == nil {
+		return nil
+	}
 	return observer.Start(ctx)
 }
 

@@ -10173,6 +10173,7 @@ export interface components {
             /** Format: date-time */
             observedAt?: null | string;
             projectId: string;
+            scheduler?: components["schemas"]["TrackerDependencySchedulerStatus"];
             snapshotId?: string;
             snapshotRoots: components["schemas"]["TrackerDependencyGraphRoot"][];
             staleReason?: string;
@@ -10180,6 +10181,94 @@ export interface components {
         TrackerDependencyRoot: {
             issue: number;
             releaseAssignee: string;
+        };
+        TrackerDependencySchedulerBudgets: {
+            /** Format: int64 */
+            candidateBackoffMaxMillis: number;
+            /** Format: int64 */
+            candidateBackoffMinMillis: number;
+            /** Format: int64 */
+            candidateTimeoutMillis: number;
+            maxReleasesPerCycle: number;
+            /** Format: int64 */
+            observationTimeoutMillis: number;
+            rollingRechecks: number;
+            /** Format: int64 */
+            tickIntervalMillis: number;
+        };
+        TrackerDependencySchedulerCacheStats: {
+            entries: number;
+            feedEvicted: number;
+            /** @enum {string} */
+            feedStatus: "ok" | "unavailable" | "failed" | "overflow" | "skipped";
+            flushed: boolean;
+            hits: number;
+            misses: number;
+            releaseEvicted: number;
+            rollingRechecked: number;
+            structureRetry: boolean;
+        };
+        TrackerDependencySchedulerCandidate: {
+            failures: number;
+            issue: number;
+            /** Format: date-time */
+            lastAttemptAt?: null | string;
+            lastError?: string;
+            lastOutcome?: string;
+            /** Format: date-time */
+            nextAttemptAt?: null | string;
+            /** Format: date-time */
+            readySince: string;
+            root: number;
+        };
+        TrackerDependencySchedulerCycle: {
+            attempted: number;
+            deferred: number;
+            error?: string;
+            failed: number;
+            /** Format: date-time */
+            finishedAt: string;
+            observationCache: components["schemas"]["TrackerDependencySchedulerCacheStats"];
+            /** Format: int64 */
+            observeMillis: number;
+            /** Format: int64 */
+            observeRequests: number;
+            /** @enum {string} */
+            outcome: "ok" | "observation_failed" | "release_failed";
+            ready: number;
+            /** Format: int64 */
+            releaseMillis: number;
+            /** Format: int64 */
+            releaseRequests: number;
+            released: number;
+            stalledCycles: number;
+            /** Format: date-time */
+            startedAt: string;
+        };
+        TrackerDependencySchedulerReason: {
+            /** @enum {string} */
+            code: "observation_failed" | "cycle_overdue" | "release_stalled" | "release_failures" | "candidate_backoff" | "root_suppressed" | "provider_rate_limited" | "ready_waiting" | "observation_near_budget" | "change_feed_failed";
+            issue?: number;
+            message: string;
+        };
+        TrackerDependencySchedulerRootBackoff: {
+            root: number;
+            /** Format: date-time */
+            until: string;
+        };
+        TrackerDependencySchedulerStatus: {
+            budgets: components["schemas"]["TrackerDependencySchedulerBudgets"];
+            candidates: components["schemas"]["TrackerDependencySchedulerCandidate"][];
+            /** @enum {string} */
+            health: "healthy" | "degraded" | "failing";
+            lastCycle?: components["schemas"]["TrackerDependencySchedulerCycle"];
+            /** Format: date-time */
+            providerBackoffUntil?: null | string;
+            reasons: components["schemas"]["TrackerDependencySchedulerReason"][];
+            running: boolean;
+            /** Format: date-time */
+            startedAt: string;
+            suppressedRoots: components["schemas"]["TrackerDependencySchedulerRootBackoff"][];
         };
         TrackerIntakeConfig: {
             assignee?: string;

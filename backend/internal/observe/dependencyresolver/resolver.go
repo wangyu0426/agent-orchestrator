@@ -109,8 +109,13 @@ type Observer struct {
 	// caches holds per-project verified DONE observations (observation only).
 	caches map[string]*projectObservationCache
 	// providerBackoffUntil pauses all dependency reconciliation after GitHub
-	// rate-limits a request.
+	// rate-limits a request. Written under statusMu by the poll goroutine.
 	providerBackoffUntil time.Time
+	// statusMu guards the published scheduler status (status, startedAt,
+	// providerBackoffUntil writes) read by status readers on other goroutines.
+	statusMu  sync.Mutex
+	status    map[string]*projectStatus
+	startedAt time.Time
 	// withTimeout derives bounded phase contexts. Tests substitute a
 	// virtual-clock implementation so budgets are deterministic.
 	withTimeout func(context.Context, time.Duration) (context.Context, context.CancelFunc)
@@ -126,6 +131,7 @@ func New(resolver TrackerResolver, store Store, cfg Config) *Observer {
 		caches: make(map[string]*projectObservationCache), clock: cfg.Clock, logger: cfg.Logger,
 		projectDefaults: cfg.ProjectDefaults, backoffUntil: make(map[string]time.Time),
 		candidates: make(map[string]*candidateState), withTimeout: context.WithTimeout,
+		status: make(map[string]*projectStatus),
 	}
 	if o.tick <= 0 {
 		o.tick = DefaultTickInterval
@@ -162,6 +168,7 @@ func New(resolver TrackerResolver, store Store, cfg Config) *Observer {
 
 // Start begins the immediate scan and periodic resolver loop.
 func (o *Observer) Start(ctx context.Context) <-chan struct{} {
+	o.markStarted(o.clock().UTC())
 	return observe.StartPollLoop(ctx, o.tick, o.Poll, o.logger, "tracker dependency resolver")
 }
 
@@ -180,6 +187,7 @@ func (o *Observer) Poll(ctx context.Context) error {
 	if o.resolver == nil || o.store == nil {
 		return nil
 	}
+	o.markStarted(o.clock().UTC())
 	projects, err := o.store.ListProjects(ctx)
 	if err != nil {
 		return err
@@ -203,18 +211,21 @@ func (o *Observer) Poll(ctx context.Context) error {
 			o.logger.Debug("tracker dependency resolver: GitHub rate-limit backoff", "project", project.ID, "until", o.providerBackoffUntil)
 			continue
 		}
-		if err := o.pollProject(ctx, project, cfg, active, sessions, now); err != nil {
+		projectCtx, cycle := o.beginProjectCycle(ctx, project.ID, now)
+		err := o.pollProject(projectCtx, project, cfg, active, sessions, now, cycle)
+		if err != nil {
 			o.noteRateLimit(err, o.clock().UTC())
 			if ctx.Err() == nil {
 				o.recordScanFailure(ctx, project.ID, o.clock().UTC(), err)
 			}
 			o.logger.Error("tracker dependency resolver: project scan failed", "project", project.ID, "err", err)
 		}
+		o.finishProjectCycle(ctx, project.ID, cycle, err)
 	}
 	return nil
 }
 
-func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord, cfg domain.TrackerIntakeConfig, active map[string]bool, sessions []domain.SessionRecord, now time.Time) error {
+func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord, cfg domain.TrackerIntakeConfig, active map[string]bool, sessions []domain.SessionRecord, now time.Time, cycle *cycleRecord) error {
 	if err := cfg.Validate(); err != nil {
 		return err
 	}
@@ -513,12 +524,14 @@ func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord
 
 	// Observation is complete; its budget must not be charged to releases.
 	cancel()
+	cycle.markObserved(o.clock().UTC())
 	released, err := o.releasePhase(ctx, releaseInputs{
 		project: project, repo: repo, dependencies: dependencyTracker, expectedBase: expectedBase,
 		cfg: cfg, active: active, snapshotID: snapshotID, snapshots: snapshots, owners: owners,
 		rootIDs: rootIDs, suppressed: suppressed,
 	}, now)
 	cache.refreshFromRelease(released.fresh)
+	cycle.release, cycle.releaseErr, cycle.cache = released, err, cache.stats
 	if err != nil {
 		return err
 	}

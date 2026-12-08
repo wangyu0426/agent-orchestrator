@@ -20,6 +20,12 @@ type Store interface {
 	GetTrackerDependencyGraphObservation(ctx context.Context, projectID string) (domain.TrackerDependencyGraphObservation, bool, error)
 }
 
+// SchedulerStatusSource reports the live dependency release scheduler state.
+// Implementations must not call the tracker.
+type SchedulerStatusSource interface {
+	TrackerDependencySchedulerStatus(projectID domain.ProjectID) (domain.TrackerDependencySchedulerStatus, bool)
+}
+
 // Service composes current project configuration with the resolver's last
 // complete observation. It never calls the tracker or starts a resolver scan.
 type Service struct {
@@ -27,6 +33,13 @@ type Service struct {
 	staleAfter      time.Duration
 	projectDefaults domain.ProjectDefaults
 	clock           func() time.Time
+	scheduler       SchedulerStatusSource
+}
+
+// SetSchedulerStatusSource attaches the running scheduler. Without one, or for
+// projects without dependency roots, the view omits scheduler status.
+func (s *Service) SetSchedulerStatusSource(source SchedulerStatusSource) {
+	s.scheduler = source
 }
 
 // New creates a graph reader. freshnessWindow should normally be twice the
@@ -61,6 +74,12 @@ func (s *Service) Get(ctx context.Context, projectID domain.ProjectID) (domain.T
 		SnapshotRoots:   []domain.TrackerDependencyGraphRoot{},
 		Issues:          []domain.TrackerDependencyGraphIssue{},
 		Edges:           []domain.TrackerDependencyGraphEdge{},
+	}
+
+	if s.scheduler != nil && intake.Enabled && !intake.Disabled && len(intake.DependencyRoots) > 0 {
+		if status, ok := s.scheduler.TrackerDependencySchedulerStatus(projectID); ok {
+			view.Scheduler = &status
+		}
 	}
 
 	observation, exists, err := s.store.GetTrackerDependencyGraphObservation(ctx, string(projectID))
