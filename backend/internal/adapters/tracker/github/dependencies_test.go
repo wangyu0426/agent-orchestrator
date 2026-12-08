@@ -2,10 +2,12 @@ package github
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 )
@@ -378,5 +380,79 @@ func writeJSON(t *testing.T, w http.ResponseWriter, value any) {
 	w.Header().Set("Content-Type", "application/json")
 	if err := json.NewEncoder(w).Encode(value); err != nil {
 		t.Errorf("encode response: %v", err)
+	}
+}
+
+func TestDependencyReadsRetryTransientGatewayFailureOnce(t *testing.T) {
+	tests := []struct {
+		name         string
+		statuses     []int
+		wantRequests int
+		wantErr      bool
+	}{
+		{name: "503 then success", statuses: []int{http.StatusServiceUnavailable, http.StatusOK}, wantRequests: 2},
+		{name: "502 twice fails after one retry", statuses: []int{http.StatusBadGateway, http.StatusBadGateway}, wantRequests: 2, wantErr: true},
+		{name: "500 is not retried", statuses: []int{http.StatusInternalServerError}, wantRequests: 1, wantErr: true},
+		{name: "404 is not retried", statuses: []int{http.StatusNotFound}, wantRequests: 1, wantErr: true},
+		{name: "rate limit is not retried", statuses: []int{http.StatusTooManyRequests}, wantRequests: 1, wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newFakeGH(t)
+			calls := 0
+			f.on("GET", "/repos/acme/demo/issues/100/sub_issues", func(w http.ResponseWriter, _ *http.Request) {
+				status := tt.statuses[min(calls, len(tt.statuses)-1)]
+				calls++
+				if status != http.StatusOK {
+					http.Error(w, `{"message":"upstream"}`, status)
+					return
+				}
+				writeJSON(t, w, []any{})
+			})
+			tracker := newTrackerForTest(t, f)
+			tracker.transientRetryDelay = 0
+			_, err := tracker.ListSubIssues(ctx(), testGitHubRepo(), 100)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("err = %v, wantErr %v", err, tt.wantErr)
+			}
+			if calls != tt.wantRequests {
+				t.Fatalf("requests = %d, want %d", calls, tt.wantRequests)
+			}
+		})
+	}
+}
+
+func TestAddAssigneeIsNeverRetried(t *testing.T) {
+	f := newFakeGH(t)
+	calls := 0
+	f.on("POST", "/repos/acme/demo/issues/7/assignees", func(w http.ResponseWriter, _ *http.Request) {
+		calls++
+		http.Error(w, `{"message":"upstream"}`, http.StatusServiceUnavailable)
+	})
+	tracker := newTrackerForTest(t, f)
+	tracker.transientRetryDelay = 0
+	if _, err := tracker.AddAssignee(ctx(), testGitHubRepo(), 7, "alice"); err == nil {
+		t.Fatal("AddAssignee succeeded, want the 503 surfaced")
+	}
+	if calls != 1 {
+		t.Fatalf("assignment writes = %d, want exactly one", calls)
+	}
+}
+
+func TestRateLimitErrorReportsResume(t *testing.T) {
+	f := newFakeGH(t)
+	reset := time.Now().Add(20 * time.Minute).Truncate(time.Second)
+	f.on("GET", "/repos/acme/demo/issues/100/sub_issues", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("X-RateLimit-Remaining", "0")
+		w.Header().Set("X-RateLimit-Reset", strconv.FormatInt(reset.Unix(), 10))
+		http.Error(w, `{"message":"API rate limit exceeded"}`, http.StatusForbidden)
+	})
+	_, err := newTrackerForTest(t, f).ListSubIssues(ctx(), testGitHubRepo(), 100)
+	var hint interface{ RateLimitResume(time.Time) time.Time }
+	if !errors.As(err, &hint) {
+		t.Fatalf("err = %v, want a rate-limit resume hint", err)
+	}
+	if got := hint.RateLimitResume(time.Now()); !got.Equal(reset) {
+		t.Fatalf("resume = %s, want X-RateLimit-Reset %s", got, reset)
 	}
 }

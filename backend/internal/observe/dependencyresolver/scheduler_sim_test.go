@@ -24,6 +24,8 @@ type vclock struct {
 	mu   sync.Mutex
 	now  time.Time
 	ctxs []*vctx
+	// releaseBudget identifies per-candidate release contexts.
+	releaseBudget time.Duration
 }
 
 func newVClock(start time.Time) *vclock { return &vclock{now: start} }
@@ -62,7 +64,7 @@ func (c *vclock) Set(t time.Time) {
 
 // WithTimeout matches context.WithTimeout but expires on virtual time.
 func (c *vclock) WithTimeout(parent context.Context, d time.Duration) (context.Context, context.CancelFunc) {
-	ctx := &vctx{parent: parent, clock: c, done: make(chan struct{})}
+	ctx := &vctx{parent: parent, clock: c, budget: d, done: make(chan struct{})}
 	c.mu.Lock()
 	ctx.deadline = c.now.Add(d)
 	if parentDeadline, ok := parent.Deadline(); ok && parentDeadline.Before(ctx.deadline) {
@@ -82,6 +84,7 @@ type vctx struct {
 	parent   context.Context
 	clock    *vclock
 	deadline time.Time
+	budget   time.Duration
 	done     chan struct{}
 	once     sync.Once
 	mu       sync.Mutex
@@ -108,6 +111,26 @@ func (c *vctx) Err() error {
 	}
 	return nil
 }
+
+// inRelease reports whether ctx is (derived from) a candidate release context.
+func inRelease(ctx context.Context) bool {
+	for {
+		v, ok := ctx.(*vctx)
+		if !ok {
+			return false
+		}
+		if v.budget == v.clock.releaseBudget {
+			return true
+		}
+		ctx = v.parent
+	}
+}
+
+// simRateLimit implements the resolver's rate-limit hint contract.
+type simRateLimit struct{ resume time.Time }
+
+func (e simRateLimit) Error() string                       { return "github tracker: rate limited" }
+func (e simRateLimit) RateLimitResume(time.Time) time.Time { return e.resume }
 
 // simPR is one pull request cross-referenced from an issue timeline.
 type simPR struct {
@@ -142,30 +165,45 @@ type simTracker struct {
 	issues    map[int]*simIssue
 	requests  int
 	byKind    map[string]int
-	fail      func(kind string, issue int) error
+	fail      func(ctx context.Context, kind string, issue int) error
+	slow      func(ctx context.Context, kind string, issue int) time.Duration
+	onRelease func()
+	released  bool
+	invalid   map[string]bool
 	addCalls  map[int]int
 	assignErr func(issue int) error
 }
 
 func newSimTracker(clock *vclock, latency time.Duration) *simTracker {
-	return &simTracker{clock: clock, latency: latency, repo: "acme/demo", issues: map[int]*simIssue{}, byKind: map[string]int{}, addCalls: map[int]int{}}
+	return &simTracker{clock: clock, latency: latency, repo: "acme/demo", issues: map[int]*simIssue{}, byKind: map[string]int{}, addCalls: map[int]int{}, invalid: map[string]bool{}}
 }
 
 func (s *simTracker) request(ctx context.Context, kind string, issue int) error {
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("github tracker: %s #%d: %w", kind, issue, err)
 	}
+	if s.onRelease != nil && !s.released && inRelease(ctx) {
+		// Mutate GitHub after observation, before strict revalidation.
+		s.released = true
+		s.onRelease()
+	}
 	s.mu.Lock()
 	s.requests++
 	s.byKind[kind]++
-	fail := s.fail
+	fail, slow := s.fail, s.slow
 	s.mu.Unlock()
-	s.clock.Advance(s.latency)
+	latency := s.latency
+	if slow != nil {
+		if d := slow(ctx, kind, issue); d > 0 {
+			latency = d
+		}
+	}
+	s.clock.Advance(latency)
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("github tracker: %s #%d: %w", kind, issue, err)
 	}
 	if fail != nil {
-		if err := fail(kind, issue); err != nil {
+		if err := fail(ctx, kind, issue); err != nil {
 			return err
 		}
 	}
@@ -288,8 +326,14 @@ func (s *simTracker) DefaultBranch(ctx context.Context, _ domain.TrackerRepo) (s
 	return "main", nil
 }
 
-func (s *simTracker) ValidateAssignee(ctx context.Context, _ domain.TrackerRepo, _ string) error {
-	return s.request(ctx, "assignee", 0)
+func (s *simTracker) ValidateAssignee(ctx context.Context, _ domain.TrackerRepo, login string) error {
+	if err := s.request(ctx, "assignee", 0); err != nil {
+		return err
+	}
+	if s.invalid[login] {
+		return fmt.Errorf("github tracker: release assignee %q is not assignable", login)
+	}
+	return nil
 }
 
 func (s *simTracker) AddAssignee(ctx context.Context, _ domain.TrackerRepo, number int, login string) (ports.GitHubDependencyIssue, error) {
@@ -469,6 +513,7 @@ func newSimHarness(t *testing.T, historicalDone int, cfg Config) *simHarness {
 	cfg.Logger = slog.New(logs)
 	observer := New(resolverFake{tracker: tracker}, store, cfg)
 	observer.withTimeout = clock.WithTimeout
+	clock.releaseBudget = observer.candidateTimeout
 	return &simHarness{clock: clock, tracker: tracker, store: store, observer: observer, logs: logs}
 }
 
@@ -516,32 +561,33 @@ func TestSimulatorReproducesProductionObservationCost(t *testing.T) {
 	}
 }
 
-// TestIncidentSharedBudgetStarvesIndependentReadyLanes reproduces #167 on the
-// pre-repair scheduler: observation consumes ~225 s of the shared 240 s scan
-// budget, #410's strict revalidation needs ~22 s more, the deadline fires at
-// snapshot+240 s, and the root-wide stop never attempts #411 or #419.
-func TestIncidentSharedBudgetStarvesIndependentReadyLanes(t *testing.T) {
+// TestIncidentReleasesEveryIndependentReadyLane is the #167 regression on the
+// production baseline (66 children, 45 DONE, three independent READY lanes,
+// 0.7 s/request). Before the repair the shared 240 s budget expired while
+// revalidating #410 in every cycle (343 requests, 0 releases, #411/#419 never
+// attempted). Now observation and release have separate budgets, so every
+// lane is strictly revalidated and released in the first cycle, exactly once.
+func TestIncidentReleasesEveryIndependentReadyLane(t *testing.T) {
 	h := newSimHarness(t, 45, Config{})
 	cycles := h.runCycles(t, 6)
 	for i, cycle := range cycles {
-		t.Logf("before-repair cycle %d: requests=%d virtual=%s", i, cycle.requests, cycle.duration)
+		t.Logf("after-repair cycle %d: requests=%d virtual=%s", i, cycle.requests, cycle.duration)
 	}
-	if got := h.tracker.assigned(); len(got) != 0 {
-		t.Fatalf("assigned = %v, want the pre-repair scheduler to starve every READY lane", got)
+	if got := h.tracker.assigned(); !equalInts(got, incidentReady) {
+		t.Fatalf("assigned = %v, want every independent READY lane %v", got, incidentReady)
 	}
-	if got := h.logs.count("tracker dependency resolver: release assignment failed"); got != len(cycles) {
-		t.Fatalf("release failures = %d, want one per cycle", got)
-	}
-	for _, line := range h.logs.lines {
-		if strings.HasPrefix(line, "tracker dependency resolver: release assignment failed") {
-			if !strings.Contains(line, "issue=410") || !strings.Contains(line, context.DeadlineExceeded.Error()) {
-				t.Fatalf("failure = %q, want #410 to exhaust the shared deadline", line)
-			}
+	for _, issue := range incidentReady {
+		if calls := h.tracker.addCalls[issue]; calls != 1 {
+			t.Fatalf("AddAssignee(#%d) calls = %d, want exactly one release", issue, calls)
 		}
 	}
+	if got := h.logs.count("tracker dependency resolver: release assignment failed"); got != 0 {
+		t.Fatalf("release failures = %d, want none", got)
+	}
+	bound := DefaultScanTimeout + DefaultMaxReleasesPerCycle*DefaultCandidateTimeout
 	for i, cycle := range cycles {
-		if cycle.duration < DefaultScanTimeout || cycle.duration >= DefaultScanTimeout+simLatency {
-			t.Fatalf("cycle %d virtual duration = %s, want the shared %s budget to be exhausted", i, cycle.duration, DefaultScanTimeout)
+		if cycle.duration >= bound {
+			t.Fatalf("cycle %d virtual duration = %s, want below the %s project bound", i, cycle.duration, bound)
 		}
 	}
 }

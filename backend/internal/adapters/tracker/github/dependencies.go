@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
@@ -91,7 +92,7 @@ func (t *Tracker) ListSubIssues(ctx context.Context, repo domain.TrackerRepo, pa
 		if page >= maxDependencyPages {
 			return nil, fmt.Errorf("github tracker: sub-issue pagination exceeded %d pages", maxDependencyPages)
 		}
-		body, _, next, notModified, err := t.roundTrip(ctx, http.MethodGet, path, nil, "")
+		body, next, notModified, err := t.dependencyGET(ctx, path)
 		if err != nil {
 			return nil, fmt.Errorf("github tracker: list sub-issues for %s/%s#%d: %w", owner, repoName, parentIssue, err)
 		}
@@ -131,7 +132,7 @@ func (t *Tracker) getDependencyIssue(ctx context.Context, owner, repo string, is
 	if issue <= 0 {
 		return ghDependencyIssue{}, fmt.Errorf("github tracker: issue number must be positive")
 	}
-	body, err := t.do(ctx, http.MethodGet, fmt.Sprintf("/repos/%s/%s/issues/%d", owner, repo, issue), nil)
+	body, _, _, err := t.dependencyGET(ctx, fmt.Sprintf("/repos/%s/%s/issues/%d", owner, repo, issue))
 	if err != nil {
 		return ghDependencyIssue{}, err
 	}
@@ -186,6 +187,41 @@ func (t *Tracker) ObserveDependencyIssue(ctx context.Context, repo domain.Tracke
 	}, nil
 }
 
+// dependencyGET performs one idempotent dependency read. A gateway failure
+// (502/503/504) or connection error is retried exactly once after
+// transientRetryDelay. Rate limits, auth and permission failures, 404/410,
+// and context cancellation or expiry are never retried, so the request
+// stream stays bounded and the caller's budget is respected.
+func (t *Tracker) dependencyGET(ctx context.Context, path string) ([]byte, string, bool, error) {
+	body, _, next, notModified, err := t.roundTrip(ctx, http.MethodGet, path, nil, "")
+	if err == nil || !isTransientDependencyError(err) || ctx.Err() != nil {
+		return body, next, notModified, err
+	}
+	if t.transientRetryDelay > 0 {
+		timer := time.NewTimer(t.transientRetryDelay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, "", false, err
+		case <-timer.C:
+		}
+	}
+	body, _, next, notModified, err = t.roundTrip(ctx, http.MethodGet, path, nil, "")
+	return body, next, notModified, err
+}
+
+func isTransientDependencyError(err error) bool {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	var status *statusError
+	if errors.As(err, &status) {
+		return status.code == http.StatusBadGateway || status.code == http.StatusServiceUnavailable || status.code == http.StatusGatewayTimeout
+	}
+	var urlErr *url.Error
+	return errors.As(err, &urlErr)
+}
+
 func (t *Tracker) listBlockedBy(ctx context.Context, owner, repo string, issue int) ([]ports.GitHubIssueReference, error) {
 	path := fmt.Sprintf("/repos/%s/%s/issues/%d/dependencies/blocked_by?per_page=%d", owner, repo, issue, dependencyPageSize)
 	var out []ports.GitHubIssueReference
@@ -193,7 +229,7 @@ func (t *Tracker) listBlockedBy(ctx context.Context, owner, repo string, issue i
 		if page >= maxDependencyPages {
 			return nil, fmt.Errorf("github tracker: blocked-by pagination exceeded %d pages", maxDependencyPages)
 		}
-		body, _, next, notModified, err := t.roundTrip(ctx, http.MethodGet, path, nil, "")
+		body, next, notModified, err := t.dependencyGET(ctx, path)
 		if err != nil {
 			return nil, fmt.Errorf("github tracker: list blocked-by issues for %s/%s#%d: %w", owner, repo, issue, err)
 		}
@@ -303,7 +339,7 @@ func (t *Tracker) completionEvidence(ctx context.Context, owner, repo string, is
 		if err != nil {
 			return ports.GitHubCompletionEvidence{}, fmt.Errorf("github tracker: invalid pull request reference repository %q: %w", reference.repository, err)
 		}
-		body, err := t.do(ctx, http.MethodGet, fmt.Sprintf("/repos/%s/%s/pulls/%d", prOwner, prRepo, reference.number), nil)
+		body, _, _, err := t.dependencyGET(ctx, fmt.Sprintf("/repos/%s/%s/pulls/%d", prOwner, prRepo, reference.number))
 		if err != nil {
 			return ports.GitHubCompletionEvidence{}, fmt.Errorf("github tracker: read referenced pull request %s/%s#%d: %w", prOwner, prRepo, reference.number, err)
 		}
@@ -371,7 +407,7 @@ func (t *Tracker) pullRequestReferences(ctx context.Context, owner, repo string,
 		if page >= maxDependencyPages {
 			return nil, fmt.Errorf("github tracker: issue timeline pagination exceeded %d pages", maxDependencyPages)
 		}
-		body, _, next, notModified, err := t.roundTrip(ctx, http.MethodGet, path, nil, "")
+		body, next, notModified, err := t.dependencyGET(ctx, path)
 		if err != nil {
 			return nil, fmt.Errorf("github tracker: list timeline for %s/%s#%d: %w", owner, repo, issue, err)
 		}
