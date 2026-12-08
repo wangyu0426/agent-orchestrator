@@ -661,7 +661,9 @@ func TestIncidentReleasesEveryIndependentReadyLane(t *testing.T) {
 func TestObservationCostIsBoundedAsCompletedHistoryGrows(t *testing.T) {
 	var baseline simCycle
 	for _, done := range []int{45, 90, 180} {
-		h := newSimHarness(t, done, Config{})
+		// Root retirement is exercised in frontier_test.go; disabled here so
+		// this test keeps measuring the observation cache alone.
+		h := newSimHarness(t, done, Config{RootRetireAfter: -1})
 		cycles := h.runCycles(t, 6)
 		steady := cycles[len(cycles)-1]
 		t.Logf("after-repair history done=%d cold=%d requests/%s steady=%d requests/%s", done, cycles[0].requests, cycles[0].duration, steady.requests, steady.duration)

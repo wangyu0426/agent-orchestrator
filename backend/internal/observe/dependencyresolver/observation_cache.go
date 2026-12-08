@@ -49,6 +49,11 @@ type projectObservationCache struct {
 	nodes     map[int]*cachedObservation
 	feedSince time.Time
 	stats     cacheCycleStats
+	// dirty holds issues the change feed touched this cycle and overflow
+	// reports a flushed feed window; both reactivate retired roots (frontier.go).
+	dirty     map[int]bool
+	overflow  bool
+	lifecycle map[int]*rootLifecycle
 }
 
 type observationCacheKey struct {
@@ -75,6 +80,11 @@ type cacheCycleStats struct {
 	feedStatus      string
 	structureRetry  bool
 	flushedByChange bool
+	// Root lifecycle (frontier.go): retired roots served without root reads,
+	// roots reactivated, and history nodes re-verified live this cycle.
+	retained    int
+	reactivated int
+	refreshed   int
 }
 
 const (
@@ -121,6 +131,7 @@ func terminalObservation(observation ports.GitHubDependencyObservation, policy d
 func (c *projectObservationCache) beginCycle(ctx context.Context, dependencies ports.GitHubDependencyTracker, repo domain.TrackerRepo, rolling int, now time.Time) error {
 	flushed := c.stats.flushedByChange
 	c.stats = cacheCycleStats{flushedByChange: flushed, feedStatus: feedStatusSkipped}
+	c.dirty, c.overflow = make(map[int]bool), false
 	if len(c.nodes) > 0 && !c.feedSince.IsZero() {
 		feed, ok := dependencies.(ports.GitHubIssueChangeFeed)
 		if !ok {
@@ -134,6 +145,7 @@ func (c *projectObservationCache) beginCycle(ctx context.Context, dependencies p
 				c.stats.feedStatus = feedStatusOK
 			case errors.Is(err, ports.ErrIssueChangeFeedOverflow):
 				c.stats.feedEvicted += len(c.nodes)
+				c.overflow = true
 				c.nodes = make(map[int]*cachedObservation)
 				c.feedSince = now
 				c.stats.feedStatus = feedStatusOverflow
@@ -158,6 +170,9 @@ func (c *projectObservationCache) beginCycle(ctx context.Context, dependencies p
 
 func (c *projectObservationCache) applyChanges(changes []ports.GitHubIssueChange) {
 	for _, change := range changes {
+		if !change.IsPullRequest {
+			c.dirty[change.Number] = true
+		}
 		if change.IsPullRequest {
 			for _, issue := range change.ClosesIssues {
 				c.evictFeed(issue)
@@ -176,6 +191,7 @@ func (c *projectObservationCache) applyChanges(changes []ports.GitHubIssueChange
 		// cached parent that currently claims it.
 		for _, node := range c.nodes {
 			if node.hasChildren && containsReference(node.children, change.Number) {
+				c.dirty[change.Number] = true
 				node.children, node.hasChildren = nil, false
 			}
 		}
@@ -183,6 +199,7 @@ func (c *projectObservationCache) applyChanges(changes []ports.GitHubIssueChange
 }
 
 func (c *projectObservationCache) evictFeed(issue int) {
+	c.dirty[issue] = true
 	if _, ok := c.nodes[issue]; ok {
 		delete(c.nodes, issue)
 		c.stats.feedEvicted++

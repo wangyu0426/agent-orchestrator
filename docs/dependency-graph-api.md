@@ -131,6 +131,80 @@ and `FAIL` when failing, each reason with a suggested next step.
 `tracker dependency resolver: cycle summary` line per project cycle with the
 same measurements.
 
+### Dependency frontier and root lifecycle
+
+`lastCycle.frontier` separates the total historical graph from the active
+scheduling working set. It is derived each cycle and held in memory only.
+
+| Field | Meaning |
+| --- | --- |
+| `totalNodes` | Every observed child across configured roots, including completed history. |
+| `frontierNodes` | Unresolved (not DONE) children of roots that are **not** retired. |
+| `ready`/`running`/`blocked`/`done`/`error` | State counts over all `totalNodes`. |
+| `rootsActive`/`rootsQuiescent`/`rootsRetired` | Roots by lifecycle. |
+| `retainedRoots`, `reactivated`, `refreshed` | This cycle: retired roots served without root reads, roots returned to full observation, retained history nodes re-verified live. |
+| `roots[]` | Per root: `lifecycle`, state counts, `lastVerifiedAt`, `nextAuditAt` (retired only), `reactivationReason`, `reactivatedAt`. |
+
+**Membership.** A node is on the frontier when it is READY, RUNNING, BLOCKED or
+ERROR in a root that is not retired. BLOCKED and ERROR nodes are unresolved, so
+they never leave. A node leaves only when its root retires, which requires every
+child to classify DONE from valid completion evidence (merged PR into the
+expected base with a merge commit, or a policy-permitted no-PR completion).
+
+**Lifecycle.** `active` (unresolved work or unverified completion) →
+`quiescent` (all children verified DONE, fully observed every cycle) →
+`retired` after `rootRetireAfterMillis` (default 15m) of continuous completion
+with the whole closure in the verified-DONE cache. A retired root keeps its
+frozen snapshot, so published graphs, overlap checks and dependency
+classification still include its history and cross-root prerequisites; only the
+per-cycle root issue read, release-assignee validation and root sub-issue
+listing stop. Nothing is deleted, closed, unassigned or reconfigured.
+
+**Reactivation** (`reactivationReason`): `audit_due` (every
+`rootAuditIntervalMillis`, default 30m, which also bounds detection of changes
+the feed does not report, such as a sub-issue appended to a retired root),
+`change_feed` / `change_feed_overflow` (root or closure node reported changed),
+`evidence_invalidated` / `refresh_failed` (a rolling re-verification found a
+history node no longer verified DONE, or could not read it), `publication_fence`,
+and `child_not_done` (full observation found a child no longer DONE). An
+invalidated node reappears as ERROR/BLOCKED/RUNNING in the graph, so already
+running work stays visible; AO never kills or undoes it, and dependents of the
+invalidated node are re-blocked before any further release.
+
+**Authority.** The frontier is a scheduling hint, never release authorization.
+Every release still performs the #167 strict fresh revalidation of the
+candidate's closure, expected base, no-PR policy, publication fences and
+idempotent assignment. Retired roots can release nothing (every child is DONE),
+and external prerequisites of other roots are verified on demand by that
+strict revalidation.
+
+**Restart.** Nothing is persisted: a restarted daemon sees every root active
+and rebuilds the lifecycle from authoritative state, bounded by the normal
+observation budget.
+
+**Measured tradeoffs** (simulator, PoR baseline of four roots / 66 children
+with three READY lanes held, 0.7 s/request): a steady cycle costs 111 requests
+with retirement versus 125 without, because the active root and the constant
+rolling refresh dominate. With 100, 300 and 480 completed nodes (the supported
+limit is 500 per root and 1000 per project) the steady cycle stays at 110
+requests and the frontier at 21 nodes. Cold start, change-feed overflow and each
+audit still read the full history once, and strict release validation still
+grows with the closure of a released candidate. Total cost is therefore not
+constant; the steady-state cost scales with active work, actual changes and the
+rolling refresh.
+
+**Owner BVT checklist (read-only).** After deploying, over several cycles:
+1. `ao status` / `ao project dependency-graph <id>` show `frontier.totalNodes`
+   unchanged and `frontierNodes` equal to the unresolved nodes you expect.
+2. Fully completed roots reach `retired` after about 15 minutes; `nextAuditAt`
+   is within 30 minutes.
+3. Steady-cycle `observeRequests` is below the pre-upgrade value and does not
+   grow as completed history grows.
+4. Reopen a completed issue on a scratch repository: the root shows a
+   `reactivationReason` within one cycle (feed) or the audit interval.
+5. Compare with the deployed #167 baseline before enabling anything further.
+   Set `RootRetireAfter` negative in `Config` to disable retirement.
+
 ## Edges and states
 
 An edge with `kind: "parent"` runs from `fromIssue` (parent) to `toIssue`

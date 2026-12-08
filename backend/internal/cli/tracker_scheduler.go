@@ -46,6 +46,39 @@ type schedulerCycle struct {
 	Deferred         int                 `json:"deferred"`
 	StalledCycles    int                 `json:"stalledCycles"`
 	ObservationCache schedulerCacheStats `json:"observationCache"`
+	Frontier         *schedulerFrontier  `json:"frontier,omitempty"`
+}
+
+type schedulerFrontier struct {
+	TotalNodes     int                     `json:"totalNodes"`
+	FrontierNodes  int                     `json:"frontierNodes"`
+	Ready          int                     `json:"ready"`
+	Running        int                     `json:"running"`
+	Blocked        int                     `json:"blocked"`
+	Done           int                     `json:"done"`
+	Error          int                     `json:"error"`
+	RootsActive    int                     `json:"rootsActive"`
+	RootsQuiescent int                     `json:"rootsQuiescent"`
+	RootsRetired   int                     `json:"rootsRetired"`
+	RetainedRoots  int                     `json:"retainedRoots"`
+	Reactivated    int                     `json:"reactivated"`
+	Refreshed      int                     `json:"refreshed"`
+	Roots          []schedulerFrontierRoot `json:"roots"`
+}
+
+type schedulerFrontierRoot struct {
+	Root               int        `json:"root"`
+	Lifecycle          string     `json:"lifecycle"`
+	Children           int        `json:"children"`
+	Ready              int        `json:"ready"`
+	Running            int        `json:"running"`
+	Blocked            int        `json:"blocked"`
+	Done               int        `json:"done"`
+	Error              int        `json:"error"`
+	LastVerifiedAt     time.Time  `json:"lastVerifiedAt"`
+	NextAuditAt        *time.Time `json:"nextAuditAt,omitempty"`
+	ReactivationReason string     `json:"reactivationReason,omitempty"`
+	ReactivatedAt      *time.Time `json:"reactivatedAt,omitempty"`
 }
 
 type schedulerCacheStats struct {
@@ -84,6 +117,8 @@ type schedulerBudgetsResponse struct {
 	CandidateBackoffMinMillis int64 `json:"candidateBackoffMinMillis"`
 	CandidateBackoffMaxMillis int64 `json:"candidateBackoffMaxMillis"`
 	RollingRechecks           int   `json:"rollingRechecks"`
+	RootRetireAfterMillis     int64 `json:"rootRetireAfterMillis"`
+	RootAuditIntervalMillis   int64 `json:"rootAuditIntervalMillis"`
 }
 
 // projectSchedulerSummary is one project's line in `ao status` and the input
@@ -205,6 +240,23 @@ func writeSchedulerDetail(out io.Writer, status *schedulerStatusResponse, now ti
 		cache := cycle.ObservationCache
 		fmt.Fprintf(b, "  observation cache: %d entries, %d hits, %d misses, %d rechecked, feed %s\n",
 			cache.Entries, cache.Hits, cache.Misses, cache.RollingRechecked, cache.FeedStatus)
+	}
+	if cycle := status.LastCycle; cycle != nil && cycle.Frontier != nil {
+		f := cycle.Frontier
+		fmt.Fprintf(b, "  frontier: %d of %d nodes unresolved (ready %d, running %d, blocked %d, error %d); roots: %d active, %d quiescent, %d retired\n",
+			f.FrontierNodes, f.TotalNodes, f.Ready, f.Running, f.Blocked, f.Error, f.RootsActive, f.RootsQuiescent, f.RootsRetired)
+		for _, root := range f.Roots {
+			if root.Lifecycle == "retired" || root.ReactivationReason != "" {
+				fmt.Fprintf(b, "    root #%d %s, %d/%d done", root.Root, root.Lifecycle, root.Done, root.Children)
+				if root.NextAuditAt != nil {
+					fmt.Fprintf(b, ", next audit %s", root.NextAuditAt.Format(time.RFC3339))
+				}
+				if root.ReactivationReason != "" {
+					fmt.Fprintf(b, ", last reactivation: %s", root.ReactivationReason)
+				}
+				b.WriteString("\n")
+			}
+		}
 	}
 	for _, candidate := range status.Candidates {
 		fmt.Fprintf(b, "  pending #%d (root #%d) ready since %s, failures %d", candidate.Issue, candidate.Root, candidate.ReadySince.Format(time.RFC3339), candidate.Failures)

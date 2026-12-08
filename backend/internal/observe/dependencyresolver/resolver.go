@@ -81,9 +81,14 @@ type Config struct {
 	// RollingRechecks is how many cached DONE observations are re-observed
 	// per project per cycle.
 	RollingRechecks int
-	Clock           func() time.Time
-	Logger          *slog.Logger
-	ProjectDefaults domain.ProjectDefaults
+	// RootRetireAfter is how long a root must stay verified fully DONE before
+	// its per-cycle root reads stop (negative disables retirement).
+	RootRetireAfter time.Duration
+	// RootAuditInterval bounds how long a retired root may go unverified.
+	RootAuditInterval time.Duration
+	Clock             func() time.Time
+	Logger            *slog.Logger
+	ProjectDefaults   domain.ProjectDefaults
 }
 
 // Observer periodically reconciles configured GitHub dependency roots.
@@ -99,6 +104,8 @@ type Observer struct {
 	candidateBackoffInitial time.Duration
 	candidateBackoffMax     time.Duration
 	rollingRechecks         int
+	rootRetireAfter         time.Duration
+	rootAuditInterval       time.Duration
 	clock                   func() time.Time
 	logger                  *slog.Logger
 	projectDefaults         domain.ProjectDefaults
@@ -128,6 +135,7 @@ func New(resolver TrackerResolver, store Store, cfg Config) *Observer {
 		failureBackoff: cfg.FailureBackoff, candidateTimeout: cfg.CandidateTimeout,
 		maxReleases: cfg.MaxReleasesPerCycle, candidateBackoffInitial: cfg.CandidateBackoffInitial,
 		candidateBackoffMax: cfg.CandidateBackoffMax, rollingRechecks: cfg.RollingRechecks,
+		rootRetireAfter: cfg.RootRetireAfter, rootAuditInterval: cfg.RootAuditInterval,
 		caches: make(map[string]*projectObservationCache), clock: cfg.Clock, logger: cfg.Logger,
 		projectDefaults: cfg.ProjectDefaults, backoffUntil: make(map[string]time.Time),
 		candidates: make(map[string]*candidateState), withTimeout: context.WithTimeout,
@@ -150,6 +158,12 @@ func New(resolver TrackerResolver, store Store, cfg Config) *Observer {
 	}
 	if o.rollingRechecks <= 0 {
 		o.rollingRechecks = DefaultRollingRechecks
+	}
+	if o.rootRetireAfter == 0 {
+		o.rootRetireAfter = DefaultRootRetireAfter
+	}
+	if o.rootAuditInterval <= 0 {
+		o.rootAuditInterval = DefaultRootAuditInterval
 	}
 	if o.candidateBackoffInitial <= 0 {
 		o.candidateBackoffInitial = DefaultCandidateBackoffInitial
@@ -257,47 +271,6 @@ func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord
 		return fmt.Errorf("project %s has no valid expected target branch", project.ID)
 	}
 
-	type configuredRootObservation struct {
-		config domain.TrackerDependencyRoot
-		issue  ports.GitHubDependencyIssue
-		fenced bool
-	}
-	// suppressed roots are still observed, so root membership and overlap
-	// checks stay complete, but release nothing this cycle.
-	suppressed := make(map[int]bool)
-	rootObservations := make([]configuredRootObservation, 0, len(cfg.DependencyRoots))
-	for _, root := range cfg.DependencyRoots {
-		rootIssue, err := dependencyTracker.GetDependencyIssue(scanCtx, repo, root.Issue)
-		if err != nil {
-			return fmt.Errorf("root #%d observation failed: read root issue: %w", root.Issue, err)
-		}
-		rootFenced := false
-		if fence, ok := o.store.(interface {
-			IsTrackerDependencyGraphRootFenced(context.Context, string, int, string) (bool, error)
-		}); ok {
-			rootFenced, err = fence.IsTrackerDependencyGraphRootFenced(ctx, project.ID, root.Issue, rootIssue.Body)
-			if err != nil {
-				return fmt.Errorf("root #%d publication fence unavailable: %w", root.Issue, err)
-			}
-		}
-		if !rootFenced {
-			key := rootKey(project.ID, root.Issue)
-			if until, ok := o.backoffUntil[key]; ok && now.Before(until) {
-				o.logger.Debug("tracker dependency resolver: root releases in failure backoff", "project", project.ID, "root", root.Issue, "until", until)
-				suppressed[root.Issue] = true
-			} else if err := dependencyTracker.ValidateAssignee(scanCtx, repo, root.ReleaseAssignee); err != nil {
-				if _, limited := rateLimitResume(err, now); limited || scanCtx.Err() != nil {
-					return fmt.Errorf("root #%d release assignee validation failed: %w", root.Issue, err)
-				}
-				// Root-scoped: this root releases nothing, other roots continue.
-				o.backoffUntil[key] = now.Add(o.failureBackoff)
-				suppressed[root.Issue] = true
-				o.logger.Error("tracker dependency resolver: release assignee validation failed", "project", project.ID, "root", root.Issue, "assignee", root.ReleaseAssignee, "scope", "root", "err", err)
-			}
-		}
-		rootObservations = append(rootObservations, configuredRootObservation{config: root, issue: rootIssue, fenced: rootFenced})
-	}
-
 	snapshotID := now.Format(time.RFC3339Nano)
 	configuredRootIssues := make(map[int]bool, len(cfg.DependencyRoots))
 	for _, root := range cfg.DependencyRoots {
@@ -356,6 +329,70 @@ func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord
 		}
 		return refs, err
 	}
+	type configuredRootObservation struct {
+		config domain.TrackerDependencyRoot
+		issue  ports.GitHubDependencyIssue
+		fenced bool
+		// retained is a retired root's frozen snapshot (no root reads).
+		retained *rootSnapshot
+	}
+	// suppressed roots are still observed, so root membership and overlap
+	// checks stay complete, but release nothing this cycle.
+	suppressed := make(map[int]bool)
+	rootObservations := make([]configuredRootObservation, 0, len(cfg.DependencyRoots))
+	for root := range cache.lifecycle {
+		if !configuredRootIssues[root] {
+			delete(cache.lifecycle, root)
+		}
+	}
+	for _, root := range cfg.DependencyRoots {
+		if frozen, ok := o.retainRoot(scanCtx, cache, source, root.Issue, snapshotID, active, repo, now); ok {
+			fenced := false
+			if fence, ok := o.store.(interface {
+				IsTrackerDependencyGraphRootFenced(context.Context, string, int, string) (bool, error)
+			}); ok {
+				var err error
+				if fenced, err = fence.IsTrackerDependencyGraphRootFenced(ctx, project.ID, root.Issue, frozen.rootIssue.Body); err != nil {
+					return fmt.Errorf("root #%d publication fence unavailable: %w", root.Issue, err)
+				}
+			}
+			if !fenced {
+				rootObservations = append(rootObservations, configuredRootObservation{config: root, issue: frozen.rootIssue, retained: &frozen})
+				continue
+			}
+			cache.reactivate(root.Issue, "publication_fence", now)
+		}
+		rootIssue, err := dependencyTracker.GetDependencyIssue(scanCtx, repo, root.Issue)
+		if err != nil {
+			return fmt.Errorf("root #%d observation failed: read root issue: %w", root.Issue, err)
+		}
+		rootFenced := false
+		if fence, ok := o.store.(interface {
+			IsTrackerDependencyGraphRootFenced(context.Context, string, int, string) (bool, error)
+		}); ok {
+			rootFenced, err = fence.IsTrackerDependencyGraphRootFenced(ctx, project.ID, root.Issue, rootIssue.Body)
+			if err != nil {
+				return fmt.Errorf("root #%d publication fence unavailable: %w", root.Issue, err)
+			}
+		}
+		if !rootFenced {
+			key := rootKey(project.ID, root.Issue)
+			if until, ok := o.backoffUntil[key]; ok && now.Before(until) {
+				o.logger.Debug("tracker dependency resolver: root releases in failure backoff", "project", project.ID, "root", root.Issue, "until", until)
+				suppressed[root.Issue] = true
+			} else if err := dependencyTracker.ValidateAssignee(scanCtx, repo, root.ReleaseAssignee); err != nil {
+				if _, limited := rateLimitResume(err, now); limited || scanCtx.Err() != nil {
+					return fmt.Errorf("root #%d release assignee validation failed: %w", root.Issue, err)
+				}
+				// Root-scoped: this root releases nothing, other roots continue.
+				o.backoffUntil[key] = now.Add(o.failureBackoff)
+				suppressed[root.Issue] = true
+				o.logger.Error("tracker dependency resolver: release assignee validation failed", "project", project.ID, "root", root.Issue, "assignee", root.ReleaseAssignee, "scope", "root", "err", err)
+			}
+		}
+		rootObservations = append(rootObservations, configuredRootObservation{config: root, issue: rootIssue, fenced: rootFenced})
+	}
+
 	var snapshots, fencedSnapshots []rootSnapshot
 	buildSnapshots := func() error {
 		snapshots = make([]rootSnapshot, 0, len(cfg.DependencyRoots))
@@ -363,9 +400,15 @@ func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord
 		projectIssueCount := 0
 		projectEdgeCount := 0
 		for _, root := range rootObservations {
-			snapshot, err := buildRootSnapshotFrom(scanCtx, source, repo, root.config.Issue, root.issue, snapshotID)
-			if err != nil {
-				return fmt.Errorf("root #%d observation failed: %w", root.config.Issue, err)
+			var snapshot rootSnapshot
+			if root.retained != nil {
+				snapshot = *root.retained
+			} else {
+				var err error
+				snapshot, err = buildRootSnapshotFrom(scanCtx, source, repo, root.config.Issue, root.issue, snapshotID)
+				if err != nil {
+					return fmt.Errorf("root #%d observation failed: %w", root.config.Issue, err)
+				}
 			}
 			if root.fenced {
 				// Reading a fenced root's current children and their blocker closure
@@ -487,6 +530,13 @@ func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord
 		}
 	}
 
+	retainedRoots := make(map[int]bool)
+	for _, root := range rootObservations {
+		if root.retained != nil {
+			retainedRoots[root.config.Issue] = true
+		}
+	}
+	frontier := &domain.TrackerDependencySchedulerFrontier{Roots: make([]domain.TrackerDependencyRootFrontier, 0, len(snapshots))}
 	for _, snapshot := range snapshots {
 		counts := map[State]int{}
 		for _, issue := range sortedIssueNumbers(snapshot.children) {
@@ -506,7 +556,28 @@ func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord
 			"running", counts[StateRunning], "done", counts[StateDone], "error", counts[StateError],
 			"observedAt", now,
 		)
+		o.updateLifecycle(cache, snapshot, retainedRoots[snapshot.root], counts, now)
+		entry := cache.frontierRoot(snapshot, counts)
+		frontier.Roots = append(frontier.Roots, entry)
+		frontier.TotalNodes += entry.Children
+		frontier.Ready += entry.Ready
+		frontier.Running += entry.Running
+		frontier.Blocked += entry.Blocked
+		frontier.Done += entry.Done
+		frontier.Error += entry.Error
+		switch entry.Lifecycle {
+		case domain.TrackerDependencyRootRetired:
+			frontier.RootsRetired++
+		case domain.TrackerDependencyRootQuiescent:
+			frontier.RootsQuiescent++
+			frontier.FrontierNodes += entry.Children - entry.Done
+		default:
+			frontier.RootsActive++
+			frontier.FrontierNodes += entry.Children - entry.Done
+		}
 	}
+	frontier.RetainedRoots, frontier.Reactivated, frontier.Refreshed = cache.stats.retained, cache.stats.reactivated, cache.stats.refreshed
+	cycle.frontier = frontier
 	if snapshotStore, ok := o.store.(SnapshotStore); ok && !hasFencedRoot {
 		defaultBranch := strings.TrimSpace(project.Config.WithDefaults().DefaultBranch)
 		if strings.EqualFold(defaultBranch, domain.DefaultBranchAuto) {
