@@ -93,6 +93,9 @@ type Observer struct {
 	logger          *slog.Logger
 	projectDefaults domain.ProjectDefaults
 	backoffUntil    map[string]time.Time
+	// withTimeout derives bounded phase contexts. Tests substitute a
+	// virtual-clock implementation so budgets are deterministic.
+	withTimeout func(context.Context, time.Duration) (context.Context, context.CancelFunc)
 }
 
 // New creates a dependency observer with safe default scan bounds.
@@ -101,6 +104,7 @@ func New(resolver TrackerResolver, store Store, cfg Config) *Observer {
 		resolver: resolver, store: store, tick: cfg.Tick, scanTimeout: cfg.ScanTimeout,
 		failureBackoff: cfg.FailureBackoff, clock: cfg.Clock, logger: cfg.Logger,
 		projectDefaults: cfg.ProjectDefaults, backoffUntil: make(map[string]time.Time),
+		withTimeout: context.WithTimeout,
 	}
 	if o.tick <= 0 {
 		o.tick = DefaultTickInterval
@@ -183,7 +187,7 @@ func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord
 	if !ok {
 		return errors.New("GitHub tracker does not support dependency resolution")
 	}
-	scanCtx, cancel := context.WithTimeout(ctx, o.scanTimeout)
+	scanCtx, cancel := o.withTimeout(ctx, o.scanTimeout)
 	defer cancel()
 
 	expectedBase := strings.TrimSpace(project.Config.DefaultBranch)

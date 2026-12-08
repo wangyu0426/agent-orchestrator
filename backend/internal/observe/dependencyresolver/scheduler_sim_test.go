@@ -1,0 +1,564 @@
+package dependencyresolver
+
+import (
+	"context"
+	"fmt"
+	"log/slog"
+	"sort"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
+)
+
+// This file is a deterministic, network-free model of the GitHub REST
+// request stream issued by the resolver. Every simulated HTTP request advances
+// a virtual clock by a fixed latency, and phase contexts expire against that
+// clock, so budgets, deadlines, and request counts are exactly reproducible.
+
+// vclock is a manually advanced clock shared by the simulator and resolver.
+type vclock struct {
+	mu   sync.Mutex
+	now  time.Time
+	ctxs []*vctx
+}
+
+func newVClock(start time.Time) *vclock { return &vclock{now: start} }
+
+func (c *vclock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now
+}
+
+func (c *vclock) Advance(d time.Duration) {
+	c.mu.Lock()
+	c.now = c.now.Add(d)
+	now := c.now
+	live := c.ctxs[:0]
+	var expired []*vctx
+	for _, ctx := range c.ctxs {
+		if !now.Before(ctx.deadline) {
+			expired = append(expired, ctx)
+			continue
+		}
+		live = append(live, ctx)
+	}
+	c.ctxs = live
+	c.mu.Unlock()
+	for _, ctx := range expired {
+		ctx.close()
+	}
+}
+
+func (c *vclock) Set(t time.Time) {
+	if d := t.Sub(c.Now()); d > 0 {
+		c.Advance(d)
+	}
+}
+
+// WithTimeout matches context.WithTimeout but expires on virtual time.
+func (c *vclock) WithTimeout(parent context.Context, d time.Duration) (context.Context, context.CancelFunc) {
+	ctx := &vctx{parent: parent, clock: c, done: make(chan struct{})}
+	c.mu.Lock()
+	ctx.deadline = c.now.Add(d)
+	if parentDeadline, ok := parent.Deadline(); ok && parentDeadline.Before(ctx.deadline) {
+		ctx.deadline = parentDeadline
+	}
+	c.ctxs = append(c.ctxs, ctx)
+	c.mu.Unlock()
+	return ctx, func() {
+		ctx.mu.Lock()
+		ctx.canceled = true
+		ctx.mu.Unlock()
+		ctx.close()
+	}
+}
+
+type vctx struct {
+	parent   context.Context
+	clock    *vclock
+	deadline time.Time
+	done     chan struct{}
+	once     sync.Once
+	mu       sync.Mutex
+	canceled bool
+}
+
+func (c *vctx) close()                      { c.once.Do(func() { close(c.done) }) }
+func (c *vctx) Deadline() (time.Time, bool) { return c.deadline, true }
+func (c *vctx) Done() <-chan struct{}       { return c.done }
+func (c *vctx) Value(key any) any           { return c.parent.Value(key) }
+func (c *vctx) String() string              { return "vctx" }
+func (c *vctx) expired() bool               { return !c.clock.Now().Before(c.deadline) }
+func (c *vctx) parentErr() error            { return c.parent.Err() }
+func (c *vctx) isCanceled() bool            { c.mu.Lock(); defer c.mu.Unlock(); return c.canceled }
+func (c *vctx) Err() error {
+	if err := c.parentErr(); err != nil {
+		return err
+	}
+	if c.isCanceled() {
+		return context.Canceled
+	}
+	if c.expired() {
+		return context.DeadlineExceeded
+	}
+	return nil
+}
+
+// simPR is one pull request cross-referenced from an issue timeline.
+type simPR struct {
+	number int
+	merged bool
+	open   bool
+	base   string
+	sha    string
+}
+
+type simIssue struct {
+	number      int
+	state       string
+	stateReason string
+	blockedBy   []int
+	children    []int
+	prs         []simPR
+	assignees   []string
+	updatedAt   time.Time
+}
+
+// simTracker implements ports.GitHubDependencyTracker against an in-memory
+// GitHub model. Request accounting mirrors the REST adapter: an issue
+// observation is issue GET + blocked-by page + timeline page + one GET per
+// referenced pull request.
+type simTracker struct {
+	ports.Tracker
+	mu        sync.Mutex
+	clock     *vclock
+	latency   time.Duration
+	repo      string
+	issues    map[int]*simIssue
+	requests  int
+	byKind    map[string]int
+	fail      func(kind string, issue int) error
+	addCalls  map[int]int
+	assignErr func(issue int) error
+}
+
+func newSimTracker(clock *vclock, latency time.Duration) *simTracker {
+	return &simTracker{clock: clock, latency: latency, repo: "acme/demo", issues: map[int]*simIssue{}, byKind: map[string]int{}, addCalls: map[int]int{}}
+}
+
+func (s *simTracker) request(ctx context.Context, kind string, issue int) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("github tracker: %s #%d: %w", kind, issue, err)
+	}
+	s.mu.Lock()
+	s.requests++
+	s.byKind[kind]++
+	fail := s.fail
+	s.mu.Unlock()
+	s.clock.Advance(s.latency)
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("github tracker: %s #%d: %w", kind, issue, err)
+	}
+	if fail != nil {
+		if err := fail(kind, issue); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *simTracker) requestCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.requests
+}
+
+func (s *simTracker) ref(issue int) ports.GitHubIssueReference {
+	return ports.GitHubIssueReference{Repository: s.repo, Number: issue}
+}
+
+func (s *simTracker) issue(number int) (*simIssue, error) {
+	issue, ok := s.issues[number]
+	if !ok {
+		return nil, fmt.Errorf("github tracker: issue #%d not found", number)
+	}
+	return issue, nil
+}
+
+func (s *simTracker) dependencyIssue(issue *simIssue) ports.GitHubDependencyIssue {
+	return ports.GitHubDependencyIssue{
+		Number: issue.number, DatabaseID: int64(issue.number) * 10, Title: fmt.Sprintf("issue %d", issue.number),
+		State: issue.state, StateReason: issue.stateReason, Assignees: append([]string(nil), issue.assignees...),
+	}
+}
+
+func (s *simTracker) ListSubIssues(ctx context.Context, _ domain.TrackerRepo, parent int) ([]ports.GitHubIssueReference, error) {
+	if err := s.request(ctx, "sub_issues", parent); err != nil {
+		return nil, err
+	}
+	issue, err := s.issue(parent)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]ports.GitHubIssueReference, 0, len(issue.children))
+	for _, child := range issue.children {
+		out = append(out, s.ref(child))
+	}
+	return out, nil
+}
+
+func (s *simTracker) GetDependencyIssue(ctx context.Context, _ domain.TrackerRepo, number int) (ports.GitHubDependencyIssue, error) {
+	if err := s.request(ctx, "issue", number); err != nil {
+		return ports.GitHubDependencyIssue{}, err
+	}
+	issue, err := s.issue(number)
+	if err != nil {
+		return ports.GitHubDependencyIssue{}, err
+	}
+	return s.dependencyIssue(issue), nil
+}
+
+func (s *simTracker) ObserveDependencyIssue(ctx context.Context, _ domain.TrackerRepo, number int, expectedBase string) (ports.GitHubDependencyObservation, error) {
+	for _, kind := range []string{"issue", "blocked_by", "timeline"} {
+		if err := s.request(ctx, kind, number); err != nil {
+			return ports.GitHubDependencyObservation{}, err
+		}
+	}
+	issue, err := s.issue(number)
+	if err != nil {
+		return ports.GitHubDependencyObservation{}, err
+	}
+	for range issue.prs {
+		if err := s.request(ctx, "pull", number); err != nil {
+			return ports.GitHubDependencyObservation{}, err
+		}
+	}
+	blockers := make([]ports.GitHubIssueReference, 0, len(issue.blockedBy))
+	for _, blocker := range issue.blockedBy {
+		blockers = append(blockers, s.ref(blocker))
+	}
+	return ports.GitHubDependencyObservation{Issue: s.dependencyIssue(issue), BlockedBy: blockers, Completion: simCompletion(issue, expectedBase)}, nil
+}
+
+// simCompletion mirrors the adapter's completionEvidence decision table.
+func simCompletion(issue *simIssue, expectedBase string) ports.GitHubCompletionEvidence {
+	closedCompleted := strings.EqualFold(issue.state, "closed") && (issue.stateReason == "" || strings.EqualFold(issue.stateReason, "completed"))
+	switch len(issue.prs) {
+	case 0:
+		switch {
+		case strings.EqualFold(issue.state, "open"):
+			return ports.GitHubCompletionEvidence{Reason: "issue is open with no linked implementation PR"}
+		case closedCompleted && issue.stateReason != "":
+			return ports.GitHubCompletionEvidence{Completed: true, Reason: "issue closed as completed without a linked PR"}
+		default:
+			return ports.GitHubCompletionEvidence{Error: "issue has an unknown state or completion reason"}
+		}
+	case 1:
+	default:
+		return ports.GitHubCompletionEvidence{Error: "multiple pull requests claim to close this issue"}
+	}
+	pr := issue.prs[0]
+	if pr.base != expectedBase {
+		return ports.GitHubCompletionEvidence{Error: fmt.Sprintf("linked pull request targets %q, expected %q", pr.base, expectedBase), PRNumber: pr.number}
+	}
+	if pr.merged {
+		if !validCommitSHA(pr.sha) {
+			return ports.GitHubCompletionEvidence{Error: "merged linked pull request has no valid merge commit SHA", PRNumber: pr.number}
+		}
+		if !closedCompleted {
+			return ports.GitHubCompletionEvidence{Error: "issue is currently open after its linked pull request merged; completion was invalidated or the evidence is inconsistent", PRNumber: pr.number}
+		}
+		return ports.GitHubCompletionEvidence{Completed: true, Reason: "linked pull request merged into expected base", PRNumber: pr.number, MergeCommitSHA: pr.sha}
+	}
+	if pr.open {
+		return ports.GitHubCompletionEvidence{Running: true, Reason: "linked pull request is still open", PRNumber: pr.number}
+	}
+	return ports.GitHubCompletionEvidence{Error: "linked pull request closed without merging", PRNumber: pr.number}
+}
+
+func (s *simTracker) DefaultBranch(ctx context.Context, _ domain.TrackerRepo) (string, error) {
+	if err := s.request(ctx, "repo", 0); err != nil {
+		return "", err
+	}
+	return "main", nil
+}
+
+func (s *simTracker) ValidateAssignee(ctx context.Context, _ domain.TrackerRepo, _ string) error {
+	return s.request(ctx, "assignee", 0)
+}
+
+func (s *simTracker) AddAssignee(ctx context.Context, _ domain.TrackerRepo, number int, login string) (ports.GitHubDependencyIssue, error) {
+	if err := s.request(ctx, "add_assignee", number); err != nil {
+		return ports.GitHubDependencyIssue{}, err
+	}
+	s.mu.Lock()
+	s.addCalls[number]++
+	assignErr := s.assignErr
+	s.mu.Unlock()
+	if assignErr != nil {
+		if err := assignErr(number); err != nil {
+			return ports.GitHubDependencyIssue{}, err
+		}
+	}
+	issue, err := s.issue(number)
+	if err != nil {
+		return ports.GitHubDependencyIssue{}, err
+	}
+	if !containsLogin(issue.assignees, login) {
+		issue.assignees = append(issue.assignees, login)
+	}
+	issue.updatedAt = s.clock.Now()
+	return s.dependencyIssue(issue), nil
+}
+
+func (s *simTracker) assigned() []int {
+	var out []int
+	for number, issue := range s.issues {
+		if len(issue.assignees) > 0 {
+			out = append(out, number)
+		}
+	}
+	sort.Ints(out)
+	return out
+}
+
+// simDone marks an issue closed as completed by one merged pull request.
+func (s *simTracker) simDone(number int, blockedBy ...int) {
+	s.issues[number] = &simIssue{
+		number: number, state: "closed", stateReason: "completed", blockedBy: blockedBy,
+		prs: []simPR{{number: number + 5000, merged: true, base: "main", sha: fmt.Sprintf("%040x", number)}},
+	}
+}
+
+func (s *simTracker) simOpen(number int, blockedBy ...int) {
+	s.issues[number] = &simIssue{number: number, state: "open", blockedBy: blockedBy}
+}
+
+// incidentRoots are the four configured PoR dependency roots.
+var incidentRoots = []int{213, 341, 363, 394}
+
+// Lane prerequisites of the three independent READY issues under root #394,
+// shaped like production #410/#411/#419 (overlapping DONE closures).
+var (
+	incidentDoneUnder394 = []int{395, 396, 397, 398, 399, 400, 401}
+	incidentReady        = []int{410, 411, 419}
+)
+
+// newIncidentSim builds the production incident baseline: four roots, 66
+// children, historicalDone DONE nodes in total (45 in production), three
+// independent READY lanes, and 18 BLOCKED descendants of those lanes. Every
+// DONE node carries one merged pull request into main, and historical nodes
+// form per-root blocker chains as PoR's milestones do.
+func newIncidentSim(clock *vclock, latency time.Duration, historicalDone int) *simTracker {
+	s := newSimTracker(clock, latency)
+	for _, root := range incidentRoots {
+		s.issues[root] = &simIssue{number: root, state: "open"}
+	}
+	// Root #394: 7 DONE, 3 READY, 18 BLOCKED = 28 children.
+	s.simDone(395)
+	for _, number := range incidentDoneUnder394[1:] {
+		s.simDone(number)
+	}
+	s.issues[401].blockedBy = []int{395}
+	s.simOpen(410, 395, 396, 397, 398, 399, 400, 401)
+	s.simOpen(411, 395, 396, 397, 398, 399, 400)
+	s.simOpen(419, 396, 397, 398, 399, 400, 401)
+	children394 := append(append([]int{}, incidentDoneUnder394...), incidentReady...)
+	for i := 0; i < 18; i++ {
+		number := 420 + i
+		s.simOpen(number, incidentReady[i%len(incidentReady)])
+		children394 = append(children394, number)
+	}
+	s.issues[394].children = children394
+
+	// Historical, fully DONE roots: 213 gets the remainder, 341 has 14 and 363 has 7.
+	sizes := map[int]int{213: historicalDone - len(incidentDoneUnder394) - 14 - 7, 341: 14, 363: 7}
+	next := 1000
+	for _, root := range []int{213, 341, 363} {
+		previous := 0
+		for i := 0; i < sizes[root]; i++ {
+			if previous == 0 {
+				s.simDone(next)
+			} else {
+				s.simDone(next, previous)
+			}
+			s.issues[root].children = append(s.issues[root].children, next)
+			previous = next
+			next++
+		}
+	}
+	return s
+}
+
+func incidentProject() domain.ProjectRecord {
+	roots := make([]domain.TrackerDependencyRoot, 0, len(incidentRoots))
+	for _, root := range incidentRoots {
+		roots = append(roots, domain.TrackerDependencyRoot{Issue: root, ReleaseAssignee: "alice"})
+	}
+	return domain.ProjectRecord{
+		ID:            "path-of-reasoning",
+		RepoOriginURL: "https://github.com/acme/demo.git",
+		Config: domain.ProjectConfig{
+			DefaultBranch: "main",
+			TrackerIntake: domain.TrackerIntakeConfig{
+				Enabled:              true,
+				Assignee:             "alice",
+				DependencyRoots:      roots,
+				NoPRCompletionPolicy: domain.TrackerNoPRCompletionNever,
+			},
+		},
+	}
+}
+
+// logCounter counts slog records by message for assertions.
+type logCounter struct {
+	mu     sync.Mutex
+	counts map[string]int
+	lines  []string
+}
+
+func newLogCounter() *logCounter { return &logCounter{counts: map[string]int{}} }
+
+func (l *logCounter) Enabled(context.Context, slog.Level) bool { return true }
+func (l *logCounter) WithAttrs([]slog.Attr) slog.Handler       { return l }
+func (l *logCounter) WithGroup(string) slog.Handler            { return l }
+func (l *logCounter) Handle(_ context.Context, record slog.Record) error {
+	var b strings.Builder
+	b.WriteString(record.Message)
+	record.Attrs(func(attr slog.Attr) bool {
+		fmt.Fprintf(&b, " %s=%v", attr.Key, attr.Value)
+		return true
+	})
+	l.mu.Lock()
+	l.counts[record.Message]++
+	l.lines = append(l.lines, b.String())
+	l.mu.Unlock()
+	return nil
+}
+
+func (l *logCounter) count(message string) int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.counts[message]
+}
+
+type simHarness struct {
+	clock    *vclock
+	tracker  *simTracker
+	store    *resolverFakeStore
+	observer *Observer
+	logs     *logCounter
+}
+
+// simLatency approximates the measured production mean of ~0.68-0.7 s per
+// serial GitHub REST request (229 s for >= 337 observation requests).
+const simLatency = 700 * time.Millisecond
+
+func newSimHarness(t *testing.T, historicalDone int, cfg Config) *simHarness {
+	t.Helper()
+	clock := newVClock(time.Date(2026, 12, 8, 12, 27, 28, 0, time.UTC))
+	tracker := newIncidentSim(clock, simLatency, historicalDone)
+	store := &resolverFakeStore{projects: []domain.ProjectRecord{incidentProject()}}
+	logs := newLogCounter()
+	cfg.Clock = clock.Now
+	cfg.Logger = slog.New(logs)
+	observer := New(resolverFake{tracker: tracker}, store, cfg)
+	observer.withTimeout = clock.WithTimeout
+	return &simHarness{clock: clock, tracker: tracker, store: store, observer: observer, logs: logs}
+}
+
+type simCycle struct {
+	requests int
+	duration time.Duration
+}
+
+// runCycles polls on the default five-minute cadence and records the request
+// count and virtual wall time of each cycle.
+func (h *simHarness) runCycles(t *testing.T, cycles int) []simCycle {
+	t.Helper()
+	out := make([]simCycle, 0, cycles)
+	for i := 0; i < cycles; i++ {
+		start := h.clock.Now()
+		before := h.tracker.requestCount()
+		if err := h.observer.Poll(context.Background()); err != nil {
+			t.Fatalf("Poll cycle %d: %v", i, err)
+		}
+		out = append(out, simCycle{requests: h.tracker.requestCount() - before, duration: h.clock.Now().Sub(start)})
+		h.clock.Set(start.Add(DefaultTickInterval))
+	}
+	return out
+}
+
+func TestSimulatorReproducesProductionObservationCost(t *testing.T) {
+	h := newSimHarness(t, 45, Config{})
+	snapshot := newIncidentSim(newVClock(time.Time{}), 0, 45)
+	children, done := 0, 0
+	for _, root := range incidentRoots {
+		children += len(snapshot.issues[root].children)
+		for _, child := range snapshot.issues[root].children {
+			if snapshot.issues[child].state == "closed" {
+				done++
+			}
+		}
+	}
+	if children != 66 || done != 45 {
+		t.Fatalf("fixture children=%d done=%d, want production baseline 66/45", children, done)
+	}
+	cycles := h.runCycles(t, 1)
+	t.Logf("cycle requests=%d virtual=%s byKind=%v", cycles[0].requests, cycles[0].duration, h.tracker.byKind)
+	if h.logs.count("tracker dependency resolver: root snapshot") != len(incidentRoots) {
+		t.Fatalf("root snapshots = %d, want one per configured root", h.logs.count("tracker dependency resolver: root snapshot"))
+	}
+}
+
+// TestIncidentSharedBudgetStarvesIndependentReadyLanes reproduces #167 on the
+// pre-repair scheduler: observation consumes ~225 s of the shared 240 s scan
+// budget, #410's strict revalidation needs ~22 s more, the deadline fires at
+// snapshot+240 s, and the root-wide stop never attempts #411 or #419.
+func TestIncidentSharedBudgetStarvesIndependentReadyLanes(t *testing.T) {
+	h := newSimHarness(t, 45, Config{})
+	cycles := h.runCycles(t, 6)
+	for i, cycle := range cycles {
+		t.Logf("before-repair cycle %d: requests=%d virtual=%s", i, cycle.requests, cycle.duration)
+	}
+	if got := h.tracker.assigned(); len(got) != 0 {
+		t.Fatalf("assigned = %v, want the pre-repair scheduler to starve every READY lane", got)
+	}
+	if got := h.logs.count("tracker dependency resolver: release assignment failed"); got != len(cycles) {
+		t.Fatalf("release failures = %d, want one per cycle", got)
+	}
+	for _, line := range h.logs.lines {
+		if strings.HasPrefix(line, "tracker dependency resolver: release assignment failed") {
+			if !strings.Contains(line, "issue=410") || !strings.Contains(line, context.DeadlineExceeded.Error()) {
+				t.Fatalf("failure = %q, want #410 to exhaust the shared deadline", line)
+			}
+		}
+	}
+	for i, cycle := range cycles {
+		if cycle.duration < DefaultScanTimeout || cycle.duration >= DefaultScanTimeout+simLatency {
+			t.Fatalf("cycle %d virtual duration = %s, want the shared %s budget to be exhausted", i, cycle.duration, DefaultScanTimeout)
+		}
+	}
+}
+
+// TestObservationCostGrowsWithCompletedHistory records the pre-repair
+// amplification: every cycle re-observes every historical DONE node, so the
+// steady-state request count grows linearly with completed history.
+func TestObservationCostGrowsWithCompletedHistory(t *testing.T) {
+	var previous int
+	for _, done := range []int{45, 90, 180} {
+		h := newSimHarness(t, done, Config{ScanTimeout: time.Hour})
+		cycles := h.runCycles(t, 3)
+		steady := cycles[len(cycles)-1]
+		t.Logf("before-repair history done=%d steady-state requests=%d virtual=%s", done, steady.requests, steady.duration)
+		if previous != 0 && steady.requests <= previous {
+			t.Fatalf("done=%d requests=%d, want growth over %d", done, steady.requests, previous)
+		}
+		previous = steady.requests
+	}
+}
