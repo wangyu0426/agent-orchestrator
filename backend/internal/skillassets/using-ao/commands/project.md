@@ -2,6 +2,16 @@
 
 Manage projects: register repos, inspect, configure per-project settings, and remove.
 
+## Safe configuration changes (agent checklist)
+
+- Start with `ao version`, `ao status --json`, `ao doctor --json`, `ao project ls --json`, `ao project get <id> --json` and `ao project set-config --help`. Resolve the instance and exact project; inspect DAG state separately if configured.
+- Distinguish daemon startup environment, saved project config, per-session overrides and owner-approved root manifests. Project settings cannot grant daemon-controlled credentials or workflow-write authority. An AO-wide quota primary can override project defaults for automatic workers.
+- Prefer narrow field flags; list/map flags replace their collections. `--config-json` replaces everything and may silently ignore unknown keys. Never build a replacement from a partial or degraded read; preserve unrelated fields, especially `trackerIntake.dependencyRoots` and each `approvedManifestHash`. Coordinate with the owner to avoid concurrent edits.
+- Explain the exact proposed diff, scope, restart/dispatch impact and rollback. Only perform requested changes; owner authorization is required for credential/security changes, intake/root changes, full replacement/clear, restarts and destructive operations. Do not submit manifest approvals or review-budget owner capabilities yourself.
+- Re-read after a write and compare unaffected fields. Verify effective behavior and report actual evidence or gaps. Never edit SQLite directly or print secrets. Configuration inspection does not authorize spawning sessions, assigning issues, restarting services or merging PRs.
+
+The source checkout's `docs/configuration.md` links the full operator handbook and specialized runbooks. This checklist is embedded so installed agents can follow it without a checkout.
+
 ## Syntax
 
 ```

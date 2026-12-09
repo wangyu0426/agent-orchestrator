@@ -1,210 +1,201 @@
-<div align="center">
+# Agent Orchestrator (AO)
 
-<img src="docs/assets/readme/logo.png" alt="Orchestrator.inc logo" width="96" height="96" />
+**Let agents reason. Let software orchestrate.**
 
-### Orchestrator.inc
+A self-hosted, model-independent execution control plane for coding agents.
 
-<h4>Stop babysitting agents. Start merging real work.</h4>
+Run Claude Code, Codex, AGY, OpenCode and other supported harnesses as independent engineering workers. Define work in GitHub, approve its dependencies, and let a deterministic daemon admit tasks, supervise sessions, observe CI and reviews, and release eligible downstream work.
 
-<p>
-  Run a fleet of coding agents while keeping branches, reviews, and CI failures manageable.
-</p>
+[![GitHub stars](https://img.shields.io/github/stars/wangyu0426/agent-orchestrator?style=flat)](https://github.com/wangyu0426/agent-orchestrator/stargazers) [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 
-[![GitHub stars](https://img.shields.io/github/stars/OrchestratorInc/agent-orchestrator?style=flat&logo=github&color=1A9BF0)](https://github.com/OrchestratorInc/agent-orchestrator/stargazers)
-[![GitHub release](https://img.shields.io/github/v/release/OrchestratorInc/agent-orchestrator?style=flat&logo=github&color=1A9BF0)](https://github.com/OrchestratorInc/agent-orchestrator/releases/latest)
-[![GitHub downloads](https://img.shields.io/github/downloads/OrchestratorInc/agent-orchestrator/total?style=flat&logo=github&color=1A9BF0)](https://github.com/OrchestratorInc/agent-orchestrator/releases)
-[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-0B1A33?style=flat)](LICENSE)
-[![X](https://img.shields.io/badge/@useOrchestrator-0B1A33?style=flat&logo=x&logoColor=white)](https://x.com/useOrchestrator)
-[![Discord](https://img.shields.io/badge/Discord-5865F2?style=flat&logo=discord&logoColor=white)](https://discord.com/invite/UZv7JjxbwG)
+[Configuration handbook](docs/configuration.md) · [Quickstart](#quickstart) · [CLI](docs/cli/README.md) · [Issues](https://github.com/wangyu0426/agent-orchestrator/issues)
 
-<br />
+> An independent fork of [OrchestratorInc/agent-orchestrator](https://github.com/OrchestratorInc/agent-orchestrator). We retain portions of the upstream desktop/mobile UI and runtime architecture, with a different focus: deterministic execution, unattended scheduling, resource management and explicit human authority. Compatibility is partial, not a guarantee of drop-in interchangeability with upstream clients or releases.
 
-[**Get Orchestrator.inc**](https://orchestrator.inc) &nbsp;&bull;&nbsp; [Documentation](https://docs.orchestrator.inc) &nbsp;&bull;&nbsp; [Releases](https://github.com/OrchestratorInc/agent-orchestrator/releases) &nbsp;&bull;&nbsp; [Contributing](CONTRIBUTING.md) &nbsp;&bull;&nbsp; [Discord](https://discord.com/invite/UZv7JjxbwG)
+## What's different in this fork
 
-**English** · [简体中文](translations/README.zh-CN.md) · [日本語](translations/README.ja.md) · [한국어](translations/README.ko.md) · [Español](translations/README.es.md) · [Français](translations/README.fr.md) · [Deutsch](translations/README.de.md) · [Português (Brasil)](translations/README.pt-BR.md)
+| Capability | What AO does |
+| --- | --- |
+| **Deterministic orchestration** | Runs the admitted task lifecycle in a Go daemon. An LLM orchestrator can plan work, but need not stay online to drive the dependency scheduler. |
+| **GitHub issue intake** | Automatically admits eligible assigned issues into isolated worker sessions; retains durable task ownership and reconciles pending work. |
+| **Dependency pipelines as YAML** | Uses an owner-approved `ao-dag/v1` manifest in a GitHub root issue to determine exactly which tasks can be released. |
+| **Quota-aware routing** | Independently routes Worker, Reviewer and Orchestrator roles across ordered provider/model/account choices where supported, with optional Quotum integration, reset-aware deferral and bounded recovery. |
+| **Bounded review loops** | Caps completed automatic review verdict rounds per PR; escalates exhausted budgets to a human rather than cycling indefinitely. |
+| **Repository-scoped credentials** | Optional short-lived GitHub App credentials for the registered repository, separate Worker and Reviewer identities, and explicit workflow-write authorization. |
+| **Evidence-based roadmap** | Read-only graph and roadmap APIs expose issues, blockers, attempts, checks, review/rework and merge evidence, including stale or unknown state. |
+| **Headless and agent-operable** | Run the daemon under a service manager, operate with `ao` CLI/JSON, and integrate through a documented API. Desktop UI is optional for headless scheduling. |
 
-<br />
+These are fork capabilities present in the source, not claims that every provider, operating system or deployment has been validated. Several are opt-in. See the linked contracts for limits and setup.
 
-<img src="docs/assets/readme/hero.png" alt="Orchestrator.inc Kanban showing worker sessions grouped by live status" width="100%" />
+## The execution model
 
-</div>
+Most multi-agent workflows put an LLM in charge of another LLM. That can be useful for ambiguous decisions, but dependency ordering, ownership, polling and retries should not require repeated reasoning calls.
 
-<br />
+AO separates the responsibilities:
 
-## Why Orchestrator.inc
+- **Human:** product direction, acceptance criteria, approvals, permissions and risk.
+- **LLM:** planning, decomposition, implementation, testing, diagnosis and independent judgment where needed.
+- **Program:** task admission, dependency resolution, session ownership, state transitions, feedback delivery and reconciliation.
 
-One coding agent can handle a task. Running several means splitting the work, keeping branches from colliding, and following every change through CI, review, and merge. Orchestrator.inc is a local desktop workspace for that: every task gets its own agent, branch, and worktree, and your code stays on your machine.
+```mermaid
+flowchart TD
+    H[Human owner] --> P[Plan and acceptance criteria]
+    L[Optional planning agent] --> P
+    P --> G[Approved GitHub issues and DAG manifest]
+    G --> A[AO deterministic daemon]
+    A --> Q[Quota-aware admission]
+    Q --> W1[Worker A: isolated worktree]
+    Q --> W2[Worker B: isolated worktree]
+    W1 --> E[PR, CI and review evidence]
+    W2 --> E
+    E --> A
+    A --> R[Reviewer or worker rework]
+    R --> E
+    E --> M[Human merge gate]
+    M --> A
+    A --> D[Eligible downstream tasks]
+```
 
-## Features
+Each worker owns an independently reviewable task end to end. Workers can run in parallel when their dependencies allow it. No mandatory AI meeting, simulated department hierarchy or single always-running planner is required by the scheduler. Not every task needs multiple agents; reviewer and planner models are selected independently of worker models.
 
-### The orchestrator runs the fleet
+### 1. Define pipelines instead of prompting a dispatcher
 
-Tell a project's main agent what you want built. It plans the work, starts a worker for each piece in its own worktree, and comes back only when something needs you.
+A root GitHub issue defines the pipeline. Child issues define deliverables; pull requests and merge evidence establish completion. For example, the following block in root issue `#100` defines two initially independent tasks and a third that depends on both:
 
-<img src="docs/assets/readme/site/orchestrator.jpg" alt="The orchestrator splitting a billing feature into three workers, each in its own worktree with a different coding agent" width="100%" />
+````markdown
+<!-- ao-dag:begin -->
+```yaml
+schema: ao-dag/v1
+nodes:
+  101: []
+  102: []
+  103: [101, 102]
+external: []
+```
+<!-- ao-dag:end -->
+````
 
-### One board for every session
+AO only releases work from a configured root with a valid, owner-approved manifest revision. An unapproved edit or invalid graph fails closed. Native GitHub sub-issues, blocked-by relationships and issue prose are not scheduling inputs.
 
-Sessions sort themselves into lanes from the agent, its PR, CI, and reviews, so whatever needs you is on top.
+Once the pipeline is approved, AO can reconcile eligible tasks and dispatch work without an orchestrator LLM deciding what to do every polling cycle. Completion must satisfy configured evidence policy; a PR opening or an agent claiming success is not proof of completion.
 
-<img src="docs/assets/readme/site/board.jpg" alt="The Kanban board with Working, Needs you, In review, and Ready to merge lanes" width="100%" />
+[Manifest format and scheduling contract](docs/dependency-graph-api.md) · [Operator approval and cutover](docs/dependency-manifest-cutover.md)
 
-### CI fails, the right agent fixes it
+### 2. Scale across models, not around one model
 
-Failed checks, review comments, and merge conflicts go back to the worker that owns the branch until the PR is approved. A reviewer agent can read every PR before a person does.
+Use different providers for different tasks and roles. Configure each role's ordered quota routes independently. A worker can use the most capable model when implementation warrants it; an orchestrator or reviewer does not inherently need a stronger model than a worker.
 
-<img src="docs/assets/readme/site/feedback.jpg" alt="A pull request timeline where a failed check and a review comment are routed back to Claude Code, which pushes a fix" width="100%" />
+```sh
+export AO_WORKER_QUOTA_FAILOVER=on
+export AO_WORKER_QUOTA_PRIMARY='{"harness":"codex","model":"YOUR_MODEL","effort":"high"}'
+export AO_WORKER_QUOTA_FALLBACKS='[{"harness":"agy","model":"YOUR_AGY_MODEL","mode":"tui"}]'
+```
 
-### Use the agent you already trust
+Model IDs are placeholders. Use those accepted by your installed harnesses. AO can consume shared quota observations from [Quotum](https://github.com/padurets/Quotum), defer new work when confirmed limits are exhausted, and recover or park supported sessions according to provider-specific capabilities. Unknown quota is not treated as confirmed exhaustion. Automatic in-flight provider switching is not universal.
 
-Pick the agent and model per task, then work in structured chat or the agent's own terminal UI. Each worker also gets a browser to preview and test its app.
+[Worker, reviewer and orchestrator quota routing](docs/worker-quota-failover.md)
 
-#### Supported agents
+### 3. Make feedback and permissions explicit
 
-Worker, Chat, and reviewer support differ by agent; the [agent setup guides](https://docs.orchestrator.inc/plugins/agents) have the current matrix.
+AO observes PRs and routes actionable CI failures, review feedback and conflicts to the owning session. Automatic reviews have a durable per-PR verdict budget (default: three); the owner can explicitly authorize additional rounds. A review budget running out never counts as approval.
 
-<table>
-  <tr valign="middle">
-    <td width="33%" valign="middle" nowrap><img src="frontend/src/renderer/assets/agents/claude-code.svg" alt="Claude Code" width="24" height="24" align="middle" /> &nbsp; <b>Claude Code</b></td>
-    <td width="33%" valign="middle" nowrap><img src="frontend/src/renderer/assets/agents/codex.svg" alt="Codex" width="24" height="24" align="middle" /> &nbsp; <b>Codex</b></td>
-    <td width="33%" valign="middle" nowrap><picture><source media="(prefers-color-scheme: dark)" srcset="frontend/src/renderer/assets/agents/cursor-dark.svg" /><img src="frontend/src/renderer/assets/agents/cursor-light.svg" alt="Cursor" width="24" height="24" align="middle" /></picture> &nbsp; <b>Cursor</b></td>
-  </tr>
-  <tr valign="middle">
-    <td valign="middle" nowrap><picture><source media="(prefers-color-scheme: dark)" srcset="frontend/src/renderer/assets/agents/opencode-dark.svg" /><img src="frontend/src/renderer/assets/agents/opencode-light.svg" alt="opencode" width="24" height="24" align="middle" /></picture> &nbsp; <b>opencode</b></td>
-    <td valign="middle" nowrap><img src="frontend/src/renderer/assets/agents/aider.svg" alt="Aider" width="24" height="24" align="middle" /> &nbsp; <b>Aider</b></td>
-    <td valign="middle" nowrap><picture><source media="(prefers-color-scheme: dark)" srcset="frontend/src/renderer/assets/agents/copilot-dark.svg" /><img src="frontend/src/renderer/assets/agents/copilot-light.svg" alt="GitHub Copilot" width="24" height="24" align="middle" /></picture> &nbsp; <b>GitHub Copilot</b></td>
-  </tr>
-  <tr valign="middle">
-    <td valign="middle" nowrap><picture><source media="(prefers-color-scheme: dark)" srcset="frontend/src/renderer/assets/agents/grok-dark.svg" /><img src="frontend/src/renderer/assets/agents/grok-light.svg" alt="Grok" width="24" height="24" align="middle" /></picture> &nbsp; <b>Grok</b></td>
-    <td valign="middle" nowrap><picture><source media="(prefers-color-scheme: dark)" srcset="frontend/src/renderer/assets/agents/kimi-dark.svg" /><img src="frontend/src/renderer/assets/agents/kimi-light.svg" alt="Kimi" width="24" height="24" align="middle" /></picture> &nbsp; <b>Kimi</b></td>
-    <td valign="middle" nowrap><img src="docs/assets/readme/agents/pi-coding-agent.svg" alt="Pi" width="24" height="24" align="middle" /> &nbsp; <b>Pi</b></td>
-  </tr>
-  <tr valign="middle">
-    <td valign="middle" nowrap><picture><source media="(prefers-color-scheme: dark)" srcset="frontend/src/renderer/assets/agents/amp-dark.svg" /><img src="frontend/src/renderer/assets/agents/amp-light.svg" alt="Amp" width="24" height="24" align="middle" /></picture> &nbsp; <b>Amp</b></td>
-    <td valign="middle" nowrap><picture><source media="(prefers-color-scheme: dark)" srcset="frontend/src/renderer/assets/agents/auggie-dark.svg" /><img src="frontend/src/renderer/assets/agents/auggie-light.svg" alt="Auggie" width="24" height="24" align="middle" /></picture> &nbsp; <b>Auggie</b></td>
-    <td valign="middle" nowrap><picture><source media="(prefers-color-scheme: dark)" srcset="frontend/src/renderer/assets/agents/droid-dark.svg" /><img src="frontend/src/renderer/assets/agents/droid-light.svg" alt="Droid" width="24" height="24" align="middle" /></picture> &nbsp; <b>Droid</b></td>
-  </tr>
-  <tr valign="middle">
-    <td valign="middle" nowrap><img src="frontend/src/renderer/assets/agents/crush.svg" alt="Crush" width="24" height="24" align="middle" /> &nbsp; <b>Crush</b></td>
-    <td valign="middle" nowrap><picture><source media="(prefers-color-scheme: dark)" srcset="frontend/src/renderer/assets/agents/cline-dark.svg" /><img src="frontend/src/renderer/assets/agents/cline-light.svg" alt="Cline" width="24" height="24" align="middle" /></picture> &nbsp; <b>Cline</b></td>
-    <td valign="middle" nowrap><picture><source media="(prefers-color-scheme: dark)" srcset="frontend/src/renderer/assets/agents/goose-dark.svg" /><img src="frontend/src/renderer/assets/agents/goose-light.svg" alt="Goose" width="24" height="24" align="middle" /></picture> &nbsp; <b>Goose</b></td>
-  </tr>
-  <tr valign="middle">
-    <td valign="middle" nowrap><picture><source media="(prefers-color-scheme: dark)" srcset="frontend/src/renderer/assets/agents/qwen-dark.svg" /><img src="frontend/src/renderer/assets/agents/qwen-light.svg" alt="Qwen" width="24" height="24" align="middle" /></picture> &nbsp; <b>Qwen</b></td>
-    <td valign="middle" nowrap><picture><source media="(prefers-color-scheme: dark)" srcset="frontend/src/renderer/assets/agents/continue-dark.svg" /><img src="frontend/src/renderer/assets/agents/continue-light.svg" alt="Continue" width="24" height="24" align="middle" /></picture> &nbsp; <b>Continue</b></td>
-    <td valign="middle" nowrap><picture><source media="(prefers-color-scheme: dark)" srcset="frontend/src/renderer/assets/agents/devin-dark.svg" /><img src="frontend/src/renderer/assets/agents/devin-light.svg" alt="Devin" width="24" height="24" align="middle" /></picture> &nbsp; <b>Devin</b></td>
-  </tr>
-  <tr valign="middle">
-    <td valign="middle" nowrap><img src="frontend/src/renderer/assets/agents/kiro.svg" alt="Kiro" width="24" height="24" align="middle" /> &nbsp; <b>Kiro</b></td>
-    <td valign="middle" nowrap><picture><source media="(prefers-color-scheme: dark)" srcset="frontend/src/renderer/assets/agents/kilocode-dark.svg" /><img src="frontend/src/renderer/assets/agents/kilocode-light.svg" alt="Kilo Code" width="24" height="24" align="middle" /></picture> &nbsp; <b>Kilo Code</b></td>
-    <td valign="middle" nowrap><img src="frontend/src/renderer/assets/agents/vibe.svg" alt="Vibe" width="24" height="24" align="middle" /> &nbsp; <b>Vibe</b></td>
-  </tr>
-  <tr valign="middle">
-    <td valign="middle" nowrap><img src="frontend/src/renderer/assets/agents/muse.svg" alt="Muse" width="24" height="24" align="middle" /> &nbsp; <b>Muse</b></td>
-    <td valign="middle" nowrap><img src="frontend/src/renderer/assets/agents/agy.svg" alt="Agy" width="24" height="24" align="middle" /> &nbsp; <b>Agy</b></td>
-    <td valign="middle" nowrap><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/agents/autohand-stacked-dark.png" /><img src="docs/assets/readme/agents/autohand-stacked-light.png" alt="Autohand" width="24" height="24" align="middle" /></picture> <b>Autohand</b></td>
-  </tr>
-  <tr valign="middle">
-    <td valign="middle" nowrap><img src="frontend/src/renderer/assets/agents/kimchi.svg" alt="Kimchi" width="24" height="24" align="middle" /> &nbsp; <b>Kimchi</b></td>
-    <td valign="middle" nowrap><img src="docs/assets/readme/agents/prime-agent.svg" alt="Prime Agent" width="24" height="24" align="middle" /> &nbsp; <b>Prime Agent</b></td>
-    <td valign="middle" nowrap><img src="frontend/src/renderer/assets/agents/omp.svg" alt="OMP" width="24" height="24" align="middle" /> &nbsp; <b>OMP</b></td>
-  </tr>
-  <tr valign="middle">
-    <td valign="middle" nowrap><picture><source media="(prefers-color-scheme: dark)" srcset="frontend/src/renderer/assets/agents/fx-dark.svg" /><img src="frontend/src/renderer/assets/agents/fx-light.svg" alt="fx" width="24" height="24" align="middle" /></picture> &nbsp; <b>fx</b></td>
-    <td valign="middle" nowrap><picture><source media="(prefers-color-scheme: dark)" srcset="frontend/src/renderer/assets/agents/unreal-agent-dark.png" /><img src="frontend/src/renderer/assets/agents/unreal-agent-light.png" alt="Unreal Agent" width="24" height="24" align="middle" /></picture> &nbsp; <b>Unreal Agent</b></td>
-    <td valign="middle" nowrap><img src="frontend/src/renderer/assets/agents/mimo-code.svg" alt="MiMo Code" width="24" height="24" align="middle" /> &nbsp; <b>MiMo Code</b></td>
-  </tr>
-  <tr valign="middle">
-    <td valign="middle" nowrap><img src="frontend/src/renderer/assets/agents/gemini.svg" alt="Gemini CLI" width="24" height="24" align="middle" /> &nbsp; <b>Gemini CLI</b></td>
-    <td valign="middle" nowrap><picture><source media="(prefers-color-scheme: dark)" srcset="frontend/src/renderer/assets/agents/deepseek-harness-dark.svg" /><img src="frontend/src/renderer/assets/agents/deepseek-harness-light.svg" alt="DeepSeek" width="24" height="24" align="middle" /></picture> &nbsp; <b>DeepSeek</b></td>
-    <td valign="middle" nowrap><picture><source media="(prefers-color-scheme: dark)" srcset="frontend/src/renderer/assets/agents/opencode-dark.svg" /><img src="frontend/src/renderer/assets/agents/opencode-light.svg" alt="OpenCode 2" width="24" height="24" align="middle" /></picture> &nbsp; <b>OpenCode 2</b></td>
-  </tr>
-  <tr valign="middle">
-    <td valign="middle" nowrap><picture><source media="(prefers-color-scheme: dark)" srcset="frontend/src/renderer/assets/agents/codewhale-dark.svg" /><img src="frontend/src/renderer/assets/agents/codewhale-light.svg" alt="Codewhale" width="24" height="24" align="middle" /></picture> &nbsp; <b>Codewhale</b></td>
-    <td valign="middle" nowrap><picture><source media="(prefers-color-scheme: dark)" srcset="frontend/src/renderer/assets/agents/command-code-dark.svg" /><img src="frontend/src/renderer/assets/agents/command-code-light.svg" alt="Command Code" width="24" height="24" align="middle" /></picture> &nbsp; <b>Command Code</b></td>
-    <td valign="middle" nowrap><picture><source media="(prefers-color-scheme: dark)" srcset="frontend/src/renderer/assets/agents/openhands-dark.svg" /><img src="frontend/src/renderer/assets/agents/openhands-light.svg" alt="OpenHands" width="24" height="24" align="middle" /></picture> &nbsp; <b>OpenHands</b></td>
-  </tr>
-</table>
+Worktrees provide branch/workspace separation, not a general OS sandbox. For GitHub operations, opt into the daemon-side credential broker to scope installation tokens to registered repositories and separate Worker and Reviewer identities. Workflow-write permissions require an explicit daemon-side allowlist. Keep human approval and branch protection independent of the automated reviewer.
 
-<br />
+[Review budgets](docs/automatic-review-round-budgets.md) · [GitHub App credential broker](docs/github-app-credential-broker.md) · [Worker and Reviewer identities](docs/github-review-identities.md)
 
-### Orchestrator for Mobile
+### 4. Observe delivered work, not just running terminals
 
-Control the agents running on your desktop from your phone. Install the app for [iPhone](https://apps.apple.com/app/ao-mobile/id6792552173) or [Android](https://play.google.com/store/apps/details?id=aoagents.dev). Scan the QR code in **Settings → Connect Mobile** to pair it with your desktop. It works on your home Wi-Fi and away from home.
+AO's graph and roadmap read models show task prerequisites, dispatch attempts, PR state, build/test checks, reviews, rework and merge evidence. They distinguish current-head evidence from old or unknown results and report snapshot freshness. They are intended for dashboards and other agent clients, not just the desktop board.
 
-- **Get alerts.** A push notification tells you when an agent has a question or needs approval.
-- **Reply.** Answer in chat, approve the request, or open the agent's terminal.
-- **Start work.** Create a new worker and pick its agent and model.
-- **Review.** Check pull requests and reviewer results.
+```sh
+ao status --json
+ao project dependency-graph <project-id> --json
+ao project get <project-id> --json
+```
 
-<img src="docs/assets/readme/site/mobile.jpg" alt="The mobile app showing an agent asking which mail provider to use and the reply sent from the phone" width="100%" />
+[Dependency graph API](docs/dependency-graph-api.md) · [Roadmap API and schema](docs/roadmap-api.md) · [Read-only operator gateway](operator-gateway/README.md)
 
-### Cloud Agents
+## Quickstart
 
-Run workers in hosted workspaces instead of on your machine. Choose **Clone to the cloud** and pick a GitHub repository to start.
+Build this fork from source to obtain its additional capabilities. The upstream Orchestrator.inc downloads are upstream builds, not releases of this fork.
 
-- **Keep running.** Tasks keep going with your laptop closed.
-- **Follow along.** Open the chat, files, and terminal from the desktop app.
-- **Nothing on your machine.** The code, worktrees, and agents all live in the cloud.
+Prerequisites: Go 1.27.4+, Git, and at least one installed and authenticated supported coding-agent CLI. See the [development guide](docs/development.md) for platform dependencies (including Node.js 24 for the desktop).
 
-See the [Cloud guide](https://docs.orchestrator.inc/guides/cloud) for setup.
+### Headless / CLI
 
-## Install
+```sh
+git clone https://github.com/wangyu0426/agent-orchestrator.git
+cd agent-orchestrator/backend
+go build -o ./bin/ao ./cmd/ao
+./bin/ao daemon
+```
 
-Download from [orchestrator.inc/download](https://orchestrator.inc/download/) or [GitHub Releases](https://github.com/OrchestratorInc/agent-orchestrator/releases/latest). The app updates itself.
+In a second shell in the same `backend` directory:
 
-| Platform | Download |
-| :-- | :-- |
-| **macOS** (Apple silicon) | [`Orchestrator-darwin-arm64.dmg`](https://github.com/OrchestratorInc/agent-orchestrator/releases/latest/download/Orchestrator-darwin-arm64.dmg) |
-| **macOS** (Intel) | [`Orchestrator-darwin-x64.dmg`](https://github.com/OrchestratorInc/agent-orchestrator/releases/latest/download/Orchestrator-darwin-x64.dmg) |
-| **Windows** | [`agent-orchestrator-win32-x64.exe`](https://github.com/OrchestratorInc/agent-orchestrator/releases/latest/download/agent-orchestrator-win32-x64.exe) |
-| **Linux** (AppImage) | [`agent-orchestrator-linux-x64.AppImage`](https://github.com/OrchestratorInc/agent-orchestrator/releases/latest/download/agent-orchestrator-linux-x64.AppImage) |
-| **Linux** (Debian/Ubuntu) | [`agent-orchestrator-linux-x64.deb`](https://github.com/OrchestratorInc/agent-orchestrator/releases/latest/download/agent-orchestrator-linux-x64.deb) |
-| **Linux** (Fedora/RHEL) | [`agent-orchestrator-linux-x64.rpm`](https://github.com/OrchestratorInc/agent-orchestrator/releases/latest/download/agent-orchestrator-linux-x64.rpm) |
+```sh
+./bin/ao status
+./bin/ao doctor
+./bin/ao agent ls --refresh
+./bin/ao project add --path /absolute/path/to/your/repo --name my-project
+./bin/ao project ls
+./bin/ao spawn --help
+```
 
-Open Orchestrator.inc and point it at the repository you want it to manage. The desktop app runs the daemon for you, so no CLI is required. See the [installation guide](https://docs.orchestrator.inc/installation) for agent CLI setup and troubleshooting.
+Start with a disposable repository and one explicitly scoped task. For a persistent host, configure a user service, then opt into issue intake, GitHub App authentication, quota routing or dependency pipelines as needed. Intake and root approval are separate configuration decisions; they can start real work.
+
+**[Read the configuration handbook before enabling automatic scheduling.](docs/configuration.md)** It covers environment variables, saved project config, precedence, agent-safe edits and rollback. Do not expose the unauthenticated loopback daemon to the network.
+
+### Desktop UI and upstream compatibility
+
+From the fork checkout:
+
+```sh
+npm ci
+cd frontend
+npm run dev
+```
+
+The inherited Electron/React interface provides familiar project/session boards, Chat and terminal workflows, PR inspection and related controls. The desktop supervises its own daemon; do not start a second daemon against the same live data. See [development](docs/development.md) for packaging and [upstream integration notes](docs/upstream-sync-v0.15.5.md) for the recorded v0.15.5 sync. Fork-specific features may be CLI/API-first and may not have a corresponding upstream UI control.
+
+<details>
+<summary>Inherited upstream desktop UI (illustrative)</summary>
+
+![Upstream Orchestrator.inc session board](docs/assets/readme/hero.png)
+
+This image shows the upstream UI, not a screenshot of the fork's DAG or roadmap features.
+
+</details>
+
+Upstream desktop/mobile documentation is useful for shared functionality, but its downloads, cloud services, compatibility and release cadence are not claims about this fork. Use the fork source and current CLI/API contracts to verify behavior.
 
 ## Documentation
 
-| Document | Start here when you need |
-| :-- | :-- |
-| [Product documentation](https://docs.orchestrator.inc) | Installation, agent setup, and day-to-day product usage. |
-| [docs/documentation-map.md](docs/documentation-map.md) | Which docs are human-facing, which are machine-readable contracts, and which wins on drift. |
-| [docs/architecture.md](docs/architecture.md) | Backend mental model, lifecycle, persistence, CDC, status derivation, and daemon boundaries. |
-| [docs/backend-code-structure.md](docs/backend-code-structure.md) | Package ownership and where each backend concern belongs. |
-| [docs/cli/README.md](docs/cli/README.md) | CLI behavior and daemon route mapping. |
-| [docs/development.md](docs/development.md) | Prerequisites, build steps, running tests, and troubleshooting for local development. |
-| [docs/STATUS.md](docs/STATUS.md) | What currently ships on `main` and what remains in flight. |
+| Start here | Purpose |
+| --- | --- |
+| [Configuration handbook](docs/configuration.md) | Setup for humans and agents, configuration precedence and safe changes |
+| [CLI reference](docs/cli/README.md) | Operating sessions, projects, agents and daemon |
+| [Agent instructions and installed skill](backend/internal/skillassets/using-ao/SKILL.md) | Agent-facing command catalog and operational boundaries |
+| [Documentation map](docs/documentation-map.md) | Human documentation vs implementation contracts |
+| [Architecture](docs/architecture.md) | Durable state, service boundaries, lifecycle and event infrastructure |
+| [Current status](docs/STATUS.md) | Implemented capabilities and known limits |
+| [Agent execution OS vision](docs/agent-os-vision.md) | Long-term direction, distinct from shipped behavior |
+| [Development guide](docs/development.md) | Build, tests and source layout |
+| [All docs](docs/README.md) | Detailed runbooks and reference material |
+
+## Project status and limitations
+
+This is an independently maintained self-hosted fork, not an official Orchestrator.inc release or a promise of full compatibility. It is being developed toward an agent execution operating system; not all recovery paths or provider capabilities are equivalent. Inspect the current build and configuration rather than assuming a feature is enabled.
+
+AO does not guarantee correct generated code, perfect convergence, secure execution of hostile local processes, or zero human involvement. Worktree and credential isolation address specific boundaries; stronger host isolation, runner security and provider permissions remain operator responsibilities. Review and test the outputs before merging.
 
 ## Contributing
 
-Start with the [development guide](docs/development.md) for prerequisites, local setup, and test commands. Read [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request, and use [GitHub Issues](https://github.com/OrchestratorInc/agent-orchestrator/issues) for bugs and feature requests.
+Report fork-specific issues and propose improvements in [this repository](https://github.com/wangyu0426/agent-orchestrator/issues). Start with [AGENTS.md](AGENTS.md), [CONTRIBUTING.md](CONTRIBUTING.md) and [development](docs/development.md). Keep changes scoped, independently reviewable and backed by evidence. For upstream-only bugs and features, use the [upstream repository](https://github.com/OrchestratorInc/agent-orchestrator).
 
-### Report a bug
+## Upstream credit, privacy and license
 
-[Open a bug report](https://github.com/OrchestratorInc/agent-orchestrator/issues/new?template=bug_report.yml) from your own GitHub account. A few sentences on what you did and what went wrong are enough; version, OS, and repro steps help if you have them.
+AO builds on the work of [Orchestrator.inc and its contributors](https://github.com/OrchestratorInc/agent-orchestrator), including the original desktop UI, agent integrations and runtime foundations. The upstream product, [documentation](https://docs.orchestrator.inc), [releases](https://github.com/OrchestratorInc/agent-orchestrator/releases) and [original translations](translations/README.zh-CN.md) are separate resources; the inherited translations may still describe the upstream product.
 
-A local coding agent can help gather evidence with the [bug-triage skill](.agents/skills/bug-triage/SKILL.md); keep its logs and notes in attachments, and review the draft before submitting it yourself. Please don't have a bot file issues for you.
+The inherited telemetry documentation explains what is collected and how to opt out in Settings → General → Privacy → Share usage analytics. See [telemetry](docs/telemetry.md); verify the current build and settings for your deployment.
 
-For help describing a problem, join the [bug-triaging channel on Discord](https://discord.com/channels/1476302178913357958/1491735678156013588). See [contribution guidance](CONTRIBUTING.md#bugs-and-features) for more detail.
-
-## Community
-
-Join [Discord](https://discord.com/invite/UZv7JjxbwG) for help and contributor discussion, follow [@useOrchestrator](https://x.com/useOrchestrator) for updates, or start a conversation in [GitHub Issues](https://github.com/OrchestratorInc/agent-orchestrator/issues).
-
-## Star history
-
-<a href="https://www.star-history.com/#OrchestratorInc/agent-orchestrator&Date">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=OrchestratorInc/agent-orchestrator&type=Date&theme=dark" />
-    <img src="https://api.star-history.com/svg?repos=OrchestratorInc/agent-orchestrator&type=Date" alt="Star history chart for OrchestratorInc/agent-orchestrator" width="100%" />
-  </picture>
-</a>
-
-## Product telemetry
-
-Orchestrator.inc collects limited usage and reliability telemetry, never your code, prompts, agent conversations, or credentials. It includes an installation ID and your GitHub username; if you sign in to AO Cloud it also includes your AO Cloud user ID and the email address of that account, set once as a PostHog person property (never read from git config). Turn it all off in Settings > General > Privacy > Share usage analytics, which covers the desktop, the daemon, and a paired phone. [Learn exactly what we collect and how to opt out](docs/telemetry.md).
-
-## License
-
-Orchestrator.inc is available under the [Apache License 2.0](LICENSE).
+Licensed under the [Apache License 2.0](LICENSE).
