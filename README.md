@@ -169,6 +169,7 @@ Open Orchestrator.inc and point it at the repository you want it to manage. The 
 | Document | Start here when you need |
 | :-- | :-- |
 | [Product documentation](https://docs.orchestrator.inc) | Installation, agent setup, and day-to-day product usage. |
+| [docs/configuration.md](docs/configuration.md) | Configure the self-hosted fork safely; human and agent quickstart. |
 | [docs/documentation-map.md](docs/documentation-map.md) | Which docs are human-facing, which are machine-readable contracts, and which wins on drift. |
 | [docs/architecture.md](docs/architecture.md) | Backend mental model, lifecycle, persistence, CDC, status derivation, and daemon boundaries. |
 | [docs/backend-code-structure.md](docs/backend-code-structure.md) | Package ownership and where each backend concern belongs. |
