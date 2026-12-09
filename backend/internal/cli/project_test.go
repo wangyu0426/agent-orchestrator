@@ -645,7 +645,7 @@ func TestProjectDependencyGraph_MissingArg(t *testing.T) {
 
 func TestProjectDependencyGraphPreviewPostsPlanWithoutTransformingIt(t *testing.T) {
 	cfg := setConfigEnv(t)
-	response := `{"projectId":"demo","repository":"acme/demo","identity":"alice","completionPolicy":"closed_completed","expectedBase":"main","planHash":"abc123","approvalToken":"signed-token","expiresAt":"2026-11-30T00:05:00Z","snapshotDigest":"facts","nodes":[],"mutations":[]}`
+	response := `{"projectId":"demo","repository":"acme/demo","identity":"alice","completionPolicy":"closed_completed","expectedBase":"main","planHash":"abc123","approvalToken":"signed-token","expiresAt":"2026-11-30T00:05:00Z","snapshotDigest":"facts","nodes":[],"mutations":[],"manifest":{"schema":"ao-dag/v1","nodes":{"101":[]}}}`
 	srv, capture := projectServer(t, http.StatusOK, response)
 	writeRunFileFor(t, cfg, srv)
 	planPath := filepath.Join(t.TempDir(), "plan.json")
@@ -667,11 +667,14 @@ func TestProjectDependencyGraphPreviewPostsPlanWithoutTransformingIt(t *testing.
 	if body["rootKey"] != "root" || body["releaseAssignee"] != "alice" || !strings.Contains(out, "signed-token") || !strings.Contains(out, "abc123") {
 		t.Fatalf("preview request/response = %s / %s", capture.body, out)
 	}
+	if !strings.Contains(out, "ao-dag/v1") {
+		t.Fatalf("preview dropped the manifest: %s", out)
+	}
 }
 
 func TestProjectDependencyGraphApplyRequiresApprovalAndPostsBoundFields(t *testing.T) {
 	cfg := setConfigEnv(t)
-	srv, capture := projectServer(t, http.StatusAccepted, `{"operationId":"op1","projectId":"demo","repository":"acme/demo","identity":"alice","planHash":"abc123","idempotencyKey":"dag-key-00000001","state":"applying","issueNumbers":{},"lastError":"waiting","repairRequired":false,"updatedAt":"2026-11-30T00:00:00Z"}`)
+	srv, capture := projectServer(t, http.StatusAccepted, `{"operationId":"op1","projectId":"demo","repository":"acme/demo","identity":"alice","planHash":"abc123","idempotencyKey":"dag-key-00000001","state":"applying","issueNumbers":{},"lastError":"waiting","repairRequired":false,"manifestBlock":"<!-- ao-dag:begin -->\\nBLOCK\\n<!-- ao-dag:end -->","updatedAt":"2026-11-30T00:00:00Z"}`)
 	writeRunFileFor(t, cfg, srv)
 	planPath := filepath.Join(t.TempDir(), "plan.json")
 	if err := os.WriteFile(planPath, []byte(`{"rootKey":"root","releaseAssignee":"alice","nodes":[{"key":"root","issue":"#100"}]}`), 0o600); err != nil {
@@ -702,6 +705,9 @@ func TestProjectDependencyGraphApplyRequiresApprovalAndPostsBoundFields(t *testi
 	}
 	if !strings.Contains(out, "State: applying") || !strings.Contains(out, "waiting") {
 		t.Fatalf("apply output = %s", out)
+	}
+	if !strings.Contains(out, "ao-dag:begin") || !strings.Contains(out, "same idempotency key") {
+		t.Fatalf("apply output dropped the manifest block: %s", out)
 	}
 }
 

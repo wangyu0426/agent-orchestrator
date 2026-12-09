@@ -1,7 +1,7 @@
 ---
 name: using-ao
-description: "Use the Orchestrator `ao` CLI to manage workers, sessions, projects, Cues, messages, browser previews, and daemon control. Also covers importing existing agent sessions."
-trigger: "Using the `ao` CLI, importing existing agent sessions, or managing Orchestrator sessions, projects, Cues, messages, and browser previews."
+description: "Use the Orchestrator `ao` CLI to manage workers, sessions, projects, Cues, messages, browser previews, and daemon control. Also covers importing existing agent sessions and the ao-dag/v1 dependency manifest in root issues."
+trigger: "Using the `ao` CLI, importing existing agent sessions, managing Orchestrator sessions, projects, Cues, messages, and browser previews, or planning/authoring issues and dependency roots (ao-dag/v1 manifest)."
 ---
 
 # Orchestrator CLI Catalog
@@ -16,6 +16,7 @@ trigger: "Using the `ao` CLI, importing existing agent sessions, or managing Orc
 | `agent` | Inspect installed harnesses and launch readiness | Choosing or diagnosing an agent harness | `ao agent ls --refresh` |
 | `pr` | Merge a PR or resolve its review threads | Completing a reviewed change | `ao pr merge` / `ao pr resolve-comments` |
 | `project` | Register, inspect, configure, or remove projects | Setting up or managing repos Orchestrator knows about | [commands/project.md](commands/project.md) |
+| `project dependency-graph` | Read dependency scheduler/graph state; preview and apply a dependency DAG plan | Planning or authoring issues for a project with dependency roots, or touching a root issue's `ao-dag/v1` manifest. Native sub-issues, blocked-by and prose are not scheduling inputs | [commands/dependency-dag.md](commands/dependency-dag.md) |
 | `automation` | Manage durable recurring session automations | Creating, editing, disabling, deleting, and inspecting scheduled runs | [commands/automation.md](commands/automation.md) |
 | `cue` | Create or list reusable project Cues | Saving a repetitive command or agent task at the user's request | [commands/cue.md](commands/cue.md) |
 | `orchestrator` | List orchestrator sessions | Viewing which sessions are orchestrators | [commands/orchestrator.md](commands/orchestrator.md) |
@@ -40,6 +41,7 @@ trigger: "Using the `ao` CLI, importing existing agent sessions, or managing Orc
 
 ## Conventions
 
+- **Dependency roots:** a root issue's `ao-dag/v1` manifest is the only scheduling graph. Before planning or authoring issues for such a project, or editing a root issue, read [commands/dependency-dag.md](commands/dependency-dag.md). GitHub sub-issues, blocked-by links and issue prose do not schedule work; do not edit a configured root or apply a plan without the owner's approval.
 - For importing existing agent conversations from outside Orchestrator, read [commands/import.md](commands/import.md). This includes Claude Code and Codex terminal sessions.
 - Most read commands accept `--json` for machine-readable output.
 - `-p / --project` scopes session subcommand lookups to one project.

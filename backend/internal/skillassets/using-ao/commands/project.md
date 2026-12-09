@@ -94,6 +94,22 @@ ao project get agent-orchestrator
 
 ---
 
+### ao project dependency-graph
+
+Read a project's dependency scheduler status and last graph snapshot, including each root's manifest revision and parse errors; `preview` and `apply` publish a new pipeline. The scheduling graph is the `ao-dag/v1` manifest in each configured root issue body; native sub-issues, blocked-by links and prose are not scheduling inputs. Read [dependency-dag.md](dependency-dag.md) for the exact format, bounds, owner-approval rules, workflow and fail-closed behavior before planning issues for such a project or touching a root.
+
+**Syntax:**
+```
+ao project dependency-graph <id> [--json]
+ao project dependency-graph preview <id> --plan-file <path>
+ao project dependency-graph apply <id> --plan-file <path> --approved-identity <login> \
+  --approved-plan-hash <hash> --approval-token <token> --idempotency-key <key>
+```
+
+Apply returns a `manifestBlock`; the operator adds it to the root issue body and reruns apply with the same key.
+
+---
+
 ### ao project dependency-graph operation
 
 Inspect a durable dependency graph publication by its exact operation ID or preview idempotency key. Use the key when the apply response was lost; use the operation ID when apply returned it.
