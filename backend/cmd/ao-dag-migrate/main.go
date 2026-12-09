@@ -122,7 +122,7 @@ func writeText(out io.Writer, report dagmigrate.Report) {
 		say(out, "  +%d nodes -%d nodes, +%d edges -%d edges, +%d externals -%d externals\n",
 			len(rr.Diff.AddedNodes), len(rr.Diff.RemovedNodes), len(rr.Diff.AddedEdges), len(rr.Diff.RemovedEdges),
 			len(rr.Diff.AddedExternal), len(rr.Diff.RemovedExternal))
-		say(out, "  releasable native=%v manifest=%v\n", rr.NativeReleasable, rr.ManifestReleasable)
+		say(out, "  structurally releasable (not runtime eligibility) native=%v manifest=%v\n", rr.NativeStructurallyReleasable, rr.ManifestStructurallyReleasable)
 		for _, problem := range rr.Native.Unsupported {
 			say(out, "  UNSUPPORTED: %s\n", problem)
 		}

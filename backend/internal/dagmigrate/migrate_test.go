@@ -98,8 +98,8 @@ func TestExportsNativeGraphAndProposesEquivalentManifest(t *testing.T) {
 		t.Fatalf("diff/preview = %#v", rr)
 	}
 	// 396 is releasable natively (395 done); 395 is done; 397 and 399 have no prerequisites.
-	if !reflect.DeepEqual(rr.NativeReleasable, []int{396, 397, 399}) {
-		t.Fatalf("native releasable = %v", rr.NativeReleasable)
+	if !reflect.DeepEqual(rr.NativeStructurallyReleasable, []int{396, 397, 399}) {
+		t.Fatalf("native releasable = %v", rr.NativeStructurallyReleasable)
 	}
 }
 
@@ -113,7 +113,7 @@ func TestMatchingManifestReportsNoDiffAndSameEligibility(t *testing.T) {
 	}
 	second := Run(context.Background(), f, Input{Repo: repo, Roots: []int{394, 213}})
 	for _, rr := range second.Roots {
-		if rr.CurrentState != "valid" || !rr.Matches || !reflect.DeepEqual(rr.NativeReleasable, rr.ManifestReleasable) {
+		if rr.CurrentState != "valid" || !rr.Matches || !reflect.DeepEqual(rr.NativeStructurallyReleasable, rr.ManifestStructurallyReleasable) {
 			t.Fatalf("root %d = %#v", rr.Native.Root, rr)
 		}
 	}
@@ -230,5 +230,23 @@ func TestSessionOwnerTransferToRootWithoutManifestIsReported(t *testing.T) {
 	// Without sessions the same drift is only a diff, not an ownership conflict.
 	if r := Run(context.Background(), f, Input{Repo: repo, Roots: []int{394, 213}}); len(r.Conflicts) != 0 {
 		t.Fatalf("unexpected conflicts without sessions: %v", r.Conflicts)
+	}
+}
+
+// A prerequisite that is closed as completed but still has an open blocker is
+// not complete (the resolver classifies it BLOCKED), so its dependent must not
+// be reported releasable just because the closed issue looks done.
+func TestStructuralEligibilityIsTransitive(t *testing.T) {
+	f := fixture394()
+	// #395 is closed/completed but blocked by the open #397; #396 depends on #395.
+	f.blocked[395] = []ports.GitHubIssueReference{f.ref(397)}
+	report := Run(context.Background(), f, Input{Repo: repo, Roots: []int{394}})
+	for _, rr := range report.Roots {
+		if containsInt(rr.NativeStructurallyReleasable, 396) {
+			t.Fatalf("#396 reported releasable behind a closed-but-blocked #395: %v", rr.NativeStructurallyReleasable)
+		}
+		if !containsInt(rr.NativeStructurallyReleasable, 397) {
+			t.Fatalf("#397 (no prerequisites) missing from %v", rr.NativeStructurallyReleasable)
+		}
 	}
 }

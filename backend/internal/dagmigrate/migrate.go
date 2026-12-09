@@ -71,11 +71,16 @@ type RootReport struct {
 	Diff DiffReport `json:"diff"`
 	// Matches is true when the root already declares exactly the native graph.
 	Matches bool `json:"matches"`
-	// Eligible lists members whose prerequisites are all done, under the
-	// native graph and under the current manifest, so a cutover that would
-	// change release eligibility is visible.
-	NativeReleasable   []int `json:"nativeReleasable"`
-	ManifestReleasable []int `json:"manifestReleasable"`
+	// NativeStructurallyReleasable and ManifestStructurallyReleasable list the
+	// open members whose prerequisites are all complete, transitively, under
+	// the native graph and under the current manifest. This is a structural
+	// comparison only, NOT runtime release eligibility: "complete" here means an
+	// issue closed as completed whose own prerequisites are complete, whereas the
+	// resolver also requires the project's no-PR completion policy, verified
+	// merge evidence into the expected base and a valid assignee/ownership
+	// state. Use it to spot graph differences, not to predict releases.
+	NativeStructurallyReleasable   []int `json:"nativeStructurallyReleasable"`
+	ManifestStructurallyReleasable []int `json:"manifestStructurallyReleasable"`
 }
 
 // DiffReport is a JSON-friendly dagmanifest.Diff.
@@ -171,10 +176,22 @@ func Run(ctx context.Context, reader Reader, input Input) Report {
 			report.Errors = append(report.Errors, fmt.Sprintf("root #%d states: %v", root, err))
 		}
 	}
+	nativeAll := map[int][]int{}
+	manifestAll := map[int][]int{}
+	for _, root := range roots {
+		for member, deps := range nativeByRoot[root].Edges {
+			nativeAll[member] = deps
+		}
+		if current, err := dagmanifest.Extract(bodies[root], root); err == nil {
+			for member, deps := range current.Nodes {
+				manifestAll[member] = deps
+			}
+		}
+	}
 	allValid := len(report.Errors) == 0
 	unsupported := false
 	for _, root := range roots {
-		rr := auditRoot(root, nativeByRoot[root], bodies[root], done)
+		rr := auditRoot(root, nativeByRoot[root], bodies[root], done, nativeAll, manifestAll)
 		if len(rr.Native.Unsupported) > 0 {
 			unsupported = true
 		}
@@ -290,7 +307,7 @@ func collectDone(ctx context.Context, reader Reader, repo domain.TrackerRepo, na
 	return firstErr
 }
 
-func auditRoot(root int, native NativeRoot, body string, done map[int]bool) RootReport {
+func auditRoot(root int, native NativeRoot, body string, done map[int]bool, nativeAll, manifestAll map[int][]int) RootReport {
 	rr := RootReport{Native: native, CurrentState: "none"}
 	proposed := dagmanifest.Manifest{Nodes: map[int][]int{}, External: native.Externals}
 	for _, member := range native.Members {
@@ -333,26 +350,48 @@ func auditRoot(root int, native NativeRoot, body string, done map[int]bool) Root
 			}
 		}
 	}
-	rr.NativeReleasable = releasable(native.Members, native.Edges, done)
+	rr.NativeStructurallyReleasable = releasable(native.Members, nativeAll, done)
 	if rr.CurrentState == "valid" {
-		rr.ManifestReleasable = releasable(current.Members(), current.Nodes, done)
+		rr.ManifestStructurallyReleasable = releasable(current.Members(), manifestAll, done)
 	} else {
-		rr.ManifestReleasable = []int{}
+		rr.ManifestStructurallyReleasable = []int{}
 	}
 	return rr
 }
 
-// releasable lists the members that are not done and whose prerequisites are
-// all done.
-func releasable(members []int, edges map[int][]int, done map[int]bool) []int {
+// releasable lists the open members whose prerequisites are all complete. An
+// issue is complete only if it is closed as completed and every one of its own
+// prerequisites (looked up across all roots) is complete, so a closed issue
+// that still has an open blocker is not complete, as at runtime.
+func releasable(members []int, edges map[int][]int, closed map[int]bool) []int {
+	memo := map[int]bool{}
+	var complete func(issue int, visiting map[int]bool) bool
+	complete = func(issue int, visiting map[int]bool) bool {
+		if value, ok := memo[issue]; ok {
+			return value
+		}
+		if !closed[issue] || visiting[issue] {
+			return false
+		}
+		visiting[issue] = true
+		defer delete(visiting, issue)
+		for _, prerequisite := range edges[issue] {
+			if !complete(prerequisite, visiting) {
+				memo[issue] = false
+				return false
+			}
+		}
+		memo[issue] = true
+		return true
+	}
 	out := []int{}
 	for _, member := range members {
-		if done[member] {
+		if closed[member] {
 			continue
 		}
 		ready := true
 		for _, prerequisite := range edges[member] {
-			if !done[prerequisite] {
+			if !complete(prerequisite, map[int]bool{member: true}) {
 				ready = false
 				break
 			}

@@ -50,7 +50,7 @@ Review the report:
 | `native.unsupported` for an external | An external prerequisite that no audited root owns and that has native blockers of its own is unsupported: the old resolver followed those blockers, a manifest treats the external as completion evidence only, so cutover would release members early. Add the external to a root as a member (declaring its edges) or remove the dependency. |
 | `conflicts` | Must be empty. A member under two roots, or a session whose issue would change owner, needs a human decision. |
 | `diff` | The exact node, edge and external additions/removals against the manifest already in the root body. |
-| `nativeReleasable` vs `manifestReleasable` | Release eligibility under each graph with the current completion state. For a root without a manifest yet, review `nativeReleasable` against what you expect. |
+| `nativeStructurallyReleasable` vs `manifestStructurallyReleasable` | A structural comparison, **not** runtime release eligibility: open members whose prerequisites are complete transitively, where complete means closed as completed with all of its own prerequisites complete. It ignores the project's no-PR completion policy, merge evidence into the expected base and assignee/ownership state, so use it to spot graph differences. For a root without a manifest yet, review the native set against what you expect. |
 | `proposedBody` | The full root body after embedding the manifest, human prose preserved. |
 
 Flat membership is required. A prerequisite that is a member of another root
@@ -61,7 +61,7 @@ manifest edges.
 
 For each root, review `proposedBody` and apply it as a normal issue edit. AO
 writes none of this. Re-run step 1: every root must show `currentState: valid`
-and `matches: true`, with equal `nativeReleasable` and `manifestReleasable`.
+and `matches: true`, with equal `nativeStructurallyReleasable` and `manifestStructurallyReleasable`.
 
 New plans created through `ao project dependency-graph preview/apply` never
 write native relationships. For an existing root, Apply returns a `manifestBlock`
@@ -122,7 +122,7 @@ Release revalidation intentionally re-reads every configured root per candidate
 1. [ ] `ao-dag-migrate` exits `0` for every configured root; report archived.
 2. [ ] Each root body edited to the reviewed `proposedBody`; re-audit shows `matches: true` for every root.
 3. [ ] Build deployed; `ao status` shows every root's manifest revision and the scheduler `healthy`.
-4. [ ] `ao project dependency-graph <project>`: node and edge counts per root equal the audit; `releaseEligible` set equals `manifestReleasable`.
+4. [ ] `ao project dependency-graph <project>`: node and edge counts per root equal the audit; the graph's `releaseEligible` set (the authoritative runtime result) is consistent with `manifestStructurallyReleasable`; investigate any member that is structurally releasable but not `releaseEligible`.
 5. [ ] Daemon log shows no `/sub_issues`, `/dependencies/blocked_by` or `/parent` requests in a full cycle (compare `observeRequests` to the table above).
 6. [ ] Negative test on a throwaway root: break its manifest (duplicate block). `ao doctor` shows `manifest_invalid` for that root only; other roots still release; restore the block and confirm recovery on the next cycle.
 7. [ ] Concurrent-edit check: edit a root body while a release is pending; the candidate is not released against the stale graph.
