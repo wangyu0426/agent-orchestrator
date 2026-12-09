@@ -41,6 +41,8 @@ trigger: "Using the `ao` CLI, importing existing agent sessions, managing Orches
 
 ## Conventions
 
+- **Configuration:** before editing project settings or daemon configuration, read the safe configuration checklist in [commands/project.md](commands/project.md). Inspect current state first; do not treat a full JSON replacement as a patch or override owner-only permissions.
+
 - **Dependency roots:** a root issue's `ao-dag/v1` manifest is the only scheduling graph. Before planning or authoring issues for such a project, or editing a root issue, read [commands/dependency-dag.md](commands/dependency-dag.md). GitHub sub-issues, blocked-by links and issue prose do not schedule work; do not edit a configured root or apply a plan without the owner's approval.
 - For importing existing agent conversations from outside Orchestrator, read [commands/import.md](commands/import.md). This includes Claude Code and Codex terminal sessions.
 - Most read commands accept `--json` for machine-readable output.
