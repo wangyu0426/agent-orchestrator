@@ -6,8 +6,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/aoagents/agent-orchestrator/backend/internal/dagmanifest"
 	yaml "gopkg.in/yaml.v3"
+
+	"github.com/aoagents/agent-orchestrator/backend/internal/dagmanifest"
 )
 
 func TestEmbeddedSkillFrontmatterIsValidYAML(t *testing.T) {
