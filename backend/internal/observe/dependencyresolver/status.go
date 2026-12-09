@@ -50,6 +50,7 @@ type cycleRecord struct {
 	release         releasePhaseResult
 	releaseErr      error
 	cache           cacheCycleStats
+	frontier        *domain.TrackerDependencySchedulerFrontier
 }
 
 // markObserved closes the observation phase's measurements.
@@ -141,6 +142,7 @@ func (o *Observer) finishProjectCycle(ctx context.Context, projectID string, cyc
 		StructureRetry: cycle.cache.structureRetry, Flushed: cycle.cache.flushedByChange,
 	}
 
+	summary.Frontier = cycle.frontier
 	candidates := o.publishedCandidates(projectID)
 	suppressed := o.publishedSuppressedRoots(projectID, finishedAt)
 
@@ -265,6 +267,8 @@ func (o *Observer) TrackerDependencySchedulerStatus(projectID domain.ProjectID) 
 			CandidateBackoffMinMillis: o.candidateBackoffInitial.Milliseconds(),
 			CandidateBackoffMaxMillis: o.candidateBackoffMax.Milliseconds(),
 			RollingRechecks:           o.rollingRechecks,
+			RootRetireAfterMillis:     o.rootRetireAfter.Milliseconds(),
+			RootAuditIntervalMillis:   o.rootAuditInterval.Milliseconds(),
 		},
 	}
 	rateLimited := now.Before(o.providerBackoffUntil)

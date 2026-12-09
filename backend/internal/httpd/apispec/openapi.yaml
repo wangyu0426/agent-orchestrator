@@ -22153,6 +22153,102 @@ components:
       - selection
       - sourceRole
       type: object
+    DomainTrackerDependencyRootFrontier:
+      properties:
+        blocked:
+          type: integer
+        children:
+          type: integer
+        done:
+          type: integer
+        error:
+          type: integer
+        lastVerifiedAt:
+          format: date-time
+          type: string
+        lifecycle:
+          enum:
+          - active
+          - quiescent
+          - retired
+          type: string
+        nextAuditAt:
+          format: date-time
+          type:
+          - "null"
+          - string
+        reactivatedAt:
+          format: date-time
+          type:
+          - "null"
+          - string
+        reactivationReason:
+          type: string
+        ready:
+          type: integer
+        root:
+          type: integer
+        running:
+          type: integer
+      required:
+      - root
+      - lifecycle
+      - children
+      - ready
+      - running
+      - blocked
+      - done
+      - error
+      - lastVerifiedAt
+      type: object
+    DomainTrackerDependencySchedulerFrontier:
+      properties:
+        blocked:
+          type: integer
+        done:
+          type: integer
+        error:
+          type: integer
+        frontierNodes:
+          type: integer
+        reactivated:
+          type: integer
+        ready:
+          type: integer
+        refreshed:
+          type: integer
+        retainedRoots:
+          type: integer
+        roots:
+          items:
+            $ref: '#/components/schemas/DomainTrackerDependencyRootFrontier'
+          type: array
+        rootsActive:
+          type: integer
+        rootsQuiescent:
+          type: integer
+        rootsRetired:
+          type: integer
+        running:
+          type: integer
+        totalNodes:
+          type: integer
+      required:
+      - totalNodes
+      - frontierNodes
+      - ready
+      - running
+      - blocked
+      - done
+      - error
+      - rootsActive
+      - rootsQuiescent
+      - rootsRetired
+      - retainedRoots
+      - reactivated
+      - refreshed
+      - roots
+      type: object
     EditConversationMessageRequest:
       properties:
         clientMessageId:
@@ -28859,6 +28955,12 @@ components:
           type: integer
         rollingRechecks:
           type: integer
+        rootAuditIntervalMillis:
+          format: int64
+          type: integer
+        rootRetireAfterMillis:
+          format: int64
+          type: integer
         tickIntervalMillis:
           format: int64
           type: integer
@@ -28870,6 +28972,8 @@ components:
       - candidateBackoffMinMillis
       - candidateBackoffMaxMillis
       - rollingRechecks
+      - rootRetireAfterMillis
+      - rootAuditIntervalMillis
       type: object
     TrackerDependencySchedulerCacheStats:
       properties:
@@ -28952,6 +29056,8 @@ components:
         finishedAt:
           format: date-time
           type: string
+        frontier:
+          $ref: '#/components/schemas/DomainTrackerDependencySchedulerFrontier'
         observationCache:
           $ref: '#/components/schemas/TrackerDependencySchedulerCacheStats'
         observeMillis:

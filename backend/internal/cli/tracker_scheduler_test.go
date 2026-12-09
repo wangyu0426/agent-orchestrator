@@ -39,7 +39,7 @@ func fullSchedulerStatus(now time.Time) domain.TrackerDependencySchedulerStatus 
 		SuppressedRoots: []domain.TrackerDependencySchedulerRootBackoff{{Root: 213, Until: next}},
 		Budgets: domain.TrackerDependencySchedulerBudgets{
 			TickIntervalMillis: 300000, ObservationTimeoutMillis: 240000, CandidateTimeoutMillis: 60000, MaxReleasesPerCycle: 3,
-			CandidateBackoffMinMillis: 60000, CandidateBackoffMaxMillis: 900000, RollingRechecks: 5,
+			CandidateBackoffMinMillis: 60000, CandidateBackoffMaxMillis: 900000, RollingRechecks: 5, RootRetireAfterMillis: 900000, RootAuditIntervalMillis: 1800000,
 		},
 	}
 }

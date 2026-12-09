@@ -7626,6 +7626,40 @@ export interface components {
             snapshot?: components["schemas"]["ChatExcerptSnapshot"];
             sourceRole: string;
         };
+        DomainTrackerDependencyRootFrontier: {
+            blocked: number;
+            children: number;
+            done: number;
+            error: number;
+            /** Format: date-time */
+            lastVerifiedAt: string;
+            /** @enum {string} */
+            lifecycle: "active" | "quiescent" | "retired";
+            /** Format: date-time */
+            nextAuditAt?: null | string;
+            /** Format: date-time */
+            reactivatedAt?: null | string;
+            reactivationReason?: string;
+            ready: number;
+            root: number;
+            running: number;
+        };
+        DomainTrackerDependencySchedulerFrontier: {
+            blocked: number;
+            done: number;
+            error: number;
+            frontierNodes: number;
+            reactivated: number;
+            ready: number;
+            refreshed: number;
+            retainedRoots: number;
+            roots: components["schemas"]["DomainTrackerDependencyRootFrontier"][];
+            rootsActive: number;
+            rootsQuiescent: number;
+            rootsRetired: number;
+            running: number;
+            totalNodes: number;
+        };
         EditConversationMessageRequest: {
             clientMessageId?: string;
             text: string;
@@ -10194,6 +10228,10 @@ export interface components {
             observationTimeoutMillis: number;
             rollingRechecks: number;
             /** Format: int64 */
+            rootAuditIntervalMillis: number;
+            /** Format: int64 */
+            rootRetireAfterMillis: number;
+            /** Format: int64 */
             tickIntervalMillis: number;
         };
         TrackerDependencySchedulerCacheStats: {
@@ -10228,6 +10266,7 @@ export interface components {
             failed: number;
             /** Format: date-time */
             finishedAt: string;
+            frontier?: components["schemas"]["DomainTrackerDependencySchedulerFrontier"];
             observationCache: components["schemas"]["TrackerDependencySchedulerCacheStats"];
             /** Format: int64 */
             observeMillis: number;

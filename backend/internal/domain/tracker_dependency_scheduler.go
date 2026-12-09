@@ -104,6 +104,8 @@ type TrackerDependencySchedulerCycle struct {
 	Deferred         int                                    `json:"deferred"`
 	StalledCycles    int                                    `json:"stalledCycles"`
 	ObservationCache TrackerDependencySchedulerCacheStats   `json:"observationCache"`
+	// Frontier is nil when the cycle failed before classification.
+	Frontier *TrackerDependencySchedulerFrontier `json:"frontier,omitempty"`
 }
 
 // TrackerDependencySchedulerCacheStats reports the observation cache for one cycle.
@@ -146,4 +148,65 @@ type TrackerDependencySchedulerBudgets struct {
 	CandidateBackoffMinMillis int64 `json:"candidateBackoffMinMillis"`
 	CandidateBackoffMaxMillis int64 `json:"candidateBackoffMaxMillis"`
 	RollingRechecks           int   `json:"rollingRechecks"`
+	RootRetireAfterMillis     int64 `json:"rootRetireAfterMillis"`
+	RootAuditIntervalMillis   int64 `json:"rootAuditIntervalMillis"`
+}
+
+// TrackerDependencyRootLifecycle is the derived scheduling lifecycle of one
+// configured dependency root. It is a scheduling hint only: it never changes
+// root configuration, GitHub state, or release authorization.
+type TrackerDependencyRootLifecycle string
+
+const (
+	// TrackerDependencyRootActive means the root has unresolved work, or its
+	// completion is not yet verified; it is fully observed every cycle.
+	TrackerDependencyRootActive TrackerDependencyRootLifecycle = "active"
+	// TrackerDependencyRootQuiescent means every child is verified DONE but the
+	// root has not stayed complete long enough to retire; still fully observed.
+	TrackerDependencyRootQuiescent TrackerDependencyRootLifecycle = "quiescent"
+	// TrackerDependencyRootRetired means the root's verified-DONE snapshot is
+	// retained and its root reads are skipped until an audit, a change-feed
+	// signal, or invalidated evidence reactivates it. History stays readable.
+	TrackerDependencyRootRetired TrackerDependencyRootLifecycle = "retired"
+)
+
+// TrackerDependencyRootFrontier is one root's lifecycle and state counts.
+type TrackerDependencyRootFrontier struct {
+	Root               int                            `json:"root"`
+	Lifecycle          TrackerDependencyRootLifecycle `json:"lifecycle" enum:"active,quiescent,retired"`
+	Children           int                            `json:"children"`
+	Ready              int                            `json:"ready"`
+	Running            int                            `json:"running"`
+	Blocked            int                            `json:"blocked"`
+	Done               int                            `json:"done"`
+	Error              int                            `json:"error"`
+	LastVerifiedAt     time.Time                      `json:"lastVerifiedAt"`
+	NextAuditAt        *time.Time                     `json:"nextAuditAt,omitempty"`
+	ReactivationReason string                         `json:"reactivationReason,omitempty"`
+	ReactivatedAt      *time.Time                     `json:"reactivatedAt,omitempty"`
+}
+
+// TrackerDependencySchedulerFrontier separates the total historical graph from
+// the active scheduling working set for one project cycle.
+type TrackerDependencySchedulerFrontier struct {
+	// TotalNodes counts every observed child across configured roots, including
+	// completed history. FrontierNodes counts unresolved (not DONE) children of
+	// roots that are not retired.
+	TotalNodes     int `json:"totalNodes"`
+	FrontierNodes  int `json:"frontierNodes"`
+	Ready          int `json:"ready"`
+	Running        int `json:"running"`
+	Blocked        int `json:"blocked"`
+	Done           int `json:"done"`
+	Error          int `json:"error"`
+	RootsActive    int `json:"rootsActive"`
+	RootsQuiescent int `json:"rootsQuiescent"`
+	RootsRetired   int `json:"rootsRetired"`
+	// RetainedRoots are retired roots served without root reads this cycle;
+	// Reactivated roots returned to full observation this cycle; Refreshed is
+	// how many retained history nodes were re-verified live (rolling audit).
+	RetainedRoots int                             `json:"retainedRoots"`
+	Reactivated   int                             `json:"reactivated"`
+	Refreshed     int                             `json:"refreshed"`
+	Roots         []TrackerDependencyRootFrontier `json:"roots"`
 }
