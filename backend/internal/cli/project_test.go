@@ -1064,3 +1064,44 @@ func TestProjectRemove_YesSkipsConfirmationAndSupportsBackendRemoveEnvelope(t *t
 		t.Fatalf("--yes output should skip prompt and print removal:\n%s", out)
 	}
 }
+
+func TestProjectDependencyGraphApproveManifestPreviewsThenApprovesExactRevision(t *testing.T) {
+	cfg := setConfigEnv(t)
+	hash := strings.Repeat("a", 64)
+	srv, capture := projectServer(t, http.StatusOK, `{"projectId":"demo","repository":"acme/demo","root":100,"identity":"alice","manifestHash":"`+hash+`","previousHash":"","nodes":2,"edges":1,"manifestBlock":"<!-- ao-dag:begin -->","approved":false,"approvalToken":"tok","expiresAt":"2026-12-09T00:00:00Z"}`)
+	writeRunFileFor(t, cfg, srv)
+	deps := Deps{ProcessAlive: func(int) bool { return true }}
+
+	out, errOut, err := executeCLI(t, deps, "project", "dependency-graph", "approve-manifest", "demo", "--root", "100")
+	if err != nil {
+		t.Fatalf("preview: %v\nstderr=%s", err, errOut)
+	}
+	if capture.method != http.MethodPost || capture.path != "/api/v1/projects/demo/dependency-graph/manifest-approval/preview" {
+		t.Fatalf("preview request = %s %s", capture.method, capture.path)
+	}
+	if !strings.Contains(out, hash) || !strings.Contains(out, "Approval token: tok") || !strings.Contains(out, "ao-dag:begin") {
+		t.Fatalf("preview output = %s", out)
+	}
+
+	if _, errOut, err := executeCLI(t, deps, "project", "dependency-graph", "approve-manifest", "demo", "--root", "100", "--manifest-hash", hash); err == nil {
+		t.Fatalf("approving without identity and token must be a usage error (stderr=%s)", errOut)
+	}
+	out, errOut, err = executeCLI(t, deps, "project", "dependency-graph", "approve-manifest", "demo", "--root", "100",
+		"--manifest-hash", hash, "--previous-hash", strings.Repeat("b", 64), "--approved-identity", "alice", "--approval-token", "tok")
+	if err != nil {
+		t.Fatalf("approve: %v\nstderr=%s", err, errOut)
+	}
+	if capture.path != "/api/v1/projects/demo/dependency-graph/manifest-approval" {
+		t.Fatalf("approve path = %s", capture.path)
+	}
+	var body map[string]any
+	if err := json.Unmarshal(capture.body, &body); err != nil {
+		t.Fatal(err)
+	}
+	if body["manifestHash"] != hash || body["previousHash"] != strings.Repeat("b", 64) || body["approvedIdentity"] != "alice" || body["approvalToken"] != "tok" || body["root"] != float64(100) {
+		t.Fatalf("approve body = %s", capture.body)
+	}
+	if !strings.Contains(out, "Approved manifest revision") {
+		t.Fatalf("approve output = %s", out)
+	}
+}

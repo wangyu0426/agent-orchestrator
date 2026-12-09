@@ -124,6 +124,10 @@ type TrackerDependencySchedulerManifest struct {
 	Nodes int    `json:"nodes"`
 	Edges int    `json:"edges"`
 	Error string `json:"error,omitempty"`
+	// ApprovedHash is the owner-approved revision configured for the root. A
+	// manifest whose Hash differs (or a root with none approved) is unapproved:
+	// Error says so and the root releases nothing until the owner approves Hash.
+	ApprovedHash string `json:"approvedHash,omitempty"`
 }
 
 // TrackerDependencySchedulerCacheStats reports the observation cache for one cycle.

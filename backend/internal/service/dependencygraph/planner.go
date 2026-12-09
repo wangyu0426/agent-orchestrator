@@ -40,6 +40,10 @@ type PlannerStore interface {
 	UpdateTrackerDependencyGraphOperation(context.Context, domain.TrackerDependencyGraphOperation) error
 	TerminateTrackerDependencyGraphOperation(context.Context, domain.TrackerDependencyGraphOperation) error
 	PublishTrackerDependencyGraphOperation(context.Context, string, time.Time, domain.ProjectDefaults) error
+	// ApproveTrackerDependencyRootManifest atomically changes one configured
+	// root's approved manifest revision from previous to next, failing with
+	// ErrManifestApprovalStale if the stored revision is not previous.
+	ApproveTrackerDependencyRootManifest(ctx context.Context, projectID domain.ProjectID, root int, previous, next string) error
 }
 
 // Planner validates a declarative DAG and safely materializes it through the

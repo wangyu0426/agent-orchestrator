@@ -2131,6 +2131,40 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/projects/{id}/dependency-graph/manifest-approval": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Record the owner's identity- and revision-bound approval of a dependency root manifest revision (AO configuration only; GitHub is never written) */
+        post: operations["approveProjectDependencyManifest"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/projects/{id}/dependency-graph/manifest-approval/preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Preview, without writes, the exact manifest revision a configured dependency root would run if the owner approved it */
+        post: operations["previewProjectDependencyManifestApproval"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/projects/{id}/dependency-graph/operations/{operationID}": {
         parameters: {
             query?: never;
@@ -7667,6 +7701,7 @@ export interface components {
             totalNodes: number;
         };
         DomainTrackerDependencySchedulerManifest: {
+            approvedHash?: string;
             edges: number;
             error?: string;
             hash?: string;
@@ -10097,6 +10132,7 @@ export interface components {
                 [key: string]: number;
             } | null;
             lastError?: string;
+            manifestHash?: string;
             plan: components["schemas"]["TrackerDependencyGraphPlanRequest"];
             planHash: string;
             preconditions: {
@@ -10228,7 +10264,30 @@ export interface components {
             snapshotRoots: components["schemas"]["TrackerDependencyGraphRoot"][];
             staleReason?: string;
         };
+        TrackerDependencyManifestApproval: {
+            approvalToken?: string;
+            approved: boolean;
+            edges: number;
+            /** Format: date-time */
+            expiresAt?: null | string;
+            identity: string;
+            manifestBlock: string;
+            manifestHash: string;
+            nodes: number;
+            previousHash?: string;
+            projectId: string;
+            repository: string;
+            root: number;
+        };
+        TrackerDependencyManifestApprovalRequest: {
+            approvalToken?: string;
+            approvedIdentity?: string;
+            manifestHash?: string;
+            previousHash?: string;
+            root: number;
+        };
         TrackerDependencyRoot: {
+            approvedManifestHash?: string;
             issue: number;
             releaseAssignee: string;
         };
@@ -17907,6 +17966,186 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["TrackerDependencyGraphOperationResult"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Not Implemented */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+        };
+    };
+    approveProjectDependencyManifest: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Project identifier (registry key). */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TrackerDependencyManifestApprovalRequest"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TrackerDependencyManifestApproval"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Not Implemented */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+        };
+    };
+    previewProjectDependencyManifestApproval: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Project identifier (registry key). */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TrackerDependencyManifestApprovalRequest"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TrackerDependencyManifestApproval"];
                 };
             };
             /** @description Bad Request */

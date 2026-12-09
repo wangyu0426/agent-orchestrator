@@ -61,7 +61,11 @@ func TestBuildRootSnapshotFromManifestMembershipAndExternals(t *testing.T) {
 	}
 	body := "intro\n\n" + "<!-- ao-dag:begin -->\n```yaml\nschema: ao-dag/v1\nnodes:\n  101: [350]\n  102: [101]\nexternal: [350]\n```\n<!-- ao-dag:end -->\n"
 	set := newManifestSet()
-	set.add(100, body)
+	parsed, parseErr := dagmanifest.Extract(body, 100)
+	if parseErr != nil {
+		t.Fatal(parseErr)
+	}
+	set.add(100, body, parsed.Hash())
 	if len(set.invalid) != 0 {
 		t.Fatalf("manifest rejected: %v", set.invalid)
 	}
@@ -716,10 +720,52 @@ type resolverFakeStore struct {
 	projects     []domain.ProjectRecord
 	sessions     []domain.SessionRecord
 	observations map[string]domain.TrackerDependencyGraphObservation
+	// forbidApproval leaves roots without an approved hash unapproved.
+	forbidApproval bool
 }
 
+// approvalSource is the fake tracker most recently created. Fixture roots with
+// no approved manifest hash are treated as owner-approved at the revision the
+// fake currently serves, so the many topology tests need no per-test approval;
+// a test about approval sets an explicit hash (or forbidApproval) instead.
+var approvalSource manifestServer
+
+// manifestServer reports the hash of the manifest a fake currently serves.
+type manifestServer interface{ servedManifestHash(root int) string }
+
 func (s *resolverFakeStore) ListProjects(context.Context) ([]domain.ProjectRecord, error) {
-	return s.projects, nil
+	if approvalSource == nil || s.forbidApproval {
+		return s.projects, nil
+	}
+	out := make([]domain.ProjectRecord, len(s.projects))
+	copy(out, s.projects)
+	for i := range out {
+		roots := append([]domain.TrackerDependencyRoot(nil), out[i].Config.TrackerIntake.DependencyRoots...)
+		for j := range roots {
+			if roots[j].ApprovedManifestHash == "" {
+				roots[j].ApprovedManifestHash = approvalSource.servedManifestHash(roots[j].Issue)
+			}
+		}
+		out[i].Config.TrackerIntake.DependencyRoots = roots
+	}
+	return out, nil
+}
+
+// servedManifestHash is the hash of the manifest the fake currently serves for
+// a root, read without counting requests or firing test hooks.
+func (f *resolverFakeTracker) servedManifestHash(root int) string {
+	reads, listCalls, entered, after := f.rootReads[root], f.listCalls, f.entered, f.afterListSubIssues
+	f.entered, f.afterListSubIssues = nil, nil
+	issue, err := f.GetDependencyIssue(context.Background(), testRepo(), root)
+	f.rootReads[root], f.listCalls, f.entered, f.afterListSubIssues = reads, listCalls, entered, after
+	if err != nil {
+		return ""
+	}
+	manifest, err := dagmanifest.Extract(issue.Body, root)
+	if err != nil {
+		return ""
+	}
+	return manifest.Hash()
 }
 
 func (s *resolverFakeStore) ListAllSessions(context.Context) ([]domain.SessionRecord, error) {
@@ -768,7 +814,7 @@ type resolverFakeTracker struct {
 }
 
 func newResolverFakeTracker() *resolverFakeTracker {
-	return &resolverFakeTracker{
+	tracker := &resolverFakeTracker{
 		children:       map[int][]ports.GitHubIssueReference{},
 		issues:         map[int]ports.GitHubDependencyIssue{100: {Number: 100, State: "open"}},
 		observations:   map[int]ports.GitHubDependencyObservation{},
@@ -776,6 +822,8 @@ func newResolverFakeTracker() *resolverFakeTracker {
 		rootReads:      map[int]int{},
 		rootBodies:     map[int]string{},
 	}
+	approvalSource = tracker
+	return tracker
 }
 
 func (f *resolverFakeTracker) GetDependencyIssue(_ context.Context, _ domain.TrackerRepo, issue int) (ports.GitHubDependencyIssue, error) {
@@ -941,7 +989,7 @@ func admit(tracker *resolverFakeTracker, issue int, active map[string]bool) (Res
 }
 
 func admitWithPolicy(tracker *resolverFakeTracker, issue int, active map[string]bool, policy domain.TrackerNoPRCompletionPolicy) (Result, error) {
-	manifests, err := ReadManifests(context.Background(), tracker, testRepo(), []int{100})
+	manifests, err := ReadManifests(context.Background(), tracker, testRepo(), []domain.TrackerDependencyRoot{{Issue: 100, ApprovedManifestHash: tracker.servedManifestHash(100)}})
 	if err != nil {
 		return Result{}, err
 	}

@@ -454,11 +454,7 @@ func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord
 				continue
 			}
 			if rootManifests == nil && rootManifestsErr == nil {
-				roots := make([]int, 0, len(cfg.DependencyRoots))
-				for _, root := range cfg.DependencyRoots {
-					roots = append(roots, root.Issue)
-				}
-				rootManifests, rootManifestsErr = dependencyresolver.ReadManifests(ctx, dependencyTracker, repo, roots)
+				rootManifests, rootManifestsErr = dependencyresolver.ReadManifests(ctx, dependencyTracker, repo, cfg.DependencyRoots)
 			}
 			var admission dependencyresolver.Result
 			err := rootManifestsErr

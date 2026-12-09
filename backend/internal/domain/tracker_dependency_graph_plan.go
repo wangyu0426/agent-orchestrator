@@ -309,10 +309,14 @@ type TrackerDependencyGraphOperation struct {
 	QuarantinedIssueNumbers     []int                                             `json:"quarantinedIssueNumbers,omitempty"`
 	Recovery                    *TrackerDependencyGraphRecoveryAudit              `json:"recovery,omitempty"`
 	GraphVerified               bool                                              `json:"graphVerified"`
-	LastError                   string                                            `json:"lastError,omitempty"`
-	RepairRequired              bool                                              `json:"repairRequired"`
-	CreatedAt                   time.Time                                         `json:"createdAt"`
-	UpdatedAt                   time.Time                                         `json:"updatedAt"`
+	// ManifestHash is the hash of the manifest the owner-approved plan
+	// produced and that was verified in the root body. Publication registers it
+	// as the root's approved manifest revision.
+	ManifestHash   string    `json:"manifestHash,omitempty"`
+	LastError      string    `json:"lastError,omitempty"`
+	RepairRequired bool      `json:"repairRequired"`
+	CreatedAt      time.Time `json:"createdAt"`
+	UpdatedAt      time.Time `json:"updatedAt"`
 }
 
 // TrackerDependencyGraphOperationResult is returned by apply and its retry.

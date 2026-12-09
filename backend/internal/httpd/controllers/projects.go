@@ -43,6 +43,8 @@ func (c *ProjectsController) Register(r chi.Router) {
 	r.Get("/projects/{id}/dependency-graph", c.dependencyGraph)
 	r.Post("/projects/{id}/dependency-graph/preview", c.previewDependencyGraph)
 	r.Post("/projects/{id}/dependency-graph/apply", c.applyDependencyGraph)
+	r.Post("/projects/{id}/dependency-graph/manifest-approval/preview", c.previewManifestApproval)
+	r.Post("/projects/{id}/dependency-graph/manifest-approval", c.approveManifest)
 	r.Get("/projects/{id}/dependency-graph/operations/by-key/{idempotencyKey}", c.dependencyGraphOperationByKey)
 	r.Get("/projects/{id}/dependency-graph/operations/{operationID}", c.dependencyGraphOperation)
 	r.Post("/projects/{id}/dependency-graph/operations/{operationID}/recover", c.recoverDependencyGraphOperation)
@@ -77,6 +79,37 @@ func (c *ProjectsController) previewDependencyGraph(w http.ResponseWriter, r *ht
 		return
 	}
 	envelope.WriteJSON(w, http.StatusOK, preview)
+}
+
+func (c *ProjectsController) previewManifestApproval(w http.ResponseWriter, r *http.Request) {
+	c.manifestApproval(w, r, "/api/v1/projects/{id}/dependency-graph/manifest-approval/preview", func(in domain.TrackerDependencyManifestApprovalRequest) (domain.TrackerDependencyManifestApproval, error) {
+		return c.DependencyGraphPlans.PreviewManifestApproval(r.Context(), projectID(r), in)
+	})
+}
+
+func (c *ProjectsController) approveManifest(w http.ResponseWriter, r *http.Request) {
+	c.manifestApproval(w, r, "/api/v1/projects/{id}/dependency-graph/manifest-approval", func(in domain.TrackerDependencyManifestApprovalRequest) (domain.TrackerDependencyManifestApproval, error) {
+		return c.DependencyGraphPlans.ApproveManifest(r.Context(), projectID(r), in)
+	})
+}
+
+func (c *ProjectsController) manifestApproval(w http.ResponseWriter, r *http.Request, path string, do func(domain.TrackerDependencyManifestApprovalRequest) (domain.TrackerDependencyManifestApproval, error)) {
+	if c.DependencyGraphPlans == nil {
+		apispec.NotImplemented(w, r, "POST", path)
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 8192)
+	var in domain.TrackerDependencyManifestApprovalRequest
+	if err := decodeJSONStrict(r, &in); err != nil {
+		envelope.WriteAPIError(w, r, http.StatusBadRequest, "bad_request", "INVALID_JSON", "Invalid or oversized JSON body", nil)
+		return
+	}
+	out, err := do(in)
+	if err != nil {
+		envelope.WriteError(w, r, err)
+		return
+	}
+	envelope.WriteJSON(w, http.StatusOK, out)
 }
 
 func (c *ProjectsController) applyDependencyGraph(w http.ResponseWriter, r *http.Request) {

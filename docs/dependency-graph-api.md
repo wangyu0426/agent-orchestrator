@@ -106,9 +106,46 @@ request. Completion and merge verification (expected base, `noPRCompletionPolicy
 and the scheduler budgets, backoff, fairness and publication fences are
 unchanged.
 
+### Trust boundary and revision approval
+
+Valid YAML is syntax, not authority. A root issue body can be edited by anyone
+with write access to the repository, so the manifest hash only *identifies* a
+revision. The authority is the owner's configuration: each configured root
+carries `approvedManifestHash` (`trackerIntake.dependencyRoots[].approvedManifestHash`),
+and the scheduler runs a root only while the manifest in its body hashes to
+exactly that value, checked on every observation, every release revalidation
+(fresh root read) and every ordinary intake admission, including a retired
+root's frozen manifest.
+
+- A root with no approved hash, or whose body no longer matches it (a member
+  added, a prerequisite removed, a changed external, any edit), is
+  *unapproved*: it fails closed exactly like an invalid root. It releases
+  nothing, claims no issue, publishes no project snapshot, and ordinary intake
+  of issues no approved root owns is refused; scheduler status reports
+  `manifest_invalid` and `lastCycle.manifests[]` shows the observed `hash`
+  next to the `approvedHash`. Independent approved roots keep progressing.
+- The owner approves a revision with `POST .../dependency-graph/manifest-approval/preview`
+  and `POST .../manifest-approval` (`ao project dependency-graph approve-manifest`).
+  The preview is read-only and returns the exact manifest, its hash, the
+  currently approved hash and a short-lived token signed over (project, planner
+  identity, root, previous hash, new hash). The approval re-reads the root body
+  and fails (`409 DEPENDENCY_MANIFEST_STALE`) if it no longer hashes to the
+  approved value or if the stored approved hash is no longer the previous one
+  (compare-and-set), and fails (`403`) for another identity, a token for a
+  different transition, an expired token, or an identity without repository
+  write access. It writes AO configuration only: never a GitHub issue, never
+  a native relationship.
+- Initial migration is the same operation: the owner publishes the reviewed
+  manifest in the root body, then approves its hash. A plan published through
+  `preview`/`apply` pins the manifest revision the owner-approved plan derived,
+  so it needs no separate approval. Applying a plan never replaces a different
+  approved revision of an existing root.
+- Appending to a published manifest has no plan workflow yet (#173); it is a
+  human edit of the body followed by `approve-manifest`.
+
 ### Failure modes
 
-A missing, duplicate, malformed or conflicting manifest fails closed for the
+A missing, duplicate, malformed, conflicting or unapproved manifest fails closed for the
 affected root only: that root releases nothing, no new project snapshot is
 published while it is invalid (the last complete graph stays readable as stale),
 the scheduler reports `manifest_invalid` with the safe parse error, and every

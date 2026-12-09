@@ -180,6 +180,11 @@ func (p *Planner) resumeOperation(ctx context.Context, operation domain.TrackerD
 		}
 		return p.persistFailure(ctx, operation, "project or repository base could not be verified before publication; retry apply", false)
 	}
+	approvedManifest, err := p.expectedManifest(operation)
+	if err != nil {
+		return p.persistFailure(ctx, operation, "the approved manifest could not be derived from the plan; retry apply", false)
+	}
+	operation.ManifestHash = approvedManifest.Hash()
 	operation.GraphVerified = true
 	if err := p.saveOperation(ctx, &operation); err != nil {
 		return domain.TrackerDependencyGraphOperationResult{}, err

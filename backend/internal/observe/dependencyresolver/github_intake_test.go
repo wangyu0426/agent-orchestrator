@@ -13,14 +13,16 @@ import (
 	"testing"
 
 	githubtracker "github.com/aoagents/agent-orchestrator/backend/internal/adapters/tracker/github"
+	"github.com/aoagents/agent-orchestrator/backend/internal/dagmanifest"
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 )
 
 func TestPollReleasesPoRDownstreamAfterUpstreamPRMergeDespiteInformationalMention(t *testing.T) {
 	fixture := &porChainGitHubFixture{assignees: map[int][]string{}}
 	tracker, server := newPoRFixtureTracker(t, fixture)
 	defer server.Close()
-	project := poRDependencyProject()
+	project := approvePoRProject(poRDependencyProject(), tracker)
 
 	// Use the real adapter under the resolver by constructing its provider
 	// resolver directly; this fixture covers the timeline and release path end
@@ -79,7 +81,7 @@ func TestInformationalPRDoesNotHideIndependentActiveIssueOrNoPRPolicy(t *testing
 		fixture := &porChainGitHubFixture{merged: true, assignees: map[int][]string{}}
 		tracker, server := newPoRFixtureTracker(t, fixture)
 		defer server.Close()
-		project := poRDependencyProject()
+		project := approvePoRProject(poRDependencyProject(), tracker)
 		store := &resolverFakeStore{
 			projects: []domain.ProjectRecord{project},
 			sessions: []domain.SessionRecord{{ID: "active-218", IssueID: "github:yuworker/path-of-reasoning#218"}},
@@ -114,9 +116,32 @@ func TestInformationalPRDoesNotHideIndependentActiveIssueOrNoPRPolicy(t *testing
 	})
 }
 
+// servedRootHash is the hash of the manifest a real adapter currently serves
+// for a root: the fixture owner approves exactly that revision.
+func servedRootHash(tracker ports.GitHubDependencyTracker, repo domain.TrackerRepo, root int) string {
+	issue, err := tracker.GetDependencyIssue(context.Background(), repo, root)
+	if err != nil {
+		return ""
+	}
+	manifest, err := dagmanifest.Extract(issue.Body, root)
+	if err != nil {
+		return ""
+	}
+	return manifest.Hash()
+}
+
+func approvePoRProject(project domain.ProjectRecord, tracker ports.GitHubDependencyTracker) domain.ProjectRecord {
+	roots := append([]domain.TrackerDependencyRoot(nil), project.Config.TrackerIntake.DependencyRoots...)
+	for i := range roots {
+		roots[i].ApprovedManifestHash = servedRootHash(tracker, testRepoFor("yuworker/path-of-reasoning"), roots[i].Issue)
+	}
+	project.Config.TrackerIntake.DependencyRoots = roots
+	return project
+}
+
 func checkPoRAdmission(tracker *githubtracker.Tracker, issue int, active map[string]bool, policy domain.TrackerNoPRCompletionPolicy) (Result, error) {
 	repo := testRepoFor("yuworker/path-of-reasoning")
-	manifests, err := ReadManifests(context.Background(), tracker, repo, []int{213})
+	manifests, err := ReadManifests(context.Background(), tracker, repo, []domain.TrackerDependencyRoot{{Issue: 213, ApprovedManifestHash: servedRootHash(tracker, repo, 213)}})
 	if err != nil {
 		return Result{}, err
 	}

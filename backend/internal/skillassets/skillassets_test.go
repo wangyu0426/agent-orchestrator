@@ -325,6 +325,7 @@ func TestDependencyDAGPageIsDiscoverableAndExampleParses(t *testing.T) {
 		"native sub-issues", "blocked-by", "prose", "#173",
 		"--approved-plan-hash", "--idempotency-key", "ao-dag-migrate",
 		"manifest_invalid", "500 nodes", "5,000 edges",
+		"approve-manifest", "owner-approved revision", "not authority",
 	} {
 		if !strings.Contains(text, want) {
 			t.Errorf("dependency-dag.md is missing %q", want)

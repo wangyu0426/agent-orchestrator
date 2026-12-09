@@ -173,6 +173,23 @@ func (s *plannerStoreFake) TerminateTrackerDependencyGraphOperation(_ context.Co
 	return nil
 }
 
+func (s *plannerStoreFake) ApproveTrackerDependencyRootManifest(_ context.Context, _ domain.ProjectID, root int, previous, next string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	roots := s.project.Config.TrackerIntake.DependencyRoots
+	for i := range roots {
+		if roots[i].Issue != root {
+			continue
+		}
+		if roots[i].ApprovedManifestHash != previous {
+			return domain.ErrManifestApprovalStale
+		}
+		roots[i].ApprovedManifestHash = next
+		return nil
+	}
+	return errors.New("not a configured root")
+}
+
 func (s *plannerStoreFake) PublishTrackerDependencyGraphOperation(_ context.Context, operationID string, now time.Time, _ domain.ProjectDefaults) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -190,7 +207,7 @@ func (s *plannerStoreFake) PublishTrackerDependencyGraphOperation(_ context.Cont
 				return errors.New("root already registered")
 			}
 		}
-		intake.DependencyRoots = append(intake.DependencyRoots, domain.TrackerDependencyRoot{Issue: root, ReleaseAssignee: operation.Plan.ReleaseAssignee})
+		intake.DependencyRoots = append(intake.DependencyRoots, domain.TrackerDependencyRoot{Issue: root, ReleaseAssignee: operation.Plan.ReleaseAssignee, ApprovedManifestHash: operation.ManifestHash})
 		s.project.Config.TrackerIntake = intake
 		operation.State = "published"
 		operation.LastError = ""
@@ -1091,6 +1108,9 @@ func TestApplyNeverWritesAnExistingRootBodyAndPublishesAfterHumanEdit(t *testing
 	if writer.createCalls != 2 || writer.nativeCalls != 0 || len(writer.issues[a].Assignees) != 0 || len(writer.issues[b].Assignees) != 0 {
 		t.Fatalf("writes = creates:%d native:%d", writer.createCalls, writer.nativeCalls)
 	}
+	if got := store.project.Config.TrackerIntake.DependencyRoots; len(got) != 1 || got[0].ApprovedManifestHash != manifest.Hash() {
+		t.Fatalf("published root must pin the owner-approved manifest revision %s, got %#v", manifest.Hash(), got)
+	}
 	if len(store.project.Config.TrackerIntake.DependencyRoots) != 1 || store.project.Config.TrackerIntake.DependencyRoots[0].Issue != 100 || store.project.Config.SessionPrefix != "keep-me" || store.active {
 		t.Fatalf("root config publication wrong: %#v active=%t", store.project.Config, store.active)
 	}
@@ -1195,5 +1215,160 @@ func TestApplyPublishesACreatedRootOnlyAfterTheOperatorAddsTheManifest(t *testin
 	}
 	if len(store.project.Config.TrackerIntake.DependencyRoots) != 1 || store.active || writer.createCalls != 3 {
 		t.Fatalf("roots=%v active=%t creates=%d", store.project.Config.TrackerIntake.DependencyRoots, store.active, writer.createCalls)
+	}
+}
+
+// --- owner approval of a root's manifest revision ---------------------------
+
+func approvalPlannerFixture(t *testing.T, served dagmanifest.Manifest, approved string) (*Planner, *plannerStoreFake, *graphWriterFake) {
+	t.Helper()
+	planner, store, writer, _ := graphPlannerFixture(t)
+	store.project.Config.TrackerIntake.DependencyRoots = []domain.TrackerDependencyRoot{{Issue: 100, ReleaseAssignee: "alice", ApprovedManifestHash: approved}}
+	setRootManifest(t, writer, served)
+	return planner, store, writer
+}
+
+func setRootManifest(t *testing.T, writer *graphWriterFake, m dagmanifest.Manifest) {
+	t.Helper()
+	body, err := dagmanifest.Embed("Pipeline root prose.\n", m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writer.mu.Lock()
+	defer writer.mu.Unlock()
+	issue := writer.issues[100]
+	issue.Body = body
+	writer.issues[100] = issue
+}
+
+func approvalRequest(preview domain.TrackerDependencyManifestApproval) domain.TrackerDependencyManifestApprovalRequest {
+	return domain.TrackerDependencyManifestApprovalRequest{
+		Root: preview.Root, ManifestHash: preview.ManifestHash, PreviousHash: preview.PreviousHash,
+		ApprovedIdentity: preview.Identity, ApprovalToken: preview.ApprovalToken,
+	}
+}
+
+func configuredApproval(store *plannerStoreFake) string {
+	return store.project.Config.TrackerIntake.DependencyRoots[0].ApprovedManifestHash
+}
+
+func TestManifestApprovalRecordsInitialRevisionWithoutWritingGitHub(t *testing.T) {
+	m := dagmanifest.Manifest{Nodes: map[int][]int{101: {}, 102: {101}}}
+	planner, store, writer := approvalPlannerFixture(t, m, "")
+	bodyBefore := writer.rootBodyOf(100)
+	preview, err := planner.PreviewManifestApproval(context.Background(), "demo", domain.TrackerDependencyManifestApprovalRequest{Root: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if preview.ManifestHash != m.Hash() || preview.PreviousHash != "" || preview.Approved || preview.Nodes != 2 || preview.Edges != 1 || !strings.Contains(preview.ManifestBlock, dagmanifest.BeginMarker) || preview.ApprovalToken == "" {
+		t.Fatalf("preview = %#v", preview)
+	}
+	if configuredApproval(store) != "" {
+		t.Fatal("preview must not approve anything")
+	}
+	approved, err := planner.ApproveManifest(context.Background(), "demo", approvalRequest(preview))
+	if err != nil || !approved.Approved {
+		t.Fatalf("approve = %#v err=%v", approved, err)
+	}
+	if configuredApproval(store) != m.Hash() {
+		t.Fatalf("configured approval = %q, want %q", configuredApproval(store), m.Hash())
+	}
+	if writer.rootBodyOf(100) != bodyBefore || writer.createCalls != 0 {
+		t.Fatal("approval wrote to GitHub")
+	}
+}
+
+func TestManifestApprovalRequiresExactRevisionTransitionAndIdentity(t *testing.T) {
+	first := dagmanifest.Manifest{Nodes: map[int][]int{101: {}}}
+	second := dagmanifest.Manifest{Nodes: map[int][]int{101: {}, 102: {101}}}
+	ctx := context.Background()
+	planner, store, writer := approvalPlannerFixture(t, first, "")
+
+	// An edit after preview must not be approved by the earlier review.
+	preview, err := planner.PreviewManifestApproval(ctx, "demo", domain.TrackerDependencyManifestApprovalRequest{Root: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	setRootManifest(t, writer, second)
+	if _, err := planner.ApproveManifest(ctx, "demo", approvalRequest(preview)); err == nil {
+		t.Fatal("approved a revision different from the one in the root body")
+	}
+	if configuredApproval(store) != "" {
+		t.Fatal("stale approval was recorded")
+	}
+
+	// A forged hash, another identity, and a plan-approval token are rejected.
+	current, err := planner.PreviewManifestApproval(ctx, "demo", domain.TrackerDependencyManifestApprovalRequest{Root: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	forged := approvalRequest(current)
+	forged.ManifestHash = first.Hash()
+	if _, err := planner.ApproveManifest(ctx, "demo", forged); err == nil {
+		t.Fatal("token bound to a different hash was accepted")
+	}
+	other := approvalRequest(current)
+	other.ApprovedIdentity = "mallory"
+	if _, err := planner.ApproveManifest(ctx, "demo", other); err == nil {
+		t.Fatal("approval by a different identity was accepted")
+	}
+	planToken, err := planner.signClaims(approvalClaims{ProjectID: "demo", Identity: current.Identity, PlanHash: current.ManifestHash, IdempotencyKey: manifestApprovalKey, ExpiresAt: planner.clock().Add(time.Minute).Unix()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	replay := approvalRequest(current)
+	replay.ApprovalToken = planToken
+	if _, err := planner.ApproveManifest(ctx, "demo", replay); err == nil {
+		t.Fatal("a token not bound to the manifest transition was accepted")
+	}
+	if configuredApproval(store) != "" {
+		t.Fatal("a rejected approval changed the configuration")
+	}
+
+	// The legitimate approval works, and then a revision change needs a new
+	// approval bound to (previous -> next).
+	if _, err := planner.ApproveManifest(ctx, "demo", approvalRequest(current)); err != nil {
+		t.Fatal(err)
+	}
+	third := dagmanifest.Manifest{Nodes: map[int][]int{101: {}, 102: {101}, 103: {}}}
+	setRootManifest(t, writer, third)
+	next, err := planner.PreviewManifestApproval(ctx, "demo", domain.TrackerDependencyManifestApprovalRequest{Root: 100})
+	if err != nil || next.PreviousHash != second.Hash() || next.ManifestHash != third.Hash() {
+		t.Fatalf("transition preview = %#v err=%v", next, err)
+	}
+	// Someone else changes the approved revision first: this approval is stale.
+	store.mu.Lock()
+	store.project.Config.TrackerIntake.DependencyRoots[0].ApprovedManifestHash = first.Hash()
+	store.mu.Unlock()
+	if _, err := planner.ApproveManifest(ctx, "demo", approvalRequest(next)); err == nil {
+		t.Fatal("approval made from an out-of-date previous revision was accepted")
+	}
+	store.mu.Lock()
+	store.project.Config.TrackerIntake.DependencyRoots[0].ApprovedManifestHash = second.Hash()
+	store.mu.Unlock()
+	if _, err := planner.ApproveManifest(ctx, "demo", approvalRequest(next)); err != nil {
+		t.Fatalf("approved transition rejected: %v", err)
+	}
+	if configuredApproval(store) != third.Hash() {
+		t.Fatalf("configured approval = %q, want the approved transition", configuredApproval(store))
+	}
+}
+
+func TestManifestApprovalRejectsUnconfiguredRootsAndInvalidManifests(t *testing.T) {
+	ctx := context.Background()
+	planner, _, writer := approvalPlannerFixture(t, dagmanifest.Manifest{Nodes: map[int][]int{101: {}}}, "")
+	if _, err := planner.PreviewManifestApproval(ctx, "demo", domain.TrackerDependencyManifestApprovalRequest{Root: 555}); err == nil {
+		t.Fatal("previewed a root that is not configured")
+	}
+	writer.mu.Lock()
+	issue := writer.issues[100]
+	issue.Body = "no manifest here"
+	writer.issues[100] = issue
+	writer.mu.Unlock()
+	if _, err := planner.PreviewManifestApproval(ctx, "demo", domain.TrackerDependencyManifestApprovalRequest{Root: 100}); err == nil {
+		t.Fatal("previewed a root without a valid manifest")
+	}
+	if _, err := planner.ApproveManifest(ctx, "demo", domain.TrackerDependencyManifestApprovalRequest{Root: 100, ManifestHash: "short"}); err == nil {
+		t.Fatal("accepted a malformed hash")
 	}
 }

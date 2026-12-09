@@ -360,7 +360,8 @@ func (s *Store) PublishTrackerDependencyGraphOperation(ctx context.Context, oper
 		}
 		intake := project.Config.TrackerIntake
 		found := false
-		for _, root := range intake.DependencyRoots {
+		approvalChanged := false
+		for rootIndex, root := range intake.DependencyRoots {
 			if root.Issue != rootIssue {
 				continue
 			}
@@ -368,18 +369,31 @@ func (s *Store) PublishTrackerDependencyGraphOperation(ctx context.Context, oper
 				return errors.New("project root is registered with a different release assignee")
 			}
 			found = true
+			// The owner-approved plan approves exactly this manifest revision. A
+			// root that already pins a different approved revision is not
+			// silently re-approved by a plan; changing it needs its own approval.
+			if root.ApprovedManifestHash != "" && root.ApprovedManifestHash != operation.ManifestHash {
+				return errors.New("project root already pins a different approved manifest revision; a plan cannot change it")
+			}
+			if root.ApprovedManifestHash == "" {
+				intake.DependencyRoots[rootIndex].ApprovedManifestHash = operation.ManifestHash
+				approvalChanged = true
+			}
 			break
 		}
-		if !found {
-			if len(intake.DependencyRoots) >= domain.MaxTrackerDependencyRoots {
-				return fmt.Errorf("project already has the maximum of %d dependency roots", domain.MaxTrackerDependencyRoots)
-			}
-			if strings.TrimSpace(intake.Assignee) == "" {
-				intake.Assignee = effectiveIntake.Assignee
-			}
-			intake.DependencyRoots = append(intake.DependencyRoots, domain.TrackerDependencyRoot{Issue: rootIssue, ReleaseAssignee: operation.Plan.ReleaseAssignee})
+		if !found || approvalChanged {
 			validationConfig := project.Config
-			effectiveIntake.DependencyRoots = append(append([]domain.TrackerDependencyRoot(nil), effectiveIntake.DependencyRoots...), domain.TrackerDependencyRoot{Issue: rootIssue, ReleaseAssignee: operation.Plan.ReleaseAssignee})
+			if !found {
+				if len(intake.DependencyRoots) >= domain.MaxTrackerDependencyRoots {
+					return fmt.Errorf("project already has the maximum of %d dependency roots", domain.MaxTrackerDependencyRoots)
+				}
+				if strings.TrimSpace(intake.Assignee) == "" {
+					intake.Assignee = effectiveIntake.Assignee
+				}
+				newRoot := domain.TrackerDependencyRoot{Issue: rootIssue, ReleaseAssignee: operation.Plan.ReleaseAssignee, ApprovedManifestHash: operation.ManifestHash}
+				intake.DependencyRoots = append(intake.DependencyRoots, newRoot)
+				effectiveIntake.DependencyRoots = append(append([]domain.TrackerDependencyRoot(nil), effectiveIntake.DependencyRoots...), newRoot)
+			}
 			validationConfig.TrackerIntake = effectiveIntake
 			if err := validationConfig.Validate(); err != nil {
 				return fmt.Errorf("updated project dependency roots are invalid: %w", err)
@@ -464,4 +478,52 @@ func decodeDependencyGraphOperation(encoded string) (domain.TrackerDependencyGra
 		return domain.TrackerDependencyGraphOperation{}, errors.New("stored tracker dependency graph operation is incomplete")
 	}
 	return operation, nil
+}
+
+// ApproveTrackerDependencyRootManifest atomically moves one configured root's
+// approved manifest revision from previous to next. The compare-and-set under
+// the project gate means a stale approval, or a concurrent one, cannot
+// overwrite a newer decision; it fails with ErrManifestApprovalStale.
+func (s *Store) ApproveTrackerDependencyRootManifest(ctx context.Context, projectID domain.ProjectID, root int, previous, next string) error {
+	if !domain.ValidManifestHash(next) || previous != "" && !domain.ValidManifestHash(previous) {
+		return errors.New("manifest hashes must be 64 lowercase hex characters")
+	}
+	gate := s.dependencyGraphGate(string(projectID))
+	gate.Lock()
+	defer gate.Unlock()
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	return s.inTx(ctx, "approve tracker dependency root manifest", func(q *gen.Queries) error {
+		stored, err := q.GetProject(ctx, projectID)
+		if errors.Is(err, sql.ErrNoRows) || stored.ArchivedAt.Valid {
+			return errors.New("project is unavailable for manifest approval")
+		}
+		if err != nil {
+			return err
+		}
+		project := projectRowFromGen(stored)
+		roots := project.Config.TrackerIntake.DependencyRoots
+		for i := range roots {
+			if roots[i].Issue != root {
+				continue
+			}
+			if roots[i].ApprovedManifestHash != previous {
+				return domain.ErrManifestApprovalStale
+			}
+			roots[i].ApprovedManifestHash = next
+			encoded, err := marshalProjectConfig(project.Config)
+			if err != nil {
+				return err
+			}
+			rows, err := q.UpdateProjectSettings(ctx, gen.UpdateProjectSettingsParams{ID: projectID, DisplayName: project.DisplayName, Config: encoded})
+			if err != nil {
+				return err
+			}
+			if rows != 1 {
+				return errors.New("project disappeared during manifest approval")
+			}
+			return nil
+		}
+		return fmt.Errorf("issue #%d is not a configured dependency root", root)
+	})
 }

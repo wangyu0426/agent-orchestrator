@@ -2,6 +2,8 @@ package store_test
 
 import (
 	"context"
+	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -427,5 +429,100 @@ func TestTrackerDependencyGraphPublicationUsesEffectiveDefaultAssignee(t *testin
 				t.Fatalf("rejected publication lost issue fence: fenced=%v err=%v", fenced, fenceErr)
 			}
 		})
+	}
+}
+
+func approvalProject(roots ...domain.TrackerDependencyRoot) domain.ProjectRecord {
+	return domain.ProjectRecord{
+		ID: "demo", Path: "/tmp/demo", RepoOriginURL: "https://github.com/acme/demo.git",
+		RegisteredAt: time.Now().UTC(), Config: domain.ProjectConfig{
+			DefaultBranch: "auto", SessionPrefix: "preserve-this",
+			TrackerIntake: domain.TrackerIntakeConfig{
+				Enabled: true, Provider: domain.TrackerProviderGitHub, Repo: "acme/demo", Assignee: "*",
+				NoPRCompletionPolicy: domain.TrackerNoPRCompletionClosedCompleted,
+				DependencyRoots:      roots,
+			},
+		},
+	}
+}
+
+func TestPublishPinsTheApprovedManifestRevisionOfTheRoot(t *testing.T) {
+	store := sqlitetest.MustOpen(t)
+	ctx := context.Background()
+	if err := store.UpsertProject(ctx, approvalProject()); err != nil {
+		t.Fatal(err)
+	}
+	hash := strings.Repeat("c", 64)
+	now := time.Now().UTC()
+	operation := domain.TrackerDependencyGraphOperation{
+		ID: "operation-pin", ProjectID: "demo", Repository: "acme/demo", Identity: "alice", PlanHash: "hash-1",
+		IdempotencyKey: "dag-key-00000002", State: "applying", GraphVerified: true, ManifestHash: hash,
+		Plan: domain.TrackerDependencyGraphPlanRequest{
+			RootKey: "root", ReleaseAssignee: "alice", CompletionPolicy: domain.TrackerNoPRCompletionClosedCompleted,
+			Nodes: []domain.TrackerDependencyGraphPlanNode{{Key: "root", Issue: "acme/demo#100"}},
+		},
+		DefaultBranchSetting: "auto", ExpectedBase: "main", IssueNumbers: map[string]int{"root": 100},
+		Preconditions:        map[string]domain.TrackerDependencyGraphNodePrecondition{"root": {Number: 100}},
+		BlockerGraph:         map[int][]int{100: {}},
+		IssueCreateAttempted: map[string]bool{}, CreatedAt: now, UpdatedAt: now,
+	}
+	if err := store.CreateTrackerDependencyGraphOperation(ctx, operation); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.PublishTrackerDependencyGraphOperation(ctx, operation.ID, now.Add(time.Second), domain.ProjectDefaults{}); err != nil {
+		t.Fatalf("publish: %v", err)
+	}
+	project, _, err := store.GetProject(ctx, "demo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := project.Config.TrackerIntake.DependencyRoots
+	if len(got) != 1 || got[0].Issue != 100 || got[0].ApprovedManifestHash != hash {
+		t.Fatalf("roots = %#v, want root #100 pinned to the plan's manifest revision", got)
+	}
+}
+
+func TestApproveRootManifestIsACompareAndSetFromThePreviousRevision(t *testing.T) {
+	store := sqlitetest.MustOpen(t)
+	ctx := context.Background()
+	a, b, c := strings.Repeat("a", 64), strings.Repeat("b", 64), strings.Repeat("c", 64)
+	if err := store.UpsertProject(ctx, approvalProject(
+		domain.TrackerDependencyRoot{Issue: 100, ReleaseAssignee: "alice"},
+		domain.TrackerDependencyRoot{Issue: 200, ReleaseAssignee: "alice", ApprovedManifestHash: c},
+	)); err != nil {
+		t.Fatal(err)
+	}
+	approved := func() (string, string) {
+		project, _, err := store.GetProject(ctx, "demo")
+		if err != nil {
+			t.Fatal(err)
+		}
+		roots := project.Config.TrackerIntake.DependencyRoots
+		return roots[0].ApprovedManifestHash, roots[1].ApprovedManifestHash
+	}
+	if err := store.ApproveTrackerDependencyRootManifest(ctx, "demo", 100, "", a); err != nil {
+		t.Fatalf("initial approval: %v", err)
+	}
+	if err := store.ApproveTrackerDependencyRootManifest(ctx, "demo", 100, "", b); !errors.Is(err, domain.ErrManifestApprovalStale) {
+		t.Fatalf("approval from a stale previous revision = %v, want ErrManifestApprovalStale", err)
+	}
+	if got, other := approved(); got != a || other != c {
+		t.Fatalf("approved = %q/%q, want %q and the independent root untouched", got, other, a)
+	}
+	if err := store.ApproveTrackerDependencyRootManifest(ctx, "demo", 100, a, b); err != nil {
+		t.Fatalf("approved transition: %v", err)
+	}
+	if got, other := approved(); got != b || other != c {
+		t.Fatalf("approved = %q/%q after transition", got, other)
+	}
+	if err := store.ApproveTrackerDependencyRootManifest(ctx, "demo", 999, "", a); err == nil {
+		t.Fatal("approved a root that is not configured")
+	}
+	if err := store.ApproveTrackerDependencyRootManifest(ctx, "demo", 100, b, "not-a-hash"); err == nil {
+		t.Fatal("accepted a malformed hash")
+	}
+	project, _, _ := store.GetProject(ctx, "demo")
+	if project.Config.SessionPrefix != "preserve-this" {
+		t.Fatalf("approval clobbered other config: %#v", project.Config)
 	}
 }

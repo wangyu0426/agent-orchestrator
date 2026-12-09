@@ -134,8 +134,11 @@ func TestRootAppendAfterRetirementIsFoundByAudit(t *testing.T) {
 	// Detection latency is bounded by the audit interval (20m = 4 cycles).
 	h.runCycles(t, 5)
 	entry := rootEntry(t, h.frontier(t), 341)
-	if entry.ReactivationReason != "audit_due" || entry.Children != 15 || entry.Done != 14 {
-		t.Fatalf("root #341 = %+v, want audit to find the appended child", entry)
+	// The fixture owner approves whatever the root serves, so the appended
+	// child is an approved revision: the changed approval invalidates the
+	// frozen manifest before the audit is even due.
+	if entry.ReactivationReason != "approval_changed" || entry.Children != 15 || entry.Done != 14 {
+		t.Fatalf("root #341 = %+v, want the approved append to reactivate the retired root", entry)
 	}
 	if h.frontier(t).Ready < 1 {
 		t.Fatalf("frontier = %+v, want the appended READY node visible", h.frontier(t))
@@ -204,8 +207,8 @@ func TestSilentMoveFromRetiredRootReactivatesAndLanesContinue(t *testing.T) {
 	h.runCycles(t, 2)
 	f := h.frontier(t)
 	entry := rootEntry(t, f, 213)
-	if entry.Lifecycle == domain.TrackerDependencyRootRetired || entry.ReactivationReason != "ownership_overlap" {
-		t.Fatalf("root #213 = %+v, want reactivated by ownership_overlap", entry)
+	if entry.Lifecycle == domain.TrackerDependencyRootRetired || entry.ReactivationReason != "approval_changed" {
+		t.Fatalf("root #213 = %+v, want reactivated because its approved manifest changed", entry)
 	}
 	if entry.Children != 16 || entry.Error != 0 || f.Error != 0 {
 		t.Fatalf("frontier = %+v, want ownership reconciled live with no ambiguous-owner errors", f)

@@ -334,7 +334,12 @@ func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord
 			delete(suppressed, root)
 		}
 		for _, root := range cfg.DependencyRoots {
-			if frozen, ok := o.retainRoot(scanCtx, cache, observeEvidence, root.Issue, snapshotID, active, repo, now); ok {
+			if frozen, ok := o.retainRoot(scanCtx, cache, observeEvidence, root.Issue, snapshotID, active, repo, now); ok && frozen.rm.hash != root.ApprovedManifestHash {
+				// The owner changed or withdrew the approved revision since this
+				// root was frozen: never keep scheduling a retired manifest the
+				// owner no longer approves. Read it live and authorize it.
+				cache.reactivate(root.Issue, "approval_changed", now)
+			} else if ok {
 				fenced := false
 				if fence, ok := o.store.(interface {
 					IsTrackerDependencyGraphRootFenced(context.Context, string, int, string) (bool, error)
@@ -379,7 +384,7 @@ func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord
 					o.logger.Error("tracker dependency resolver: release assignee validation failed", "project", project.ID, "root", root.Issue, "assignee", root.ReleaseAssignee, "scope", "root", "err", err)
 				}
 			}
-			manifests.add(root.Issue, rootIssue.Body)
+			manifests.add(root.Issue, rootIssue.Body, root.ApprovedManifestHash)
 			rootObservations = append(rootObservations, configuredRootObservation{config: root, issue: rootIssue, fenced: rootFenced})
 		}
 		cycle.manifests = manifests.summaries(cfg.DependencyRoots)
@@ -901,7 +906,7 @@ type Manifests struct{ set manifestSet }
 // ReadManifests reads each configured root once and parses its manifest. A
 // transport failure is returned as an error (callers fail closed); a missing
 // or invalid manifest is recorded per root and claims nothing.
-func ReadManifests(ctx context.Context, dependencies ports.GitHubDependencyTracker, repo domain.TrackerRepo, roots []int) (*Manifests, error) {
+func ReadManifests(ctx context.Context, dependencies ports.GitHubDependencyTracker, repo domain.TrackerRepo, roots []domain.TrackerDependencyRoot) (*Manifests, error) {
 	fresh, err := readFreshRoots(ctx, dependencies, repo, roots)
 	if err != nil {
 		return nil, err
@@ -960,7 +965,7 @@ func CheckAdmissionWithPolicy(ctx context.Context, dependencies ports.GitHubDepe
 // if it is still a member, READY, open and unowned does it add the release
 // assignee. Nothing read during observation, and nothing cached across
 // cycles, can authorize an assignment.
-func (o *Observer) release(ctx context.Context, project domain.ProjectRecord, repo domain.TrackerRepo, dependencies ports.GitHubDependencyTracker, memo *candidateMemo, expectedBase string, candidate releaseCandidate, configuredRoots map[int]bool, noPRPolicy domain.TrackerNoPRCompletionPolicy, active map[string]bool, snapshot string) (string, error) {
+func (o *Observer) release(ctx context.Context, project domain.ProjectRecord, repo domain.TrackerRepo, dependencies ports.GitHubDependencyTracker, memo *candidateMemo, expectedBase string, candidate releaseCandidate, configuredRoots []domain.TrackerDependencyRoot, noPRPolicy domain.TrackerNoPRCompletionPolicy, active map[string]bool, snapshot string) (string, error) {
 	issue, issueBody, login := candidate.issue, candidate.body, candidate.assignee
 	if gate, ok := o.store.(interface {
 		AcquireTrackerDependencyGraphIssueGate(context.Context, string, int, string) (func(), bool, error)
@@ -975,7 +980,7 @@ func (o *Observer) release(ctx context.Context, project domain.ProjectRecord, re
 		}
 		defer release()
 	}
-	fresh, err := readFreshRoots(ctx, dependencies, repo, sortedIssueNumbers(configuredRoots))
+	fresh, err := readFreshRoots(ctx, dependencies, repo, configuredRoots)
 	if err != nil {
 		return "", fmt.Errorf("recheck root manifests: %w", err)
 	}
@@ -1008,14 +1013,15 @@ func (o *Observer) release(ctx context.Context, project domain.ProjectRecord, re
 		return releaseOutcomeNotReady, nil
 	}
 	current := graph[issue].Issue
-	if !strings.EqualFold(current.State, "open") {
-		return "", fmt.Errorf("issue state changed to %q before assignment", current.State)
+	disposition, err := releaseDisposition(result, current, login)
+	if err != nil {
+		return "", err
 	}
-	if containsLogin(current.Assignees, login) {
+	switch disposition {
+	case DispositionAlreadyAssigned:
 		o.logger.Info("tracker dependency resolver: release already assigned", "project", project.ID, "issue", issue, "assignee", login, "snapshot", snapshot)
 		return releaseOutcomeAlreadyAssigned, nil
-	}
-	if len(current.Assignees) > 0 {
+	case DispositionConflict:
 		reason := fmt.Sprintf("ownership conflict: issue is already assigned to %s; release assignee %s was not added", strings.Join(current.Assignees, ", "), login)
 		o.logIssueResolution(project.ID, snapshot, 0, issue, Result{State: StateError, Reason: reason})
 		return releaseOutcomeConflict, nil
@@ -1102,6 +1108,10 @@ func parseGitHubIssueID(id string) (string, int, bool) {
 	}
 	return strings.ToLower(repo), issue, true
 }
+
+// ActiveKey is the key under which ActiveIssueKeys-style maps mark an issue
+// with a live AO session.
+func ActiveKey(repo string, issue int) string { return repoIssueKey(repo, issue) }
 
 func repoIssueKey(repo string, issue int) string {
 	return strings.ToLower(repo) + "#" + strconv.Itoa(issue)

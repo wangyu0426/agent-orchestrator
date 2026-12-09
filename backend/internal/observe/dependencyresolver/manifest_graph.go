@@ -27,20 +27,45 @@ type rootManifest struct {
 type manifestSet struct {
 	valid   map[int]rootManifest
 	invalid map[int]string
+	// unapproved holds the parsed manifest of a root whose revision is not the
+	// owner-approved one. It is also in invalid, so every fail-closed path
+	// applies; this only lets status show the revision awaiting approval.
+	unapproved map[int]rootManifest
+	// approved is each root's owner-approved revision hash ("" when none).
+	approved map[int]string
 }
 
 func newManifestSet() manifestSet {
-	return manifestSet{valid: make(map[int]rootManifest), invalid: make(map[int]string)}
+	return manifestSet{valid: make(map[int]rootManifest), invalid: make(map[int]string), unapproved: make(map[int]rootManifest), approved: make(map[int]string)}
 }
 
-// add parses a root issue body into the set.
-func (s manifestSet) add(root int, body string) {
+// add parses a root issue body into the set and authorizes it. Valid YAML is
+// not authority: the manifest is accepted only if its hash is exactly the
+// owner-approved revision, so anyone able to edit the root body cannot add a
+// member, drop a prerequisite or otherwise expand dispatch without an owner
+// approval. An unapproved revision claims nothing, like an invalid one.
+func (s manifestSet) add(root int, body, approvedHash string) {
+	s.approved[root] = approvedHash
 	manifest, err := dagmanifest.Extract(body, root)
 	if err != nil {
 		s.invalid[root] = err.Error()
 		return
 	}
-	s.valid[root] = rootManifest{root: root, manifest: manifest, hash: manifest.Hash()}
+	rm := rootManifest{root: root, manifest: manifest, hash: manifest.Hash()}
+	if approvedHash == "" || rm.hash != approvedHash {
+		s.unapproved[root] = rm
+		s.invalid[root] = unapprovedReason(rm.hash, approvedHash)
+		return
+	}
+	s.valid[root] = rm
+}
+
+// unapprovedReason explains why a syntactically valid manifest is not run.
+func unapprovedReason(hash, approved string) string {
+	if approved == "" {
+		return fmt.Sprintf("manifest revision %s is not approved: no approved revision is configured for this root; the owner must approve it before it schedules anything", hash)
+	}
+	return fmt.Sprintf("manifest revision %s is not the owner-approved revision %s; the root issue was edited without approval and schedules nothing until the owner approves it", hash, approved)
 }
 
 // owners returns the sorted valid roots that list issue as a member.
@@ -128,9 +153,12 @@ func (s manifestSet) invalidRootNumbers() []int {
 func (s manifestSet) summaries(roots []domain.TrackerDependencyRoot) []domain.TrackerDependencySchedulerManifest {
 	out := make([]domain.TrackerDependencySchedulerManifest, 0, len(roots))
 	for _, root := range roots {
-		entry := domain.TrackerDependencySchedulerManifest{Root: root.Issue}
+		entry := domain.TrackerDependencySchedulerManifest{Root: root.Issue, ApprovedHash: root.ApprovedManifestHash}
 		if rm, ok := s.valid[root.Issue]; ok {
 			entry.Hash, entry.Nodes, entry.Edges = rm.hash, len(rm.manifest.Nodes), rm.manifest.EdgeCount()
+		} else if rm, ok := s.unapproved[root.Issue]; ok {
+			entry.Hash, entry.Nodes, entry.Edges = rm.hash, len(rm.manifest.Nodes), rm.manifest.EdgeCount()
+			entry.Error = limitedText(s.invalid[root.Issue], maxGraphTextBytes)
 		} else {
 			entry.Error = limitedText(s.invalid[root.Issue], maxGraphTextBytes)
 		}

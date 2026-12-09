@@ -5404,6 +5404,146 @@ paths:
         plan
       tags:
       - projects
+  /api/v1/projects/{id}/dependency-graph/manifest-approval:
+    post:
+      operationId: approveProjectDependencyManifest
+      parameters:
+      - description: Project identifier (registry key).
+        in: path
+        name: id
+        required: true
+        schema:
+          description: Project identifier (registry key).
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TrackerDependencyManifestApprovalRequest'
+        required: true
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TrackerDependencyManifestApproval'
+          description: OK
+        "400":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Bad Request
+        "403":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Forbidden
+        "404":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Found
+        "409":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Conflict
+        "500":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Internal Server Error
+        "501":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Implemented
+        "503":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Service Unavailable
+      summary: Record the owner's identity- and revision-bound approval of a dependency
+        root manifest revision (AO configuration only; GitHub is never written)
+      tags:
+      - projects
+  /api/v1/projects/{id}/dependency-graph/manifest-approval/preview:
+    post:
+      operationId: previewProjectDependencyManifestApproval
+      parameters:
+      - description: Project identifier (registry key).
+        in: path
+        name: id
+        required: true
+        schema:
+          description: Project identifier (registry key).
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TrackerDependencyManifestApprovalRequest'
+        required: true
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TrackerDependencyManifestApproval'
+          description: OK
+        "400":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Bad Request
+        "403":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Forbidden
+        "404":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Found
+        "409":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Conflict
+        "500":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Internal Server Error
+        "501":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Implemented
+        "503":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Service Unavailable
+      summary: Preview, without writes, the exact manifest revision a configured dependency
+        root would run if the owner approved it
+      tags:
+      - projects
   /api/v1/projects/{id}/dependency-graph/operations/{operationID}:
     get:
       operationId: getProjectDependencyGraphOperation
@@ -22266,6 +22406,8 @@ components:
       type: object
     DomainTrackerDependencySchedulerManifest:
       properties:
+        approvedHash:
+          type: string
         edges:
           type: integer
         error:
@@ -28551,6 +28693,8 @@ components:
           - "null"
         lastError:
           type: string
+        manifestHash:
+          type: string
         plan:
           $ref: '#/components/schemas/TrackerDependencyGraphPlanRequest'
         planHash:
@@ -28966,8 +29110,66 @@ components:
       - issues
       - edges
       type: object
+    TrackerDependencyManifestApproval:
+      properties:
+        approvalToken:
+          type: string
+        approved:
+          type: boolean
+        edges:
+          type: integer
+        expiresAt:
+          format: date-time
+          type:
+          - "null"
+          - string
+        identity:
+          type: string
+        manifestBlock:
+          type: string
+        manifestHash:
+          type: string
+        nodes:
+          type: integer
+        previousHash:
+          type: string
+        projectId:
+          type: string
+        repository:
+          type: string
+        root:
+          type: integer
+      required:
+      - projectId
+      - repository
+      - root
+      - identity
+      - manifestHash
+      - nodes
+      - edges
+      - manifestBlock
+      - approved
+      type: object
+    TrackerDependencyManifestApprovalRequest:
+      properties:
+        approvalToken:
+          type: string
+        approvedIdentity:
+          type: string
+        manifestHash:
+          type: string
+        previousHash:
+          type: string
+        root:
+          minimum: 1
+          type: integer
+      required:
+      - root
+      type: object
     TrackerDependencyRoot:
       properties:
+        approvedManifestHash:
+          type: string
         issue:
           type: integer
         releaseAssignee:

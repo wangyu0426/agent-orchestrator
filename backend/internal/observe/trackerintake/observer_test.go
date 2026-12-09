@@ -170,7 +170,7 @@ func TestPollDependencyGateRejectsManualAssignmentUntilBlockerCompletes(t *testi
 		ID: "demo", RepoOriginURL: "https://github.com/acme/demo.git",
 		Config: domain.ProjectConfig{DefaultBranch: "main", TrackerIntake: domain.TrackerIntakeConfig{
 			Enabled: true, Assignee: "alice",
-			DependencyRoots: []domain.TrackerDependencyRoot{{Issue: 100, ReleaseAssignee: "alice"}},
+			DependencyRoots: []domain.TrackerDependencyRoot{approvedRoot100()},
 		}},
 	}}, domain.TrackerScheduledIntake{
 		ID: "sched_dependency", ProjectID: "demo", IssueID: "github:acme/demo#101",
@@ -226,7 +226,7 @@ func TestPollDependencyGateRejectsReopenedPreviouslyCompletedBlocker(t *testing.
 		ID: "demo", RepoOriginURL: "https://github.com/acme/demo.git",
 		Config: domain.ProjectConfig{DefaultBranch: "main", TrackerIntake: domain.TrackerIntakeConfig{
 			Enabled: true, Assignee: "alice",
-			DependencyRoots: []domain.TrackerDependencyRoot{{Issue: 100, ReleaseAssignee: "alice"}},
+			DependencyRoots: []domain.TrackerDependencyRoot{approvedRoot100()},
 		}},
 	}}}
 	tracker := &dependencyAdmissionTracker{
@@ -243,7 +243,7 @@ func TestPollDependencyGateRejectsReopenedPreviouslyCompletedBlocker(t *testing.
 		},
 	}
 	repo := domain.TrackerRepo{Provider: domain.TrackerProviderGitHub, Native: "acme/demo"}
-	manifests, err := dependencyresolver.ReadManifests(context.Background(), tracker, repo, []int{100})
+	manifests, err := dependencyresolver.ReadManifests(context.Background(), tracker, repo, []domain.TrackerDependencyRoot{approvedRoot100()})
 	if err != nil {
 		t.Fatalf("ReadManifests: %v", err)
 	}
@@ -652,6 +652,13 @@ type fakeTracker struct {
 type dependencyAdmissionTracker struct {
 	*fakeTracker
 	observations map[int]ports.GitHubDependencyObservation
+}
+
+// approvedRoot100 is root #100 with the owner-approved revision of the manifest
+// dependencyAdmissionTracker serves: member #101 blocked by the external #99.
+func approvedRoot100() domain.TrackerDependencyRoot {
+	manifest := dagmanifest.Manifest{Nodes: map[int][]int{101: {99}}, External: []int{99}}
+	return domain.TrackerDependencyRoot{Issue: 100, ReleaseAssignee: "alice", ApprovedManifestHash: manifest.Hash()}
 }
 
 // GetDependencyIssue serves root #100 with an ao-dag manifest listing member
@@ -1450,7 +1457,7 @@ func TestTrackerIntakeRechecksDependenciesBeforeReleasingQuotaDeferral(t *testin
 	reset := now.Add(time.Hour)
 	project := quotaIntakeProject()
 	project.Config.DefaultBranch = "main"
-	project.Config.TrackerIntake.DependencyRoots = []domain.TrackerDependencyRoot{{Issue: 100, ReleaseAssignee: "alice"}}
+	project.Config.TrackerIntake.DependencyRoots = []domain.TrackerDependencyRoot{approvedRoot100()}
 	store := &fakeStore{projects: []domain.ProjectRecord{project}}
 	tracker := &dependencyAdmissionTracker{
 		fakeTracker: &fakeTracker{issues: []domain.Issue{quotaIssue(100), quotaIssue(101)}},

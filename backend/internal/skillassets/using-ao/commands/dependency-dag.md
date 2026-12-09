@@ -74,9 +74,16 @@ Meaning, for root issue `#100` in this example:
   nothing. Do not add or change dependency roots or project config yourself.
 - Do not edit a configured root's body or manifest, create or assign tasks that
   change what AO will release, run Apply, or use `ao project dependency-graph
-  recover` without the owner's explicit approval. A manifest edit takes effect on
-  the next scheduler cycle (about five minutes) and can start or stop work.
-  Propose the exact manifest diff to the owner instead.
+  recover` without the owner's explicit approval. Propose the exact manifest
+  diff to the owner instead.
+- **A valid manifest is not authority.** Anyone with write access can edit a
+  root body, so AO runs a root only while the manifest in its body hashes to the
+  **owner-approved revision** (`approvedManifestHash`). An edit that adds a
+  member, removes a prerequisite or changes anything else makes the root
+  *unapproved*: it releases nothing until the owner reviews the exact manifest
+  and approves the new hash with `ao project dependency-graph approve-manifest`.
+  Never run that approval yourself; it is the owner's decision, and it records
+  AO configuration only (it never writes GitHub).
 - AO itself never writes a root issue body.
 
 ## Initial publication workflow (new pipelines)
@@ -105,9 +112,22 @@ and external prerequisites.
 Appending nodes to, or otherwise revising, a published manifest has **no
 Preview/Apply workflow yet** (tracked in #173). Do not hand-edit a configured
 root's manifest to add or reorder work on your own, and do not recreate the root
-to get around it. Ask the owner; if they approve a manual edit, it is a normal
-root-body edit that AO reads on the next cycle and that must satisfy every rule
-above.
+to get around it. Ask the owner. If they approve a manual edit, it is a normal
+root-body edit that must satisfy every rule above, followed by the owner's
+revision approval; **until the new revision is approved the root schedules
+nothing**:
+
+```
+ao project dependency-graph approve-manifest <project> --root <N>          # read-only preview: hash, approved hash, token, the manifest
+ao project dependency-graph approve-manifest <project> --root <N> \
+  --manifest-hash <hash> --previous-hash <approved hash, empty the first time> \
+  --approved-identity <login> --approval-token <token>                     # owner only
+```
+
+The approval fails if the body changed since the preview, if the approved
+revision changed since the preview, or if the token is for a different
+transition (stale approvals are rejected). A plan published through
+preview/apply pins its own approved revision.
 
 ## Check state and validate
 
@@ -115,19 +135,24 @@ above.
   (`manifestHash`) and the scheduler's per-root `manifests` (nodes, edges, safe
   parse error); `--json` for machine output.
 - `ao status` and `ao doctor` report scheduler health; `manifest_invalid` names
-  the root and the parse error, and healthy roots keep working.
+  the root and the error (an unapproved revision shows the observed hash next
+  to the approved one), and healthy roots keep working.
 - `ao project dependency-graph preview ...` validates a plan; it is the only
   agent-side validation command. Do not copy a manifest from anywhere else
   without running it through preview or asking the owner to confirm it.
 - Migrating existing native sub-issue/blocked-by graphs to manifests is an
   **owner-run** cutover using AO's read-only `ao-dag-migrate` audit and the
-  cutover runbook in the AO repository; agents do not run or approve it.
+  cutover runbook in the AO repository; agents do not run or approve it. The
+  audit judges release eligibility with the scheduler's own classifier and
+  distinguishes a pre-publication preview from a verified cutover.
 
 ## Fail-closed behavior
 
 - A root with a missing, duplicate, malformed, cyclic or foreign-reference
-  manifest releases nothing and is reported `manifest_invalid`; only that root
-  is affected.
+  manifest, **or one that is not the owner-approved revision**, releases nothing
+  and is reported `manifest_invalid`; only that root is affected. Unauthorized
+  edits (an added member, a removed prerequisite) therefore never expand what
+  AO dispatches, during observation, release or ordinary intake.
 - While any configured root is invalid, no new graph snapshot is published and
   issues that no valid root owns are not admitted (membership cannot be proven).
 - A member under two roots, or a prerequisite owned by two roots, is `ERROR`.

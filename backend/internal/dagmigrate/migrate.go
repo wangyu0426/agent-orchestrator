@@ -19,6 +19,7 @@ import (
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/dagmanifest"
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+	"github.com/aoagents/agent-orchestrator/backend/internal/observe/dependencyresolver"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 )
 
@@ -26,14 +27,36 @@ import (
 type Reader interface {
 	ports.GitHubNativeGraphReader
 	GetDependencyIssue(ctx context.Context, repo domain.TrackerRepo, number int) (ports.GitHubDependencyIssue, error)
+	// ObserveDependencyIssue and DefaultBranch are the production evidence
+	// reads (merged PR, merge SHA, expected base), so the audit judges
+	// completion exactly as the scheduler does.
+	ObserveDependencyIssue(ctx context.Context, repo domain.TrackerRepo, issue int, expectedBase string) (ports.GitHubDependencyObservation, error)
+	DefaultBranch(ctx context.Context, repo domain.TrackerRepo) (string, error)
 }
 
 // Input is one audit run. Sessions maps an issue number to the AO session IDs
 // that currently own it; it is optional and only used for the ownership check.
 type Input struct {
-	Repo     domain.TrackerRepo
-	Roots    []int
+	Repo  domain.TrackerRepo
+	Roots []int
+	// Sessions maps an issue to its live AO session IDs. Those issues are
+	// RUNNING for the eligibility comparison, as in the scheduler.
 	Sessions map[int][]string
+	// ExpectedBase is the branch merge evidence must target; empty uses the
+	// repository default branch.
+	ExpectedBase string
+	// NoPRPolicy is the project's explicit noPRCompletionPolicy (PoR uses
+	// "never"). It is required: eligibility cannot be judged without it.
+	NoPRPolicy domain.TrackerNoPRCompletionPolicy
+	// ReleaseAssignee is the login the scheduler would add; required.
+	// ReleaseAssignees overrides it per root.
+	ReleaseAssignee  string
+	ReleaseAssignees map[int]string
+	// ApprovedHashes maps each root to the owner-approved manifest revision
+	// configured in AO (trackerIntake.dependencyRoots[].approvedManifestHash).
+	// The scheduler runs a root only while its published manifest hashes to this
+	// value, so cutover is verified only when every root's is approved.
+	ApprovedHashes map[int]string
 }
 
 // NativeRoot is what GitHub's native graph currently says about one root.
@@ -66,21 +89,33 @@ type RootReport struct {
 	CurrentHash  string `json:"currentHash,omitempty"`
 	// CurrentMembers are the members the current valid manifest lists.
 	CurrentMembers []int `json:"currentMembers,omitempty"`
+	// ApprovedHash is the owner-approved revision supplied for this root and
+	// Approved is true when the published manifest hashes to it. An unapproved
+	// root schedules nothing, so it cannot be cutover-verified.
+	ApprovedHash string `json:"approvedHash,omitempty"`
+	Approved     bool   `json:"approved"`
 	// Diff is the semantic difference current -> proposed. When the root has
 	// no manifest every member and edge is an addition.
 	Diff DiffReport `json:"diff"`
 	// Matches is true when the root already declares exactly the native graph.
 	Matches bool `json:"matches"`
-	// NativeStructurallyReleasable and ManifestStructurallyReleasable list the
-	// open members whose prerequisites are all complete, transitively, under
-	// the native graph and under the current manifest. This is a structural
-	// comparison only, NOT runtime release eligibility: "complete" here means an
-	// issue closed as completed whose own prerequisites are complete, whereas the
-	// resolver also requires the project's no-PR completion policy, verified
-	// merge evidence into the expected base and a valid assignee/ownership
-	// state. Use it to spot graph differences, not to predict releases.
-	NativeStructurallyReleasable   []int `json:"nativeStructurallyReleasable"`
-	ManifestStructurallyReleasable []int `json:"manifestStructurallyReleasable"`
+	// ManifestSource says which manifest the eligibility comparison judged:
+	// "published" (the valid manifest already in the root body, i.e. what the
+	// scheduler would run) or "proposed" (the manifest derived from the native
+	// graph, a pre-publication preview).
+	ManifestSource string `json:"manifestSource"`
+	// NativeStates and ManifestStates are the production classifier's state for
+	// each member under the native graph and under the judged manifest, both
+	// evaluated with identical evidence, policy, base and ownership.
+	NativeStates   map[int]string `json:"nativeStates,omitempty"`
+	ManifestStates map[int]string `json:"manifestStates,omitempty"`
+	// NativeReleasable and ManifestReleasable are the members the scheduler
+	// would release now: READY, open, with no other owner.
+	NativeReleasable   []int `json:"nativeReleasable"`
+	ManifestReleasable []int `json:"manifestReleasable"`
+	// EligibilityDiffs lists every member whose state or release disposition
+	// differs between the two graphs. Any entry blocks verification.
+	EligibilityDiffs []string `json:"eligibilityDiffs,omitempty"`
 }
 
 // DiffReport is a JSON-friendly dagmanifest.Diff.
@@ -102,11 +137,21 @@ type Report struct {
 	Conflicts []string `json:"conflicts,omitempty"`
 	// Errors are reads that failed; any error makes the report incomplete.
 	Errors []string `json:"errors,omitempty"`
-	// Complete is true only when every read succeeded.
+	// ExpectedBase and NoPRPolicy are the inputs eligibility was judged under.
+	ExpectedBase string `json:"expectedBase,omitempty"`
+	NoPRPolicy   string `json:"noPRPolicy,omitempty"`
+	// Complete is true only when every read succeeded, including the
+	// completion evidence for every member and prerequisite.
 	Complete bool `json:"complete"`
-	// Ready is true when the report is complete, has no unsupported shapes or
-	// conflicts, and every proposed manifest validates.
-	Ready bool `json:"ready"`
+	// PreviewReady is a pre-publication result: the report is complete, has no
+	// unsupported shapes or conflicts, every proposed manifest validates and the
+	// eligibility comparison (using the proposed manifests where nothing is
+	// published yet) matches. It does NOT authorize cutover.
+	PreviewReady bool `json:"previewReady"`
+	// CutoverVerified is true only when, in addition, every root already
+	// publishes a valid manifest identical to the native graph and the
+	// scheduler's own release eligibility is identical under both graphs.
+	CutoverVerified bool `json:"cutoverVerified"`
 }
 
 // Run exports and audits the roots. It returns a Report even when incomplete
@@ -170,36 +215,32 @@ func Run(ctx context.Context, reader Reader, input Input) Report {
 			report.Conflicts = append(report.Conflicts, fmt.Sprintf("#%d is a native member of roots %v; a manifest member must belong to exactly one root", issue, owners[issue]))
 		}
 	}
-	done := map[int]bool{}
-	for _, root := range roots {
-		if err := collectDone(ctx, reader, input.Repo, nativeByRoot[root], done); err != nil {
-			report.Errors = append(report.Errors, fmt.Sprintf("root #%d states: %v", root, err))
-		}
-	}
-	nativeAll := map[int][]int{}
-	manifestAll := map[int][]int{}
-	for _, root := range roots {
-		for member, deps := range nativeByRoot[root].Edges {
-			nativeAll[member] = deps
-		}
-		if current, err := dagmanifest.Extract(bodies[root], root); err == nil {
-			for member, deps := range current.Nodes {
-				manifestAll[member] = deps
-			}
-		}
-	}
 	allValid := len(report.Errors) == 0
 	unsupported := false
+	proposed := map[int]dagmanifest.Manifest{}
+	judged := map[int]dagmanifest.Manifest{}
 	for _, root := range roots {
-		rr := auditRoot(root, nativeByRoot[root], bodies[root], done, nativeAll, manifestAll)
+		rr, proposal := auditRoot(root, nativeByRoot[root], bodies[root])
 		if len(rr.Native.Unsupported) > 0 {
 			unsupported = true
 		}
 		if rr.ProposedManifest == "" {
 			allValid = false
+		} else {
+			proposed[root] = proposal
+			judged[root] = proposal
+			rr.ManifestSource = "proposed"
+		}
+		if rr.CurrentState == "valid" {
+			// What the scheduler would actually run, whatever it says.
+			if current, err := dagmanifest.Extract(bodies[root], root); err == nil {
+				judged[root] = current
+				rr.ManifestSource = "published"
+			}
 		}
 		report.Roots = append(report.Roots, rr)
 	}
+	eligibilityEqual := compareEligibility(ctx, reader, input, &report, proposed, judged)
 	// A live session must keep the same owner. The post-cutover owners of an
 	// issue are the roots whose current manifest lists it, plus, for a root with
 	// no manifest yet, the roots whose proposed (native) manifest would. Any
@@ -225,7 +266,16 @@ func Run(ctx context.Context, reader Reader, input Input) Report {
 		}
 	}
 	report.Complete = len(report.Errors) == 0
-	report.Ready = report.Complete && allValid && !unsupported && len(report.Conflicts) == 0
+	report.PreviewReady = report.Complete && allValid && !unsupported && len(report.Conflicts) == 0 && eligibilityEqual
+	report.CutoverVerified = report.PreviewReady
+	for i := range report.Roots {
+		rr := &report.Roots[i]
+		rr.ApprovedHash = input.ApprovedHashes[rr.Native.Root]
+		rr.Approved = rr.CurrentState == "valid" && rr.ApprovedHash != "" && rr.CurrentHash == rr.ApprovedHash
+		if rr.CurrentState != "valid" || !rr.Matches || !rr.Approved {
+			report.CutoverVerified = false
+		}
+	}
 	return report
 }
 
@@ -282,33 +332,8 @@ func exportRoot(ctx context.Context, reader Reader, repo domain.TrackerRepo, roo
 	return native, firstErr
 }
 
-// collectDone records which issues are completed so release eligibility can be
-// compared. State comes from the issue itself, never from the graph.
-func collectDone(ctx context.Context, reader Reader, repo domain.TrackerRepo, native NativeRoot, done map[int]bool) error {
-	var firstErr error
-	issues := map[int]bool{}
-	for _, member := range native.Members {
-		issues[member] = true
-	}
-	for _, external := range native.Externals {
-		issues[external] = true
-	}
-	for _, number := range sortedKeys(issues) {
-		if _, seen := done[number]; seen {
-			continue
-		}
-		issue, err := reader.GetDependencyIssue(ctx, repo, number)
-		if err != nil {
-			firstErr = fmt.Errorf("read #%d: %w", number, err)
-			continue
-		}
-		done[number] = strings.EqualFold(issue.State, "closed") && strings.EqualFold(issue.StateReason, "completed")
-	}
-	return firstErr
-}
-
-func auditRoot(root int, native NativeRoot, body string, done map[int]bool, nativeAll, manifestAll map[int][]int) RootReport {
-	rr := RootReport{Native: native, CurrentState: "none"}
+func auditRoot(root int, native NativeRoot, body string) (RootReport, dagmanifest.Manifest) {
+	rr := RootReport{Native: native, CurrentState: "none", ManifestSource: "none", NativeReleasable: []int{}, ManifestReleasable: []int{}}
 	proposed := dagmanifest.Manifest{Nodes: map[int][]int{}, External: native.Externals}
 	for _, member := range native.Members {
 		prerequisites := native.Edges[member]
@@ -350,58 +375,120 @@ func auditRoot(root int, native NativeRoot, body string, done map[int]bool, nati
 			}
 		}
 	}
-	rr.NativeStructurallyReleasable = releasable(native.Members, nativeAll, done)
-	if rr.CurrentState == "valid" {
-		rr.ManifestStructurallyReleasable = releasable(current.Members(), manifestAll, done)
-	} else {
-		rr.ManifestStructurallyReleasable = []int{}
-	}
-	return rr
+	return rr, proposed
 }
 
-// releasable lists the open members whose prerequisites are all complete. An
-// issue is complete only if it is closed as completed and every one of its own
-// prerequisites (looked up across all roots) is complete, so a closed issue
-// that still has an open blocker is not complete, as at runtime.
-func releasable(members []int, edges map[int][]int, closed map[int]bool) []int {
-	memo := map[int]bool{}
-	var complete func(issue int, visiting map[int]bool) bool
-	complete = func(issue int, visiting map[int]bool) bool {
-		if value, ok := memo[issue]; ok {
-			return value
-		}
-		if !closed[issue] || visiting[issue] {
+// compareEligibility judges both graphs with the production classifier and
+// release disposition, under identical fresh evidence, expected base, project
+// completion policy, release assignee and active-session ownership. It returns
+// true only when every member has the same state and disposition under both.
+// Any missing input or unreadable evidence is recorded as an error and fails
+// closed (false): an unverified comparison is never a pass.
+func compareEligibility(ctx context.Context, reader Reader, input Input, report *Report, native, judged map[int]dagmanifest.Manifest) bool {
+	roots := dedupeSorted(input.Roots)
+	if input.NoPRPolicy != domain.TrackerNoPRCompletionNever && input.NoPRPolicy != domain.TrackerNoPRCompletionClosedCompleted {
+		report.Errors = append(report.Errors, "eligibility: project noPRCompletionPolicy must be given explicitly (closed_completed or never)")
+		return false
+	}
+	if strings.TrimSpace(input.ReleaseAssignee) == "" {
+		report.Errors = append(report.Errors, "eligibility: the release assignee login is required to judge ownership")
+		return false
+	}
+	report.NoPRPolicy = string(input.NoPRPolicy)
+	if len(native) != len(roots) {
+		// A root with no valid proposal (unsupported shape): nothing to compare.
+		return false
+	}
+	base := input.ExpectedBase
+	if base == "" {
+		var err error
+		if base, err = reader.DefaultBranch(ctx, input.Repo); err != nil {
+			report.Errors = append(report.Errors, fmt.Sprintf("eligibility: read default branch: %v", err))
 			return false
 		}
-		visiting[issue] = true
-		defer delete(visiting, issue)
-		for _, prerequisite := range edges[issue] {
-			if !complete(prerequisite, visiting) {
-				memo[issue] = false
-				return false
+	}
+	report.ExpectedBase = base
+	// One fresh observation per issue, shared by both graphs.
+	need := map[int]bool{}
+	for _, manifests := range []map[int]dagmanifest.Manifest{native, judged} {
+		for _, manifest := range manifests {
+			for member, deps := range manifest.Nodes {
+				need[member] = true
+				for _, dep := range deps {
+					need[dep] = true
+				}
 			}
 		}
-		memo[issue] = true
-		return true
 	}
-	out := []int{}
-	for _, member := range members {
-		if closed[member] {
+	evidence := make(map[int]ports.GitHubDependencyObservation, len(need))
+	evidenceOK := true
+	for _, issue := range sortedKeys(need) {
+		observation, err := reader.ObserveDependencyIssue(ctx, input.Repo, issue, base)
+		if err != nil {
+			report.Errors = append(report.Errors, fmt.Sprintf("eligibility: observe #%d: %v", issue, err))
+			evidenceOK = false
 			continue
 		}
-		ready := true
-		for _, prerequisite := range edges[member] {
-			if !complete(prerequisite, map[int]bool{member: true}) {
-				ready = false
-				break
-			}
-		}
-		if ready {
-			out = append(out, member)
+		evidence[issue] = observation
+	}
+	if !evidenceOK {
+		return false
+	}
+	active := map[string]bool{}
+	for issue, ids := range input.Sessions {
+		if len(ids) > 0 {
+			active[dependencyresolver.ActiveKey(input.Repo.Native, issue)] = true
 		}
 	}
-	sort.Ints(out)
-	return out
+	in := dependencyresolver.EvaluateInput{
+		Repo: input.Repo, Evidence: evidence, NoPRPolicy: input.NoPRPolicy, Active: active,
+		ReleaseAssignee: input.ReleaseAssignee, ReleaseAssignees: input.ReleaseAssignees,
+	}
+	in.Roots = native
+	nativeResult, err := dependencyresolver.Evaluate(ctx, in)
+	if err != nil {
+		report.Errors = append(report.Errors, fmt.Sprintf("eligibility: native graph: %v", err))
+		return false
+	}
+	in.Roots = judged
+	manifestResult, err := dependencyresolver.Evaluate(ctx, in)
+	if err != nil {
+		report.Errors = append(report.Errors, fmt.Sprintf("eligibility: manifest graph: %v", err))
+		return false
+	}
+	equal := true
+	for i := range report.Roots {
+		rr := &report.Roots[i]
+		members := map[int]bool{}
+		for _, member := range native[rr.Native.Root].Members() {
+			members[member] = true
+		}
+		for _, member := range judged[rr.Native.Root].Members() {
+			members[member] = true
+		}
+		rr.NativeStates, rr.ManifestStates = map[int]string{}, map[int]string{}
+		for _, member := range sortedKeys(members) {
+			n, nok := nativeResult[member]
+			m, mok := manifestResult[member]
+			if nok {
+				rr.NativeStates[member] = string(n.State)
+				if n.Disposition == dependencyresolver.DispositionRelease {
+					rr.NativeReleasable = append(rr.NativeReleasable, member)
+				}
+			}
+			if mok {
+				rr.ManifestStates[member] = string(m.State)
+				if m.Disposition == dependencyresolver.DispositionRelease {
+					rr.ManifestReleasable = append(rr.ManifestReleasable, member)
+				}
+			}
+			if nok != mok || n.State != m.State || n.Disposition != m.Disposition {
+				equal = false
+				rr.EligibilityDiffs = append(rr.EligibilityDiffs, fmt.Sprintf("#%d: native=%s/%s (%s) manifest=%s/%s (%s)", member, n.State, n.Disposition, n.Reason, m.State, m.Disposition, m.Reason))
+			}
+		}
+	}
+	return equal
 }
 
 func toDiffReport(diff dagmanifest.Diff) DiffReport {

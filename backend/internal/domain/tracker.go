@@ -258,6 +258,14 @@ const (
 type TrackerDependencyRoot struct {
 	Issue           int    `json:"issue"`
 	ReleaseAssignee string `json:"releaseAssignee"`
+	// ApprovedManifestHash is the owner-approved revision of the root issue's
+	// ao-dag manifest (its Manifest.Hash, 64 lowercase hex). The root body can
+	// be edited by anyone with write access, so a syntactically valid manifest
+	// is not authority: the scheduler runs a root only while its manifest hash
+	// equals this value, and a root with no approved hash, or a different one,
+	// releases and claims nothing (fail closed). Only the owner changes it, via
+	// the manifest-approval operation or an owner-approved plan Apply.
+	ApprovedManifestHash string `json:"approvedManifestHash,omitempty"`
 }
 
 // WithDefaults leaves the provider empty when not explicitly set so the
@@ -299,6 +307,24 @@ func InferTrackerProvider(repoURL string) TrackerProvider {
 	return TrackerProviderGitLab
 }
 
+// validManifestHash reports whether value is a sha256 hex digest as produced
+// by dagmanifest.Manifest.Hash.
+func validManifestHash(value string) bool {
+	if len(value) != 64 {
+		return false
+	}
+	for _, r := range value {
+		if r < '0' || r > '9' && r < 'a' || r > 'f' {
+			return false
+		}
+	}
+	return true
+}
+
+// ValidManifestHash is the exported form of validManifestHash for callers that
+// accept an approval hash as input.
+func ValidManifestHash(value string) bool { return validManifestHash(value) }
+
 // Validate rejects accidental broad intake and unknown providers. An empty
 // provider is accepted here and inferred from the repo URL at use time.
 func (c TrackerIntakeConfig) Validate() error {
@@ -314,6 +340,9 @@ func (c TrackerIntakeConfig) Validate() error {
 			return fmt.Errorf("trackerIntake.dependencyRoots[%d].issue: duplicate root %d", i, root.Issue)
 		}
 		seenRoots[root.Issue] = true
+		if hash := root.ApprovedManifestHash; hash != "" && !validManifestHash(hash) {
+			return fmt.Errorf("trackerIntake.dependencyRoots[%d].approvedManifestHash: must be 64 lowercase hex characters", i)
+		}
 		login := strings.TrimSpace(root.ReleaseAssignee)
 		if login == "" || login != root.ReleaseAssignee || strings.ContainsAny(login, " \t\n\r") {
 			return fmt.Errorf("trackerIntake.dependencyRoots[%d].releaseAssignee: GitHub login is required without whitespace", i)

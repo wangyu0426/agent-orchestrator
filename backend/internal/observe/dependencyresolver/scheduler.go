@@ -151,19 +151,19 @@ type freshRoots struct {
 // readFreshRoots re-reads every configured root once. These GETs are the
 // explicit safety recheck of the release path (one per root per attempt); no
 // child-issue topology request exists.
-func readFreshRoots(ctx context.Context, dependencies ports.GitHubDependencyTracker, repo domain.TrackerRepo, roots []int) (freshRoots, error) {
+func readFreshRoots(ctx context.Context, dependencies ports.GitHubDependencyTracker, repo domain.TrackerRepo, roots []domain.TrackerDependencyRoot) (freshRoots, error) {
 	fresh := freshRoots{manifests: newManifestSet(), bodies: make(map[int]string, len(roots))}
 	for _, root := range roots {
-		issue, err := dependencies.GetDependencyIssue(ctx, repo, root)
+		issue, err := dependencies.GetDependencyIssue(ctx, repo, root.Issue)
 		if err != nil {
-			return freshRoots{}, fmt.Errorf("read root #%d: %w", root, err)
+			return freshRoots{}, fmt.Errorf("read root #%d: %w", root.Issue, err)
 		}
 		if issue.IsPullRequest {
-			fresh.manifests.invalid[root] = "root is a pull request"
+			fresh.manifests.invalid[root.Issue] = "root is a pull request"
 			continue
 		}
-		fresh.bodies[root] = issue.Body
-		fresh.manifests.add(root, issue.Body)
+		fresh.bodies[root.Issue] = issue.Body
+		fresh.manifests.add(root.Issue, issue.Body, root.ApprovedManifestHash)
 	}
 	return fresh, nil
 }
@@ -373,7 +373,7 @@ func (o *Observer) releasePhase(ctx context.Context, in releaseInputs, now time.
 		state.lastAttemptAt = attemptAt
 		candidateCtx, cancel := o.withTimeout(ctx, o.candidateTimeout)
 		memo := newCandidateMemo()
-		outcome, err := o.release(candidateCtx, in.project, in.repo, in.dependencies, memo, in.expectedBase, candidate, in.rootIDs, in.cfg.NoPRCompletionPolicy, in.active, in.snapshotID)
+		outcome, err := o.release(candidateCtx, in.project, in.repo, in.dependencies, memo, in.expectedBase, candidate, in.cfg.DependencyRoots, in.cfg.NoPRCompletionPolicy, in.active, in.snapshotID)
 		cancel()
 		// Each attempt's fresh reads refresh the observation cache. Later
 		// attempts never read them back.

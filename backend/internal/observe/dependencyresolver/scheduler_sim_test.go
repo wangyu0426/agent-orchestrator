@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aoagents/agent-orchestrator/backend/internal/dagmanifest"
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 )
@@ -181,7 +182,9 @@ type simTracker struct {
 }
 
 func newSimTracker(clock *vclock, latency time.Duration) *simTracker {
-	return &simTracker{clock: clock, latency: latency, repo: "acme/demo", issues: map[int]*simIssue{}, byKind: map[string]int{}, addCalls: map[int]int{}, invalid: map[string]bool{}, observed: map[int]int{}}
+	tracker := &simTracker{clock: clock, latency: latency, repo: "acme/demo", issues: map[int]*simIssue{}, byKind: map[string]int{}, addCalls: map[int]int{}, invalid: map[string]bool{}, observed: map[int]int{}}
+	approvalSource = tracker
+	return tracker
 }
 
 func (s *simTracker) request(ctx context.Context, kind string, issue int) error {
@@ -239,6 +242,35 @@ func (s *simTracker) dependencyIssue(issue *simIssue) ports.GitHubDependencyIssu
 	}
 }
 
+// rootBody is the manifest body a root serves: generated from the sim's
+// topology, empty for a non-root.
+func (s *simTracker) rootBody(number int) string {
+	issue, ok := s.issues[number]
+	if !ok || len(issue.children) == 0 {
+		return ""
+	}
+	children := map[int][]int{}
+	for n, i := range s.issues {
+		children[n] = i.children
+	}
+	return buildTestManifestBody(number, children, func(n int) []int {
+		if member, ok := s.issues[n]; ok {
+			return member.blockedBy
+		}
+		return nil
+	})
+}
+
+// servedManifestHash is the hash of the manifest a root currently serves, read
+// without counting a request (see approvalSource).
+func (s *simTracker) servedManifestHash(root int) string {
+	manifest, err := dagmanifest.Extract(s.rootBody(root), root)
+	if err != nil {
+		return ""
+	}
+	return manifest.Hash()
+}
+
 func (s *simTracker) GetDependencyIssue(ctx context.Context, _ domain.TrackerRepo, number int) (ports.GitHubDependencyIssue, error) {
 	if err := s.request(ctx, "issue", number); err != nil {
 		return ports.GitHubDependencyIssue{}, err
@@ -248,19 +280,7 @@ func (s *simTracker) GetDependencyIssue(ctx context.Context, _ domain.TrackerRep
 		return ports.GitHubDependencyIssue{}, err
 	}
 	dep := s.dependencyIssue(issue)
-	if len(issue.children) > 0 {
-		// A root's body carries the manifest generated from the sim's topology.
-		children := map[int][]int{}
-		for n, i := range s.issues {
-			children[n] = i.children
-		}
-		dep.Body = buildTestManifestBody(number, children, func(n int) []int {
-			if member, ok := s.issues[n]; ok {
-				return member.blockedBy
-			}
-			return nil
-		})
-	}
+	dep.Body = s.rootBody(number)
 	return dep, nil
 }
 
