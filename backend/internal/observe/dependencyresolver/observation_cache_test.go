@@ -117,30 +117,33 @@ func TestChangeFeedOverflowFlushesCache(t *testing.T) {
 	}
 }
 
-func TestSubIssueMovedFromCachedParentRetriesWalkLive(t *testing.T) {
+// Topology is never cached: a member moved between roots is seen from the next
+// root GETs, with no stale structure to retry and a single owner afterwards.
+func TestMemberMovedBetweenRootsIsSeenLiveWithoutCachedTopology(t *testing.T) {
 	h := newSimHarness(t, 45, Config{})
 	h.tracker.feedOff = true
 	h.tracker.simDone(1500)
-	h.tracker.issues[1000].children = []int{1500}
+	h.tracker.issues[341].children = append(h.tracker.issues[341].children, 1500)
 	h.runCycles(t, 2)
-	if children, ok := h.cache().children(1000); !ok || len(children) != 1 {
-		t.Fatalf("cached children of #1000 = %v/%v, want [#1500]", children, ok)
-	}
 
-	h.tracker.issues[1000].children = nil
+	h.tracker.issues[341].children = h.tracker.issues[341].children[:len(h.tracker.issues[341].children)-1]
 	h.tracker.issues[394].children = append(h.tracker.issues[394].children, 1500)
 	h.runCycles(t, 1)
 	observation := h.store.observations["path-of-reasoning"]
 	if observation.LastScanError != "" {
-		t.Fatalf("scan error = %q, want the stale cached child list retried live", observation.LastScanError)
+		t.Fatalf("scan error = %q, want the move observed live from the root manifests", observation.LastScanError)
 	}
-	if !h.cache().stats.structureRetry {
-		t.Fatal("structure retry not recorded")
-	}
+	found := false
 	for _, issue := range observation.Snapshot.Issues {
-		if issue.Number == 1500 && string(issue.ResolverState) == string(StateError) {
-			t.Fatalf("#1500 = %+v, want the live re-walk to resolve single ownership", issue)
+		if issue.Number == 1500 {
+			found = true
+			if issue.ParentIssue != 394 || string(issue.ResolverState) == string(StateError) {
+				t.Fatalf("#1500 = %+v, want a single owner (root #394) after the move", issue)
+			}
 		}
+	}
+	if !found {
+		t.Fatal("#1500 missing from the snapshot")
 	}
 }
 
@@ -151,7 +154,7 @@ func TestResolverInputChangeFlushesCache(t *testing.T) {
 	project.Config.TrackerIntake.NoPRCompletionPolicy = domain.TrackerNoPRCompletionClosedCompleted
 	h.store.projects = []domain.ProjectRecord{project}
 	cycles := h.runCycles(t, 1)
-	if !h.cache().stats.flushedByChange || cycles[0].requests < 300 {
+	if !h.cache().stats.flushedByChange || cycles[0].requests < 150 {
 		t.Fatalf("flushed=%v requests=%d, want a policy change to discard cached evidence", h.cache().stats.flushedByChange, cycles[0].requests)
 	}
 }

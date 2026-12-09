@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aoagents/agent-orchestrator/backend/internal/dagmanifest"
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/apierr"
 	"github.com/aoagents/agent-orchestrator/backend/internal/observe/dependencyresolver"
@@ -241,7 +242,12 @@ func TestPollDependencyGateRejectsReopenedPreviouslyCompletedBlocker(t *testing.
 			},
 		},
 	}
-	initial, err := dependencyresolver.CheckAdmission(context.Background(), tracker, domain.TrackerRepo{Provider: domain.TrackerProviderGitHub, Native: "acme/demo"}, 101, "main", nil)
+	repo := domain.TrackerRepo{Provider: domain.TrackerProviderGitHub, Native: "acme/demo"}
+	manifests, err := dependencyresolver.ReadManifests(context.Background(), tracker, repo, []int{100})
+	if err != nil {
+		t.Fatalf("ReadManifests: %v", err)
+	}
+	initial, err := dependencyresolver.CheckAdmission(context.Background(), tracker, repo, manifests, 101, "main", nil)
 	if err != nil || initial.State != dependencyresolver.StateReady {
 		t.Fatalf("admission before reopening = %+v, err=%v; want READY", initial, err)
 	}
@@ -648,12 +654,23 @@ type dependencyAdmissionTracker struct {
 	observations map[int]ports.GitHubDependencyObservation
 }
 
-func (*dependencyAdmissionTracker) ListSubIssues(context.Context, domain.TrackerRepo, int) ([]ports.GitHubIssueReference, error) {
-	return nil, nil
-}
-
-func (*dependencyAdmissionTracker) GetDependencyIssue(context.Context, domain.TrackerRepo, int) (ports.GitHubDependencyIssue, error) {
-	return ports.GitHubDependencyIssue{}, nil
+// GetDependencyIssue serves root #100 with an ao-dag manifest listing member
+// #101 and its prerequisites from the test's observations; trackers never
+// report prerequisites themselves.
+func (f *dependencyAdmissionTracker) GetDependencyIssue(_ context.Context, _ domain.TrackerRepo, issue int) (ports.GitHubDependencyIssue, error) {
+	if issue != 100 {
+		return ports.GitHubDependencyIssue{Number: issue}, nil
+	}
+	manifest := dagmanifest.Manifest{Nodes: map[int][]int{101: {}}}
+	for _, blocker := range f.observations[101].BlockedBy {
+		manifest.Nodes[101] = append(manifest.Nodes[101], blocker.Number)
+		manifest.External = append(manifest.External, blocker.Number)
+	}
+	body, err := dagmanifest.Embed("root prose\n", manifest)
+	if err != nil {
+		return ports.GitHubDependencyIssue{}, err
+	}
+	return ports.GitHubDependencyIssue{Number: 100, State: "open", Body: body}, nil
 }
 
 func (f *dependencyAdmissionTracker) ObserveDependencyIssue(_ context.Context, _ domain.TrackerRepo, issue int, _ string) (ports.GitHubDependencyObservation, error) {
@@ -661,6 +678,7 @@ func (f *dependencyAdmissionTracker) ObserveDependencyIssue(_ context.Context, _
 	if !ok {
 		return ports.GitHubDependencyObservation{}, errors.New("missing dependency observation")
 	}
+	observation.BlockedBy = nil
 	return observation, nil
 }
 

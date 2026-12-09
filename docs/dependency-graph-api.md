@@ -7,7 +7,8 @@ a worker. The resolver continues to scan on its configured cadence.
 
 The response comes from the resolver's actual classification pass. It includes
 current configured roots, the roots used for the stored snapshot, child and
-prerequisite issues, parent and native `blocked_by` edges, resolver states and
+prerequisite issues, membership and prerequisite edges derived from each root's
+manifest, resolver states and
 reasons, direct blocker states, linked AO session IDs, and minimal completion
 evidence such as a linked PR number or verified merge commit SHA. Issue bodies,
 assignee lists, credentials, and raw provider responses are omitted. No field
@@ -50,6 +51,76 @@ snapshots larger than 4 MiB are not persisted. If a scan exceeds a bound, the
 last good snapshot remains available as stale data and the failed attempt is
 reported separately.
 
+## Root manifest: the only scheduling graph
+
+Each configured root issue body carries one explicit, versioned YAML manifest.
+It is AO's only scheduling graph source: the root is the pipeline definition,
+child issues are task definitions, GitHub issue and PR evidence supplies
+execution and completion facts, and AO is the deterministic scheduler.
+GitHub's native sub-issue and `blocked_by` relationships may remain for humans
+but are never read or written by the scheduler, release, intake or plan
+publication paths, and there is no fallback to them.
+
+```markdown
+Free-form pipeline description (preserved byte for byte).
+
+<!-- ao-dag:begin -->
+```yaml
+schema: ao-dag/v1
+nodes:
+  395: []
+  396: [395]
+  397: [395, 396]
+external: [350]
+```
+<!-- ao-dag:end -->
+```
+
+- `nodes` maps every member issue to its prerequisites. Members are the only
+  issues AO may release for this root. `external` lists prerequisite-only
+  issues of the same repository: they are completion evidence, are never
+  assigned by AO, and are not members.
+- The parser is strict. It requires exactly one block (marker lines inside
+  other code fences are prose), a supported `schema`, bare same-repository
+  issue numbers, unique ids, no unknown fields, no YAML anchors, tags or
+  nesting, no self or cyclic dependency, no dependency that is neither a member
+  nor a declared external, and the root is neither a member nor a dependency.
+  Bounds: 500 nodes, 5,000 edges, 100 externals, a 48 KiB block.
+- The root body is untrusted text. Only the marker-delimited block is read;
+  prose that mentions `Depends on #N` or similar is never metadata.
+- Membership is flat. Nested sub-issue trees are not flattened, and a member
+  listed by two valid roots is never released (state `ERROR`). A prerequisite
+  owned by another valid root uses that root's edges; one owned by no root is
+  evidence-only with no edges.
+- The semantic revision is the SHA-256 of the canonical manifest text. It is
+  reported as `manifestHash` on each graph root and per root in the scheduler's
+  `lastCycle.manifests`.
+
+A prerequisite listed as a member by more than one valid root has ambiguous
+edges: AO does not choose one manifest. That issue is `ERROR` and so is every
+dependent in every root, until the manifests are reconciled.
+
+Steady-state topology cost is one root GET per root per observation; the
+graph is built and validated locally, with no per-child or per-edge topology
+request. Completion and merge verification (expected base, `noPRCompletionPolicy`)
+and the scheduler budgets, backoff, fairness and publication fences are
+unchanged.
+
+### Failure modes
+
+A missing, duplicate, malformed or conflicting manifest fails closed for the
+affected root only: that root releases nothing, no new project snapshot is
+published while it is invalid (the last complete graph stays readable as stale),
+the scheduler reports `manifest_invalid` with the safe parse error, and every
+healthy root keeps progressing. An invalid root claims no issue, so its
+members cannot be released through another root. Tracker intake treats a
+non-member as an ordinary issue only while every configured root is valid; if
+any root manifest is invalid, intake admission of non-members fails closed
+because membership cannot be proven. Every release attempt re-reads all root
+bodies fresh and releases only if the candidate is still a member of exactly
+one valid root and its closure is unchanged. The last good graph stays
+readable as stale data (`freshness: stale`).
+
 ## Scheduler status
 
 When tracker intake is enabled and the project has dependency roots, the
@@ -63,8 +134,8 @@ is degraded or failing.
 Each project cycle has two budgeted phases:
 
 - **Observation** (`budgets.observationTimeoutMillis`, default 4m) reads the
-  configured roots, validates release assignees, walks the sub-issue trees and
-  observes every node. A failed or expired observation fails the project
+  configured roots, parses each root's manifest, validates release assignees and
+  observes every manifest node. A failed or expired observation fails the project
   closed: no snapshot is published and nothing is released.
 - **Release** starts only after observation succeeds and is never charged to the
   observation budget. At most `budgets.maxReleasesPerCycle` (default 3) pending
@@ -88,8 +159,8 @@ cycle fully re-observes the `rollingRechecks` (default 5) oldest entries, evicts
 entries reported by GitHub's issue change feed, and replaces entries with the
 release phase's fresh reads. GitHub `updated_at` values are hints only. Cached
 evidence never authorizes an assignment: every release attempt re-reads its
-candidate, its whole prerequisite closure and its sub-issue parent chain from
-GitHub during that attempt. Nothing read for one candidate is reused for the
+candidate, its whole prerequisite closure and every configured root's manifest
+from GitHub during that attempt. Nothing read for one candidate is reused for the
 next, so a change between two candidates' attempts is always seen.
 
 `scheduler` fields:
@@ -108,13 +179,15 @@ next, so a change between two candidates' attempts is always seen.
     its budget), `snapshot_incomplete` (the last cycle published no snapshot
     because a root overlaps a fenced graph publication, or the snapshot could
     not be stored; graph `freshness` is `stale` with `latest_scan_failed`),
-    `change_feed_failed`.
+    `manifest_invalid` (a configured root's manifest is missing or invalid; only
+    that root is held), `change_feed_failed`.
 - `running` is true while a cycle for this project is in progress.
 - `lastCycle` reports the last completed cycle: `outcome` (`ok`,
   `observation_failed`, `release_failed`, or `partial` when observation and
   releases completed but no snapshot was published), phase durations, GitHub requests per
   phase, `ready`/`attempted`/`released`/`failed`/`deferred` counts,
-  `stalledCycles`, and `observationCache` statistics (`feedStatus` is always one of `ok`,
+  `stalledCycles`, `manifests` (each root's manifest `hash`, `nodes`, `edges` and
+  safe `error`, all sourced from the root issue body), and `observationCache` statistics (`feedStatus` is always one of `ok`,
   `unavailable`, `failed`, `overflow`, `skipped`; it is `skipped` when the cycle
   failed before the cache was consulted).
 - `candidates` lists pending (unassigned) READY issues with `readySince`,
@@ -161,12 +234,12 @@ expected base with a merge commit, or a policy-permitted no-PR completion).
 with the whole closure in the verified-DONE cache. A retired root keeps its
 frozen snapshot, so published graphs, overlap checks and dependency
 classification still include its history and cross-root prerequisites; only the
-per-cycle root issue read, release-assignee validation and root sub-issue
-listing stop. Nothing is deleted, closed, unassigned or reconfigured.
+per-cycle root issue read (and manifest parse) and release-assignee validation
+stop; the frozen snapshot carries the root's last valid manifest. Nothing is deleted, closed, unassigned or reconfigured.
 
 **Reactivation** (`reactivationReason`): `audit_due` (every
 `rootAuditIntervalMillis`, default 30m, which also bounds detection of changes
-the feed does not report, such as a sub-issue appended to a retired root),
+the feed does not report, such as a member added to a retired root's manifest),
 `change_feed` / `change_feed_overflow` (root or closure node reported changed),
 `evidence_invalidated` / `refresh_failed` (a rolling re-verification found a
 history node no longer verified DONE, or could not read it), `publication_fence`,
@@ -175,13 +248,13 @@ and `child_not_done` (full observation found a child no longer DONE), and
 for example after a silent move; the retained root is rebuilt live before the
 graph is classified, other roots keep releasing).
 
-**Audit contract.** Every reactivation drops the cached sub-issue lists of the
-root's members, so the following walk lists membership live, including nested
-parents; completion evidence stays cached. The audit is complete only when a
-cycle finishes that live walk: `lastVerifiedAt` advances then, and the root can
+**Audit contract.** Every reactivation re-reads and re-parses the root's
+manifest live, so membership and edges come from the current root body;
+completion evidence stays cached. The audit is complete only when a cycle
+finishes that live observation: `lastVerifiedAt` advances then, and the root can
 re-retire only after another full retire window. An audit that fails or runs out
 of observation budget leaves the root active with `reactivationReason` set and
-`lastVerifiedAt` unchanged, and the lists stay dropped for the next cycle. An
+`lastVerifiedAt` unchanged, and the root is re-read in the next cycle. An
 invalidated node reappears as ERROR/BLOCKED/RUNNING in the graph, so already
 running work stays visible; AO never kills or undoes it, and dependents of the
 invalidated node are re-blocked before any further release.
@@ -222,10 +295,11 @@ rolling refresh.
 
 ## Edges and states
 
-An edge with `kind: "parent"` runs from `fromIssue` (parent) to `toIssue`
-(child). An edge with `kind: "blocked_by"` runs from the dependent issue to its
-blocker. Child issues are those in a configured sub-issue tree; prerequisite
-issues can be present only because a blocker edge references them. `root`
+An edge with `kind: "parent"` runs from `fromIssue` (the root) to `toIssue` (a
+member listed in its manifest). An edge with `kind: "blocked_by"` runs from the
+dependent issue to its prerequisite as declared in the manifest. Child issues
+are the manifest's members; prerequisite issues can be present only because a
+manifest edge or `external` entry references them. `root`
 scope identifies a configured discovery root when it also appears in the
 observed dependency graph.
 
@@ -272,44 +346,35 @@ provider reads only. It checks that tracker intake is explicitly enabled for
 the project, the target repository is the project's configured GitHub
 repository, every existing issue belongs to that repository and is an open
 issue, the release assignee is valid, the plan is connected to one root and
-acyclic, and planned parent changes do not replace an existing parent.
+acyclic, and the projected root body fits its size limit.
 
-The managed publication contract supports a new tree or one isolated existing
-root with new descendants. It rejects existing prerequisite nodes, existing
-non-root plan nodes, and roots already connected to historical parent, child,
-or prerequisite relationships; this first slice does not repair or rewrite
-arbitrary historical graphs. External prerequisites are deferred until their
-relevant existing closure can be verified under the managed ordering and
-resolver contract.
+Publication makes the manifest block part of the root body: AO creates the new
+child issues (unassigned), and the manifest is added after the existing prose,
+which is preserved (by AO for a root it created, by the operator for an
+existing root). The preview's `manifest` block
+shows the semantic node and edge counts, and `rootBodySha256` binds the approval
+to the exact root body that was read. The mutations are `create_issue`,
+`publish_manifest` (a human edit for an existing root) and `register_root`.
+Nothing is written by preview.
 
-For AO-managed edges, parent -> child and prerequisite -> dependent must
-strictly increase GitHub issue numbers. GitHub stores `blocked_by` in the
-opposite direction, so its blocker number must be lower than its dependent's
-number. Preview checks known numbers and the relevant observed parent and
-prerequisite closures, and returns `creationOrder`: a deterministic
-topological order with stable node-key tie breaks. Apply creates missing
-issues in that order, then verifies every mapped edge's actual issue numbers
-before writing any relationship. It rechecks relevant GitHub relationships
-before publication and fails closed for backward or unverifiable edges. The
-invariant proves acyclicity only for the graph it covers; manually configured
-roots and the resolver's defensive cycle detection are unchanged.
+The managed publication contract supports a new tree, or one existing root that
+has no manifest yet (published by a human edit, see below), with new flat descendants (every non-root node's
+`parentKey` is the root). It rejects an existing manifest on the root (editing a
+published manifest is a human edit followed by the normal scheduler read),
+nested plans, a root listed as its own prerequisite, existing non-root plan
+nodes, and invalid configured roots. External prerequisites are deferred.
 
-The preview reads current native parent, sub-issue, and `blocked_by`
-relationships. It follows existing `blocked_by` paths through unplanned issues
-to reject cycles, bounded to 200 issues and 1,000 edges. It also walks existing
-descendants to reject overlap with configured dependency roots, bounded to 200
-issues. Preview and apply fail closed if either graph cannot be verified within
-its bound. Other limits are 200 nodes, 1,000 explicit edges, 512 KiB per plan,
-and 64 KiB for each final new issue body, including AO's recovery marker. The
-caller-provided body must leave room for the marker and its separating
-newlines; Preview rejects plans whose marked body would exceed the limit.
-Preview also rejects any planned parent whose existing children plus new
-parent edges would exceed GitHub's limit of 100 sub-issues.
+Preview and apply fail closed if any configured root's manifest cannot be
+read and validated, because capacity is measured from the manifests. Other
+limits are 200 nodes, 1,000 explicit edges, 512 KiB per plan, and 64 KiB for
+each final new issue body, including AO's recovery marker. The caller-provided
+body must leave room for the marker and its separating newlines; Preview
+rejects plans whose marked body would exceed the limit.
 
 Each node has a stable `key` and exactly one of `issue` or `newIssue`. Existing
 references may use `#123`, `owner/repo#123`, or a GitHub issue URL; they must
-resolve to the project's repository. `parentKey` declares a native sub-issue
-edge and `prerequisiteKeys` declares native `blocked_by` edges, from the node
+resolve to the project's repository. `parentKey` declares membership in the
+root's manifest and `prerequisiteKeys` declares prerequisite edges from the node
 to each prerequisite. The root node must not have a planned parent. The
 completion policy must match the project's existing intake policy. New issue
 specifications contain only title and body; AO creates them open and
@@ -349,10 +414,20 @@ After a daemon restart, an already-recorded operation can resume with those
 same approval fields and key; the short-lived preview token is not needed once
 the durable operation has been created.
 
-AO creates new issues without assignees, adds only missing native sub-issue and
-blocked-by edges, and rereads them to verify each change. It does not replace
-parents, change assignees, close issues, enable auto-merge, or write arbitrary
-repository data. Before the operation is complete, resolver and intake scans
+AO creates new issues without assignees. GitHub offers no conditional issue
+edit, so any AO read-modify-write of an issue body could silently discard a
+concurrent human edit. AO therefore never rewrites an existing root body:
+after the child issues exist, Apply returns `state: "applying"` with a
+`manifestBlock` (the exact block, with the new issue numbers). The operator adds
+that block to the root issue body and retries Apply with the same idempotency
+key; AO verifies that the body carries exactly the approved manifest, then
+registers the root. Prose-only edits keep the operation waiting; a different
+manifest in the body is `needs_repair`. Only for a root that this operation
+created itself (its body is AO's own marker text, with no human prose) does AO
+write the body, once, bracketed by a read-and-compare before and a verification
+after; an edit landing inside that window is detected and fails to
+`needs_repair`. AO does not change assignees, close issues, enable auto-merge,
+or write arbitrary repository data. Before the operation is complete, resolver and intake scans
 skip its planned issues and configured root. Once every planned issue and edge
 has been verified, AO atomically adds the project root to the latest project
 configuration and marks the operation published. The existing resolver and
@@ -361,7 +436,7 @@ and concurrency rules.
 
 Apply is not a GitHub transaction. A response with `state: "applying"` means
 the operation is durably incomplete and can be retried with its original key.
-AO persists each issue-create attempt and each edge-mutation attempt before
+AO persists each issue-create attempt and the manifest-write attempt before
 calling GitHub. Until an attempted create is reconciled to an issue number,
 intake and resolver fences also match the unique AO marker in issue bodies. An
 issue created before a lost or ambiguous response therefore remains fenced even
@@ -374,7 +449,7 @@ Neither partial state releases work. Keep the operation ID, response, and
 GitHub issue/edge facts when requesting repair. After an operator repairs the
 reported GitHub facts, retry the same approved apply request with its original
 idempotency key. This moves the operation back to `applying`; AO rechecks the
-stored preview preconditions and every intended edge, and keeps the operation
+stored preview preconditions and the root's manifest, and keeps the operation
 fenced unless it can publish the verified graph. If the facts still conflict,
 the operation returns to `needs_repair`.
 

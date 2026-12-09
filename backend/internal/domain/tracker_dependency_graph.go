@@ -65,6 +65,9 @@ type TrackerDependencyGraphRoot struct {
 	ReleaseAssignee string `json:"releaseAssignee"`
 	Title           string `json:"title,omitempty"`
 	IssueState      string `json:"issueState,omitempty"`
+	// ManifestHash is the semantic revision of the root's ao-dag manifest (the
+	// sole scheduling graph source), read from the root issue body.
+	ManifestHash string `json:"manifestHash,omitempty"`
 }
 
 // TrackerDependencyGraphCompletion is the minimal completion evidence the

@@ -564,12 +564,10 @@ func TestGitHubAppTrackerDependencyOperationsUseScopedAppToken(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(map[string]any{"number": 12, "repository_url": "https://api.github.com/repos/acme/repo", "state": "open", "body": "", "assignees": users})
 		}
 		switch {
-		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/repo/issues/100/sub_issues":
-			_ = json.NewEncoder(w).Encode([]any{})
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/repo/issues/100":
+			_ = json.NewEncoder(w).Encode(map[string]any{"number": 100, "repository_url": "https://api.github.com/repos/acme/repo", "state": "open", "body": "<!-- ao-dag:begin -->\n```yaml\nschema: ao-dag/v1\nnodes:\n  12: [5]\nexternal: [5]\n```\n<!-- ao-dag:end -->\n"})
 		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/repo/issues/12":
 			writeIssue()
-		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/repo/issues/12/dependencies/blocked_by":
-			_ = json.NewEncoder(w).Encode([]map[string]any{{"number": 5, "repository_url": "https://api.github.com/repos/acme/repo"}})
 		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/repo/issues/12/timeline":
 			_ = json.NewEncoder(w).Encode([]any{})
 		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/repo/assignees/alice":
@@ -604,15 +602,16 @@ func TestGitHubAppTrackerDependencyOperationsUseScopedAppToken(t *testing.T) {
 		t.Fatalf("multi tracker %T does not expose dependency operations", tracker)
 	}
 	repo := domain.TrackerRepo{Provider: domain.TrackerProviderGitHub, Native: "acme/repo"}
-	if _, err := dependencies.ListSubIssues(context.Background(), repo, 100); err != nil {
-		t.Fatalf("ListSubIssues: %v", err)
+	root, err := dependencies.GetDependencyIssue(context.Background(), repo, 100)
+	if err != nil || !strings.Contains(root.Body, "ao-dag/v1") {
+		t.Fatalf("GetDependencyIssue(root) = %+v, %v; want the manifest body", root, err)
 	}
 	observation, err := dependencies.ObserveDependencyIssue(context.Background(), repo, 12, "main")
 	if err != nil {
 		t.Fatalf("ObserveDependencyIssue: %v", err)
 	}
-	if len(observation.BlockedBy) != 1 || observation.BlockedBy[0].Number != 5 {
-		t.Fatalf("blocked-by observation = %+v, want issue #5", observation.BlockedBy)
+	if len(observation.BlockedBy) != 0 {
+		t.Fatalf("observation = %+v, want no tracker-reported prerequisites", observation.BlockedBy)
 	}
 	if err := dependencies.ValidateAssignee(context.Background(), repo, "alice"); err != nil {
 		t.Fatalf("ValidateAssignee: %v", err)

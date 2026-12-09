@@ -47,6 +47,7 @@ type schedulerCycle struct {
 	StalledCycles    int                 `json:"stalledCycles"`
 	ObservationCache schedulerCacheStats `json:"observationCache"`
 	Frontier         *schedulerFrontier  `json:"frontier,omitempty"`
+	Manifests        []schedulerManifest `json:"manifests"`
 }
 
 type schedulerFrontier struct {
@@ -79,6 +80,15 @@ type schedulerFrontierRoot struct {
 	NextAuditAt        *time.Time `json:"nextAuditAt,omitempty"`
 	ReactivationReason string     `json:"reactivationReason,omitempty"`
 	ReactivatedAt      *time.Time `json:"reactivatedAt,omitempty"`
+}
+
+// schedulerManifest is one root's ao-dag manifest as read in the last cycle.
+type schedulerManifest struct {
+	Root  int    `json:"root"`
+	Hash  string `json:"hash,omitempty"`
+	Nodes int    `json:"nodes"`
+	Edges int    `json:"edges"`
+	Error string `json:"error,omitempty"`
 }
 
 type schedulerCacheStats struct {
@@ -240,6 +250,13 @@ func writeSchedulerDetail(out io.Writer, status *schedulerStatusResponse, now ti
 		cache := cycle.ObservationCache
 		fmt.Fprintf(b, "  observation cache: %d entries, %d hits, %d misses, %d rechecked, feed %s\n",
 			cache.Entries, cache.Hits, cache.Misses, cache.RollingRechecked, cache.FeedStatus)
+		for _, manifest := range cycle.Manifests {
+			if manifest.Error != "" {
+				fmt.Fprintf(b, "  manifest root #%d: INVALID (%s)\n", manifest.Root, manifest.Error)
+				continue
+			}
+			fmt.Fprintf(b, "  manifest root #%d: %d nodes, %d edges, revision %s (root issue body)\n", manifest.Root, manifest.Nodes, manifest.Edges, shortHash(manifest.Hash))
+		}
 	}
 	if cycle := status.LastCycle; cycle != nil && cycle.Frontier != nil {
 		f := cycle.Frontier
@@ -288,6 +305,7 @@ var schedulerHints = map[string]string{
 	"ready_waiting":           "a READY issue has waited several cycles; check per-cycle release capacity and candidate errors",
 	"observation_near_budget": "observation is close to its time budget; check GitHub latency and the cycle summary in the daemon log",
 	"snapshot_incomplete":     "a root overlaps a fenced graph publication; the snapshot resumes once the publication completes or is recovered (`ao project dependency-graph <id>`)",
+	"manifest_invalid":        "a root's ao-dag manifest is missing, malformed or conflicting; only that root's work is held. Fix the manifest block in the root issue body (see docs/dependency-graph-api.md); healthy roots keep progressing",
 	"change_feed_failed":      "cached history falls back to rolling rechecks; releases still revalidate freshly",
 }
 
@@ -323,4 +341,11 @@ func schedulerDoctorChecks(summaries []projectSchedulerSummary, readErr error) [
 		checks = append(checks, check)
 	}
 	return checks
+}
+
+func shortHash(hash string) string {
+	if len(hash) > 12 {
+		return hash[:12]
+	}
+	return hash
 }

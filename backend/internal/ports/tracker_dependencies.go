@@ -45,8 +45,10 @@ type GitHubCompletionEvidence struct {
 	MergeCommitSHA string
 }
 
-// GitHubDependencyObservation is one complete read of a child issue, its
-// blocked-by links, and current completion evidence.
+// GitHubDependencyObservation is one complete read of an issue and its current
+// completion evidence. BlockedBy is never populated by a tracker: topology comes
+// only from the root issue's ao-dag manifest, and the resolver attaches each
+// node's manifest prerequisites to the observation.
 type GitHubDependencyObservation struct {
 	Issue      GitHubDependencyIssue
 	BlockedBy  []GitHubIssueReference
@@ -56,8 +58,10 @@ type GitHubDependencyObservation struct {
 // GitHubDependencyTracker is an optional capability implemented by the
 // GitHub tracker adapter. Keeping it separate from Tracker leaves GitLab and
 // ordinary read-only intake behavior unchanged.
+//
+// It deliberately has no native sub-issue or blocked-by read: the scheduling
+// graph is the root issue's ao-dag manifest.
 type GitHubDependencyTracker interface {
-	ListSubIssues(ctx context.Context, repo domain.TrackerRepo, parentIssue int) ([]GitHubIssueReference, error)
 	GetDependencyIssue(ctx context.Context, repo domain.TrackerRepo, issue int) (GitHubDependencyIssue, error)
 	ObserveDependencyIssue(ctx context.Context, repo domain.TrackerRepo, issue int, expectedBase string) (GitHubDependencyObservation, error)
 	DefaultBranch(ctx context.Context, repo domain.TrackerRepo) (string, error)
@@ -100,8 +104,17 @@ type GitHubDependencyGraphWriter interface {
 	HasRepositoryWriteAccess(ctx context.Context, repo domain.TrackerRepo, login string) (bool, error)
 	CreateDependencyIssue(ctx context.Context, repo domain.TrackerRepo, title, body string) (GitHubDependencyIssue, error)
 	FindDependencyIssuesByMarker(ctx context.Context, repo domain.TrackerRepo, marker string) ([]GitHubDependencyIssue, error)
-	GetParentIssue(ctx context.Context, repo domain.TrackerRepo, issue int) (*GitHubIssueReference, error)
+	// UpdateIssueBody replaces one issue's Markdown body and returns the
+	// server-confirmed issue. It changes nothing else about the issue.
+	UpdateIssueBody(ctx context.Context, repo domain.TrackerRepo, issue int, body string) (GitHubDependencyIssue, error)
+}
+
+// GitHubNativeGraphReader exposes GitHub's native sub-issue and blocked-by
+// relationships read-only. It exists solely for the one-time migration
+// export/audit utility; the scheduler, release, intake and publication paths
+// never use it and the daemon wiring does not provide it.
+type GitHubNativeGraphReader interface {
+	ListSubIssues(ctx context.Context, repo domain.TrackerRepo, parentIssue int) ([]GitHubIssueReference, error)
 	ListNativeBlockedBy(ctx context.Context, repo domain.TrackerRepo, issue int) ([]GitHubIssueReference, error)
-	AddSubIssue(ctx context.Context, repo domain.TrackerRepo, parentIssue int, subIssueDatabaseID int64) error
-	AddBlockedBy(ctx context.Context, repo domain.TrackerRepo, issue int, blockerDatabaseID int64) error
+	GetParentIssue(ctx context.Context, repo domain.TrackerRepo, issue int) (*GitHubIssueReference, error)
 }

@@ -189,41 +189,6 @@ func TestRetiredHistorySteadyCostIsIndependentOfHistorySize(t *testing.T) {
 	}
 }
 
-// A completed parent nested inside a retired root gains a sub-issue with no
-// feed signal. The parent is the last node the rolling recheck would reach, so
-// only the audit's live topology walk can find the new task.
-func TestSilentNestedAppendIsFoundByAuditAndRootDoesNotReRetire(t *testing.T) {
-	// Retirement lands at 15m and the audit at 25m, before the rolling recheck
-	// (5 nodes/cycle, lowest issue number first) has reached the parent.
-	h := newSimHarness(t, 45, Config{RootAuditInterval: 10 * time.Minute})
-	h.tracker.feedOff = true
-	holdAndRetire(t, h)
-	last := h.tracker.issues[213].children
-	parent := last[len(last)-1]
-	// The parent's cached child list survived (it was last listed before
-	// retirement and is not yet due for a rolling recheck).
-	h.cache().setChildren(parent, nil)
-	if node := h.cache().nodes[parent]; node == nil || !node.hasChildren {
-		t.Fatalf("fixture: parent #%d has no cached child list", parent)
-	}
-	h.tracker.simOpen(6000)
-	h.tracker.issues[parent].children = append(h.tracker.issues[parent].children, 6000)
-
-	h.runCycles(t, 2) // the audit comes due on the first of these cycles
-	entry := rootEntry(t, h.frontier(t), 213)
-	if entry.Lifecycle == domain.TrackerDependencyRootRetired || entry.Children != 18 || entry.Done != 17 {
-		t.Fatalf("root #213 = %+v, want audit to find the nested append (18 children, 17 done)", entry)
-	}
-	if entry.Ready < 1 {
-		t.Fatalf("root #213 = %+v, want the nested READY task visible", entry)
-	}
-	// Past the retire window the root must still not retire without the task.
-	h.runCycles(t, 5)
-	if entry := rootEntry(t, h.frontier(t), 213); entry.Lifecycle == domain.TrackerDependencyRootRetired {
-		t.Fatalf("root #213 re-retired with the nested task unresolved: %+v", entry)
-	}
-}
-
 // A DONE child silently moves from a retired root to the active root. The
 // retained snapshot cannot reconcile ownership, so the overlap reactivates the
 // retired root and rebuilds it live, while independent lanes keep releasing.

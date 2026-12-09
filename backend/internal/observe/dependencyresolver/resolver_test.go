@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aoagents/agent-orchestrator/backend/internal/dagmanifest"
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 )
@@ -28,7 +29,7 @@ func TestPollReleasesIndependentSiblingsThenChildAfterAllBlockersComplete(t *tes
 	if got, want := tracker.assignedNumbers(), []int{101, 102}; !equalInts(got, want) {
 		t.Fatalf("first assignments = %v, want independent siblings %v", got, want)
 	}
-	admission, err := CheckAdmission(context.Background(), tracker, testRepo(), 103, "main", nil)
+	admission, err := admit(tracker, 103, nil)
 	if err != nil {
 		t.Fatalf("CheckAdmission for blocked child: %v", err)
 	}
@@ -44,7 +45,7 @@ func TestPollReleasesIndependentSiblingsThenChildAfterAllBlockersComplete(t *tes
 	if got, want := tracker.assignedNumbers(), []int{101, 102, 103}; !equalInts(got, want) {
 		t.Fatalf("assignments after prerequisites complete = %v, want %v", got, want)
 	}
-	admission, err = CheckAdmission(context.Background(), tracker, testRepo(), 103, "main", nil)
+	admission, err = admit(tracker, 103, nil)
 	if err != nil {
 		t.Fatalf("CheckAdmission for ready child: %v", err)
 	}
@@ -53,118 +54,32 @@ func TestPollReleasesIndependentSiblingsThenChildAfterAllBlockersComplete(t *tes
 	}
 }
 
-func TestBuildRootSnapshotPreservesSubIssueTreePolicies(t *testing.T) {
-	tests := []struct {
-		name          string
-		setup         func(*resolverFakeTracker)
-		wantChildren  int
-		wantParents   int
-		wantErrorText string
-	}{
-		{
-			name: "ordinary tree counts",
-			setup: func(tracker *resolverFakeTracker) {
-				tracker.children[100] = []ports.GitHubIssueReference{ref(101), ref(102)}
-				tracker.children[101] = []ports.GitHubIssueReference{ref(103)}
-				for _, issue := range []int{101, 102, 103} {
-					tracker.observations[issue] = openObservation(issue)
-				}
-			},
-			wantChildren: 3,
-			wantParents:  3,
-		},
-		{
-			name: "depth eight boundary",
-			setup: func(tracker *resolverFakeTracker) {
-				for issue := 100; issue < 108; issue++ {
-					tracker.children[issue] = []ports.GitHubIssueReference{ref(issue + 1)}
-					tracker.observations[issue+1] = openObservation(issue + 1)
-				}
-			},
-			wantChildren: 8,
-			wantParents:  8,
-		},
-		{
-			name: "depth nine rejected",
-			setup: func(tracker *resolverFakeTracker) {
-				for issue := 100; issue < 109; issue++ {
-					tracker.children[issue] = []ports.GitHubIssueReference{ref(issue + 1)}
-				}
-			},
-			wantErrorText: "sub-issue tree exceeds maximum depth 8",
-		},
-		{
-			name: "multiple parents rejected",
-			setup: func(tracker *resolverFakeTracker) {
-				tracker.children[100] = []ports.GitHubIssueReference{ref(101), ref(102)}
-				tracker.children[101] = []ports.GitHubIssueReference{ref(103)}
-				tracker.children[102] = []ports.GitHubIssueReference{ref(103)}
-			},
-			wantErrorText: "issue #103 appears under multiple parents #101 and #102",
-		},
-		{
-			name: "foreign repository rejected",
-			setup: func(tracker *resolverFakeTracker) {
-				tracker.children[100] = []ports.GitHubIssueReference{{Repository: "other/repo", Number: 101}}
-			},
-			wantErrorText: "unsupported or malformed child reference other/repo#101",
-		},
-		{
-			name: "root cycle rejected before depth",
-			setup: func(tracker *resolverFakeTracker) {
-				tracker.children[100] = []ports.GitHubIssueReference{ref(101)}
-				tracker.children[101] = []ports.GitHubIssueReference{ref(100)}
-			},
-			wantErrorText: "sub-issue tree contains its own root #100",
-		},
-		{
-			name: "tracker failure keeps parent context",
-			setup: func(tracker *resolverFakeTracker) {
-				tracker.children[100] = []ports.GitHubIssueReference{ref(101)}
-				tracker.subIssueErrors[101] = errors.New("read denied")
-			},
-			wantErrorText: "list sub-issues under #101: read denied",
-		},
-		{
-			name: "500 issue cap boundary",
-			setup: func(tracker *resolverFakeTracker) {
-				for issue := 101; issue < 100+domain.MaxTrackerDependencyIssuesPerRoot; issue++ {
-					tracker.children[100] = append(tracker.children[100], ref(issue))
-					tracker.observations[issue] = openObservation(issue)
-				}
-			},
-			wantChildren: domain.MaxTrackerDependencyIssuesPerRoot - 1,
-			wantParents:  domain.MaxTrackerDependencyIssuesPerRoot - 1,
-		},
-		{
-			name: "500 children exceed root-inclusive cap",
-			setup: func(tracker *resolverFakeTracker) {
-				for issue := 101; issue <= 100+domain.MaxTrackerDependencyIssuesPerRoot; issue++ {
-					tracker.children[100] = append(tracker.children[100], ref(issue))
-				}
-			},
-			wantErrorText: "sub-issue tree exceeds maximum of 500 issues",
-		},
+func TestBuildRootSnapshotFromManifestMembershipAndExternals(t *testing.T) {
+	tracker := newResolverFakeTracker()
+	for _, issue := range []int{101, 102, 350} {
+		tracker.observations[issue] = openObservation(issue)
 	}
-
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			tracker := newResolverFakeTracker()
-			test.setup(tracker)
-			snapshot, err := buildRootSnapshot(context.Background(), tracker, testRepo(), 100, tracker.issues[100], "main", "snapshot")
-			if test.wantErrorText != "" {
-				if err == nil || err.Error() != test.wantErrorText {
-					t.Fatalf("buildRootSnapshot error = %v, want %q", err, test.wantErrorText)
-				}
-				return
-			}
-			if err != nil {
-				t.Fatalf("buildRootSnapshot: %v", err)
-			}
-			if len(snapshot.children) != test.wantChildren || len(snapshot.parentByChild) != test.wantParents || len(snapshot.graph) != test.wantChildren {
-				t.Fatalf("snapshot counts: children=%d parents=%d observations=%d, want %d/%d/%d", len(snapshot.children), len(snapshot.parentByChild), len(snapshot.graph), test.wantChildren, test.wantParents, test.wantChildren)
-			}
-		})
+	body := "intro\n\n" + "<!-- ao-dag:begin -->\n```yaml\nschema: ao-dag/v1\nnodes:\n  101: [350]\n  102: [101]\nexternal: [350]\n```\n<!-- ao-dag:end -->\n"
+	set := newManifestSet()
+	set.add(100, body)
+	if len(set.invalid) != 0 {
+		t.Fatalf("manifest rejected: %v", set.invalid)
+	}
+	snapshot, err := buildRootSnapshotFrom(context.Background(), set.attach(100, "acme/demo", directObserver(tracker, testRepo(), "main")), testRepo(), 100, tracker.issues[100], set.valid[100], "snapshot")
+	if err != nil {
+		t.Fatalf("buildRootSnapshotFrom: %v", err)
+	}
+	if len(snapshot.children) != 2 || len(snapshot.parentByChild) != 2 || snapshot.parentByChild[102] != 100 {
+		t.Fatalf("membership = %v/%v, want flat members 101 and 102 under the root", snapshot.children, snapshot.parentByChild)
+	}
+	if _, observed := snapshot.graph[350]; !observed || snapshot.children[350] {
+		t.Fatalf("graph = %v children = %v, want #350 observed as an evidence-only prerequisite, not a member", snapshot.graph, snapshot.children)
+	}
+	if got := snapshot.graph[102].BlockedBy; len(got) != 1 || got[0].Number != 101 {
+		t.Fatalf("#102 blockers = %v, want the manifest edge to #101", got)
+	}
+	if snapshot.manifestHash == "" {
+		t.Fatal("manifest revision missing from the snapshot")
 	}
 }
 
@@ -234,7 +149,7 @@ func TestResolverFencesUnresolvedCreateMarkerRootAndDoesNotPublishItsChildren(t 
 	if err := observer.Poll(context.Background()); err != nil {
 		t.Fatalf("Poll: %v", err)
 	}
-	if store.calls != 1 || store.body != tracker.issues[100].Body {
+	if store.calls != 1 || !strings.HasPrefix(store.body, tracker.issues[100].Body) || !strings.Contains(store.body, marker) {
 		t.Fatalf("root marker fence calls=%d body=%q, want one check with root issue body", store.calls, store.body)
 	}
 	if tracker.listCalls == 0 || len(tracker.assignments) != 0 || store.observations["demo"].Snapshot != nil || store.observations["demo"].LastScanError == "" {
@@ -475,9 +390,11 @@ func TestPollRecordsEachProjectGraphAtObservationCompletion(t *testing.T) {
 func TestPollGraphMarksConfiguredRootPrerequisiteAsNonDispatchable(t *testing.T) {
 	tracker := newResolverFakeTracker()
 	tracker.children[100] = []ports.GitHubIssueReference{ref(101)}
-	tracker.observations[100] = openObservation(100)
-	tracker.observations[101] = openObservation(101, ref(100))
-	store := &resolverFakeStore{projects: []domain.ProjectRecord{dependencyProject()}}
+	tracker.issues[200] = ports.GitHubDependencyIssue{Number: 200, State: "open"}
+	tracker.children[200] = []ports.GitHubIssueReference{}
+	tracker.observations[200] = openObservation(200)
+	tracker.observations[101] = openObservation(101, ref(200))
+	store := &resolverFakeStore{projects: []domain.ProjectRecord{twoRootProject()}}
 	o := New(resolverFake{tracker: tracker}, store, Config{
 		Logger:         slog.New(slog.NewTextHandler(io.Discard, nil)),
 		FailureBackoff: time.Second,
@@ -497,12 +414,12 @@ func TestPollGraphMarksConfiguredRootPrerequisiteAsNonDispatchable(t *testing.T)
 	for _, issue := range snapshot.Issues {
 		byNumber[issue.Number] = issue
 	}
-	root := byNumber[100]
+	root := byNumber[200]
 	if root.Scope != domain.TrackerDependencyGraphRootScope || root.ResolverState != domain.TrackerDependencyGraphReady || root.ReleaseEligible {
 		t.Fatalf("configured root prerequisite = %#v", root)
 	}
 	child := byNumber[101]
-	if child.ResolverState != domain.TrackerDependencyGraphBlocked || child.ReleaseEligible || child.Reason != "explicit prerequisites are not complete" || !containsString(child.Blockers, "#100:READY") {
+	if child.ResolverState != domain.TrackerDependencyGraphBlocked || child.ReleaseEligible || child.Reason != "explicit prerequisites are not complete" || !containsString(child.Blockers, "#200:READY") {
 		t.Fatalf("child classification differs from resolver result: %#v", child)
 	}
 }
@@ -511,13 +428,14 @@ func TestPollGraphUsesCompletedConfiguredRootAsPrerequisiteAndReleasesChild(t *t
 	const mergeSHA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 	tracker := newResolverFakeTracker()
 	tracker.children[100] = []ports.GitHubIssueReference{ref(101)}
-	tracker.issues[100] = ports.GitHubDependencyIssue{Number: 100, Title: "Completed root", State: "closed", StateReason: "completed"}
-	tracker.observations[100] = ports.GitHubDependencyObservation{
-		Issue:      ports.GitHubDependencyIssue{Number: 100, Title: "Completed root", State: "closed", StateReason: "completed"},
+	tracker.issues[200] = ports.GitHubDependencyIssue{Number: 200, Title: "Completed root", State: "closed", StateReason: "completed"}
+	tracker.children[200] = []ports.GitHubIssueReference{}
+	tracker.observations[200] = ports.GitHubDependencyObservation{
+		Issue:      ports.GitHubDependencyIssue{Number: 200, Title: "Completed root", State: "closed", StateReason: "completed"},
 		Completion: ports.GitHubCompletionEvidence{Completed: true, Reason: "linked pull request merged", PRNumber: 17, MergeCommitSHA: mergeSHA},
 	}
-	tracker.observations[101] = openObservation(101, ref(100))
-	store := &resolverFakeStore{projects: []domain.ProjectRecord{dependencyProject()}}
+	tracker.observations[101] = openObservation(101, ref(200))
+	store := &resolverFakeStore{projects: []domain.ProjectRecord{twoRootProject()}}
 	o := New(resolverFake{tracker: tracker}, store, Config{
 		Logger:         slog.New(slog.NewTextHandler(io.Discard, nil)),
 		FailureBackoff: time.Second,
@@ -537,7 +455,7 @@ func TestPollGraphUsesCompletedConfiguredRootAsPrerequisiteAndReleasesChild(t *t
 	for _, issue := range snapshot.Issues {
 		byNumber[issue.Number] = issue
 	}
-	root := byNumber[100]
+	root := byNumber[200]
 	if root.Scope != domain.TrackerDependencyGraphRootScope || root.ResolverState != domain.TrackerDependencyGraphDone || root.ReleaseEligible || !root.Completion.Completed || root.Completion.PRNumber != 17 || root.Completion.MergeCommitSHA != mergeSHA {
 		t.Fatalf("completed configured root prerequisite = %#v", root)
 	}
@@ -651,7 +569,7 @@ func TestPollReleasesSuccessorWhenMergedBlockerHasActiveSession(t *testing.T) {
 		t.Fatalf("assignments = %v, want merged blocker #101 skipped and successor #102 released", got)
 	}
 
-	admission, err := CheckAdmission(context.Background(), tracker, testRepo(), 102, "main", activeIssues(store.sessions))
+	admission, err := admit(tracker, 102, activeIssues(store.sessions))
 	if err != nil {
 		t.Fatalf("CheckAdmission: %v", err)
 	}
@@ -667,8 +585,9 @@ func TestCheckAdmissionKeepsRunningSuccessorAndReportsReopenedBlockerConflict(t 
 	blocker.Completion = ports.GitHubCompletionEvidence{Completed: true, Reason: "linked PR merged", MergeCommitSHA: strings.Repeat("a", 40)}
 	tracker.observations[101] = blocker
 	tracker.observations[103] = openObservation(103, ref(101))
+	tracker.children[100] = []ports.GitHubIssueReference{ref(101), ref(103)}
 
-	result, err := CheckAdmission(context.Background(), tracker, testRepo(), 103, "main", map[string]bool{"acme/demo#103": true})
+	result, err := admit(tracker, 103, map[string]bool{"acme/demo#103": true})
 	if err != nil {
 		t.Fatalf("CheckAdmission: %v", err)
 	}
@@ -763,14 +682,14 @@ func TestCheckAdmissionHonorsNoPRCompletionPolicy(t *testing.T) {
 		Issue:      ports.GitHubDependencyIssue{Number: 101, State: "closed", StateReason: "completed"},
 		Completion: ports.GitHubCompletionEvidence{Completed: true, Reason: "closed as completed without a PR"},
 	}
-	result, err := CheckAdmissionWithPolicy(context.Background(), tracker, testRepo(), 101, "main", nil, domain.TrackerNoPRCompletionNever)
+	result, err := admitWithPolicy(tracker, 101, nil, domain.TrackerNoPRCompletionNever)
 	if err != nil {
 		t.Fatalf("CheckAdmissionWithPolicy: %v", err)
 	}
 	if result.State != StateError || !strings.Contains(result.Reason, "no-PR completion is disabled") {
 		t.Fatalf("result = %+v, want ERROR under never policy", result)
 	}
-	result, err = CheckAdmission(context.Background(), tracker, testRepo(), 101, "main", nil)
+	result, err = admit(tracker, 101, nil)
 	if err != nil {
 		t.Fatalf("CheckAdmission default policy: %v", err)
 	}
@@ -783,7 +702,8 @@ func TestCheckAdmissionReportsChangedBlockersWithoutCancellingRunningWork(t *tes
 	tracker := newResolverFakeTracker()
 	tracker.observations[101] = openObservation(101)
 	tracker.observations[103] = openObservation(103, ref(101))
-	result, err := CheckAdmission(context.Background(), tracker, testRepo(), 103, "main", map[string]bool{"acme/demo#103": true})
+	tracker.children[100] = []ports.GitHubIssueReference{ref(101), ref(103)}
+	result, err := admit(tracker, 103, map[string]bool{"acme/demo#103": true})
 	if err != nil {
 		t.Fatalf("CheckAdmission: %v", err)
 	}
@@ -839,6 +759,8 @@ type resolverFakeTracker struct {
 	addAttempts        []int
 	observationErrors  map[int]error
 	listCalls          int
+	rootReads          map[int]int
+	rootBodies         map[int]string
 	afterListSubIssues func(int)
 	entered            chan struct{}
 	unblock            chan struct{}
@@ -851,44 +773,62 @@ func newResolverFakeTracker() *resolverFakeTracker {
 		issues:         map[int]ports.GitHubDependencyIssue{100: {Number: 100, State: "open"}},
 		observations:   map[int]ports.GitHubDependencyObservation{},
 		subIssueErrors: map[int]error{},
+		rootReads:      map[int]int{},
+		rootBodies:     map[int]string{},
 	}
 }
 
-func (f *resolverFakeTracker) ListSubIssues(_ context.Context, _ domain.TrackerRepo, parent int) ([]ports.GitHubIssueReference, error) {
-	f.listCalls++
-	if parent == 100 && f.entered != nil {
+func (f *resolverFakeTracker) GetDependencyIssue(_ context.Context, _ domain.TrackerRepo, issue int) (ports.GitHubDependencyIssue, error) {
+	f.rootReads[issue]++
+	if f.afterListSubIssues != nil {
+		f.afterListSubIssues(issue)
+	}
+	if f.entered != nil && issue == 100 {
 		select {
 		case f.entered <- struct{}{}:
 		default:
 		}
 		<-f.unblock
 	}
-	if f.afterListSubIssues != nil {
-		f.afterListSubIssues(parent)
-	}
-	if err := f.subIssueErrors[parent]; err != nil {
-		return nil, err
-	}
-	return append([]ports.GitHubIssueReference(nil), f.children[parent]...), nil
-}
-
-func (f *resolverFakeTracker) GetParentIssue(_ context.Context, _ domain.TrackerRepo, issue int) (*ports.GitHubIssueReference, error) {
-	for parent, children := range f.children {
-		for _, child := range children {
-			if child.Number == issue {
-				return &ports.GitHubIssueReference{Repository: "acme/demo", Number: parent}, nil
-			}
-		}
-	}
-	return nil, nil
-}
-
-func (f *resolverFakeTracker) GetDependencyIssue(_ context.Context, _ domain.TrackerRepo, issue int) (ports.GitHubDependencyIssue, error) {
 	value, ok := f.issues[issue]
 	if !ok {
 		return ports.GitHubDependencyIssue{}, errors.New("missing issue")
 	}
+	if err := f.subIssueErrors[issue]; err != nil {
+		return ports.GitHubDependencyIssue{}, err
+	}
+	if body, override := f.rootBodies[issue]; override {
+		value.Body = body
+	} else if _, isParent := f.children[issue]; (isParent || issue == 100) && !strings.Contains(value.Body, dagmanifest.BeginMarker) {
+		f.listCalls++
+		manifestBody := buildTestManifestBody(issue, f.childNumbers(), func(n int) []int { return f.blockerNumbers(n) })
+		if value.Body != "" {
+			// Keep the issue's own prose (for example a creation marker) and
+			// append the generated manifest block after it.
+			block := manifestBody[strings.Index(manifestBody, dagmanifest.BeginMarker):]
+			manifestBody = value.Body + "\n\n" + block
+		}
+		value.Body = manifestBody
+	}
 	return value, nil
+}
+
+func (f *resolverFakeTracker) childNumbers() map[int][]int {
+	out := make(map[int][]int, len(f.children))
+	for parent, refs := range f.children {
+		for _, r := range refs {
+			out[parent] = append(out[parent], r.Number)
+		}
+	}
+	return out
+}
+
+func (f *resolverFakeTracker) blockerNumbers(issue int) []int {
+	var out []int
+	for _, b := range f.observations[issue].BlockedBy {
+		out = append(out, b.Number)
+	}
+	return out
 }
 
 func (f *resolverFakeTracker) ObserveDependencyIssue(_ context.Context, _ domain.TrackerRepo, issue int, _ string) (ports.GitHubDependencyObservation, error) {
@@ -899,6 +839,8 @@ func (f *resolverFakeTracker) ObserveDependencyIssue(_ context.Context, _ domain
 	if !ok {
 		return ports.GitHubDependencyObservation{}, errors.New("missing observation")
 	}
+	// Trackers never report prerequisites: they come from the root manifest.
+	value.BlockedBy = nil
 	return value, nil
 }
 
@@ -990,4 +932,29 @@ func containsString(values []string, want string) bool {
 		}
 	}
 	return false
+}
+
+// admit runs dependency admission the way tracker intake does: read every
+// configured root's manifest, then classify the issue from them.
+func admit(tracker *resolverFakeTracker, issue int, active map[string]bool) (Result, error) {
+	return admitWithPolicy(tracker, issue, active, domain.TrackerNoPRCompletionClosedCompleted)
+}
+
+func admitWithPolicy(tracker *resolverFakeTracker, issue int, active map[string]bool, policy domain.TrackerNoPRCompletionPolicy) (Result, error) {
+	manifests, err := ReadManifests(context.Background(), tracker, testRepo(), []int{100})
+	if err != nil {
+		return Result{}, err
+	}
+	return CheckAdmissionWithPolicy(context.Background(), tracker, testRepo(), manifests, issue, "main", active, policy)
+}
+
+// twoRootProject configures roots #100 and #200; #200 is an empty root whose
+// issue can be another root's declared external prerequisite.
+func twoRootProject() domain.ProjectRecord {
+	project := dependencyProject()
+	project.Config.TrackerIntake.DependencyRoots = []domain.TrackerDependencyRoot{
+		{Issue: 100, ReleaseAssignee: "alice"},
+		{Issue: 200, ReleaseAssignee: "alice"},
+	}
+	return project
 }

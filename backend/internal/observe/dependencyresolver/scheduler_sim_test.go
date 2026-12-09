@@ -154,8 +154,8 @@ type simIssue struct {
 
 // simTracker implements ports.GitHubDependencyTracker against an in-memory
 // GitHub model. Request accounting mirrors the REST adapter: an issue
-// observation is issue GET + blocked-by page + timeline page + one GET per
-// referenced pull request.
+// observation is issue GET + timeline page + one GET per referenced pull
+// request; topology costs one GET per root (the manifest in its body).
 type simTracker struct {
 	ports.Tracker
 	mu        sync.Mutex
@@ -223,10 +223,6 @@ func (s *simTracker) requestCount() int {
 	return s.requests
 }
 
-func (s *simTracker) ref(issue int) ports.GitHubIssueReference {
-	return ports.GitHubIssueReference{Repository: s.repo, Number: issue}
-}
-
 func (s *simTracker) issue(number int) (*simIssue, error) {
 	issue, ok := s.issues[number]
 	if !ok {
@@ -243,36 +239,6 @@ func (s *simTracker) dependencyIssue(issue *simIssue) ports.GitHubDependencyIssu
 	}
 }
 
-func (s *simTracker) ListSubIssues(ctx context.Context, _ domain.TrackerRepo, parent int) ([]ports.GitHubIssueReference, error) {
-	if err := s.request(ctx, "sub_issues", parent); err != nil {
-		return nil, err
-	}
-	issue, err := s.issue(parent)
-	if err != nil {
-		return nil, err
-	}
-	out := make([]ports.GitHubIssueReference, 0, len(issue.children))
-	for _, child := range issue.children {
-		out = append(out, s.ref(child))
-	}
-	return out, nil
-}
-
-func (s *simTracker) GetParentIssue(ctx context.Context, _ domain.TrackerRepo, number int) (*ports.GitHubIssueReference, error) {
-	if err := s.request(ctx, "parent", number); err != nil {
-		return nil, err
-	}
-	for parent, issue := range s.issues {
-		for _, child := range issue.children {
-			if child == number {
-				ref := s.ref(parent)
-				return &ref, nil
-			}
-		}
-	}
-	return nil, nil
-}
-
 func (s *simTracker) GetDependencyIssue(ctx context.Context, _ domain.TrackerRepo, number int) (ports.GitHubDependencyIssue, error) {
 	if err := s.request(ctx, "issue", number); err != nil {
 		return ports.GitHubDependencyIssue{}, err
@@ -281,11 +247,25 @@ func (s *simTracker) GetDependencyIssue(ctx context.Context, _ domain.TrackerRep
 	if err != nil {
 		return ports.GitHubDependencyIssue{}, err
 	}
-	return s.dependencyIssue(issue), nil
+	dep := s.dependencyIssue(issue)
+	if len(issue.children) > 0 {
+		// A root's body carries the manifest generated from the sim's topology.
+		children := map[int][]int{}
+		for n, i := range s.issues {
+			children[n] = i.children
+		}
+		dep.Body = buildTestManifestBody(number, children, func(n int) []int {
+			if member, ok := s.issues[n]; ok {
+				return member.blockedBy
+			}
+			return nil
+		})
+	}
+	return dep, nil
 }
 
 func (s *simTracker) ObserveDependencyIssue(ctx context.Context, _ domain.TrackerRepo, number int, expectedBase string) (ports.GitHubDependencyObservation, error) {
-	for _, kind := range []string{"issue", "blocked_by", "timeline"} {
+	for _, kind := range []string{"issue", "timeline"} {
 		if err := s.request(ctx, kind, number); err != nil {
 			return ports.GitHubDependencyObservation{}, err
 		}
@@ -300,11 +280,7 @@ func (s *simTracker) ObserveDependencyIssue(ctx context.Context, _ domain.Tracke
 			return ports.GitHubDependencyObservation{}, err
 		}
 	}
-	blockers := make([]ports.GitHubIssueReference, 0, len(issue.blockedBy))
-	for _, blocker := range issue.blockedBy {
-		blockers = append(blockers, s.ref(blocker))
-	}
-	return ports.GitHubDependencyObservation{Issue: s.dependencyIssue(issue), BlockedBy: blockers, Completion: simCompletion(issue, expectedBase)}, nil
+	return ports.GitHubDependencyObservation{Issue: s.dependencyIssue(issue), Completion: simCompletion(issue, expectedBase)}, nil
 }
 
 // simCompletion mirrors the adapter's completionEvidence decision table.

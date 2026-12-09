@@ -244,52 +244,21 @@ func (t *lazyTracker) CreateDependencyIssue(ctx context.Context, repo domain.Tra
 	return writer.CreateDependencyIssue(ctx, repo, title, body)
 }
 
+// UpdateIssueBody delegates a root issue body update.
+func (t *lazyTracker) UpdateIssueBody(ctx context.Context, repo domain.TrackerRepo, issue int, body string) (ports.GitHubDependencyIssue, error) {
+	writer, err := t.dependencyGraphWriter()
+	if err != nil {
+		return ports.GitHubDependencyIssue{}, err
+	}
+	return writer.UpdateIssueBody(ctx, repo, issue, body)
+}
+
 func (t *lazyTracker) FindDependencyIssuesByMarker(ctx context.Context, repo domain.TrackerRepo, marker string) ([]ports.GitHubDependencyIssue, error) {
 	writer, err := t.dependencyGraphWriter()
 	if err != nil {
 		return nil, err
 	}
 	return writer.FindDependencyIssuesByMarker(ctx, repo, marker)
-}
-
-func (t *lazyTracker) GetParentIssue(ctx context.Context, repo domain.TrackerRepo, issue int) (*ports.GitHubIssueReference, error) {
-	writer, err := t.dependencyGraphWriter()
-	if err != nil {
-		return nil, err
-	}
-	return writer.GetParentIssue(ctx, repo, issue)
-}
-
-func (t *lazyTracker) ListNativeBlockedBy(ctx context.Context, repo domain.TrackerRepo, issue int) ([]ports.GitHubIssueReference, error) {
-	writer, err := t.dependencyGraphWriter()
-	if err != nil {
-		return nil, err
-	}
-	return writer.ListNativeBlockedBy(ctx, repo, issue)
-}
-
-func (t *lazyTracker) AddSubIssue(ctx context.Context, repo domain.TrackerRepo, parentIssue int, subIssueDatabaseID int64) error {
-	writer, err := t.dependencyGraphWriter()
-	if err != nil {
-		return err
-	}
-	return writer.AddSubIssue(ctx, repo, parentIssue, subIssueDatabaseID)
-}
-
-func (t *lazyTracker) AddBlockedBy(ctx context.Context, repo domain.TrackerRepo, issue int, blockerDatabaseID int64) error {
-	writer, err := t.dependencyGraphWriter()
-	if err != nil {
-		return err
-	}
-	return writer.AddBlockedBy(ctx, repo, issue, blockerDatabaseID)
-}
-
-func (t *lazyTracker) ListSubIssues(ctx context.Context, repo domain.TrackerRepo, parentIssue int) ([]ports.GitHubIssueReference, error) {
-	dependencies, err := t.dependencyAdapter()
-	if err != nil {
-		return nil, err
-	}
-	return dependencies.ListSubIssues(ctx, repo, parentIssue)
 }
 
 func (t *lazyTracker) GetDependencyIssue(ctx context.Context, repo domain.TrackerRepo, issue int) (ports.GitHubDependencyIssue, error) {

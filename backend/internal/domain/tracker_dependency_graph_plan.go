@@ -182,6 +182,21 @@ type TrackerDependencyGraphPreview struct {
 	CreationOrder    []string                                `json:"creationOrder"`
 	Nodes            []TrackerDependencyGraphPlanPreviewNode `json:"nodes"`
 	Mutations        []TrackerDependencyGraphPlannedMutation `json:"mutations"`
+	// Manifest is the semantic summary of the single ao-dag root-body update.
+	Manifest TrackerDependencyGraphManifestPreview `json:"manifest"`
+}
+
+// TrackerDependencyGraphManifestPreview summarizes the manifest this plan
+// publishes. It is a semantic diff against a root with no manifest: every
+// member and prerequisite edge is an addition. Issue numbers of new nodes are
+// assigned at apply, so edges are shown by plan key in the preview nodes.
+type TrackerDependencyGraphManifestPreview struct {
+	Schema string `json:"schema"`
+	// RootBodySha256 identifies the root body the approval was computed
+	// against. Apply fails closed with a stale approval if it changed.
+	RootBodySha256 string `json:"rootBodySha256,omitempty"`
+	Members        int    `json:"members"`
+	Edges          int    `json:"edges"`
 }
 
 // TrackerDependencyGraphNodePrecondition is the bounded provider state seen
@@ -217,7 +232,7 @@ type TrackerDependencyGraphPlanPreviewNode struct {
 
 // TrackerDependencyGraphPlannedMutation names one additive provider change.
 type TrackerDependencyGraphPlannedMutation struct {
-	Kind           string `json:"kind" enum:"create_issue,add_parent,add_blocked_by,register_root"`
+	Kind           string `json:"kind" enum:"create_issue,publish_manifest,register_root"`
 	NodeKey        string `json:"nodeKey"`
 	RelatedNodeKey string `json:"relatedNodeKey,omitempty"`
 }
@@ -312,5 +327,10 @@ type TrackerDependencyGraphOperationResult struct {
 	IssueNumbers   map[string]int `json:"issueNumbers"`
 	LastError      string         `json:"lastError,omitempty"`
 	RepairRequired bool           `json:"repairRequired"`
-	UpdatedAt      time.Time      `json:"updatedAt"`
+	// ManifestBlock is the exact manifest block an operator must add to an
+	// existing root issue body before retrying apply. AO never rewrites an
+	// existing root body (GitHub has no conditional issue edit). It is set only
+	// while the operation is applying against an existing root.
+	ManifestBlock string    `json:"manifestBlock,omitempty"`
+	UpdatedAt     time.Time `json:"updatedAt"`
 }

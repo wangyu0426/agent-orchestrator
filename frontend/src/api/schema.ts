@@ -7626,6 +7626,12 @@ export interface components {
             snapshot?: components["schemas"]["ChatExcerptSnapshot"];
             sourceRole: string;
         };
+        DomainTrackerDependencyGraphManifestPreview: {
+            edges: number;
+            members: number;
+            rootBodySha256?: string;
+            schema: string;
+        };
         DomainTrackerDependencyRootFrontier: {
             blocked: number;
             children: number;
@@ -7659,6 +7665,13 @@ export interface components {
             rootsRetired: number;
             running: number;
             totalNodes: number;
+        };
+        DomainTrackerDependencySchedulerManifest: {
+            edges: number;
+            error?: string;
+            hash?: string;
+            nodes: number;
+            root: number;
         };
         EditConversationMessageRequest: {
             clientMessageId?: string;
@@ -10107,6 +10120,7 @@ export interface components {
                 [key: string]: number;
             } | null;
             lastError?: string;
+            manifestBlock?: string;
             operationId: string;
             planHash: string;
             projectId: string;
@@ -10146,7 +10160,7 @@ export interface components {
         };
         TrackerDependencyGraphPlannedMutation: {
             /** @enum {string} */
-            kind: "create_issue" | "add_parent" | "add_blocked_by" | "register_root";
+            kind: "create_issue" | "publish_manifest" | "register_root";
             nodeKey: string;
             relatedNodeKey?: string;
         };
@@ -10159,6 +10173,7 @@ export interface components {
             expiresAt: string;
             idempotencyKey: string;
             identity: string;
+            manifest: components["schemas"]["DomainTrackerDependencyGraphManifestPreview"];
             mutations: components["schemas"]["TrackerDependencyGraphPlannedMutation"][];
             nodes: components["schemas"]["TrackerDependencyGraphPlanPreviewNode"][];
             planHash: string;
@@ -10191,6 +10206,7 @@ export interface components {
         TrackerDependencyGraphRoot: {
             issue: number;
             issueState?: string;
+            manifestHash?: string;
             releaseAssignee: string;
             title?: string;
         };
@@ -10267,6 +10283,7 @@ export interface components {
             /** Format: date-time */
             finishedAt: string;
             frontier?: components["schemas"]["DomainTrackerDependencySchedulerFrontier"];
+            manifests: components["schemas"]["DomainTrackerDependencySchedulerManifest"][];
             observationCache: components["schemas"]["TrackerDependencySchedulerCacheStats"];
             /** Format: int64 */
             observeMillis: number;
@@ -10286,7 +10303,7 @@ export interface components {
         };
         TrackerDependencySchedulerReason: {
             /** @enum {string} */
-            code: "observation_failed" | "cycle_overdue" | "release_stalled" | "release_failures" | "candidate_backoff" | "root_suppressed" | "provider_rate_limited" | "ready_waiting" | "observation_near_budget" | "snapshot_incomplete" | "change_feed_failed";
+            code: "observation_failed" | "cycle_overdue" | "release_stalled" | "release_failures" | "candidate_backoff" | "root_suppressed" | "provider_rate_limited" | "ready_waiting" | "observation_near_budget" | "snapshot_incomplete" | "manifest_invalid" | "change_feed_failed";
             issue?: number;
             message: string;
         };

@@ -46,6 +46,10 @@ const (
 	// work for unfenced roots but published no snapshot because a configured
 	// root overlaps a fenced graph publication; graph freshness is stale.
 	TrackerDependencySchedulerSnapshotIncomplete TrackerDependencySchedulerReasonCode = "snapshot_incomplete"
+	// TrackerDependencySchedulerManifestInvalid means a configured root's
+	// ao-dag manifest is missing or invalid. That root publishes and releases
+	// nothing; healthy roots continue.
+	TrackerDependencySchedulerManifestInvalid TrackerDependencySchedulerReasonCode = "manifest_invalid"
 	// TrackerDependencySchedulerChangeFeedFailed means the change feed failed; freshness
 	// falls back to rolling rechecks and release revalidation.
 	TrackerDependencySchedulerChangeFeedFailed TrackerDependencySchedulerReasonCode = "change_feed_failed"
@@ -53,7 +57,7 @@ const (
 
 // TrackerDependencySchedulerReason is one health finding.
 type TrackerDependencySchedulerReason struct {
-	Code    TrackerDependencySchedulerReasonCode `json:"code" enum:"observation_failed,cycle_overdue,release_stalled,release_failures,candidate_backoff,root_suppressed,provider_rate_limited,ready_waiting,observation_near_budget,snapshot_incomplete,change_feed_failed"`
+	Code    TrackerDependencySchedulerReasonCode `json:"code" enum:"observation_failed,cycle_overdue,release_stalled,release_failures,candidate_backoff,root_suppressed,provider_rate_limited,ready_waiting,observation_near_budget,snapshot_incomplete,manifest_invalid,change_feed_failed"`
 	Message string                               `json:"message"`
 	Issue   int                                  `json:"issue,omitempty"`
 }
@@ -106,6 +110,20 @@ type TrackerDependencySchedulerCycle struct {
 	ObservationCache TrackerDependencySchedulerCacheStats   `json:"observationCache"`
 	// Frontier is nil when the cycle failed before classification.
 	Frontier *TrackerDependencySchedulerFrontier `json:"frontier,omitempty"`
+	// Manifests reports each configured root's manifest as read this cycle.
+	Manifests []TrackerDependencySchedulerManifest `json:"manifests"`
+}
+
+// TrackerDependencySchedulerManifest is one configured root's ao-dag manifest
+// as read in a cycle. Hash is the semantic revision of a valid manifest; Error
+// is the safe parse/validation failure of an invalid one. The source is always
+// the root issue body.
+type TrackerDependencySchedulerManifest struct {
+	Root  int    `json:"root" minimum:"1"`
+	Hash  string `json:"hash,omitempty"`
+	Nodes int    `json:"nodes"`
+	Edges int    `json:"edges"`
+	Error string `json:"error,omitempty"`
 }
 
 // TrackerDependencySchedulerCacheStats reports the observation cache for one cycle.
@@ -117,8 +135,9 @@ type TrackerDependencySchedulerCacheStats struct {
 	FeedEvicted      int    `json:"feedEvicted"`
 	ReleaseEvicted   int    `json:"releaseEvicted"`
 	FeedStatus       string `json:"feedStatus" enum:"ok,unavailable,failed,overflow,skipped"`
-	StructureRetry   bool   `json:"structureRetry"`
-	Flushed          bool   `json:"flushed"`
+	// StructureRetry is always false: sub-issue structure is no longer read.
+	StructureRetry bool `json:"structureRetry"`
+	Flushed        bool `json:"flushed"`
 }
 
 // TrackerDependencySchedulerCandidate is one pending READY issue.

@@ -32,16 +32,13 @@ const feedSkew = 2 * time.Minute
 // Invalidation (every path re-reads from GitHub; none trusts updated_at as a
 // guarantee):
 //   - Rolling recheck: each cycle evicts the RollingRechecks least recently
-//     verified entries, so every entry, including its sub-issue list, is fully
-//     re-observed at least every ceil(entries/RollingRechecks) cycles.
+//     verified entries, so every entry is fully re-observed at least every ceil(entries/RollingRechecks) cycles.
 //   - Change-feed hint: issues GitHub reports as updated after the cached copy,
 //     issues a changed pull request claims to close, and issues whose evidence
 //     names a changed pull request are evicted early. A missing hint never
 //     extends an entry's life beyond the rolling bound.
 //   - Strict release reads write through: a fresh terminal observation
 //     replaces the cached copy; a fresh non-terminal one evicts it.
-//   - Structure: a sub-issue walk that fails a tree policy while using cached
-//     child lists is retried once with live lists.
 //   - Scope: a repository, expected-base, or no-PR-policy change flushes the
 //     project; entries absent from a complete observation are pruned.
 type projectObservationCache struct {
@@ -64,8 +61,6 @@ type observationCacheKey struct {
 
 type cachedObservation struct {
 	observation ports.GitHubDependencyObservation
-	children    []ports.GitHubIssueReference
-	hasChildren bool
 	verifiedAt  time.Time
 }
 
@@ -78,7 +73,6 @@ type cacheCycleStats struct {
 	feedEvicted     int
 	releaseEvicted  int
 	feedStatus      string
-	structureRetry  bool
 	flushedByChange bool
 	// Root lifecycle (frontier.go): retired roots served without root reads,
 	// roots reactivated, and history nodes re-verified live this cycle.
@@ -187,14 +181,6 @@ func (c *projectObservationCache) applyChanges(changes []ports.GitHubIssueChange
 		if node, ok := c.nodes[change.Number]; ok && change.UpdatedAt.After(node.observation.Issue.UpdatedAt) {
 			c.evictFeed(change.Number)
 		}
-		// The changed issue may have moved between parents; re-list any
-		// cached parent that currently claims it.
-		for _, node := range c.nodes {
-			if node.hasChildren && containsReference(node.children, change.Number) {
-				c.dirty[change.Number] = true
-				node.children, node.hasChildren = nil, false
-			}
-		}
 	}
 }
 
@@ -240,44 +226,21 @@ func (c *projectObservationCache) observation(issue int) (ports.GitHubDependency
 	return node.observation, true
 }
 
-func (c *projectObservationCache) children(parent int) ([]ports.GitHubIssueReference, bool) {
-	node, ok := c.nodes[parent]
-	if !ok || !node.hasChildren {
-		return nil, false
-	}
-	return append([]ports.GitHubIssueReference(nil), node.children...), true
-}
-
-func (c *projectObservationCache) setChildren(parent int, children []ports.GitHubIssueReference) {
-	if node, ok := c.nodes[parent]; ok {
-		node.children = append([]ports.GitHubIssueReference(nil), children...)
-		node.hasChildren = true
-	}
-}
-
-func (c *projectObservationCache) dropChildren() {
-	for _, node := range c.nodes {
-		node.children, node.hasChildren = nil, false
-	}
-}
-
 // put caches a complete live observation when it is verified terminal and
 // evicts any cached copy otherwise.
-func (c *projectObservationCache) put(issue int, observation ports.GitHubDependencyObservation, children []ports.GitHubIssueReference, hasChildren bool, now time.Time) {
+func (c *projectObservationCache) put(issue int, observation ports.GitHubDependencyObservation, now time.Time) {
 	if !terminalObservation(observation, c.key.policy) {
 		delete(c.nodes, issue)
 		return
 	}
 	c.nodes[issue] = &cachedObservation{
 		observation: observation,
-		children:    append([]ports.GitHubIssueReference(nil), children...),
-		hasChildren: hasChildren,
 		verifiedAt:  now,
 	}
 }
 
 // refreshFromRelease writes strict release reads through to the cache. The
-// rolling verification time is kept so child lists are still re-listed on
+// rolling verification time is kept so entries are still re-verified on
 // schedule.
 func (c *projectObservationCache) refreshFromRelease(fresh map[int]ports.GitHubDependencyObservation) {
 	for issue, observation := range fresh {
@@ -303,13 +266,4 @@ func (c *projectObservationCache) prune(observed map[int]bool) {
 		}
 	}
 	c.stats.entries = len(c.nodes)
-}
-
-func containsReference(refs []ports.GitHubIssueReference, issue int) bool {
-	for _, ref := range refs {
-		if ref.Number == issue {
-			return true
-		}
-	}
-	return false
 }

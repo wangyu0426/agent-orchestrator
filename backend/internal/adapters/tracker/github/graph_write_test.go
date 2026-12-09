@@ -3,12 +3,14 @@ package github
 import (
 	"encoding/json"
 	"net/http"
+	"strings"
 	"testing"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 )
 
-func TestDependencyGraphWriterUsesNarrowAdditiveGitHubEndpoints(t *testing.T) {
+func TestDependencyGraphWriterUsesNarrowGitHubEndpoints(t *testing.T) {
 	f := newFakeGH(t)
 	f.on("GET", "/user", func(w http.ResponseWriter, _ *http.Request) { writeJSON(t, w, map[string]any{"login": "alice"}) })
 	f.on("GET", "/repos/acme/demo/collaborators/alice/permission", func(w http.ResponseWriter, _ *http.Request) { writeJSON(t, w, map[string]any{"permission": "write"}) })
@@ -26,31 +28,15 @@ func TestDependencyGraphWriterUsesNarrowAdditiveGitHubEndpoints(t *testing.T) {
 			"repository_url": "https://api.github.com/repos/acme/demo", "assignees": []any{},
 		})
 	})
-	f.on("GET", "/repos/acme/demo/issues/200/parent", func(w http.ResponseWriter, _ *http.Request) {
-		writeJSON(t, w, map[string]any{"number": 100, "repository_url": "https://api.github.com/repos/acme/demo"})
-	})
-	f.on("GET", "/repos/acme/demo/issues/200/dependencies/blocked_by", func(w http.ResponseWriter, _ *http.Request) {
-		writeJSON(t, w, []map[string]any{{"number": 99, "repository_url": "https://api.github.com/repos/acme/demo"}})
-	})
-	f.on("POST", "/repos/acme/demo/issues/100/sub_issues", func(w http.ResponseWriter, r *http.Request) {
+	f.on("PATCH", "/repos/acme/demo/issues/100", func(w http.ResponseWriter, r *http.Request) {
 		var body map[string]any
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			t.Fatal(err)
 		}
-		if len(body) != 1 || body["sub_issue_id"] != float64(2000) {
-			t.Fatalf("sub-issue request body = %#v; replace_parent must be omitted", body)
+		if len(body) != 1 || body["body"] != "new body" {
+			t.Fatalf("issue update body = %#v; want only body", body)
 		}
-		w.WriteHeader(http.StatusNoContent)
-	})
-	f.on("POST", "/repos/acme/demo/issues/200/dependencies/blocked_by", func(w http.ResponseWriter, r *http.Request) {
-		var body map[string]any
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-			t.Fatal(err)
-		}
-		if len(body) != 1 || body["issue_id"] != float64(990) {
-			t.Fatalf("blocked-by request body = %#v", body)
-		}
-		w.WriteHeader(http.StatusNoContent)
+		writeJSON(t, w, map[string]any{"id": 1000, "number": 100, "body": "new body", "state": "open", "repository_url": "https://api.github.com/repos/acme/demo"})
 	})
 
 	tracker := newTrackerForTest(t, f)
@@ -68,19 +54,34 @@ func TestDependencyGraphWriterUsesNarrowAdditiveGitHubEndpoints(t *testing.T) {
 	if err != nil || created.Number != 200 || created.DatabaseID != 2000 || len(created.Assignees) != 0 {
 		t.Fatalf("CreateDependencyIssue = %#v, %v", created, err)
 	}
-	parent, err := tracker.GetParentIssue(ctx(), repo, 200)
+	updated, err := tracker.UpdateIssueBody(ctx(), repo, 100, "new body")
+	if err != nil || updated.Number != 100 || updated.Body != "new body" {
+		t.Fatalf("UpdateIssueBody = %#v, %v", updated, err)
+	}
+	for _, call := range f.calls() {
+		if strings.Contains(call.Path, "sub_issues") || strings.Contains(call.Path, "blocked_by") || strings.HasSuffix(call.Path, "/parent") {
+			t.Fatalf("unexpected native graph request %s %s", call.Method, call.Path)
+		}
+	}
+}
+
+func TestNativeGraphReadsAreReadOnlyMigrationOnly(t *testing.T) {
+	f := newFakeGH(t)
+	f.on("GET", "/repos/acme/demo/issues/200/parent", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(t, w, map[string]any{"number": 100, "repository_url": "https://api.github.com/repos/acme/demo"})
+	})
+	f.on("GET", "/repos/acme/demo/issues/200/dependencies/blocked_by", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(t, w, []map[string]any{{"number": 99, "repository_url": "https://api.github.com/repos/acme/demo"}})
+	})
+	var reader ports.GitHubNativeGraphReader = newTrackerForTest(t, f)
+	repo := testGitHubRepo()
+	parent, err := reader.GetParentIssue(ctx(), repo, 200)
 	if err != nil || parent == nil || parent.Number != 100 {
 		t.Fatalf("GetParentIssue = %#v, %v", parent, err)
 	}
-	blocked, err := tracker.ListNativeBlockedBy(ctx(), repo, 200)
+	blocked, err := reader.ListNativeBlockedBy(ctx(), repo, 200)
 	if err != nil || len(blocked) != 1 || blocked[0].Number != 99 {
 		t.Fatalf("ListNativeBlockedBy = %#v, %v", blocked, err)
-	}
-	if err := tracker.AddSubIssue(ctx(), repo, 100, created.DatabaseID); err != nil {
-		t.Fatalf("AddSubIssue: %v", err)
-	}
-	if err := tracker.AddBlockedBy(ctx(), repo, 200, 990); err != nil {
-		t.Fatalf("AddBlockedBy: %v", err)
 	}
 }
 

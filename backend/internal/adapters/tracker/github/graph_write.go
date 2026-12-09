@@ -142,75 +142,36 @@ func (t *Tracker) FindDependencyIssuesByMarker(ctx context.Context, repo domain.
 	return out, nil
 }
 
-// GetParentIssue returns the native GitHub parent edge, if one exists.
-func (t *Tracker) GetParentIssue(ctx context.Context, repo domain.TrackerRepo, issue int) (*ports.GitHubIssueReference, error) {
+// UpdateIssueBody replaces only the Markdown body of one issue and returns the
+// server-confirmed result. The caller verifies the returned body; GitHub
+// offers no conditional or cross-resource atomic update, so concurrent edits
+// are detected by the caller's read-back, never assumed absent.
+func (t *Tracker) UpdateIssueBody(ctx context.Context, repo domain.TrackerRepo, issue int, body string) (ports.GitHubDependencyIssue, error) {
 	owner, repoName, err := trackerRepoParts(repo)
 	if err != nil {
-		return nil, err
+		return ports.GitHubDependencyIssue{}, err
 	}
 	if issue <= 0 {
-		return nil, errors.New("github tracker: issue number must be positive")
+		return ports.GitHubDependencyIssue{}, errors.New("github tracker: issue number must be positive")
 	}
-	body, _, _, err := t.dependencyGET(ctx, fmt.Sprintf("/repos/%s/%s/issues/%d/parent", owner, repoName, issue))
-	if errors.Is(err, ErrNotFound) {
-		return nil, nil
+	if len(body) > domain.MaxTrackerDependencyRootBodyBytes {
+		return ports.GitHubDependencyIssue{}, errors.New("github tracker: issue body exceeds the bounded root body limit")
 	}
+	response, err := t.do(ctx, http.MethodPatch, fmt.Sprintf("/repos/%s/%s/issues/%d", owner, repoName, issue), struct {
+		Body string `json:"body"`
+	}{Body: body})
 	if err != nil {
-		return nil, err
+		return ports.GitHubDependencyIssue{}, err
 	}
 	var raw ghDependencyIssue
-	if err := json.Unmarshal(body, &raw); err != nil {
-		return nil, fmt.Errorf("github tracker: decode parent issue: %w", err)
+	if err := json.Unmarshal(response, &raw); err != nil {
+		return ports.GitHubDependencyIssue{}, fmt.Errorf("github tracker: decode updated issue: %w", err)
 	}
-	ref, err := dependencyRef(raw.Repository, raw.Number)
-	if err != nil || !sameRepository(ref.Repository, owner+"/"+repoName) {
-		return nil, errors.New("github tracker: parent response has an unexpected or incomplete repository")
+	ref, refErr := dependencyRef(raw.Repository, raw.Number)
+	if raw.Number != issue || raw.PullRequest != nil || refErr != nil || !sameRepository(ref.Repository, owner+"/"+repoName) {
+		return ports.GitHubDependencyIssue{}, errors.New("github tracker: update response did not confirm the requested issue")
 	}
-	return &ref, nil
-}
-
-// ListNativeBlockedBy reads only GitHub's native dependency endpoint. Unlike
-// ObserveDependencyIssue it never falls back to body syntax, because an apply
-// operation must verify native graph publication.
-func (t *Tracker) ListNativeBlockedBy(ctx context.Context, repo domain.TrackerRepo, issue int) ([]ports.GitHubIssueReference, error) {
-	owner, repoName, err := trackerRepoParts(repo)
-	if err != nil {
-		return nil, err
-	}
-	if issue <= 0 {
-		return nil, errors.New("github tracker: issue number must be positive")
-	}
-	return t.listBlockedBy(ctx, owner, repoName, issue)
-}
-
-// AddSubIssue adds a native GitHub parent edge without setting replace_parent.
-func (t *Tracker) AddSubIssue(ctx context.Context, repo domain.TrackerRepo, parentIssue int, subIssueDatabaseID int64) error {
-	owner, repoName, err := trackerRepoParts(repo)
-	if err != nil {
-		return err
-	}
-	if parentIssue <= 0 || subIssueDatabaseID <= 0 {
-		return errors.New("github tracker: parent issue and sub-issue database id must be positive")
-	}
-	_, err = t.do(ctx, http.MethodPost, fmt.Sprintf("/repos/%s/%s/issues/%d/sub_issues", owner, repoName, parentIssue), struct {
-		SubIssueID int64 `json:"sub_issue_id"`
-	}{SubIssueID: subIssueDatabaseID})
-	return err
-}
-
-// AddBlockedBy adds a native blocked-by edge using the GitHub issue database id.
-func (t *Tracker) AddBlockedBy(ctx context.Context, repo domain.TrackerRepo, issue int, blockerDatabaseID int64) error {
-	owner, repoName, err := trackerRepoParts(repo)
-	if err != nil {
-		return err
-	}
-	if issue <= 0 || blockerDatabaseID <= 0 {
-		return errors.New("github tracker: issue and blocker database id must be positive")
-	}
-	_, err = t.do(ctx, http.MethodPost, fmt.Sprintf("/repos/%s/%s/issues/%d/dependencies/blocked_by", owner, repoName, issue), struct {
-		IssueID int64 `json:"issue_id"`
-	}{IssueID: blockerDatabaseID})
-	return err
+	return dependencyIssueFromGH(raw), nil
 }
 
 func validLogin(login string) bool {

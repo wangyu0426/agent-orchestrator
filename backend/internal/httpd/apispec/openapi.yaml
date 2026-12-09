@@ -22153,6 +22153,21 @@ components:
       - selection
       - sourceRole
       type: object
+    DomainTrackerDependencyGraphManifestPreview:
+      properties:
+        edges:
+          type: integer
+        members:
+          type: integer
+        rootBodySha256:
+          type: string
+        schema:
+          type: string
+      required:
+      - schema
+      - members
+      - edges
+      type: object
     DomainTrackerDependencyRootFrontier:
       properties:
         blocked:
@@ -22248,6 +22263,24 @@ components:
       - reactivated
       - refreshed
       - roots
+      type: object
+    DomainTrackerDependencySchedulerManifest:
+      properties:
+        edges:
+          type: integer
+        error:
+          type: string
+        hash:
+          type: string
+        nodes:
+          type: integer
+        root:
+          minimum: 1
+          type: integer
+      required:
+      - root
+      - nodes
+      - edges
       type: object
     EditConversationMessageRequest:
       properties:
@@ -28592,6 +28625,8 @@ components:
           - "null"
         lastError:
           type: string
+        manifestBlock:
+          type: string
         operationId:
           type: string
         planHash:
@@ -28720,8 +28755,7 @@ components:
         kind:
           enum:
           - create_issue
-          - add_parent
-          - add_blocked_by
+          - publish_manifest
           - register_root
           type: string
         nodeKey:
@@ -28753,6 +28787,8 @@ components:
           type: string
         identity:
           type: string
+        manifest:
+          $ref: '#/components/schemas/DomainTrackerDependencyGraphManifestPreview'
         mutations:
           items:
             $ref: '#/components/schemas/TrackerDependencyGraphPlannedMutation'
@@ -28786,6 +28822,7 @@ components:
       - creationOrder
       - nodes
       - mutations
+      - manifest
       type: object
     TrackerDependencyGraphRecoveryAudit:
       properties:
@@ -28863,6 +28900,8 @@ components:
           minimum: 1
           type: integer
         issueState:
+          type: string
+        manifestHash:
           type: string
         releaseAssignee:
           type: string
@@ -29058,6 +29097,10 @@ components:
           type: string
         frontier:
           $ref: '#/components/schemas/DomainTrackerDependencySchedulerFrontier'
+        manifests:
+          items:
+            $ref: '#/components/schemas/DomainTrackerDependencySchedulerManifest'
+          type: array
         observationCache:
           $ref: '#/components/schemas/TrackerDependencySchedulerCacheStats'
         observeMillis:
@@ -29103,6 +29146,7 @@ components:
       - deferred
       - stalledCycles
       - observationCache
+      - manifests
       type: object
     TrackerDependencySchedulerReason:
       properties:
@@ -29118,6 +29162,7 @@ components:
           - ready_waiting
           - observation_near_budget
           - snapshot_incomplete
+          - manifest_invalid
           - change_feed_failed
           type: string
         issue:

@@ -14,7 +14,7 @@ const (
 	// by full observation) before it is retired from per-cycle root reads.
 	DefaultRootRetireAfter = 15 * time.Minute
 	// DefaultRootAuditInterval bounds how long a retired root's structure
-	// (its sub-issue list and dependency edges) may go unverified. It is the
+	// (its manifest membership and edges) may go unverified. It is the
 	// worst-case detection latency for a change the change feed did not report.
 	DefaultRootAuditInterval = 30 * time.Minute
 )
@@ -30,8 +30,8 @@ const (
 //
 // A retired root keeps its frozen snapshot, so graph publication, cross-root
 // overlap checks and dependency classification still see its full history, but
-// the cycle skips the root issue read, release-assignee validation and the
-// root sub-issue listing. The frozen snapshot is a scheduling hint only:
+// the cycle skips the root issue read (and its manifest parse), release-assignee validation and the
+// manifest read. The frozen snapshot is a scheduling hint only:
 // releases are always strictly revalidated against fresh reads, and retired
 // roots can release nothing because every child is DONE.
 //
@@ -74,19 +74,10 @@ func (c *projectObservationCache) reactivate(root int, reason string, now time.T
 	if lc.state == domain.TrackerDependencyRootRetired {
 		c.stats.reactivated++
 	}
-	// Cached sub-issue lists of the root's members may predate a silent
-	// append or move; the walk this cycle must list them live. Completion
-	// evidence stays cached. If the walk does not finish (budget, provider
-	// failure) the lists stay dropped, and the root cannot re-retire until a
-	// later cycle completes a full live observation: an unsuccessful audit is
-	// never recorded as a completed one (lastVerifiedAt only advances then).
-	if lc.frozen != nil {
-		for issue := range lc.frozen.children {
-			if node, ok := c.nodes[issue]; ok {
-				node.children, node.hasChildren = nil, false
-			}
-		}
-	}
+	// The root's manifest is re-read and re-parsed live this cycle; completion
+	// evidence stays cached. A root cannot re-retire until a later cycle
+	// completes a full live observation: an unsuccessful audit is never
+	// recorded as a completed one (lastVerifiedAt only advances then).
 	lc.state, lc.frozen, lc.completeSince = domain.TrackerDependencyRootActive, nil, time.Time{}
 	lc.reason, lc.reactivatedAt = reason, now
 }
@@ -94,7 +85,7 @@ func (c *projectObservationCache) reactivate(root int, reason string, now time.T
 // retainRoot returns the frozen snapshot of a retired root when it is still
 // valid, re-verifying history nodes the rolling recheck rolled out of the
 // cache. It reactivates the root and reports false otherwise.
-func (o *Observer) retainRoot(ctx context.Context, cache *projectObservationCache, source graphSource, root int, snapshotID string, active map[string]bool, repo domain.TrackerRepo, now time.Time) (rootSnapshot, bool) {
+func (o *Observer) retainRoot(ctx context.Context, cache *projectObservationCache, observe observeFunc, root int, snapshotID string, active map[string]bool, repo domain.TrackerRepo, now time.Time) (rootSnapshot, bool) {
 	lc := cache.lifecycle[root]
 	if lc == nil || lc.state != domain.TrackerDependencyRootRetired || lc.frozen == nil {
 		return rootSnapshot{}, false
@@ -130,11 +121,14 @@ func (o *Observer) retainRoot(ctx context.Context, cache *projectObservationCach
 			graph[issue] = observation
 		}
 		for _, issue := range missing {
-			observation, err := source.observe(ctx, issue)
+			observation, err := observe(ctx, issue)
 			if err != nil {
 				reason = "refresh_failed"
 				break
 			}
+			// The root's manifest is unchanged (the change feed did not report
+			// it), so the history node keeps its frozen prerequisites.
+			observation.BlockedBy = frozen.graph[issue].BlockedBy
 			if _, cached := cache.nodes[issue]; !cached {
 				reason = "evidence_invalidated"
 				break

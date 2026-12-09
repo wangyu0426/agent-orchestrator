@@ -16,7 +16,6 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/observe"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
-	"github.com/aoagents/agent-orchestrator/backend/internal/subissuetree"
 )
 
 const configuredRootDiscoveryReason = "configured root issues are discovery scopes and are not released"
@@ -288,11 +287,10 @@ func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord
 	if err := cache.beginCycle(scanCtx, dependencyTracker, repo, o.rollingRechecks, now); err != nil {
 		return fmt.Errorf("observation change feed: %w", err)
 	}
+	// Tracker observations carry completion evidence only; prerequisites are
+	// attached per root from the manifests (manifestSet.attach).
 	cycleReads := make(map[int]ports.GitHubDependencyObservation)
-	walked := make(map[int][]ports.GitHubIssueReference)
-	usedCachedChildren := false
-	var source graphSource
-	source.observe = func(ctx context.Context, issue int) (ports.GitHubDependencyObservation, error) {
+	observeEvidence := func(ctx context.Context, issue int) (ports.GitHubDependencyObservation, error) {
 		if observation, ok := cycleReads[issue]; ok {
 			return observation, nil
 		}
@@ -305,29 +303,8 @@ func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord
 			return observation, err
 		}
 		cycleReads[issue] = observation
-		children, hasChildren := walked[issue]
-		cache.put(issue, observation, children, hasChildren, o.clock().UTC())
+		cache.put(issue, observation, o.clock().UTC())
 		return observation, nil
-	}
-	source.listChildren = func(ctx context.Context, parent int) ([]ports.GitHubIssueReference, error) {
-		if !configuredRootIssues[parent] {
-			// Observe each tree node as the walk reaches it, so every read is
-			// cached as it happens and a cycle that exhausts its budget still
-			// makes progress toward a warm cache.
-			if _, err := source.observe(ctx, parent); err != nil {
-				return nil, fmt.Errorf("observe issue #%d: %w", parent, err)
-			}
-			if refs, ok := cache.children(parent); ok {
-				usedCachedChildren = true
-				return refs, nil
-			}
-		}
-		refs, err := dependencyTracker.ListSubIssues(ctx, repo, parent)
-		if err == nil {
-			walked[parent] = refs
-			cache.setChildren(parent, refs)
-		}
-		return refs, err
 	}
 	type configuredRootObservation struct {
 		config domain.TrackerDependencyRoot
@@ -336,6 +313,7 @@ func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord
 		// retained is a retired root's frozen snapshot (no root reads).
 		retained *rootSnapshot
 	}
+	manifests := newManifestSet()
 	// suppressed roots are still observed, so root membership and overlap
 	// checks stay complete, but release nothing this cycle.
 	suppressed := make(map[int]bool)
@@ -345,12 +323,18 @@ func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord
 			delete(cache.lifecycle, root)
 		}
 	}
-	// collectRoots is re-run after an ownership overlap reactivates retained
-	// roots, so each reactivated root is read, validated and walked live.
+	// collectRoots reads every active root once, parses its manifest, and
+	// takes a retired root's frozen manifest instead of reading it. It is
+	// re-run after an ownership overlap reactivates retained roots, so each
+	// reactivated root is read, parsed and rebuilt live.
 	collectRoots := func() error {
 		rootObservations = rootObservations[:0]
+		manifests = newManifestSet()
+		for root := range suppressed {
+			delete(suppressed, root)
+		}
 		for _, root := range cfg.DependencyRoots {
-			if frozen, ok := o.retainRoot(scanCtx, cache, source, root.Issue, snapshotID, active, repo, now); ok {
+			if frozen, ok := o.retainRoot(scanCtx, cache, observeEvidence, root.Issue, snapshotID, active, repo, now); ok {
 				fenced := false
 				if fence, ok := o.store.(interface {
 					IsTrackerDependencyGraphRootFenced(context.Context, string, int, string) (bool, error)
@@ -361,6 +345,7 @@ func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord
 					}
 				}
 				if !fenced {
+					manifests.valid[root.Issue] = frozen.rm
 					rootObservations = append(rootObservations, configuredRootObservation{config: root, issue: frozen.rootIssue, retained: &frozen})
 					continue
 				}
@@ -394,7 +379,13 @@ func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord
 					o.logger.Error("tracker dependency resolver: release assignee validation failed", "project", project.ID, "root", root.Issue, "assignee", root.ReleaseAssignee, "scope", "root", "err", err)
 				}
 			}
+			manifests.add(root.Issue, rootIssue.Body)
 			rootObservations = append(rootObservations, configuredRootObservation{config: root, issue: rootIssue, fenced: rootFenced})
+		}
+		cycle.manifests = manifests.summaries(cfg.DependencyRoots)
+		for _, root := range manifests.invalidRootNumbers() {
+			suppressed[root] = true
+			o.logger.Error("tracker dependency resolver: root manifest invalid; root releases nothing", "project", project.ID, "root", root, "reason", manifests.invalid[root])
 		}
 		return nil
 	}
@@ -414,16 +405,21 @@ func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord
 			if root.retained != nil {
 				snapshot = *root.retained
 			} else {
+				rm, ok := manifests.valid[root.config.Issue]
+				if !ok {
+					// Root-scoped failure: this root publishes and releases nothing and
+					// claims no issue; independent healthy roots continue.
+					continue
+				}
 				var err error
-				snapshot, err = buildRootSnapshotFrom(scanCtx, source, repo, root.config.Issue, root.issue, snapshotID)
+				snapshot, err = buildRootSnapshotFrom(scanCtx, manifests.attach(root.config.Issue, repo.Native, observeEvidence), repo, root.config.Issue, root.issue, rm, snapshotID)
 				if err != nil {
 					return fmt.Errorf("root #%d observation failed: %w", root.config.Issue, err)
 				}
 			}
 			if root.fenced {
-				// Reading a fenced root's current children and their blocker closure
-				// lets us rule out overlapping roots. The fenced root is never
-				// classified, published, or used to release its own children.
+				// A fenced root is never classified, published, or used to release
+				// its own children; its manifest still rules out overlapping roots.
 				o.logger.Info("tracker dependency resolver: root fenced during graph publication", "project", project.ID, "root", root.config.Issue)
 				fencedSnapshots = append(fencedSnapshots, snapshot)
 			} else {
@@ -443,11 +439,10 @@ func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord
 		}
 		implicated = nil
 		all := append(append([]rootSnapshot{}, snapshots...), fencedSnapshots...)
-		if hasCrossRootMembership(all) {
+		if overlap := overlappingIssues(all); len(overlap) > 0 {
 			// A retained (frozen) root may be stale ownership evidence: if a
-			// DONE child silently moved to another root, only a live rebuild
-			// of the retired root can reconcile it.
-			overlap := overlappingIssues(all)
+			// member moved to another root's manifest, only a live read of the
+			// retired root can reconcile it.
 			for _, root := range rootObservations {
 				if root.retained == nil {
 					continue
@@ -460,34 +455,24 @@ func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord
 				}
 			}
 		}
-		if (usedCachedChildren || len(implicated) > 0) && hasCrossRootMembership(all) {
-			// Possibly a stale cached child list or frozen retired root;
-			// verify live before
-			// classifying the overlap as ambiguous ownership.
-			return &treeViolationError{msg: "issue appears under more than one configured root"}
+		if len(implicated) > 0 {
+			return errRetainedRootOverlap
 		}
 		return nil
 	}
 	if err := buildSnapshots(); err != nil {
-		var violation *treeViolationError
-		if !errors.As(err, &violation) || (!usedCachedChildren && len(implicated) == 0) {
+		if !errors.Is(err, errRetainedRootOverlap) {
 			return err
 		}
 		for _, root := range implicated {
 			cache.reactivate(root, "ownership_overlap", now)
 			o.logger.Info("tracker dependency resolver: root reactivated", "root", root, "reason", "ownership_overlap")
 		}
-		if len(implicated) > 0 {
-			if err := collectRoots(); err != nil {
-				return err
-			}
+		if err := collectRoots(); err != nil {
+			return err
 		}
-		// A cached child list may be stale (for example, a sub-issue moved
-		// between parents). Re-walk once with live lists before failing.
-		cache.dropChildren()
-		cache.stats.structureRetry = true
-		usedCachedChildren = false
-		if err := buildSnapshots(); err != nil {
+		implicated = nil
+		if err := buildSnapshots(); err != nil && !errors.Is(err, errRetainedRootOverlap) {
 			return err
 		}
 	}
@@ -617,7 +602,7 @@ func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord
 	}
 	frontier.RetainedRoots, frontier.Reactivated, frontier.Refreshed = cache.stats.retained, cache.stats.reactivated, cache.stats.refreshed
 	cycle.frontier = frontier
-	if snapshotStore, ok := o.store.(SnapshotStore); ok && !hasFencedRoot {
+	if snapshotStore, ok := o.store.(SnapshotStore); ok && !hasFencedRoot && len(manifests.invalid) == 0 {
 		defaultBranch := strings.TrimSpace(project.Config.WithDefaults().DefaultBranch)
 		if strings.EqualFold(defaultBranch, domain.DefaultBranchAuto) {
 			defaultBranch = domain.DefaultBranchAuto
@@ -649,6 +634,10 @@ func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord
 	if err != nil {
 		return err
 	}
+	if invalid := manifests.invalidRootNumbers(); len(invalid) > 0 {
+		cycle.partialReason = manifestFailure(invalid[0], manifests.invalid[invalid[0]])
+		return errors.New("one or more configured roots has a missing or invalid ao-dag manifest; project snapshot is incomplete")
+	}
 	if hasFencedRoot {
 		cycle.partialReason = "a configured root overlaps a fenced dependency graph publication"
 		return errors.New("one or more configured roots overlap a fenced dependency graph; project snapshot is incomplete")
@@ -656,22 +645,19 @@ func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord
 	return nil
 }
 
+// errRetainedRootOverlap reports that a frozen retired root overlaps another
+// root, so it must be re-read live before ownership is judged.
+var errRetainedRootOverlap = errors.New("retained root overlaps another configured root")
+
 type rootSnapshot struct {
 	root          int
 	snapshot      string
+	rm            rootManifest
 	rootIssue     ports.GitHubDependencyIssue
+	manifestHash  string
 	children      map[int]bool
 	parentByChild map[int]int
 	graph         map[int]ports.GitHubDependencyObservation
-}
-
-// observeFunc reads one issue's dependency observation.
-type observeFunc func(ctx context.Context, issue int) (ports.GitHubDependencyObservation, error)
-
-// graphSource supplies the sub-issue tree and node reads for one phase.
-type graphSource struct {
-	listChildren func(ctx context.Context, parent int) ([]ports.GitHubIssueReference, error)
-	observe      observeFunc
 }
 
 func directObserver(dependencies ports.GitHubDependencyTracker, repo domain.TrackerRepo, expectedBase string) observeFunc {
@@ -680,89 +666,21 @@ func directObserver(dependencies ports.GitHubDependencyTracker, repo domain.Trac
 	}
 }
 
-func buildRootSnapshot(ctx context.Context, dependencies ports.GitHubDependencyTracker, repo domain.TrackerRepo, root int, rootIssue ports.GitHubDependencyIssue, expectedBase, snapshot string) (rootSnapshot, error) {
-	return buildRootSnapshotFrom(ctx, graphSource{
-		listChildren: func(ctx context.Context, parent int) ([]ports.GitHubIssueReference, error) {
-			return dependencies.ListSubIssues(ctx, repo, parent)
-		},
-		observe: directObserver(dependencies, repo, expectedBase),
-	}, repo, root, rootIssue, snapshot)
-}
+// observeFunc reads one issue's dependency observation.
+type observeFunc func(ctx context.Context, issue int) (ports.GitHubDependencyObservation, error)
 
-func buildRootSnapshotFrom(ctx context.Context, source graphSource, repo domain.TrackerRepo, root int, rootIssue ports.GitHubDependencyIssue, snapshot string) (rootSnapshot, error) {
+// buildRootSnapshotFrom builds one root's graph from its manifest. observeIssue
+// must already attach manifest prerequisites.
+func buildRootSnapshotFrom(ctx context.Context, observeIssue observeFunc, repo domain.TrackerRepo, root int, rootIssue ports.GitHubDependencyIssue, rm rootManifest, snapshot string) (rootSnapshot, error) {
 	if rootIssue.IsPullRequest {
 		return rootSnapshot{}, fmt.Errorf("configured root #%d is a pull request", root)
 	}
-	walker := subissuetree.New(subissuetree.Policy{
-		Repository:            repo.Native,
-		MatchesRepository:     sameRepo,
-		MaxNodes:              domain.MaxTrackerDependencyIssuesPerRoot,
-		MaxDepth:              domain.MaxTrackerDependencyDepth,
-		RejectRootAsChild:     true,
-		RejectMultipleParents: true,
-	})
-	if err := walker.Walk(ctx, []int{root}, func(ctx context.Context, parent int) ([]ports.GitHubIssueReference, error) {
-		refs, err := source.listChildren(ctx, parent)
-		if err != nil {
-			return nil, fmt.Errorf("list sub-issues under #%d: %w", parent, err)
-		}
-		return refs, nil
-	}); err != nil {
-		var violation *subissuetree.Violation
-		if !errors.As(err, &violation) {
-			return rootSnapshot{}, err
-		}
-		switch {
-		case errors.Is(violation, subissuetree.ErrInvalidReference):
-			return rootSnapshot{}, treeViolation("unsupported or malformed child reference %s#%d", violation.Repository, violation.Child)
-		case errors.Is(violation, subissuetree.ErrRootCycle):
-			return rootSnapshot{}, treeViolation("sub-issue tree contains its own root #%d", root)
-		case errors.Is(violation, subissuetree.ErrDepthLimit):
-			return rootSnapshot{}, treeViolation("sub-issue tree exceeds maximum depth %d", domain.MaxTrackerDependencyDepth)
-		case errors.Is(violation, subissuetree.ErrMultipleParents):
-			return rootSnapshot{}, treeViolation("issue #%d appears under multiple parents #%d and #%d", violation.Child, violation.PriorParent, violation.Parent)
-		case errors.Is(violation, subissuetree.ErrNodeLimit):
-			return rootSnapshot{}, treeViolation("sub-issue tree exceeds maximum of %d issues", domain.MaxTrackerDependencyIssuesPerRoot)
-		default:
-			return rootSnapshot{}, &treeViolationError{msg: err.Error()}
-		}
-	}
-	tree := walker.Graph()
-	children := make(map[int]bool, len(tree.Nodes)-1)
-	for issue := range tree.Nodes {
-		if issue != root {
-			children[issue] = true
-		}
-	}
-	starts := sortedIssueNumbers(children)
-	graph, err := loadGraph(ctx, source.observe, repo, starts)
+	children, parentByChild := membershipOf(root, rm.manifest)
+	graph, err := loadGraph(ctx, observeIssue, repo, sortedIssueNumbers(children))
 	if err != nil {
 		return rootSnapshot{}, err
 	}
-	return rootSnapshot{root: root, snapshot: snapshot, rootIssue: rootIssue, children: children, parentByChild: tree.ParentByChild, graph: graph}, nil
-}
-
-// treeViolationError is a sub-issue tree policy failure. Its message is the
-// stable diagnostic surfaced in scan errors.
-type treeViolationError struct{ msg string }
-
-func (e *treeViolationError) Error() string { return e.msg }
-
-func treeViolation(format string, args ...any) error {
-	return &treeViolationError{msg: fmt.Sprintf(format, args...)}
-}
-
-func hasCrossRootMembership(snapshots []rootSnapshot) bool {
-	seen := make(map[int]bool)
-	for _, snapshot := range snapshots {
-		for issue := range snapshot.children {
-			if seen[issue] {
-				return true
-			}
-			seen[issue] = true
-		}
-	}
-	return false
+	return rootSnapshot{root: root, snapshot: snapshot, rootIssue: rootIssue, rm: rm, manifestHash: rm.hash, children: children, parentByChild: parentByChild, graph: graph}, nil
 }
 
 func sortedIssueNumbers(issues map[int]bool) []int {
@@ -977,18 +895,50 @@ func validCommitSHA(value string) bool {
 	return true
 }
 
+// Manifests is one observation of every configured root's ao-dag manifest.
+type Manifests struct{ set manifestSet }
+
+// ReadManifests reads each configured root once and parses its manifest. A
+// transport failure is returned as an error (callers fail closed); a missing
+// or invalid manifest is recorded per root and claims nothing.
+func ReadManifests(ctx context.Context, dependencies ports.GitHubDependencyTracker, repo domain.TrackerRepo, roots []int) (*Manifests, error) {
+	fresh, err := readFreshRoots(ctx, dependencies, repo, roots)
+	if err != nil {
+		return nil, err
+	}
+	return &Manifests{set: fresh.manifests}, nil
+}
+
 // CheckAdmission applies the same complete dependency graph to already
 // assigned issues. It is used by tracker intake so manual or App-created
 // assignment cannot bypass a newly added blocker.
-func CheckAdmission(ctx context.Context, dependencies ports.GitHubDependencyTracker, repo domain.TrackerRepo, issue int, expectedBase string, active map[string]bool) (Result, error) {
-	return CheckAdmissionWithPolicy(ctx, dependencies, repo, issue, expectedBase, active, domain.TrackerNoPRCompletionClosedCompleted)
+func CheckAdmission(ctx context.Context, dependencies ports.GitHubDependencyTracker, repo domain.TrackerRepo, manifests *Manifests, issue int, expectedBase string, active map[string]bool) (Result, error) {
+	return CheckAdmissionWithPolicy(ctx, dependencies, repo, manifests, issue, expectedBase, active, domain.TrackerNoPRCompletionClosedCompleted)
 }
 
 // CheckAdmissionWithPolicy applies dependency admission using the project's
-// explicit no-PR completion policy.
-func CheckAdmissionWithPolicy(ctx context.Context, dependencies ports.GitHubDependencyTracker, repo domain.TrackerRepo, issue int, expectedBase string, active map[string]bool, noPRPolicy domain.TrackerNoPRCompletionPolicy) (Result, error) {
+// explicit no-PR completion policy. Prerequisites come only from the
+// configured roots' manifests. An issue no valid root lists is an ordinary
+// issue with no prerequisites, unless some configured root's manifest is
+// invalid: that root might claim the issue, so admission fails closed.
+func CheckAdmissionWithPolicy(ctx context.Context, dependencies ports.GitHubDependencyTracker, repo domain.TrackerRepo, manifests *Manifests, issue int, expectedBase string, active map[string]bool, noPRPolicy domain.TrackerNoPRCompletionPolicy) (Result, error) {
 	if issue <= 0 {
 		return Result{State: StateError, Reason: "issue number must be positive"}, nil
+	}
+	if manifests == nil {
+		return Result{}, errors.New("root manifests were not read")
+	}
+	owners := manifests.set.owners(issue)
+	switch {
+	case len(owners) > 1:
+		return Result{State: StateError, Reason: "issue belongs to more than one configured root"}, nil
+	case len(owners) == 0 && len(manifests.set.invalid) > 0:
+		invalid := manifests.set.invalidRootNumbers()
+		return Result{State: StateError, Reason: "dependency membership cannot be verified: " + manifestFailure(invalid[0], manifests.set.invalid[invalid[0]])}, nil
+	}
+	root := 0
+	if len(owners) == 1 {
+		root = owners[0]
 	}
 	if expectedBase == "" {
 		var err error
@@ -997,7 +947,7 @@ func CheckAdmissionWithPolicy(ctx context.Context, dependencies ports.GitHubDepe
 			return Result{}, err
 		}
 	}
-	graph, err := loadGraph(ctx, directObserver(dependencies, repo, expectedBase), repo, []int{issue})
+	graph, err := loadGraph(ctx, manifests.set.attach(root, repo.Native, directObserver(dependencies, repo, expectedBase)), repo, []int{issue})
 	if err != nil {
 		return Result{}, err
 	}
@@ -1005,7 +955,8 @@ func CheckAdmissionWithPolicy(ctx context.Context, dependencies ports.GitHubDepe
 }
 
 // release strictly revalidates one candidate against GitHub: its root
-// membership (fresh parent chain) and its current prerequisite closure. Only
+// membership and prerequisites (freshly re-read root manifests) and its
+// current completion evidence. Only
 // if it is still a member, READY, open and unowned does it add the release
 // assignee. Nothing read during observation, and nothing cached across
 // cycles, can authorize an assignment.
@@ -1024,15 +975,30 @@ func (o *Observer) release(ctx context.Context, project domain.ProjectRecord, re
 		}
 		defer release()
 	}
-	reason, err := memo.verifyMembership(ctx, dependencies, repo, issue, candidate.root, configuredRoots)
+	fresh, err := readFreshRoots(ctx, dependencies, repo, sortedIssueNumbers(configuredRoots))
 	if err != nil {
-		return "", fmt.Errorf("recheck root membership: %w", err)
+		return "", fmt.Errorf("recheck root manifests: %w", err)
 	}
-	if reason != "" {
+	if fence, ok := o.store.(interface {
+		IsTrackerDependencyGraphRootFenced(context.Context, string, int, string) (bool, error)
+	}); ok {
+		// Only the candidate's own root is fenced here: another root's open
+		// publication must not stop independent healthy roots. If that root
+		// also lists the candidate, verifyMembership reports shared ownership.
+		fenced, fenceErr := fence.IsTrackerDependencyGraphRootFenced(ctx, project.ID, candidate.root, fresh.bodies[candidate.root])
+		if fenceErr != nil {
+			return "", fmt.Errorf("root #%d publication fence unavailable: %w", candidate.root, fenceErr)
+		}
+		if fenced {
+			o.logger.Info("tracker dependency resolver: root fenced before release", "project", project.ID, "root", candidate.root, "issue", issue)
+			return releaseOutcomeFenced, nil
+		}
+	}
+	if reason := fresh.verifyMembership(issue, candidate.root); reason != "" {
 		o.logIssueResolution(project.ID, snapshot, candidate.root, issue, Result{State: StateError, Reason: reason})
 		return releaseOutcomeNotReady, nil
 	}
-	graph, err := loadGraph(ctx, memo.releaseObserver(dependencies, repo, expectedBase, issue), repo, []int{issue})
+	graph, err := loadGraph(ctx, fresh.manifests.attach(candidate.root, repo.Native, memo.releaseObserver(dependencies, repo, expectedBase, issue)), repo, []int{issue})
 	if err != nil {
 		return "", fmt.Errorf("recheck current dependency graph: %w", err)
 	}

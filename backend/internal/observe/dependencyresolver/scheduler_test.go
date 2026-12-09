@@ -425,15 +425,21 @@ func TestEveryCandidateRereadsSharedPrerequisitesAndParentChain(t *testing.T) {
 	if got := h.tracker.assigned(); !equalInts(got, incidentReady) {
 		t.Fatalf("assigned = %v, want all three lanes", got)
 	}
-	// #397 belongs to all three closures and #394 is every candidate's parent.
-	for _, key := range []string{"issue#397", "parent#394"} {
+	// #397 belongs to all three closures, and every candidate re-reads its
+	// root #394 manifest (the only topology source) fresh.
+	for _, key := range []string{"issue#397", "issue#394"} {
 		if reads[key] != len(incidentReady) {
 			t.Fatalf("release-phase reads of %s = %d, want one fresh read per candidate (%d); all reads: %v", key, reads[key], len(incidentReady), reads)
 		}
 	}
 	for _, lane := range incidentReady {
-		if reads["issue#"+strconv.Itoa(lane)] != 1 || reads["parent#"+strconv.Itoa(lane)] != 1 {
-			t.Fatalf("lane #%d reads: issue=%d parent=%d, want exactly one each", lane, reads["issue#"+strconv.Itoa(lane)], reads["parent#"+strconv.Itoa(lane)])
+		if reads["issue#"+strconv.Itoa(lane)] != 1 {
+			t.Fatalf("lane #%d reads: issue=%d, want exactly one", lane, reads["issue#"+strconv.Itoa(lane)])
+		}
+	}
+	for kind := range reads {
+		if strings.HasPrefix(kind, "parent#") || strings.HasPrefix(kind, "sub_issues#") || strings.HasPrefix(kind, "blocked_by#") {
+			t.Fatalf("release made a native topology read %q; reads: %v", kind, reads)
 		}
 	}
 }

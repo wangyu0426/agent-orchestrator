@@ -19,7 +19,7 @@ poller, or execution authority.
 Project selection reuses the existing catalog: list projects with
 `GET /api/v1/projects`, then pass the project ID. Root selection uses the roots
 the response lists (`roots`) and the `root` query parameter, which returns that
-issue plus everything reachable through `parent` and `blocked_by` edges (a
+issue plus everything reachable through `parent` (root membership) and `blocked_by` (manifest prerequisite) edges (a
 shared prerequisite appears once). An unknown root or issue is `404` once a complete graph exists (with no complete graph, a root-filtered snapshot is the same empty `200`); a
 malformed query is `400` (`INVALID_ROADMAP_QUERY`).
 

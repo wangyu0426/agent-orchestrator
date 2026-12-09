@@ -47,6 +47,7 @@ type cycleRecord struct {
 	partialReason   string
 	observeDoneAt   time.Time
 	observeRequests int64
+	manifests       []domain.TrackerDependencySchedulerManifest
 	release         releasePhaseResult
 	releaseErr      error
 	cache           cacheCycleStats
@@ -139,8 +140,9 @@ func (o *Observer) finishProjectCycle(ctx context.Context, projectID string, cyc
 		Entries: cycle.cache.entries, Hits: cycle.cache.hits, Misses: cycle.cache.misses,
 		RollingRechecked: cycle.cache.rollingEvicted, FeedEvicted: cycle.cache.feedEvicted,
 		ReleaseEvicted: cycle.cache.releaseEvicted, FeedStatus: cycle.cache.feedStatus,
-		StructureRetry: cycle.cache.structureRetry, Flushed: cycle.cache.flushedByChange,
+		Flushed: cycle.cache.flushedByChange,
 	}
+	summary.Manifests = append([]domain.TrackerDependencySchedulerManifest{}, cycle.manifests...)
 
 	summary.Frontier = cycle.frontier
 	candidates := o.publishedCandidates(projectID)
@@ -177,7 +179,7 @@ func (o *Observer) finishProjectCycle(ctx context.Context, projectID string, cyc
 		"cacheEntries", summary.ObservationCache.Entries, "cacheHits", summary.ObservationCache.Hits,
 		"cacheMisses", summary.ObservationCache.Misses, "rollingRechecked", summary.ObservationCache.RollingRechecked,
 		"feedEvicted", summary.ObservationCache.FeedEvicted, "releaseEvicted", summary.ObservationCache.ReleaseEvicted,
-		"feedStatus", summary.ObservationCache.FeedStatus, "structureRetry", summary.ObservationCache.StructureRetry,
+		"feedStatus", summary.ObservationCache.FeedStatus,
 		"err", summary.Error,
 	)
 }
@@ -361,6 +363,13 @@ func (o *Observer) healthReasons(status domain.TrackerDependencySchedulerStatus,
 	}
 	if cycle != nil && cycle.Outcome == domain.TrackerDependencySchedulerCyclePartial {
 		add(domain.TrackerDependencySchedulerSnapshotIncomplete, 0, "the last cycle published no snapshot (graph freshness is stale): %s", cycle.Error)
+	}
+	if cycle != nil {
+		for _, manifest := range cycle.Manifests {
+			if manifest.Error != "" {
+				add(domain.TrackerDependencySchedulerManifestInvalid, manifest.Root, "root #%d has no valid ao-dag manifest; it releases nothing: %s", manifest.Root, manifest.Error)
+			}
+		}
 	}
 	if cycle != nil && cycle.ObservationCache.FeedStatus == feedStatusFailed {
 		add(domain.TrackerDependencySchedulerChangeFeedFailed, 0, "change feed failed; cached history relies on rolling rechecks and release revalidation")
