@@ -754,10 +754,7 @@ func (s *resolverFakeStore) ListProjects(context.Context) ([]domain.ProjectRecor
 // servedManifestHash is the hash of the manifest the fake currently serves for
 // a root, read without counting requests or firing test hooks.
 func (f *resolverFakeTracker) servedManifestHash(root int) string {
-	reads, listCalls, entered, after := f.rootReads[root], f.listCalls, f.entered, f.afterListSubIssues
-	f.entered, f.afterListSubIssues = nil, nil
-	issue, err := f.GetDependencyIssue(context.Background(), testRepo(), root)
-	f.rootReads[root], f.listCalls, f.entered, f.afterListSubIssues = reads, listCalls, entered, after
+	issue, _, err := f.servedIssue(root)
 	if err != nil {
 		return ""
 	}
@@ -838,17 +835,27 @@ func (f *resolverFakeTracker) GetDependencyIssue(_ context.Context, _ domain.Tra
 		}
 		<-f.unblock
 	}
+	value, generated, err := f.servedIssue(issue)
+	if generated {
+		f.listCalls++
+	}
+	return value, err
+}
+
+// servedIssue computes the issue the fake serves. It only reads fake state, so
+// it is safe to call without counting a request or firing a test hook;
+// generated reports that the manifest body was synthesized from the topology.
+func (f *resolverFakeTracker) servedIssue(issue int) (value ports.GitHubDependencyIssue, generated bool, err error) {
 	value, ok := f.issues[issue]
 	if !ok {
-		return ports.GitHubDependencyIssue{}, errors.New("missing issue")
+		return ports.GitHubDependencyIssue{}, false, errors.New("missing issue")
 	}
 	if err := f.subIssueErrors[issue]; err != nil {
-		return ports.GitHubDependencyIssue{}, err
+		return ports.GitHubDependencyIssue{}, false, err
 	}
 	if body, override := f.rootBodies[issue]; override {
 		value.Body = body
 	} else if _, isParent := f.children[issue]; (isParent || issue == 100) && !strings.Contains(value.Body, dagmanifest.BeginMarker) {
-		f.listCalls++
 		manifestBody := buildTestManifestBody(issue, f.childNumbers(), func(n int) []int { return f.blockerNumbers(n) })
 		if value.Body != "" {
 			// Keep the issue's own prose (for example a creation marker) and
@@ -857,8 +864,9 @@ func (f *resolverFakeTracker) GetDependencyIssue(_ context.Context, _ domain.Tra
 			manifestBody = value.Body + "\n\n" + block
 		}
 		value.Body = manifestBody
+		generated = true
 	}
-	return value, nil
+	return value, generated, nil
 }
 
 func (f *resolverFakeTracker) childNumbers() map[int][]int {
