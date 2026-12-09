@@ -118,9 +118,44 @@ func (s manifestSet) attach(root int, repository string, observe observeFunc) ob
 			observation.Completion.Error = sharedOwnershipReason
 			return observation, nil
 		}
+		if reason := s.unverifiedExternal(issue); reason != "" {
+			// No trusted manifest owns this issue, and some configured root is
+			// unapproved, malformed or missing: that root might own it, and its
+			// untrusted body cannot say with which prerequisites. Treating it as an
+			// edge-less external would let a dependent root's approved graph release
+			// work whose real prerequisites were hidden by an unauthorized edit, so
+			// it is an evidence conflict (ERROR) until the owner's graph is trusted.
+			observation.BlockedBy = nil
+			observation.Completion.Error = reason
+			return observation, nil
+		}
 		observation.BlockedBy = s.prerequisites(root, issue, repository)
 		return observation, nil
 	}
+}
+
+// unverifiedExternalReason is recorded on an issue no trusted manifest owns
+// while a configured root cannot be trusted.
+const unverifiedExternalReason = "prerequisite ownership cannot be verified"
+
+// unverifiedExternal returns a non-empty reason when issue is not owned by any
+// valid (approved) root and at least one configured root is invalid or
+// unapproved, so it cannot be treated as an unrestricted evidence-only
+// external. A configured root issue itself is never a member and keeps its
+// evidence-only treatment. With every root valid this is always empty, so
+// declared externals keep working and independent healthy roots are unaffected.
+func (s manifestSet) unverifiedExternal(issue int) string {
+	if len(s.invalid) == 0 || len(s.owners(issue)) > 0 {
+		return ""
+	}
+	if _, root := s.valid[issue]; root {
+		return ""
+	}
+	if _, root := s.invalid[issue]; root {
+		return ""
+	}
+	invalid := s.invalidRootNumbers()
+	return fmt.Sprintf("%s: %s", unverifiedExternalReason, manifestFailure(invalid[0], s.invalid[invalid[0]]))
 }
 
 // membershipOf builds the flat parent map used by the graph read model.

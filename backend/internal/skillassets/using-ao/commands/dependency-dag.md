@@ -155,6 +155,10 @@ preview/apply pins its own approved revision.
   AO dispatches, during observation, release or ordinary intake.
 - While any configured root is invalid, no new graph snapshot is published and
   issues that no valid root owns are not admitted (membership cannot be proven).
+- While a root is unapproved or invalid, another root's prerequisite that no
+  approved manifest owns is held (`ERROR`, "prerequisite ownership cannot be
+  verified") rather than treated as a free external, so an unauthorized edit
+  cannot unblock a dependent root. Roots without such prerequisites keep going.
 - A member under two roots, or a prerequisite owned by two roots, is `ERROR`.
 - Every release re-reads all root bodies fresh and revalidates the candidate;
   a root edited mid-release is not released against the stale graph.

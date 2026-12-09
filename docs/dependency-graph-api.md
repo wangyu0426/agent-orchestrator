@@ -156,7 +156,16 @@ healthy root keeps progressing. An invalid root claims no issue, so its
 members cannot be released through another root. Tracker intake treats a
 non-member as an ordinary issue only while every configured root is valid; if
 any root manifest is invalid, intake admission of non-members fails closed
-because membership cannot be proven. Every release attempt re-reads all root
+because membership cannot be proven. An untrusted root also cannot unblock
+another root: while any configured root is invalid or unapproved, a prerequisite
+that no trusted (approved) manifest owns is not treated as an edge-less
+evidence-only external, because the untrusted root might own it and its edges
+cannot be trusted. Such a prerequisite is `ERROR` (reason `prerequisite ownership
+cannot be verified`), so dependents in healthy roots are held in observation,
+fresh pre-assignment revalidation and ordinary intake alike, from the live root
+reads and independent of any cache. Roots with no such prerequisite keep
+progressing, and everything recovers once the approved graph is restored or the
+owner approves the new revision. Every release attempt re-reads all root
 bodies fresh and releases only if the candidate is still a member of exactly
 one valid root and its closure is unchanged. The last good graph stays
 readable as stale data (`freshness: stale`).
