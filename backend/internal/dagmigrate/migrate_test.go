@@ -213,3 +213,22 @@ func TestExternalPrerequisiteWithNativeBlockersBlocksCutover(t *testing.T) {
 		t.Fatalf("an external owned by an audited root was rejected: %#v", r)
 	}
 }
+
+// A session-bearing issue that moves from one root to another must be reported
+// even when the destination root has no manifest yet and the source root's
+// valid manifest still lists it.
+func TestSessionOwnerTransferToRootWithoutManifestIsReported(t *testing.T) {
+	f := fixture394()
+	// Root 213's manifest still lists #397; natively #397 now belongs to 394.
+	root := f.issues[213]
+	root.Body = dagmanifest.Manifest{Nodes: map[int][]int{214: {}, 397: {}}}.Block()
+	f.issues[213] = root
+	report := Run(context.Background(), f, Input{Repo: repo, Roots: []int{394, 213}, Sessions: map[int][]string{397: {"s-1"}}})
+	if report.Ready || len(report.Conflicts) == 0 {
+		t.Fatalf("owner transfer not reported: %#v", report)
+	}
+	// Without sessions the same drift is only a diff, not an ownership conflict.
+	if r := Run(context.Background(), f, Input{Repo: repo, Roots: []int{394, 213}}); len(r.Conflicts) != 0 {
+		t.Fatalf("unexpected conflicts without sessions: %v", r.Conflicts)
+	}
+}

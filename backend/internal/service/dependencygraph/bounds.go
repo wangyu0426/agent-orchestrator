@@ -31,8 +31,9 @@ func (p *Planner) validateProjectedResolverBounds(
 	if len(roots)+1 > domain.MaxTrackerDependencyRoots {
 		return resolverBoundsError("project would have %d dependency roots; maximum is %d", len(roots)+1, domain.MaxTrackerDependencyRoots)
 	}
-	projectIssues, projectEdges := 0, 0
-	owned := make(map[int]int)
+	manifests := make(map[int]dagmanifest.Manifest, len(roots))
+	order := make([]int, 0, len(roots))
+	owners := make(map[int][]int)
 	seenRoots := make(map[int]struct{}, len(roots))
 	for _, configured := range roots {
 		root := configured.Issue
@@ -54,11 +55,30 @@ func (p *Planner) validateProjectedResolverBounds(
 		if err != nil {
 			return resolverBoundsError("configured root #%d has no valid ao-dag manifest: %v", root, err)
 		}
+		manifests[root] = manifest
+		order = append(order, root)
 		for member := range manifest.Nodes {
-			owned[member] = root
+			owners[member] = append(owners[member], root)
 		}
-		projectIssues += len(manifest.Nodes) + len(manifest.External) + 1
-		projectEdges += len(manifest.Nodes) + manifest.EdgeCount()
+	}
+	owned := make(map[int]int, len(owners))
+	for member, rootsOwning := range owners {
+		owned[member] = rootsOwning[0]
+	}
+	// The resolver follows a prerequisite that is a member of another root
+	// through that root's manifest, so each root's observed graph is the
+	// transitive closure of its members across roots, not just its own nodes.
+	projectIssues, projectEdges := 0, 0
+	for _, root := range order {
+		issues, edges := rootClosure(root, manifests, owners)
+		if issues > domain.MaxTrackerDependencyIssuesPerRoot {
+			return resolverBoundsError("configured root #%d would observe %d issues across its prerequisites; maximum is %d per root", root, issues, domain.MaxTrackerDependencyIssuesPerRoot)
+		}
+		if edges > domain.MaxTrackerDependencyEdgesPerRoot {
+			return resolverBoundsError("configured root #%d would observe %d dependency edges; maximum is %d per root", root, edges, domain.MaxTrackerDependencyEdgesPerRoot)
+		}
+		projectIssues += issues + 1
+		projectEdges += len(manifests[root].Nodes) + edges
 		if projectIssues > domain.MaxTrackerDependencyIssuesPerProject {
 			return resolverBoundsError("configured roots would observe more than %d issues per project", domain.MaxTrackerDependencyIssuesPerProject)
 		}
@@ -72,6 +92,9 @@ func (p *Planner) validateProjectedResolverBounds(
 		}
 	}
 	members := len(plan.Nodes) - 1
+	if members > domain.MaxTrackerDependencyIssuesPerRoot {
+		return resolverBoundsError("planned root would observe %d issues; maximum is %d per root", members, domain.MaxTrackerDependencyIssuesPerRoot)
+	}
 	if members > dagmanifest.MaxNodes {
 		return resolverBoundsError("planned root would have %d members; maximum is %d", members, dagmanifest.MaxNodes)
 	}
@@ -85,4 +108,38 @@ func (p *Planner) validateProjectedResolverBounds(
 	}
 	_ = issueNumbers
 	return nil
+}
+
+// rootClosure counts the issues and prerequisite edges the resolver observes
+// for one root: its members and everything reachable through prerequisites,
+// where a prerequisite owned by exactly one other root contributes that root's
+// edges (an issue owned by several roots, or by none, contributes none).
+func rootClosure(root int, manifests map[int]dagmanifest.Manifest, owners map[int][]int) (issues, edges int) {
+	prerequisites := func(issue int) []int {
+		if deps, ok := manifests[root].Nodes[issue]; ok {
+			return deps
+		}
+		if rootsOwning := owners[issue]; len(rootsOwning) == 1 {
+			return manifests[rootsOwning[0]].Nodes[issue]
+		}
+		return nil
+	}
+	visited := make(map[int]bool, len(manifests[root].Nodes))
+	queue := make([]int, 0, len(manifests[root].Nodes))
+	for member := range manifests[root].Nodes {
+		visited[member] = true
+		queue = append(queue, member)
+	}
+	for len(queue) > 0 {
+		issue := queue[0]
+		queue = queue[1:]
+		for _, dep := range prerequisites(issue) {
+			edges++
+			if !visited[dep] {
+				visited[dep] = true
+				queue = append(queue, dep)
+			}
+		}
+	}
+	return len(visited), edges
 }

@@ -13,6 +13,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"sort"
 	"strings"
 
@@ -63,6 +64,8 @@ type RootReport struct {
 	CurrentState string `json:"currentState"` // "none", "valid" or "invalid"
 	CurrentError string `json:"currentError,omitempty"`
 	CurrentHash  string `json:"currentHash,omitempty"`
+	// CurrentMembers are the members the current valid manifest lists.
+	CurrentMembers []int `json:"currentMembers,omitempty"`
 	// Diff is the semantic difference current -> proposed. When the root has
 	// no manifest every member and edge is an addition.
 	Diff DiffReport `json:"diff"`
@@ -180,19 +183,28 @@ func Run(ctx context.Context, reader Reader, input Input) Report {
 		}
 		report.Roots = append(report.Roots, rr)
 	}
+	// A live session must keep the same owner. The post-cutover owners of an
+	// issue are the roots whose current manifest lists it, plus, for a root with
+	// no manifest yet, the roots whose proposed (native) manifest would. Any
+	// difference from the native owners, including a valid manifest that still
+	// lists the issue after it moved to a root without a manifest, is reported.
 	for _, issue := range sortedSessionIssues(input.Sessions) {
-		nativeOwner := owners[issue]
+		var after []int
 		for _, rr := range report.Roots {
-			manifestOwns := rr.CurrentState == "valid" && containsInt(rr.Diff.RemovedNodes, issue)
-			if manifestOwns && len(nativeOwner) == 0 {
-				report.Conflicts = append(report.Conflicts, fmt.Sprintf("#%d has sessions %v and is a manifest member of root #%d but not a native member", issue, input.Sessions[issue], rr.Native.Root))
+			switch {
+			case rr.CurrentState == "valid" && containsInt(rr.CurrentMembers, issue):
+				after = append(after, rr.Native.Root)
+			case rr.CurrentState == "none" && containsInt(rr.Native.Members, issue):
+				after = append(after, rr.Native.Root)
+			case rr.CurrentState == "invalid":
+				report.Conflicts = append(report.Conflicts, fmt.Sprintf("#%d has sessions %v and root #%d has an invalid manifest, so its owner after cutover cannot be determined", issue, input.Sessions[issue], rr.Native.Root))
 			}
 		}
-		for _, root := range nativeOwner {
-			rr := reportFor(report.Roots, root)
-			if rr != nil && rr.CurrentState == "valid" && containsInt(rr.Diff.AddedNodes, issue) {
-				report.Conflicts = append(report.Conflicts, fmt.Sprintf("#%d has sessions %v and would gain owner root #%d on cutover", issue, input.Sessions[issue], root))
-			}
+		sort.Ints(after)
+		before := append([]int(nil), owners[issue]...)
+		sort.Ints(before)
+		if !reflect.DeepEqual(after, before) {
+			report.Conflicts = append(report.Conflicts, fmt.Sprintf("#%d has sessions %v and would change owner on cutover: native roots %v, manifest roots %v", issue, input.Sessions[issue], before, after))
 		}
 	}
 	report.Complete = len(report.Errors) == 0
@@ -301,6 +313,7 @@ func auditRoot(root int, native NativeRoot, body string, done map[int]bool) Root
 	case err == nil:
 		rr.CurrentState = "valid"
 		rr.CurrentHash = current.Hash()
+		rr.CurrentMembers = current.Members()
 	case errors.Is(err, dagmanifest.ErrNoManifest):
 		rr.CurrentState = "none"
 	default:
@@ -372,15 +385,6 @@ func nonNilPairs(values [][2]int) [][2]int {
 		return [][2]int{}
 	}
 	return values
-}
-
-func reportFor(reports []RootReport, root int) *RootReport {
-	for i := range reports {
-		if reports[i].Native.Root == root {
-			return &reports[i]
-		}
-	}
-	return nil
 }
 
 func dedupeSorted(values []int) []int {

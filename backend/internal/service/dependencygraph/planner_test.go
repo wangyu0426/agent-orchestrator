@@ -1236,3 +1236,45 @@ func TestApplyConcurrentEditOfACreatedRootNeedsRepairAndDoesNotRegisterRoot(t *t
 		t.Fatalf("root registered or fence released after a lost manifest: roots=%v active=%t", store.project.Config.TrackerIntake.DependencyRoots, store.active)
 	}
 }
+
+// A root's members that depend on an external member of another root pull that
+// root's whole closure into the dependent's observed graph. Counting only the
+// declared nodes would approve a plan the next scan cannot observe.
+func TestPreviewCountsCrossRootClosureAgainstProjectBound(t *testing.T) {
+	planner, store, writer, plan := graphPlannerFixture(t)
+	setRoot := func(root int, manifest dagmanifest.Manifest) {
+		writer.issues[root] = ports.GitHubDependencyIssue{Number: root, DatabaseID: int64(root * 10), Title: "Root", State: "open", Body: manifest.Block()}
+	}
+	// Root B: a 150-issue chain; its tail is the shared external.
+	b := dagmanifest.Manifest{Nodes: map[int][]int{}}
+	for i := 0; i < 150; i++ {
+		if i == 0 {
+			b.Nodes[20001] = []int{}
+			continue
+		}
+		b.Nodes[20001+i] = []int{20000 + i}
+	}
+	tail := 20150
+	setRoot(2000, b)
+	for _, root := range []int{1000, 3000} {
+		m := dagmanifest.Manifest{Nodes: map[int][]int{}, External: []int{tail}}
+		first := root*10 + 1
+		for i := 0; i < 300; i++ {
+			m.Nodes[first+i] = []int{}
+		}
+		m.Nodes[first] = []int{tail}
+		setRoot(root, m)
+	}
+	store.project.Config.TrackerIntake.DependencyRoots = []domain.TrackerDependencyRoot{
+		{Issue: 1000, ReleaseAssignee: "alice"}, {Issue: 2000, ReleaseAssignee: "alice"}, {Issue: 3000, ReleaseAssignee: "alice"},
+	}
+	// Declared nodes: 302 + 151 + 302 = 755, plus the plan; the observed
+	// closures are 451 + 151 + 451 = 1053 before the plan is added.
+	_, err := planner.Preview(context.Background(), "demo", plan)
+	if err == nil || !strings.Contains(err.Error(), "issues per project") {
+		t.Fatalf("Preview = %v, want a resolver-bounds rejection counting cross-root closure", err)
+	}
+	if store.creates != 0 || writer.createCalls != 0 {
+		t.Fatal("rejected preview had side effects")
+	}
+}
