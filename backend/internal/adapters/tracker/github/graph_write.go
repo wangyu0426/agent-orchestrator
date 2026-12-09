@@ -142,38 +142,6 @@ func (t *Tracker) FindDependencyIssuesByMarker(ctx context.Context, repo domain.
 	return out, nil
 }
 
-// UpdateIssueBody replaces only the Markdown body of one issue and returns the
-// server-confirmed result. The caller verifies the returned body; GitHub
-// offers no conditional or cross-resource atomic update, so concurrent edits
-// are detected by the caller's read-back, never assumed absent.
-func (t *Tracker) UpdateIssueBody(ctx context.Context, repo domain.TrackerRepo, issue int, body string) (ports.GitHubDependencyIssue, error) {
-	owner, repoName, err := trackerRepoParts(repo)
-	if err != nil {
-		return ports.GitHubDependencyIssue{}, err
-	}
-	if issue <= 0 {
-		return ports.GitHubDependencyIssue{}, errors.New("github tracker: issue number must be positive")
-	}
-	if len(body) > domain.MaxTrackerDependencyRootBodyBytes {
-		return ports.GitHubDependencyIssue{}, errors.New("github tracker: issue body exceeds the bounded root body limit")
-	}
-	response, err := t.do(ctx, http.MethodPatch, fmt.Sprintf("/repos/%s/%s/issues/%d", owner, repoName, issue), struct {
-		Body string `json:"body"`
-	}{Body: body})
-	if err != nil {
-		return ports.GitHubDependencyIssue{}, err
-	}
-	var raw ghDependencyIssue
-	if err := json.Unmarshal(response, &raw); err != nil {
-		return ports.GitHubDependencyIssue{}, fmt.Errorf("github tracker: decode updated issue: %w", err)
-	}
-	ref, refErr := dependencyRef(raw.Repository, raw.Number)
-	if raw.Number != issue || raw.PullRequest != nil || refErr != nil || !sameRepository(ref.Repository, owner+"/"+repoName) {
-		return ports.GitHubDependencyIssue{}, errors.New("github tracker: update response did not confirm the requested issue")
-	}
-	return dependencyIssueFromGH(raw), nil
-}
-
 func validLogin(login string) bool {
 	login = strings.TrimSpace(login)
 	if login == "" || len(login) > 39 || strings.ContainsAny(login, " /\\\t\n\r") {

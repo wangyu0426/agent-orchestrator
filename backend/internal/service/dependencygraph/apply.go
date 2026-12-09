@@ -162,7 +162,7 @@ func (p *Planner) resumeOperation(ctx context.Context, operation domain.TrackerD
 			return p.persistFailure(ctx, operation, repair.message, true)
 		}
 		if errors.Is(err, errManifestAwaitingHuman) {
-			return p.persistFailure(ctx, operation, fmt.Sprintf("AO does not overwrite an existing root issue body: add the manifestBlock from this response to root #%d's body, then retry apply with the same idempotency key", operation.IssueNumbers[operation.Plan.RootKey]), false)
+			return p.persistFailure(ctx, operation, fmt.Sprintf("AO never writes a root issue body: add the manifestBlock from this response to root #%d's body, then retry apply with the same idempotency key", operation.IssueNumbers[operation.Plan.RootKey]), false)
 		}
 		return p.persistFailure(ctx, operation, "root manifest publication could not be confirmed; retry apply", false)
 	}
@@ -389,17 +389,6 @@ func (p *Planner) saveOperation(ctx context.Context, operation *domain.TrackerDe
 	return nil
 }
 
-func (p *Planner) recordEdgeMutationAttempt(ctx context.Context, operation *domain.TrackerDependencyGraphOperation, key string) error {
-	for _, current := range operation.EdgeMutationAttempted {
-		if current == key {
-			return nil
-		}
-	}
-	operation.EdgeMutationAttempted = append(operation.EdgeMutationAttempted, key)
-	sort.Strings(operation.EdgeMutationAttempted)
-	return p.saveOperation(ctx, operation)
-}
-
 func (p *Planner) persistFailure(ctx context.Context, operation domain.TrackerDependencyGraphOperation, message string, repair bool) (domain.TrackerDependencyGraphOperationResult, error) {
 	operation.LastError = message
 	operation.RepairRequired = repair
@@ -423,7 +412,7 @@ func operationResult(operation domain.TrackerDependencyGraphOperation) domain.Tr
 		State: operation.State, IssueNumbers: issues, LastError: operation.LastError,
 		RepairRequired: operation.RepairRequired, UpdatedAt: operation.UpdatedAt,
 	}
-	if operation.State == "applying" && rootIsExisting(operation) && allIssuesMapped(operation) {
+	if operation.State == "applying" && allIssuesMapped(operation) {
 		if manifest, err := buildPlanManifest(operation.Plan, operation.IssueNumbers); err == nil {
 			result.ManifestBlock = manifest.Block()
 		}
@@ -532,70 +521,21 @@ const (
 	rootChanged
 )
 
-// operationRootDigest is the SHA-256 of the root body the approval applies to:
-// the preview-time body of an existing root, or the exact created body of a new
-// root.
-func operationRootDigest(operation domain.TrackerDependencyGraphOperation) string {
-	for _, node := range operation.Plan.Nodes {
-		if node.Key != operation.Plan.RootKey {
-			continue
-		}
-		if node.NewIssue != nil {
-			return digestString(dependencyGraphIssueBody(node.NewIssue.Body, domain.TrackerDependencyGraphIssueCreationMarker(operation.ID, node.Key)))
-		}
-	}
-	return operation.Preconditions[operation.Plan.RootKey].BodySHA256
-}
-
-// rootIsExisting reports whether the approved root is a pre-existing issue
-// (human-authored body) rather than one this operation created.
-func rootIsExisting(operation domain.TrackerDependencyGraphOperation) bool {
-	for _, node := range operation.Plan.Nodes {
-		if node.Key == operation.Plan.RootKey {
-			return node.NewIssue == nil
-		}
-	}
-	return false
-}
-
-// classifyRootBody decides whether a root body is still the approved original,
-// already carries exactly the approved manifest with its prose preserved, or has
-// changed in any other way (a concurrent edit or an unexpected manifest).
-func classifyRootBody(operation domain.TrackerDependencyGraphOperation, rootNumber int, body string, expected dagmanifest.Manifest) rootState {
-	if rootIsExisting(operation) {
-		// A human-authored root is edited only by a human, who may change prose
-		// as well. The root is published once its body carries exactly the
-		// approved manifest; any other manifest is a conflict, and a body that
-		// does not (yet) carry a valid one is still awaiting that edit.
-		manifest, err := dagmanifest.Extract(body, rootNumber)
-		switch {
-		case err != nil:
-			return rootUnpublished
-		case manifest.Hash() == expected.Hash():
-			return rootPublished
-		default:
-			return rootChanged
-		}
-	}
-	original := operationRootDigest(operation)
-	if digestString(body) == original {
-		return rootUnpublished
-	}
+// classifyRootBody decides whether the root body already carries exactly the
+// approved manifest (published), still lacks a valid manifest (unpublished: the
+// operator has not added it yet, and may be editing prose meanwhile), or carries
+// a different valid manifest (changed: a conflict that needs repair). AO never
+// writes a root body, so there is no "original body" to compare against.
+func classifyRootBody(rootNumber int, body string, expected dagmanifest.Manifest) rootState {
 	manifest, err := dagmanifest.Extract(body, rootNumber)
-	if err != nil || manifest.Hash() != expected.Hash() {
+	switch {
+	case err != nil:
+		return rootUnpublished
+	case manifest.Hash() == expected.Hash():
+		return rootPublished
+	default:
 		return rootChanged
 	}
-	rest, err := dagmanifest.Remove(body)
-	if err != nil {
-		return rootChanged
-	}
-	// Embed appends after the original with at most a two-newline separator.
-	for _, separator := range []string{"", "\n", "\n\n"} {
-		if strings.HasSuffix(rest, separator) && digestString(strings.TrimSuffix(rest, separator)) == original {
-			return rootPublished
-		}
-	}
-	return rootChanged
 }
 
 // expectedManifest returns the manifest the operation must publish.
@@ -607,19 +547,16 @@ func (p *Planner) expectedManifest(operation domain.TrackerDependencyGraphOperat
 	return manifest, nil
 }
 
-// errManifestAwaitingHuman means the approved manifest must be added to an
-// existing, human-authored root body by a human. It is retryable, not a repair.
+// errManifestAwaitingHuman means the approved manifest must be added to the
+// root issue body by a human. It is retryable, not a repair.
 var errManifestAwaitingHuman = errors.New("root manifest awaits a human edit")
 
-// publishManifest publishes the approved manifest. For an existing root it only
-// verifies: the operator adds the manifest block (returned in the operation
-// result) to the root body, because GitHub offers no conditional issue edit and
-// an AO read-modify-write could silently discard a concurrent edit. For a root
-// this operation created itself (body is only AO's marker text) AO writes it
-// once, bracketed by read-and-compare: the body must still be the created body
-// immediately before the write and the confirmed result must be the approved
-// manifest with the created body intact. A write whose outcome is unknown is
-// re-read; a body that matches neither state needs operator repair.
+// publishManifest verifies that the root body carries the approved manifest.
+// AO never writes a root issue body: GitHub offers no conditional issue edit,
+// so any AO read-modify-write could silently discard a concurrent human edit,
+// whether the root pre-existed or was created by this operation. The operator
+// adds the manifest block (returned in the operation result) and retries Apply;
+// a different manifest in the body needs repair.
 func (p *Planner) publishManifest(ctx context.Context, repo domain.TrackerRepo, operation *domain.TrackerDependencyGraphOperation) error {
 	rootNumber := operation.IssueNumbers[operation.Plan.RootKey]
 	if rootNumber <= 0 {
@@ -629,55 +566,18 @@ func (p *Planner) publishManifest(ctx context.Context, repo domain.TrackerRepo, 
 	if err != nil {
 		return err
 	}
-	const mutation = "manifest:root"
 	root, err := p.tracker.GetDependencyIssue(ctx, repo, rootNumber)
 	if err != nil {
 		return err
 	}
-	switch classifyRootBody(*operation, rootNumber, root.Body, expected) {
+	switch classifyRootBody(rootNumber, root.Body, expected) {
 	case rootPublished:
-		p.recordVerifiedMutation(operation, mutation)
+		p.recordVerifiedMutation(operation, "manifest:root")
 		return p.saveOperation(ctx, operation)
 	case rootChanged:
-		return &repairError{message: "the root issue body changed after approval; operator repair or a new preview is required"}
+		return &repairError{message: "the root issue body carries a different manifest than the approved one; operator repair or a new preview is required"}
 	}
-	if rootIsExisting(*operation) {
-		// GitHub has no conditional issue edit, so any AO write would be a
-		// read-modify-write that could silently discard a concurrent human edit.
-		// AO therefore never rewrites an existing root body: the operator adds
-		// the manifest block shown in the response and retries apply.
-		return errManifestAwaitingHuman
-	}
-	body, err := dagmanifest.Embed(root.Body, expected)
-	if err != nil {
-		return &repairError{message: "the manifest could not be embedded in the root body: " + err.Error()}
-	}
-	if len(body) > domain.MaxTrackerDependencyRootBodyBytes {
-		return &repairError{message: "the root body with the manifest exceeds GitHub's body limit; operator repair is required"}
-	}
-	if err := p.recordEdgeMutationAttempt(ctx, operation, mutation); err != nil {
-		return err
-	}
-	_, writeErr := p.tracker.UpdateIssueBody(ctx, repo, rootNumber, body)
-	after, readErr := p.tracker.GetDependencyIssue(ctx, repo, rootNumber)
-	if readErr != nil {
-		if writeErr != nil {
-			return writeErr
-		}
-		return readErr
-	}
-	switch classifyRootBody(*operation, rootNumber, after.Body, expected) {
-	case rootPublished:
-		p.recordVerifiedMutation(operation, mutation)
-		return p.saveOperation(ctx, operation)
-	case rootUnpublished:
-		if writeErr != nil {
-			return writeErr
-		}
-		return &repairError{message: "GitHub did not confirm the manifest write; operator repair is required"}
-	default:
-		return &repairError{message: "the root issue body differs from both the approved original and the approved manifest after the write; operator repair is required"}
-	}
+	return errManifestAwaitingHuman
 }
 
 // verifyCurrentFacts rechecks every mapped issue and the root body against the
@@ -698,7 +598,13 @@ func (p *Planner) verifyCurrentFacts(ctx context.Context, repo domain.TrackerRep
 		}
 		if node.Key == operation.Plan.RootKey {
 			if node.NewIssue != nil {
-				if issue.Title != node.NewIssue.Title || len(issue.Assignees) != 0 || !strings.Contains(issue.Body, domain.TrackerDependencyGraphIssueCreationMarker(operation.ID, node.Key)) {
+				if issue.Title != node.NewIssue.Title || len(issue.Assignees) != 0 {
+					return &repairError{message: "a created issue changed after approval; operator repair is required"}
+				}
+				// The operator edits the created root to add the manifest, and may
+				// drop AO's marker while doing so; the approved manifest in the body
+				// then identifies the root instead.
+				if !strings.Contains(issue.Body, domain.TrackerDependencyGraphIssueCreationMarker(operation.ID, node.Key)) && !p.rootCarriesApprovedManifest(operation, number, issue.Body) {
 					return &repairError{message: "a created issue changed after approval; operator repair is required"}
 				}
 			} else if pre := operation.Preconditions[node.Key]; issue.Title != pre.Title || !equalStringsFold(sortedStrings(issue.Assignees), pre.Assignees) || !strings.EqualFold(issue.State, pre.State) || issue.StateReason != pre.StateReason {
@@ -709,7 +615,7 @@ func (p *Planner) verifyCurrentFacts(ctx context.Context, repo domain.TrackerRep
 				if err != nil {
 					return err
 				}
-				state := classifyRootBody(operation, number, issue.Body, expected)
+				state := classifyRootBody(number, issue.Body, expected)
 				if state == rootChanged || requirePublished && state != rootPublished {
 					return &repairError{message: "the root issue body does not match the approved original or the approved manifest; operator repair is required"}
 				}
@@ -726,6 +632,16 @@ func (p *Planner) verifyCurrentFacts(ctx context.Context, repo domain.TrackerRep
 		return &repairError{message: "operation contains mixed historical issues; operator repair is required"}
 	}
 	return nil
+}
+
+// rootCarriesApprovedManifest reports whether body already has the approved
+// manifest (only knowable once every planned issue has a number).
+func (p *Planner) rootCarriesApprovedManifest(operation domain.TrackerDependencyGraphOperation, rootNumber int, body string) bool {
+	if !allIssuesMapped(operation) {
+		return false
+	}
+	expected, err := p.expectedManifest(operation)
+	return err == nil && classifyRootBody(rootNumber, body, expected) == rootPublished
 }
 
 func allIssuesMapped(operation domain.TrackerDependencyGraphOperation) bool {

@@ -216,18 +216,14 @@ type graphWriterFake struct {
 	nextIssue             int
 	createIssueNumbers    []int
 	createCalls           int
-	bodyWrites            int
 	nativeCalls           int
 	loginChecks           int
 	writeAccess           bool
 	assigneeValid         bool
 	assigneeValidations   int
 	ambiguousCreate       bool
-	ambiguousBodyWrite    bool
-	failBodyWriteOnce     bool
 	markerSearchErrorOnce bool
 	rootTitleAfterCreate  string
-	afterBodyWrite        func()
 	defaultBranch         string
 }
 
@@ -394,36 +390,6 @@ func (w *graphWriterFake) FindDependencyIssuesByMarker(_ context.Context, _ doma
 	return matches, nil
 }
 
-// UpdateIssueBody is the planner's only topology write: one root-body edit.
-func (w *graphWriterFake) UpdateIssueBody(_ context.Context, _ domain.TrackerRepo, number int, body string) (ports.GitHubDependencyIssue, error) {
-	w.mu.Lock()
-	issue, ok := w.issues[number]
-	if !ok {
-		w.mu.Unlock()
-		return ports.GitHubDependencyIssue{}, errors.New("issue missing")
-	}
-	if w.failBodyWriteOnce {
-		w.failBodyWriteOnce = false
-		w.mu.Unlock()
-		return ports.GitHubDependencyIssue{}, errors.New("patch rejected")
-	}
-	issue.Body = body
-	w.issues[number] = issue
-	w.bodyWrites++
-	after := w.afterBodyWrite
-	w.afterBodyWrite = nil
-	ambiguous := w.ambiguousBodyWrite
-	w.ambiguousBodyWrite = false
-	w.mu.Unlock()
-	if after != nil {
-		after()
-	}
-	if ambiguous {
-		return ports.GitHubDependencyIssue{}, errors.New("response lost")
-	}
-	return issue, nil
-}
-
 func (w *graphWriterFake) rootBodyOf(number int) string {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -466,8 +432,8 @@ func TestPreviewIsReadOnlyAndApprovalBindsFreshProviderFacts(t *testing.T) {
 	if preview.Identity != "alice" || preview.Repository != "acme/demo" || preview.PlanHash == "" || preview.IdempotencyKey == "" || preview.ApprovalToken == "" || len(preview.Mutations) != 4 {
 		t.Fatalf("preview missing approval or mutations: %#v", preview)
 	}
-	if writer.createCalls != 0 || writer.bodyWrites != 0 || store.creates != 0 || len(store.project.Config.TrackerIntake.DependencyRoots) != 0 {
-		t.Fatalf("preview had side effects: writes=%d/%d operation=%d roots=%d", writer.createCalls, writer.bodyWrites, store.creates, len(store.project.Config.TrackerIntake.DependencyRoots))
+	if writer.createCalls != 0 || store.creates != 0 || len(store.project.Config.TrackerIntake.DependencyRoots) != 0 {
+		t.Fatalf("preview had side effects: writes=%d operation=%d roots=%d", writer.createCalls, store.creates, len(store.project.Config.TrackerIntake.DependencyRoots))
 	}
 	if !planner.verifyToken(preview.ApprovalToken, "demo", "alice", preview.PlanHash, preview.IdempotencyKey) {
 		t.Fatal("preview token did not verify")
@@ -502,7 +468,7 @@ func TestPublishedPlanReleasesAThenBOnlyAfterPrerequisiteCompletion(t *testing.T
 	if err != nil {
 		t.Fatalf("planner preview: %v", err)
 	}
-	result, err := planner.Apply(context.Background(), "demo", approvedApply("demo", plan, preview))
+	result, err := applyAndPublish(t, planner, writer, "demo", approvedApply("demo", plan, preview))
 	if err != nil || result.State != "published" {
 		t.Fatalf("planner apply = %#v, err=%v", result, err)
 	}
@@ -799,7 +765,7 @@ func TestApplyRejectsStaleApprovalBeforeAnyWrites(t *testing.T) {
 	if !errors.As(err, &apiError) || apiError.Code != "DEPENDENCY_GRAPH_APPROVAL_STALE" {
 		t.Fatalf("Apply error = %v, want stale approval", err)
 	}
-	if writer.createCalls != 0 || writer.bodyWrites != 0 || store.creates != 0 {
+	if writer.createCalls != 0 || store.creates != 0 {
 		t.Fatal("stale approval caused a write")
 	}
 }
@@ -817,7 +783,7 @@ func TestApplyRejectsIdempotencyKeyNotBoundToPreviewBeforeAnyWrites(t *testing.T
 	if !errors.As(err, &apiError) || apiError.Code != "DEPENDENCY_GRAPH_APPROVAL_STALE" {
 		t.Fatalf("Apply error = %v, want approval-key mismatch", err)
 	}
-	if writer.createCalls != 0 || writer.bodyWrites != 0 || store.creates != 0 {
+	if writer.createCalls != 0 || store.creates != 0 {
 		t.Fatal("mismatched idempotency key caused a write")
 	}
 }
@@ -845,7 +811,7 @@ func TestPreviewRejectsForeignReferencesCyclesAndInvalidAssignee(t *testing.T) {
 			if err == nil {
 				t.Fatal("Preview unexpectedly accepted invalid plan")
 			}
-			if writer.createCalls != 0 || writer.bodyWrites != 0 {
+			if writer.createCalls != 0 {
 				t.Fatal("invalid preview caused provider writes")
 			}
 		})
@@ -930,7 +896,7 @@ func TestPreviewReservesSpaceForIssueCreationMarker(t *testing.T) {
 				if !errors.As(err, &apiError) || apiError.Code != "DEPENDENCY_GRAPH_INVALID" {
 					t.Fatalf("Preview error = %v, want marker-inclusive body rejection", err)
 				}
-				if store.creates != 0 || writer.createCalls != 0 || writer.bodyWrites != 0 {
+				if store.creates != 0 || writer.createCalls != 0 {
 					t.Fatal("oversized marked body created an operation or mutated GitHub")
 				}
 				return
@@ -981,7 +947,7 @@ func TestApplyRejectsRootThatAlreadyHasManifest(t *testing.T) {
 	if _, err := planner.Preview(context.Background(), "demo", plan); err == nil {
 		t.Fatal("Preview accepted a root that already carries a manifest")
 	}
-	if store.creates != 0 || writer.createCalls != 0 || writer.bodyWrites != 0 {
+	if store.creates != 0 || writer.createCalls != 0 {
 		t.Fatal("rejected preview had side effects")
 	}
 }
@@ -1000,7 +966,7 @@ func TestApplyRejectsStaleApprovalWhenRootBodyChanges(t *testing.T) {
 	if !errors.As(err, &apiError) || apiError.Code != "DEPENDENCY_GRAPH_APPROVAL_STALE" {
 		t.Fatalf("Apply error = %v, want stale approval", err)
 	}
-	if writer.createCalls != 0 || writer.bodyWrites != 0 || store.creates != 0 {
+	if writer.createCalls != 0 || store.creates != 0 {
 		t.Fatal("stale approval caused a write")
 	}
 }
@@ -1022,7 +988,7 @@ func TestPreviewRejectsNestedPlanAndOwnRootPrerequisite(t *testing.T) {
 			if _, err := planner.Preview(context.Background(), "demo", plan); err == nil {
 				t.Fatal("Preview accepted an unsupported plan shape")
 			}
-			if store.creates != 0 || writer.createCalls != 0 || writer.bodyWrites != 0 {
+			if store.creates != 0 || writer.createCalls != 0 {
 				t.Fatal("rejected preview had side effects")
 			}
 		})
@@ -1054,7 +1020,7 @@ func applyAndPublish(t *testing.T, planner *Planner, writer *graphWriterFake, pr
 	t.Helper()
 	result, err := planner.Apply(context.Background(), domain.ProjectID(project), request)
 	if err == nil && result.State == "applying" && result.ManifestBlock != "" {
-		humanAddsManifest(writer, 100, result.ManifestBlock)
+		humanAddsManifest(writer, result.IssueNumbers["root"], result.ManifestBlock)
 		result, err = planner.Apply(context.Background(), domain.ProjectID(project), request)
 	}
 	return result, err
@@ -1094,8 +1060,8 @@ func TestApplyNeverWritesAnExistingRootBodyAndPublishesAfterHumanEdit(t *testing
 	if err != nil || first.State != "applying" || first.RepairRequired || first.ManifestBlock == "" {
 		t.Fatalf("first apply = %#v err=%v, want applying with a manifest block", first, err)
 	}
-	if writer.bodyWrites != 0 || writer.rootBodyOf(100) != prose || len(store.project.Config.TrackerIntake.DependencyRoots) != 0 || !store.active {
-		t.Fatalf("AO wrote a human-authored root body or released the fence: writes=%d body=%q", writer.bodyWrites, writer.rootBodyOf(100))
+	if writer.rootBodyOf(100) != prose || len(store.project.Config.TrackerIntake.DependencyRoots) != 0 || !store.active {
+		t.Fatalf("AO changed a human-authored root body or released the fence: body=%q", writer.rootBodyOf(100))
 	}
 	// A prose-only edit is not publication; the operation keeps waiting.
 	humanEdit := prose + "A human edits prose first.\n"
@@ -1105,7 +1071,7 @@ func TestApplyNeverWritesAnExistingRootBodyAndPublishesAfterHumanEdit(t *testing
 	writer.issues[100] = r
 	writer.mu.Unlock()
 	waiting, err := planner.Apply(context.Background(), "demo", request)
-	if err != nil || waiting.State != "applying" || waiting.RepairRequired || writer.bodyWrites != 0 {
+	if err != nil || waiting.State != "applying" || waiting.RepairRequired {
 		t.Fatalf("prose-only edit = %#v err=%v", waiting, err)
 	}
 	humanAddsManifest(writer, 100, first.ManifestBlock)
@@ -1122,8 +1088,8 @@ func TestApplyNeverWritesAnExistingRootBodyAndPublishesAfterHumanEdit(t *testing
 	if err != nil || len(manifest.Nodes) != 2 || len(manifest.Nodes[a]) != 0 || len(manifest.Nodes[b]) != 1 || manifest.Nodes[b][0] != a {
 		t.Fatalf("manifest = %#v err=%v", manifest, err)
 	}
-	if writer.bodyWrites != 0 || writer.createCalls != 2 || writer.nativeCalls != 0 || len(writer.issues[a].Assignees) != 0 || len(writer.issues[b].Assignees) != 0 {
-		t.Fatalf("writes = body:%d creates:%d native:%d", writer.bodyWrites, writer.createCalls, writer.nativeCalls)
+	if writer.createCalls != 2 || writer.nativeCalls != 0 || len(writer.issues[a].Assignees) != 0 || len(writer.issues[b].Assignees) != 0 {
+		t.Fatalf("writes = creates:%d native:%d", writer.createCalls, writer.nativeCalls)
 	}
 	if len(store.project.Config.TrackerIntake.DependencyRoots) != 1 || store.project.Config.TrackerIntake.DependencyRoots[0].Issue != 100 || store.project.Config.SessionPrefix != "keep-me" || store.active {
 		t.Fatalf("root config publication wrong: %#v active=%t", store.project.Config, store.active)
@@ -1157,89 +1123,6 @@ func TestApplyExistingRootWithDifferentManifestAddedNeedsRepair(t *testing.T) {
 	}
 }
 
-func TestApplyWritesRootBodyOnlyForARootItCreatedAndPreservesItsBody(t *testing.T) {
-	planner, store, writer, plan := graphPlannerFixture(t)
-	plan = newRootPlan(plan)
-	preview, err := planner.Preview(context.Background(), "demo", plan)
-	if err != nil {
-		t.Fatal(err)
-	}
-	result, err := planner.Apply(context.Background(), "demo", approvedApply("demo", plan, preview))
-	if err != nil || result.State != "published" || result.ManifestBlock != "" {
-		t.Fatalf("Apply = %#v err=%v", result, err)
-	}
-	rootNumber := result.IssueNumbers["root"]
-	body := writer.rootBodyOf(rootNumber)
-	if !strings.Contains(body, "Created root prose.") {
-		t.Fatalf("created root body lost:\n%s", body)
-	}
-	if _, err := dagmanifest.Extract(body, rootNumber); err != nil {
-		t.Fatalf("published root has no valid manifest: %v", err)
-	}
-	if writer.bodyWrites != 1 || writer.createCalls != 3 || writer.nativeCalls != 0 || len(store.project.Config.TrackerIntake.DependencyRoots) != 1 {
-		t.Fatalf("writes body=%d creates=%d native=%d", writer.bodyWrites, writer.createCalls, writer.nativeCalls)
-	}
-}
-
-func TestApplyReconcilesAmbiguousManifestWrite(t *testing.T) {
-	planner, _, writer, plan := graphPlannerFixture(t)
-	plan = newRootPlan(plan)
-	writer.ambiguousBodyWrite = true
-	preview, err := planner.Preview(context.Background(), "demo", plan)
-	if err != nil {
-		t.Fatal(err)
-	}
-	result, err := planner.Apply(context.Background(), "demo", approvedApply("demo", plan, preview))
-	if err != nil || result.State != "published" || writer.bodyWrites != 1 {
-		t.Fatalf("ambiguous manifest write = %#v err=%v bodyWrites=%d", result, err, writer.bodyWrites)
-	}
-}
-
-func TestApplyRetriesRejectedManifestWriteWithoutDuplicateIssues(t *testing.T) {
-	planner, store, writer, plan := graphPlannerFixture(t)
-	plan = newRootPlan(plan)
-	writer.failBodyWriteOnce = true
-	preview, err := planner.Preview(context.Background(), "demo", plan)
-	if err != nil {
-		t.Fatal(err)
-	}
-	request := approvedApply("demo", plan, preview)
-	first, err := planner.Apply(context.Background(), "demo", request)
-	if err != nil || first.State != "applying" || first.RepairRequired || !store.active || len(store.project.Config.TrackerIntake.DependencyRoots) != 0 {
-		t.Fatalf("rejected write = %#v err=%v active=%t", first, err, store.active)
-	}
-	retried, err := planner.Apply(context.Background(), "demo", request)
-	if err != nil || retried.State != "published" || writer.createCalls != 3 || writer.bodyWrites != 1 || store.active {
-		t.Fatalf("retry = %#v err=%v creates=%d bodyWrites=%d", retried, err, writer.createCalls, writer.bodyWrites)
-	}
-}
-
-func TestApplyConcurrentEditOfACreatedRootNeedsRepairAndDoesNotRegisterRoot(t *testing.T) {
-	planner, store, writer, plan := graphPlannerFixture(t)
-	plan = newRootPlan(plan)
-	preview, err := planner.Preview(context.Background(), "demo", plan)
-	if err != nil {
-		t.Fatal(err)
-	}
-	writer.afterBodyWrite = func() {
-		writer.mu.Lock()
-		defer writer.mu.Unlock()
-		root := writer.issues[200]
-		root.Body = "someone replaced the whole body"
-		writer.issues[200] = root
-	}
-	result, err := planner.Apply(context.Background(), "demo", approvedApply("demo", plan, preview))
-	if err != nil || result.State != "needs_repair" || !result.RepairRequired {
-		t.Fatalf("concurrent edit = %#v err=%v, want needs_repair", result, err)
-	}
-	if len(store.project.Config.TrackerIntake.DependencyRoots) != 0 || !store.active {
-		t.Fatalf("root registered or fence released after a lost manifest: roots=%v active=%t", store.project.Config.TrackerIntake.DependencyRoots, store.active)
-	}
-}
-
-// A root's members that depend on an external member of another root pull that
-// root's whole closure into the dependent's observed graph. Counting only the
-// declared nodes would approve a plan the next scan cannot observe.
 func TestPreviewCountsCrossRootClosureAgainstProjectBound(t *testing.T) {
 	planner, store, writer, plan := graphPlannerFixture(t)
 	setRoot := func(root int, manifest dagmanifest.Manifest) {
@@ -1276,5 +1159,41 @@ func TestPreviewCountsCrossRootClosureAgainstProjectBound(t *testing.T) {
 	}
 	if store.creates != 0 || writer.createCalls != 0 {
 		t.Fatal("rejected preview had side effects")
+	}
+}
+
+// Even a root AO created itself is published by a human edit: AO has no body
+// write capability at all, so no read-modify-write can lose a concurrent edit.
+func TestApplyPublishesACreatedRootOnlyAfterTheOperatorAddsTheManifest(t *testing.T) {
+	planner, store, writer, plan := graphPlannerFixture(t)
+	plan = newRootPlan(plan)
+	preview, err := planner.Preview(context.Background(), "demo", plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := approvedApply("demo", plan, preview)
+	first, err := planner.Apply(context.Background(), "demo", request)
+	if err != nil || first.State != "applying" || first.RepairRequired || first.ManifestBlock == "" || !store.active || len(store.project.Config.TrackerIntake.DependencyRoots) != 0 {
+		t.Fatalf("first apply = %#v err=%v active=%t", first, err, store.active)
+	}
+	rootNumber := first.IssueNumbers["root"]
+	created := writer.rootBodyOf(rootNumber)
+	// The operator edits the created root, replacing the body wholesale (AO's
+	// marker comment included) with their own text and the manifest block.
+	humanBody := "Rewritten by a human.\n\n" + first.ManifestBlock + "\n"
+	writer.mu.Lock()
+	issue := writer.issues[rootNumber]
+	issue.Body = humanBody
+	writer.issues[rootNumber] = issue
+	writer.mu.Unlock()
+	result, err := planner.Apply(context.Background(), "demo", request)
+	if err != nil || result.State != "published" || result.ManifestBlock != "" {
+		t.Fatalf("apply after human edit = %#v err=%v", result, err)
+	}
+	if writer.rootBodyOf(rootNumber) != humanBody || created == humanBody {
+		t.Fatalf("AO changed the root body: %q", writer.rootBodyOf(rootNumber))
+	}
+	if len(store.project.Config.TrackerIntake.DependencyRoots) != 1 || store.active || writer.createCalls != 3 {
+		t.Fatalf("roots=%v active=%t creates=%d", store.project.Config.TrackerIntake.DependencyRoots, store.active, writer.createCalls)
 	}
 }

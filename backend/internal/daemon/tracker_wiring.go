@@ -244,15 +244,6 @@ func (t *lazyTracker) CreateDependencyIssue(ctx context.Context, repo domain.Tra
 	return writer.CreateDependencyIssue(ctx, repo, title, body)
 }
 
-// UpdateIssueBody delegates a root issue body update.
-func (t *lazyTracker) UpdateIssueBody(ctx context.Context, repo domain.TrackerRepo, issue int, body string) (ports.GitHubDependencyIssue, error) {
-	writer, err := t.dependencyGraphWriter()
-	if err != nil {
-		return ports.GitHubDependencyIssue{}, err
-	}
-	return writer.UpdateIssueBody(ctx, repo, issue, body)
-}
-
 func (t *lazyTracker) FindDependencyIssuesByMarker(ctx context.Context, repo domain.TrackerRepo, marker string) ([]ports.GitHubDependencyIssue, error) {
 	writer, err := t.dependencyGraphWriter()
 	if err != nil {

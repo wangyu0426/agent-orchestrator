@@ -28,16 +28,6 @@ func TestDependencyGraphWriterUsesNarrowGitHubEndpoints(t *testing.T) {
 			"repository_url": "https://api.github.com/repos/acme/demo", "assignees": []any{},
 		})
 	})
-	f.on("PATCH", "/repos/acme/demo/issues/100", func(w http.ResponseWriter, r *http.Request) {
-		var body map[string]any
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-			t.Fatal(err)
-		}
-		if len(body) != 1 || body["body"] != "new body" {
-			t.Fatalf("issue update body = %#v; want only body", body)
-		}
-		writeJSON(t, w, map[string]any{"id": 1000, "number": 100, "body": "new body", "state": "open", "repository_url": "https://api.github.com/repos/acme/demo"})
-	})
 
 	tracker := newTrackerForTest(t, f)
 	repo := testGitHubRepo()
@@ -54,11 +44,10 @@ func TestDependencyGraphWriterUsesNarrowGitHubEndpoints(t *testing.T) {
 	if err != nil || created.Number != 200 || created.DatabaseID != 2000 || len(created.Assignees) != 0 {
 		t.Fatalf("CreateDependencyIssue = %#v, %v", created, err)
 	}
-	updated, err := tracker.UpdateIssueBody(ctx(), repo, 100, "new body")
-	if err != nil || updated.Number != 100 || updated.Body != "new body" {
-		t.Fatalf("UpdateIssueBody = %#v, %v", updated, err)
-	}
 	for _, call := range f.calls() {
+		if call.Method == http.MethodPatch {
+			t.Fatalf("the tracker adapter must not edit an issue: %s %s", call.Method, call.Path)
+		}
 		if strings.Contains(call.Path, "sub_issues") || strings.Contains(call.Path, "blocked_by") || strings.HasSuffix(call.Path, "/parent") {
 			t.Fatalf("unexpected native graph request %s %s", call.Method, call.Path)
 		}

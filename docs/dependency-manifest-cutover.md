@@ -64,9 +64,10 @@ writes none of this. Re-run step 1: every root must show `currentState: valid`
 and `matches: true`, with equal `nativeStructurallyReleasable` and `manifestStructurallyReleasable`.
 
 New plans created through `ao project dependency-graph preview/apply` never
-write native relationships. For an existing root, Apply returns a `manifestBlock`
-for the operator to add to the root body (AO never rewrites a human-authored
-body: GitHub has no conditional edit); retry Apply to register the root.
+write native relationships. Apply returns a `manifestBlock` for the operator
+to add to the root body, for existing and newly created roots alike (AO never
+writes a root body: GitHub has no conditional edit); retry Apply to register
+the root.
 
 ## Step 3: deploy and verify
 

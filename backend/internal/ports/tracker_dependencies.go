@@ -104,9 +104,6 @@ type GitHubDependencyGraphWriter interface {
 	HasRepositoryWriteAccess(ctx context.Context, repo domain.TrackerRepo, login string) (bool, error)
 	CreateDependencyIssue(ctx context.Context, repo domain.TrackerRepo, title, body string) (GitHubDependencyIssue, error)
 	FindDependencyIssuesByMarker(ctx context.Context, repo domain.TrackerRepo, marker string) ([]GitHubDependencyIssue, error)
-	// UpdateIssueBody replaces one issue's Markdown body and returns the
-	// server-confirmed issue. It changes nothing else about the issue.
-	UpdateIssueBody(ctx context.Context, repo domain.TrackerRepo, issue int, body string) (GitHubDependencyIssue, error)
 }
 
 // GitHubNativeGraphReader exposes GitHub's native sub-issue and blocked-by

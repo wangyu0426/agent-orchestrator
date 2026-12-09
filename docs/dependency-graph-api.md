@@ -350,15 +350,14 @@ acyclic, and the projected root body fits its size limit.
 
 Publication makes the manifest block part of the root body: AO creates the new
 child issues (unassigned), and the manifest is added after the existing prose,
-which is preserved (by AO for a root it created, by the operator for an
-existing root). The preview's `manifest` block
+which is preserved (the operator makes the edit). The preview's `manifest` block
 shows the semantic node and edge counts, and `rootBodySha256` binds the approval
 to the exact root body that was read. The mutations are `create_issue`,
-`publish_manifest` (a human edit for an existing root) and `register_root`.
+`publish_manifest` (a human edit of the root body) and `register_root`.
 Nothing is written by preview.
 
 The managed publication contract supports a new tree, or one existing root that
-has no manifest yet (published by a human edit, see below), with new flat descendants (every non-root node's
+has no manifest yet (published by a human edit, see below; a root created by the plan is published the same way), with new flat descendants (every non-root node's
 `parentKey` is the root). It rejects an existing manifest on the root (editing a
 published manifest is a human edit followed by the normal scheduler read),
 nested plans, a root listed as its own prerequisite, existing non-root plan
@@ -416,23 +415,15 @@ the durable operation has been created.
 
 AO creates new issues without assignees. GitHub offers no conditional issue
 edit, so any AO read-modify-write of an issue body could silently discard a
-concurrent human edit. AO therefore never rewrites an existing root body:
-after the child issues exist, Apply returns `state: "applying"` with a
-`manifestBlock` (the exact block, with the new issue numbers). The operator adds
-that block to the root issue body and retries Apply with the same idempotency
-key; AO verifies that the body carries exactly the approved manifest, then
-registers the root. Prose-only edits keep the operation waiting; a different
-manifest in the body is `needs_repair`. Only for a root that this operation
-created itself (its body is AO's own marker text, with no human prose) does AO
-write the body, once, bracketed by a read-and-compare before and a verification
-after; an edit landing inside that window is detected and fails to
+concurrent human edit. AO therefore never writes a root issue body, whether the
+root already existed or this operation created it: after the child issues
+exist, Apply returns `state: "applying"` with a `manifestBlock` (the exact
+block, with the new issue numbers). The operator adds that block to the root
+issue body and retries Apply with the same idempotency key; AO verifies that the
+body carries exactly the approved manifest, then registers the root. Prose-only
+edits keep the operation waiting; a different manifest in the body is
 `needs_repair`. AO does not change assignees, close issues, enable auto-merge,
-or write arbitrary repository data. Before the operation is complete, resolver and intake scans
-skip its planned issues and configured root. Once every planned issue and edge
-has been verified, AO atomically adds the project root to the latest project
-configuration and marks the operation published. The existing resolver and
-intake then release ready work using their existing completion, quota, claim,
-and concurrency rules.
+or write arbitrary repository data.
 
 Apply is not a GitHub transaction. A response with `state: "applying"` means
 the operation is durably incomplete and can be retried with its original key.

@@ -138,15 +138,6 @@ func (m *Tracker) CreateDependencyIssue(ctx context.Context, repo domain.Tracker
 	return writer.CreateDependencyIssue(ctx, repo, title, body)
 }
 
-// UpdateIssueBody delegates a root issue body update.
-func (m *Tracker) UpdateIssueBody(ctx context.Context, repo domain.TrackerRepo, issue int, body string) (ports.GitHubDependencyIssue, error) {
-	writer, err := m.githubGraphWriter()
-	if err != nil {
-		return ports.GitHubDependencyIssue{}, err
-	}
-	return writer.UpdateIssueBody(ctx, repo, issue, body)
-}
-
 // FindDependencyIssuesByMarker reconciles an ambiguous GitHub issue create.
 func (m *Tracker) FindDependencyIssuesByMarker(ctx context.Context, repo domain.TrackerRepo, marker string) ([]ports.GitHubDependencyIssue, error) {
 	writer, err := m.githubGraphWriter()

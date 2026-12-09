@@ -327,10 +327,11 @@ type TrackerDependencyGraphOperationResult struct {
 	IssueNumbers   map[string]int `json:"issueNumbers"`
 	LastError      string         `json:"lastError,omitempty"`
 	RepairRequired bool           `json:"repairRequired"`
-	// ManifestBlock is the exact manifest block an operator must add to an
-	// existing root issue body before retrying apply. AO never rewrites an
-	// existing root body (GitHub has no conditional issue edit). It is set only
-	// while the operation is applying against an existing root.
+	// ManifestBlock is the exact manifest block an operator must add to the root
+	// issue body before retrying apply. AO never writes a root body (GitHub has
+	// no conditional issue edit, so a write could discard a concurrent edit),
+	// whether the root pre-existed or was created by this operation. It is set
+	// while the operation is applying and every planned issue has a number.
 	ManifestBlock string    `json:"manifestBlock,omitempty"`
 	UpdatedAt     time.Time `json:"updatedAt"`
 }
