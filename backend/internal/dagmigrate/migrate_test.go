@@ -425,3 +425,22 @@ func TestCandidateOwnershipIsRespected(t *testing.T) {
 		t.Fatalf("session did not make #396 RUNNING: %v", rr.ManifestStates)
 	}
 }
+
+// The scheduler never releases an issue that is itself a configured root, so a
+// root listed as another root's member must not be reported releasable.
+func TestConfiguredRootListedAsMemberIsNotReleasable(t *testing.T) {
+	f := fixture394()
+	f.issues[500] = ports.GitHubDependencyIssue{Number: 500, State: "open"}
+	f.children[394] = append(f.children[394], 500)
+	report := Run(context.Background(), f, input(394, 500))
+	rr := rootReport(report, 394)
+	if !containsInt(rr.Native.Members, 500) {
+		t.Fatalf("fixture did not list #500 as a member: %#v", rr.Native.Members)
+	}
+	if containsInt(rr.NativeReleasable, 500) || containsInt(rr.ManifestReleasable, 500) {
+		t.Fatalf("configured root #500 reported releasable: native=%v manifest=%v", rr.NativeReleasable, rr.ManifestReleasable)
+	}
+	if !containsInt(rr.NativeReleasable, 397) {
+		t.Fatalf("ordinary ready member #397 missing: %v", rr.NativeReleasable)
+	}
+}

@@ -456,6 +456,7 @@ func (m *Service) Add(ctx context.Context, in AddInput) (Project, error) {
 		})
 	}
 	row.RepoOriginURL = originURL
+	row.Config = pinApprovedManifestHashes(domain.ProjectConfig{}, row.Config)
 	if err := row.Config.ValidateCanonicalRepository(row.RepoOriginURL); err != nil {
 		return Project{}, apierr.Invalid("INVALID_PROJECT_CONFIG", err.Error(), nil)
 	}
@@ -874,7 +875,7 @@ func (m *Service) UpdateSettings(ctx context.Context, id domain.ProjectID, in Up
 	if !ok || !row.ArchivedAt.IsZero() {
 		return Project{}, apierr.NotFound("PROJECT_NOT_FOUND", "Unknown project")
 	}
-	in.Config = preserveProjectDependencyRoots(row.Config, in.Config)
+	in.Config = pinApprovedManifestHashes(row.Config, preserveProjectDependencyRoots(row.Config, in.Config))
 	if err := in.Config.Validate(); err != nil {
 		return Project{}, apierr.Invalid("INVALID_PROJECT_CONFIG", err.Error(), nil)
 	}
@@ -915,7 +916,7 @@ func (m *Service) SetConfig(ctx context.Context, id domain.ProjectID, in SetConf
 	if !ok || !row.ArchivedAt.IsZero() {
 		return Project{}, apierr.NotFound("PROJECT_NOT_FOUND", "Unknown project")
 	}
-	in.Config = preserveProjectDependencyRoots(row.Config, in.Config)
+	in.Config = pinApprovedManifestHashes(row.Config, preserveProjectDependencyRoots(row.Config, in.Config))
 	if err := in.Config.Validate(); err != nil {
 		return Project{}, apierr.Invalid("INVALID_PROJECT_CONFIG", err.Error(), nil)
 	}
@@ -936,6 +937,31 @@ func (m *Service) SetConfig(ctx context.Context, id domain.ProjectID, in SetConf
 	}
 	row.Config = in.Config
 	return m.projectFromRow(ctx, row), nil
+}
+
+// pinApprovedManifestHashes makes the owner-approved manifest revision of every
+// dependency root immutable through generic project writes. A root's
+// approvedManifestHash is authority to dispatch whatever its issue body says,
+// so only the identity- and repository-permission-checked approval operation
+// or an owner-approved plan publication may change it. Whatever the request
+// carries, each root keeps the stored hash of the same issue, and a root that
+// is new to the config starts with none (it schedules nothing until approved).
+func pinApprovedManifestHashes(current, requested domain.ProjectConfig) domain.ProjectConfig {
+	roots := requested.TrackerIntake.DependencyRoots
+	if len(roots) == 0 {
+		return requested
+	}
+	stored := make(map[int]string, len(current.TrackerIntake.DependencyRoots))
+	for _, root := range current.TrackerIntake.DependencyRoots {
+		stored[root.Issue] = root.ApprovedManifestHash
+	}
+	pinned := make([]domain.TrackerDependencyRoot, len(roots))
+	for i, root := range roots {
+		root.ApprovedManifestHash = stored[root.Issue]
+		pinned[i] = root
+	}
+	requested.TrackerIntake.DependencyRoots = pinned
+	return requested
 }
 
 // preserveProjectDependencyRoots keeps roots registered by graph publication

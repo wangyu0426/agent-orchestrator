@@ -117,6 +117,11 @@ func Evaluate(ctx context.Context, in EvaluateInput) (map[int]Eligibility, error
 				result = Result{State: StateError, Reason: err.Error()}
 				disposition = DispositionNotReady
 			}
+			if _, configuredRoot := in.Roots[member]; configuredRoot {
+				// The scheduler never releases an issue that is itself a configured
+				// root (releasePhase skips rootIDs): roots are discovery-only.
+				disposition = DispositionNotReady
+			}
 			out[member] = Eligibility{State: result.State, Reason: result.Reason, Disposition: disposition}
 		}
 	}
