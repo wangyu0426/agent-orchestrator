@@ -139,7 +139,10 @@ root's frozen manifest.
   manifest in the root body, then approves its hash. A plan published through
   `preview`/`apply` pins the manifest revision the owner-approved plan derived,
   so it needs no separate approval. Applying a plan never replaces a different
-  approved revision of an existing root.
+  approved revision of an existing root. Generic project writes (create,
+  `PUT /projects/{id}`, `PUT /projects/{id}/config`) cannot set or change
+  `approvedManifestHash`: each root keeps its stored value and a root new to the
+  config starts unapproved.
 - Appending to a published manifest has no plan workflow yet (#173); it is a
   human edit of the body followed by `approve-manifest`.
 
