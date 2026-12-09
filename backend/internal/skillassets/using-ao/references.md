@@ -22,6 +22,8 @@ Natural-language-to-command mappings for common Orchestrator tasks.
 | Message a running agent | `ao send --session <id> --message "..."` |
 | Kill a session | `ao session kill <id>` |
 | List sessions | `ao session ls` |
+| Plan or author issues with dependencies for a project with dependency roots (the root's `ao-dag/v1` manifest is the only scheduling graph; sub-issues, blocked-by and prose are not) | Read [commands/dependency-dag.md](commands/dependency-dag.md); then `ao project dependency-graph preview <project> --plan-file <plan.json>` |
+| Check dependency scheduler state or a root's manifest revision | `ao project dependency-graph <project>`, `ao status`, `ao doctor` |
 | Register a repo as a project | `ao project add --path <abs-path> --name <name>` |
 | List projects | `ao project ls` |
 | Check installed agent harnesses and readiness | `ao agent ls --refresh` |

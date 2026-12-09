@@ -13,7 +13,7 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 )
 
-func TestListSubIssuesFollowsPages(t *testing.T) {
+func TestNativeListSubIssuesFollowsPagesForMigrationExport(t *testing.T) {
 	f := newFakeGH(t)
 	f.on("GET", "/repos/acme/demo/issues/100/sub_issues", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Query().Get("page") == "2" {
@@ -34,50 +34,24 @@ func TestListSubIssuesFollowsPages(t *testing.T) {
 	}
 }
 
-func TestObserveDependencyIssueUsesNativeLinksAndFallbackOnlyWhenUnavailable(t *testing.T) {
-	t.Run("native empty list is authoritative", func(t *testing.T) {
-		f := newFakeGH(t)
-		registerIssueObservation(f, 12, `Depends on #10`)
-		f.on("GET", "/repos/acme/demo/issues/12/dependencies/blocked_by", func(w http.ResponseWriter, _ *http.Request) { writeJSON(t, w, []any{}) })
-		f.on("GET", "/repos/acme/demo/issues/12/timeline", func(w http.ResponseWriter, _ *http.Request) { writeJSON(t, w, []any{}) })
+// The fake fails the test on any unregistered request, so registering only the
+// issue and its timeline proves ObserveDependencyIssue makes no native
+// sub-issue, blocked-by, or parent call and ignores "Depends on" prose.
+func TestObserveDependencyIssueReadsNoTopology(t *testing.T) {
+	f := newFakeGH(t)
+	registerIssueObservation(f, 12, "Depends on #10\n")
+	f.on("GET", "/repos/acme/demo/issues/12/timeline", func(w http.ResponseWriter, _ *http.Request) { writeJSON(t, w, []any{}) })
 
-		got, err := newTrackerForTest(t, f).ObserveDependencyIssue(ctx(), testGitHubRepo(), 12, "main")
-		if err != nil {
-			t.Fatalf("ObserveDependencyIssue: %v", err)
-		}
-		if len(got.BlockedBy) != 0 {
-			t.Fatalf("BlockedBy = %+v, want native empty list to override body", got.BlockedBy)
-		}
-	})
-
-	t.Run("410 falls back to explicit body syntax", func(t *testing.T) {
-		f := newFakeGH(t)
-		registerIssueObservation(f, 12, "Depends on #10\n")
-		f.on("GET", "/repos/acme/demo/issues/12/dependencies/blocked_by", func(w http.ResponseWriter, _ *http.Request) {
-			http.Error(w, "endpoint unavailable", http.StatusGone)
-		})
-		f.on("GET", "/repos/acme/demo/issues/12/timeline", func(w http.ResponseWriter, _ *http.Request) { writeJSON(t, w, []any{}) })
-
-		got, err := newTrackerForTest(t, f).ObserveDependencyIssue(ctx(), testGitHubRepo(), 12, "main")
-		if err != nil {
-			t.Fatalf("ObserveDependencyIssue: %v", err)
-		}
-		if len(got.BlockedBy) != 1 || got.BlockedBy[0].Number != 10 {
-			t.Fatalf("BlockedBy = %+v, want issue #10", got.BlockedBy)
-		}
-	})
-
-	t.Run("malformed fallback fails closed", func(t *testing.T) {
-		f := newFakeGH(t)
-		registerIssueObservation(f, 12, "Depends on issue ten")
-		f.on("GET", "/repos/acme/demo/issues/12/dependencies/blocked_by", func(w http.ResponseWriter, _ *http.Request) {
-			http.Error(w, "endpoint unavailable", http.StatusGone)
-		})
-		_, err := newTrackerForTest(t, f).ObserveDependencyIssue(ctx(), testGitHubRepo(), 12, "main")
-		if err == nil || !strings.Contains(err.Error(), "malformed Depends on") {
-			t.Fatalf("ObserveDependencyIssue error = %v, want malformed fallback failure", err)
-		}
-	})
+	got, err := newTrackerForTest(t, f).ObserveDependencyIssue(ctx(), testGitHubRepo(), 12, "main")
+	if err != nil {
+		t.Fatalf("ObserveDependencyIssue: %v", err)
+	}
+	if len(got.BlockedBy) != 0 {
+		t.Fatalf("BlockedBy = %+v, want none: prerequisites come only from the root manifest", got.BlockedBy)
+	}
+	if calls := f.calls(); len(calls) != 2 {
+		t.Fatalf("requests = %+v, want exactly the issue GET and its timeline", calls)
+	}
 }
 
 func TestObserveDependencyIssueRequiresVerifiedMergedLinkedPR(t *testing.T) {
@@ -85,7 +59,6 @@ func TestObserveDependencyIssueRequiresVerifiedMergedLinkedPR(t *testing.T) {
 	f.on("GET", "/repos/acme/demo/issues/12", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(t, w, map[string]any{"number": 12, "repository_url": "https://api.github.com/repos/acme/demo", "state": "closed", "state_reason": "completed", "body": "implementation"})
 	})
-	f.on("GET", "/repos/acme/demo/issues/12/dependencies/blocked_by", func(w http.ResponseWriter, _ *http.Request) { writeJSON(t, w, []any{}) })
 	f.on("GET", "/repos/acme/demo/issues/12/timeline", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(t, w, []map[string]any{{"event": "cross-referenced", "source": map[string]any{"issue": map[string]any{
 			"number": 99, "repository_url": "https://api.github.com/repos/acme/demo", "pull_request": map[string]any{},
@@ -133,7 +106,6 @@ func TestObserveDependencyIssueIgnoresInformationalPullRequestReferences(t *test
 					"state": test.issueState, "state_reason": test.stateReason,
 				})
 			})
-			f.on("GET", "/repos/acme/demo/issues/12/dependencies/blocked_by", func(w http.ResponseWriter, _ *http.Request) { writeJSON(t, w, []any{}) })
 			refRepo := test.repository
 			if refRepo == "" {
 				refRepo = "acme/demo"
@@ -177,7 +149,6 @@ func TestObserveDependencyIssueUsesClosingPRAlongsideInformationalPR(t *testing.
 			"state": "closed", "state_reason": "completed",
 		})
 	})
-	f.on("GET", "/repos/acme/demo/issues/12/dependencies/blocked_by", func(w http.ResponseWriter, _ *http.Request) { writeJSON(t, w, []any{}) })
 	f.on("GET", "/repos/acme/demo/issues/12/timeline", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(t, w, []map[string]any{
 			{"event": "cross-referenced", "source": map[string]any{"issue": map[string]any{"number": 99, "repository_url": "https://api.github.com/repos/acme/demo", "pull_request": map[string]any{}}}},
@@ -205,7 +176,6 @@ func TestObserveDependencyIssueKeepsDisconnectedClosingPRHistoryFailClosed(t *te
 	f.on("GET", "/repos/acme/demo/issues/12", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(t, w, map[string]any{"number": 12, "repository_url": "https://api.github.com/repos/acme/demo", "state": "open"})
 	})
-	f.on("GET", "/repos/acme/demo/issues/12/dependencies/blocked_by", func(w http.ResponseWriter, _ *http.Request) { writeJSON(t, w, []any{}) })
 	f.on("GET", "/repos/acme/demo/issues/12/timeline", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(t, w, []map[string]any{{"event": "disconnected", "source": map[string]any{"issue": map[string]any{"number": 99, "repository_url": "https://api.github.com/repos/acme/demo", "pull_request": map[string]any{}}}}})
 	})
@@ -227,7 +197,6 @@ func TestObserveDependencyIssueRejectsClosingPRForWrongRepository(t *testing.T) 
 	f.on("GET", "/repos/acme/demo/issues/12", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(t, w, map[string]any{"number": 12, "repository_url": "https://api.github.com/repos/acme/demo", "state": "open"})
 	})
-	f.on("GET", "/repos/acme/demo/issues/12/dependencies/blocked_by", func(w http.ResponseWriter, _ *http.Request) { writeJSON(t, w, []any{}) })
 	f.on("GET", "/repos/acme/demo/issues/12/timeline", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(t, w, []map[string]any{{"event": "cross-referenced", "source": map[string]any{"issue": map[string]any{"number": 99, "repository_url": "https://api.github.com/repos/acme/other", "pull_request": map[string]any{}}}}})
 	})
@@ -266,7 +235,6 @@ func TestObserveDependencyIssueFailsClosedForInvalidClosingPRs(t *testing.T) {
 			f.on("GET", "/repos/acme/demo/issues/12", func(w http.ResponseWriter, _ *http.Request) {
 				writeJSON(t, w, map[string]any{"number": 12, "repository_url": "https://api.github.com/repos/acme/demo", "state": "open"})
 			})
-			f.on("GET", "/repos/acme/demo/issues/12/dependencies/blocked_by", func(w http.ResponseWriter, _ *http.Request) { writeJSON(t, w, []any{}) })
 			f.on("GET", "/repos/acme/demo/issues/12/timeline", func(w http.ResponseWriter, _ *http.Request) {
 				writeJSON(t, w, []map[string]any{{"event": "cross-referenced", "source": map[string]any{"issue": map[string]any{"number": 99, "repository_url": "https://api.github.com/repos/acme/demo", "pull_request": map[string]any{}}}}})
 			})
@@ -304,7 +272,6 @@ func TestObserveDependencyIssueRejectsMergedPRAfterIssueReopened(t *testing.T) {
 			"state": "open", "state_reason": "reopened", "body": "implementation",
 		})
 	})
-	f.on("GET", "/repos/acme/demo/issues/12/dependencies/blocked_by", func(w http.ResponseWriter, _ *http.Request) { writeJSON(t, w, []any{}) })
 	f.on("GET", "/repos/acme/demo/issues/12/timeline", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(t, w, []map[string]any{{"event": "cross-referenced", "source": map[string]any{"issue": map[string]any{
 			"number": 99, "repository_url": "https://api.github.com/repos/acme/demo", "pull_request": map[string]any{},
@@ -324,13 +291,6 @@ func TestObserveDependencyIssueRejectsMergedPRAfterIssueReopened(t *testing.T) {
 	}
 	if got.Completion.Completed || !strings.Contains(got.Completion.Error, "currently open") {
 		t.Fatalf("completion = %+v, want reopened issue to invalidate merged-PR completion", got.Completion)
-	}
-}
-
-func TestParseBodyDependenciesRejectsMixedValidAndMalformedDeclarations(t *testing.T) {
-	_, err := parseBodyDependencies("acme/demo", "Depends on #10\r\nDepends on issue eleven\r\n")
-	if err == nil || !strings.Contains(err.Error(), "malformed Depends on") {
-		t.Fatalf("parseBodyDependencies error = %v, want malformed declaration failure", err)
 	}
 }
 

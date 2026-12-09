@@ -182,6 +182,21 @@ type TrackerDependencyGraphPreview struct {
 	CreationOrder    []string                                `json:"creationOrder"`
 	Nodes            []TrackerDependencyGraphPlanPreviewNode `json:"nodes"`
 	Mutations        []TrackerDependencyGraphPlannedMutation `json:"mutations"`
+	// Manifest is the semantic summary of the single ao-dag root-body update.
+	Manifest TrackerDependencyGraphManifestPreview `json:"manifest"`
+}
+
+// TrackerDependencyGraphManifestPreview summarizes the manifest this plan
+// publishes. It is a semantic diff against a root with no manifest: every
+// member and prerequisite edge is an addition. Issue numbers of new nodes are
+// assigned at apply, so edges are shown by plan key in the preview nodes.
+type TrackerDependencyGraphManifestPreview struct {
+	Schema string `json:"schema"`
+	// RootBodySha256 identifies the root body the approval was computed
+	// against. Apply fails closed with a stale approval if it changed.
+	RootBodySha256 string `json:"rootBodySha256,omitempty"`
+	Members        int    `json:"members"`
+	Edges          int    `json:"edges"`
 }
 
 // TrackerDependencyGraphNodePrecondition is the bounded provider state seen
@@ -217,7 +232,7 @@ type TrackerDependencyGraphPlanPreviewNode struct {
 
 // TrackerDependencyGraphPlannedMutation names one additive provider change.
 type TrackerDependencyGraphPlannedMutation struct {
-	Kind           string `json:"kind" enum:"create_issue,add_parent,add_blocked_by,register_root"`
+	Kind           string `json:"kind" enum:"create_issue,publish_manifest,register_root"`
 	NodeKey        string `json:"nodeKey"`
 	RelatedNodeKey string `json:"relatedNodeKey,omitempty"`
 }
@@ -294,10 +309,14 @@ type TrackerDependencyGraphOperation struct {
 	QuarantinedIssueNumbers     []int                                             `json:"quarantinedIssueNumbers,omitempty"`
 	Recovery                    *TrackerDependencyGraphRecoveryAudit              `json:"recovery,omitempty"`
 	GraphVerified               bool                                              `json:"graphVerified"`
-	LastError                   string                                            `json:"lastError,omitempty"`
-	RepairRequired              bool                                              `json:"repairRequired"`
-	CreatedAt                   time.Time                                         `json:"createdAt"`
-	UpdatedAt                   time.Time                                         `json:"updatedAt"`
+	// ManifestHash is the hash of the manifest the owner-approved plan
+	// produced and that was verified in the root body. Publication registers it
+	// as the root's approved manifest revision.
+	ManifestHash   string    `json:"manifestHash,omitempty"`
+	LastError      string    `json:"lastError,omitempty"`
+	RepairRequired bool      `json:"repairRequired"`
+	CreatedAt      time.Time `json:"createdAt"`
+	UpdatedAt      time.Time `json:"updatedAt"`
 }
 
 // TrackerDependencyGraphOperationResult is returned by apply and its retry.
@@ -312,5 +331,11 @@ type TrackerDependencyGraphOperationResult struct {
 	IssueNumbers   map[string]int `json:"issueNumbers"`
 	LastError      string         `json:"lastError,omitempty"`
 	RepairRequired bool           `json:"repairRequired"`
-	UpdatedAt      time.Time      `json:"updatedAt"`
+	// ManifestBlock is the exact manifest block an operator must add to the root
+	// issue body before retrying apply. AO never writes a root body (GitHub has
+	// no conditional issue edit, so a write could discard a concurrent edit),
+	// whether the root pre-existed or was created by this operation. It is set
+	// while the operation is applying and every planned issue has a number.
+	ManifestBlock string    `json:"manifestBlock,omitempty"`
+	UpdatedAt     time.Time `json:"updatedAt"`
 }

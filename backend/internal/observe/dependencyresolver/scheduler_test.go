@@ -273,7 +273,7 @@ func TestStrictRevalidationRejectsChangesAfterObservation(t *testing.T) {
 		want   []int
 	}{
 		{name: "prerequisite reopened", mutate: func(s *simTracker) { s.issues[397].state = "open"; s.issues[397].stateReason = "reopened" }, want: nil},
-		{name: "blocker edge added", mutate: func(s *simTracker) { s.simOpen(999); s.issues[410].blockedBy = append(s.issues[410].blockedBy, 999) }, want: []int{411, 419}},
+		{name: "blocker edge added", mutate: func(s *simTracker) { s.simOpen(999); s.issues[410].blockedBy = append(s.issues[410].blockedBy, 999) }, want: nil}, // an unapproved manifest edit stops the whole root
 		{name: "linked PR closed without merge", mutate: func(s *simTracker) { s.issues[401].prs[0].merged = false }, want: []int{411}},
 		{name: "linked PR targets wrong base", mutate: func(s *simTracker) { s.issues[398].prs[0].base = "develop" }, want: nil},
 		{name: "merge commit evidence missing", mutate: func(s *simTracker) { s.issues[399].prs[0].sha = "" }, want: nil},
@@ -283,11 +283,11 @@ func TestStrictRevalidationRejectsChangesAfterObservation(t *testing.T) {
 		{name: "no-PR completion under never policy", policy: domain.TrackerNoPRCompletionNever, mutate: func(s *simTracker) { s.issues[400].prs = nil }, want: nil},
 		{name: "no-PR completion under closed-completed policy", policy: domain.TrackerNoPRCompletionClosedCompleted, mutate: func(s *simTracker) { s.issues[400].prs = nil }, want: incidentReady},
 		{name: "candidate assigned to someone else", mutate: func(s *simTracker) { s.issues[411].assignees = []string{"bob"} }, want: []int{410, 419}},
-		{name: "candidate removed from its root", mutate: func(s *simTracker) { s.issues[394].children = removeInt(s.issues[394].children, 411) }, want: []int{410, 419}},
+		{name: "candidate removed from its root", mutate: func(s *simTracker) { s.issues[394].children = removeInt(s.issues[394].children, 411) }, want: nil},
 		{name: "candidate moved under another root", mutate: func(s *simTracker) {
 			s.issues[394].children = removeInt(s.issues[394].children, 411)
 			s.issues[213].children = append(s.issues[213].children, 411)
-		}, want: []int{410, 419}},
+		}, want: nil},
 		{name: "candidate closed", mutate: func(s *simTracker) { s.issues[419].state = "closed"; s.issues[419].stateReason = "not_planned" }, want: []int{410, 411}},
 	}
 	for _, tt := range tests {
@@ -365,14 +365,15 @@ func TestRevalidationIsFreshForEveryCandidateWithinOnePhase(t *testing.T) {
 		{"later candidate gains an open blocker", func(s *simTracker) {
 			s.simOpen(901)
 			s.issues[411].blockedBy = append(s.issues[411].blockedBy, 901)
-		}, []int{411}},
-		{"root #394 nested under another configured root", func(s *simTracker) {
+		}, []int{411, 419}}, // the unapproved edit to root #394 stops the whole root
+		// An unapproved edit to another root claims nothing, so it cannot nest #394.
+		{"unapproved edit nesting root #394 under another configured root is ignored", func(s *simTracker) {
 			s.issues[213].children = append(s.issues[213].children, 394)
-		}, []int{411, 419}},
+		}, nil},
 		{"later candidate moved under another root", func(s *simTracker) {
 			s.issues[394].children = removeInt(s.issues[394].children, 419)
 			s.issues[341].children = append(s.issues[341].children, 419)
-		}, []int{419}},
+		}, []int{411, 419}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -425,15 +426,21 @@ func TestEveryCandidateRereadsSharedPrerequisitesAndParentChain(t *testing.T) {
 	if got := h.tracker.assigned(); !equalInts(got, incidentReady) {
 		t.Fatalf("assigned = %v, want all three lanes", got)
 	}
-	// #397 belongs to all three closures and #394 is every candidate's parent.
-	for _, key := range []string{"issue#397", "parent#394"} {
+	// #397 belongs to all three closures, and every candidate re-reads its
+	// root #394 manifest (the only topology source) fresh.
+	for _, key := range []string{"issue#397", "issue#394"} {
 		if reads[key] != len(incidentReady) {
 			t.Fatalf("release-phase reads of %s = %d, want one fresh read per candidate (%d); all reads: %v", key, reads[key], len(incidentReady), reads)
 		}
 	}
 	for _, lane := range incidentReady {
-		if reads["issue#"+strconv.Itoa(lane)] != 1 || reads["parent#"+strconv.Itoa(lane)] != 1 {
-			t.Fatalf("lane #%d reads: issue=%d parent=%d, want exactly one each", lane, reads["issue#"+strconv.Itoa(lane)], reads["parent#"+strconv.Itoa(lane)])
+		if reads["issue#"+strconv.Itoa(lane)] != 1 {
+			t.Fatalf("lane #%d reads: issue=%d, want exactly one", lane, reads["issue#"+strconv.Itoa(lane)])
+		}
+	}
+	for kind := range reads {
+		if strings.HasPrefix(kind, "parent#") || strings.HasPrefix(kind, "sub_issues#") || strings.HasPrefix(kind, "blocked_by#") {
+			t.Fatalf("release made a native topology read %q; reads: %v", kind, reads)
 		}
 	}
 }

@@ -7,6 +7,8 @@ import (
 	"testing"
 
 	yaml "gopkg.in/yaml.v3"
+
+	"github.com/aoagents/agent-orchestrator/backend/internal/dagmanifest"
 )
 
 func TestEmbeddedSkillFrontmatterIsValidYAML(t *testing.T) {
@@ -288,6 +290,77 @@ func TestArtifactGuidanceUsesPathsThatWorkInLocalSessions(t *testing.T) {
 	for _, want := range []string{"ao artifact add report.html", "`artifact: true` in `html_render`"} {
 		if !strings.Contains(guidance, want) {
 			t.Fatalf("artifact guidance missing %q", want)
+		}
+	}
+}
+
+func TestDependencyDAGPageIsDiscoverableAndExampleParses(t *testing.T) {
+	page, err := files.ReadFile("using-ao/commands/dependency-dag.md")
+	if err != nil {
+		t.Fatalf("read embedded dependency-dag.md: %v", err)
+	}
+	text := string(page)
+
+	// The canonical example lives in an outer ````markdown fence; extract it
+	// and check the parser accepts it as the root #100 body.
+	const open = "````markdown\n"
+	start := strings.Index(text, open)
+	if start < 0 {
+		t.Fatal("canonical example fence not found")
+	}
+	rest := text[start+len(open):]
+	end := strings.Index(rest, "\n````")
+	if end < 0 {
+		t.Fatal("canonical example fence is not closed")
+	}
+	m, err := dagmanifest.Extract(rest[:end], 100)
+	if err != nil {
+		t.Fatalf("canonical example does not parse: %v", err)
+	}
+	if len(m.Nodes) != 3 || len(m.External) != 1 {
+		t.Fatalf("example = %d nodes, %d externals, want 3 and 1", len(m.Nodes), len(m.External))
+	}
+
+	for _, want := range []string{
+		"native sub-issues", "blocked-by", "prose", "#173",
+		"--approved-plan-hash", "--idempotency-key", "ao-dag-migrate",
+		"manifest_invalid", "500 nodes", "5,000 edges",
+		"approve-manifest", "owner-approved revision", "not authority",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("dependency-dag.md is missing %q", want)
+		}
+	}
+
+	for _, path := range []string{"using-ao/SKILL.md", "using-ao/references.md", "using-ao/commands/project.md"} {
+		b, err := files.ReadFile(path)
+		if err != nil {
+			t.Fatalf("read %s: %v", path, err)
+		}
+		if !strings.Contains(string(b), "dependency-dag.md") {
+			t.Errorf("%s does not link to dependency-dag.md", path)
+		}
+	}
+}
+
+func TestInstallWritesDependencyDAGPage(t *testing.T) {
+	dir := t.TempDir()
+	if err := Install(dir); err != nil {
+		t.Fatalf("Install: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(Dir(dir), "commands", "dependency-dag.md")); err != nil {
+		t.Fatalf("installed skill is missing dependency-dag.md: %v", err)
+	}
+}
+
+func TestAgentsMDPointsAtDependencyContract(t *testing.T) {
+	b, err := os.ReadFile(filepath.Join("..", "..", "..", "AGENTS.md"))
+	if err != nil {
+		t.Fatalf("read AGENTS.md: %v", err)
+	}
+	for _, want := range []string{"ao-dag/v1", "commands/dependency-dag.md"} {
+		if !strings.Contains(string(b), want) {
+			t.Errorf("AGENTS.md is missing %q", want)
 		}
 	}
 }

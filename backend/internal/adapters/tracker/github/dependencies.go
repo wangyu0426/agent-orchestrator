@@ -24,9 +24,8 @@ const (
 
 var (
 	// ErrDependencyEndpointUnavailable indicates GitHub does not expose its native blocked-by endpoint for this repository.
+	// It is only returned by the read-only migration export.
 	ErrDependencyEndpointUnavailable = errors.New("github tracker: native dependency endpoint unavailable")
-	dependsOnLine                    = regexp.MustCompile(`(?im)^[ \t]*Depends[ \t]+on[ \t]+((?:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)?#[0-9]+)[ \t]*$`)
-	dependsOnPrefix                  = regexp.MustCompile(`(?im)^[ \t]*Depends[ \t]+on\b`)
 	closingIssueRef                  = regexp.MustCompile(`(?i)\b(?:close[sd]?|fix(?:es|ed)?|resolve[sd]?)\s+((?:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)?#[0-9]+)\b`)
 )
 
@@ -146,46 +145,6 @@ func closingIssueNumbersInRepo(body, repository string) []int {
 	return out
 }
 
-// ListSubIssues follows every page of GitHub's native sub-issue endpoint. A
-// page cap is an error rather than a partial tree because an incomplete tree
-// must never be used for assignment.
-func (t *Tracker) ListSubIssues(ctx context.Context, repo domain.TrackerRepo, parentIssue int) ([]ports.GitHubIssueReference, error) {
-	owner, repoName, err := trackerRepoParts(repo)
-	if err != nil {
-		return nil, err
-	}
-	if parentIssue <= 0 {
-		return nil, fmt.Errorf("github tracker: parent issue number must be positive")
-	}
-	path := fmt.Sprintf("/repos/%s/%s/issues/%d/sub_issues?per_page=%d", owner, repoName, parentIssue, dependencyPageSize)
-	var out []ports.GitHubIssueReference
-	for page := 0; path != ""; page++ {
-		if page >= maxDependencyPages {
-			return nil, fmt.Errorf("github tracker: sub-issue pagination exceeded %d pages", maxDependencyPages)
-		}
-		body, next, notModified, err := t.dependencyGET(ctx, path)
-		if err != nil {
-			return nil, fmt.Errorf("github tracker: list sub-issues for %s/%s#%d: %w", owner, repoName, parentIssue, err)
-		}
-		if notModified {
-			return nil, fmt.Errorf("github tracker: unexpected 304 for uncached sub-issue list")
-		}
-		var raw []ghDependencyIssue
-		if err := json.Unmarshal(body, &raw); err != nil {
-			return nil, fmt.Errorf("github tracker: decode sub-issues: %w", err)
-		}
-		for _, child := range raw {
-			ref, err := dependencyRef(child.Repository, child.Number)
-			if err != nil {
-				return nil, fmt.Errorf("github tracker: incomplete sub-issue from %s/%s#%d: %w", owner, repoName, parentIssue, err)
-			}
-			out = append(out, ref)
-		}
-		path = next
-	}
-	return dedupeDependencyRefs(out), nil
-}
-
 // GetDependencyIssue fetches one issue's current state and repository identity.
 func (t *Tracker) GetDependencyIssue(ctx context.Context, repo domain.TrackerRepo, issue int) (ports.GitHubDependencyIssue, error) {
 	owner, repoName, err := trackerRepoParts(repo)
@@ -221,23 +180,16 @@ func (t *Tracker) getDependencyIssue(ctx context.Context, owner, repo string, is
 	return raw, nil
 }
 
-// ObserveDependencyIssue fetches the issue, native blocked-by links, and
-// current completion evidence. A successful native dependency response is
-// authoritative, including an empty list. The explicit "Depends on #N" body
-// syntax is used only when GitHub reports the native endpoint as Gone (410).
+// ObserveDependencyIssue fetches the issue and its current completion
+// evidence. It reads no topology: no native sub-issue or blocked-by endpoint
+// and no issue-body prerequisite syntax. Prerequisites come only from the root
+// issue's ao-dag manifest, attached by the resolver.
 func (t *Tracker) ObserveDependencyIssue(ctx context.Context, repo domain.TrackerRepo, issue int, expectedBase string) (ports.GitHubDependencyObservation, error) {
 	owner, repoName, err := trackerRepoParts(repo)
 	if err != nil {
 		return ports.GitHubDependencyObservation{}, err
 	}
 	raw, err := t.getDependencyIssue(ctx, owner, repoName, issue)
-	if err != nil {
-		return ports.GitHubDependencyObservation{}, err
-	}
-	blockedBy, err := t.listBlockedBy(ctx, owner, repoName, issue)
-	if errors.Is(err, ErrDependencyEndpointUnavailable) {
-		blockedBy, err = parseBodyDependencies(owner+"/"+repoName, raw.Body)
-	}
 	if err != nil {
 		return ports.GitHubDependencyObservation{}, err
 	}
@@ -253,7 +205,6 @@ func (t *Tracker) ObserveDependencyIssue(ctx context.Context, repo domain.Tracke
 	}
 	return ports.GitHubDependencyObservation{
 		Issue:      dependencyIssueFromGH(raw),
-		BlockedBy:  dedupeDependencyRefs(blockedBy),
 		Completion: completion,
 	}, nil
 }
@@ -291,36 +242,6 @@ func isTransientDependencyError(err error) bool {
 	}
 	var urlErr *url.Error
 	return errors.As(err, &urlErr)
-}
-
-func (t *Tracker) listBlockedBy(ctx context.Context, owner, repo string, issue int) ([]ports.GitHubIssueReference, error) {
-	path := fmt.Sprintf("/repos/%s/%s/issues/%d/dependencies/blocked_by?per_page=%d", owner, repo, issue, dependencyPageSize)
-	var out []ports.GitHubIssueReference
-	for page := 0; path != ""; page++ {
-		if page >= maxDependencyPages {
-			return nil, fmt.Errorf("github tracker: blocked-by pagination exceeded %d pages", maxDependencyPages)
-		}
-		body, next, notModified, err := t.dependencyGET(ctx, path)
-		if err != nil {
-			return nil, fmt.Errorf("github tracker: list blocked-by issues for %s/%s#%d: %w", owner, repo, issue, err)
-		}
-		if notModified {
-			return nil, fmt.Errorf("github tracker: unexpected 304 for uncached blocked-by list")
-		}
-		var raw []ghDependencyIssue
-		if err := json.Unmarshal(body, &raw); err != nil {
-			return nil, fmt.Errorf("github tracker: decode blocked-by issues: %w", err)
-		}
-		for _, blocker := range raw {
-			ref, err := dependencyRef(blocker.Repository, blocker.Number)
-			if err != nil {
-				return nil, fmt.Errorf("github tracker: incomplete blocked-by issue for %s/%s#%d: %w", owner, repo, issue, err)
-			}
-			out = append(out, ref)
-		}
-		path = next
-	}
-	return dedupeDependencyRefs(out), nil
 }
 
 // DefaultBranch returns the repository's configured default branch.
@@ -523,41 +444,6 @@ func (t *Tracker) pullRequestReferences(ctx context.Context, owner, repo string,
 		return out[i].number < out[j].number
 	})
 	return out, nil
-}
-
-func parseBodyDependencies(repository, body string) ([]ports.GitHubIssueReference, error) {
-	repoOwner, repoName, err := parseGitHubRepo(repository)
-	if err != nil {
-		return nil, err
-	}
-	defaultRepo := repoOwner + "/" + repoName
-	refs := make([]ports.GitHubIssueReference, 0)
-	for _, line := range strings.Split(body, "\n") {
-		line = strings.TrimSuffix(line, "\r")
-		if !dependsOnPrefix.MatchString(line) {
-			continue
-		}
-		match := dependsOnLine.FindStringSubmatch(line)
-		if len(match) != 2 {
-			return nil, fmt.Errorf("github tracker: malformed Depends on relationship %q", strings.TrimSpace(line))
-		}
-		repoPart, numberPart, _ := strings.Cut(match[1], "#")
-		if repoPart == "" {
-			repoPart = defaultRepo
-		} else {
-			owner, name, err := parseGitHubRepo(repoPart)
-			if err != nil {
-				return nil, fmt.Errorf("github tracker: malformed Depends on reference %q: %w", match[1], err)
-			}
-			repoPart = owner + "/" + name
-		}
-		number, err := strconv.Atoi(numberPart)
-		if err != nil || number <= 0 {
-			return nil, fmt.Errorf("github tracker: malformed Depends on issue number %q", numberPart)
-		}
-		refs = append(refs, ports.GitHubIssueReference{Repository: repoPart, Number: number})
-	}
-	return dedupeDependencyRefs(refs), nil
 }
 
 func closesIssueReferenceInRepo(body, issueRepository, defaultRepository string, issue int) bool {

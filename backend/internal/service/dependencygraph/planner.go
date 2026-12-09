@@ -17,10 +17,10 @@ import (
 	"sync"
 	"time"
 
+	"github.com/aoagents/agent-orchestrator/backend/internal/dagmanifest"
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/apierr"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
-	"github.com/aoagents/agent-orchestrator/backend/internal/subissuetree"
 )
 
 const (
@@ -29,15 +29,9 @@ const (
 	graphOperationIDBytes   = 16
 )
 
-var (
-	errSubIssueScanLimit      = errors.New("sub-issue graph scan exceeded its limit")
-	errInvalidSubIssueRef     = errors.New("GitHub returned an invalid or foreign sub-issue reference")
-	errBlockerGraphScanLimit  = errors.New("blocked-by graph scan exceeded its limit")
-	errInvalidBlockerGraphRef = errors.New("GitHub returned an invalid or foreign blocked-by reference")
-)
-
 // PlannerStore is the durable boundary used for operation recovery and the
-// atomic publication fence. GitHub remains the authoritative graph source.
+// atomic publication fence. The root issue body's ao-dag manifest is the
+// authoritative graph; native GitHub relationships are never read or written.
 type PlannerStore interface {
 	Store
 	CreateTrackerDependencyGraphOperation(context.Context, domain.TrackerDependencyGraphOperation) error
@@ -46,6 +40,10 @@ type PlannerStore interface {
 	UpdateTrackerDependencyGraphOperation(context.Context, domain.TrackerDependencyGraphOperation) error
 	TerminateTrackerDependencyGraphOperation(context.Context, domain.TrackerDependencyGraphOperation) error
 	PublishTrackerDependencyGraphOperation(context.Context, string, time.Time, domain.ProjectDefaults) error
+	// ApproveTrackerDependencyRootManifest atomically changes one configured
+	// root's approved manifest revision from previous to next, failing with
+	// ErrManifestApprovalStale if the stored revision is not previous.
+	ApproveTrackerDependencyRootManifest(ctx context.Context, projectID domain.ProjectID, root int, previous, next string) error
 }
 
 // Planner validates a declarative DAG and safely materializes it through the
@@ -236,7 +234,14 @@ func (p *Planner) validatePlan(ctx context.Context, projectID domain.ProjectID, 
 		return invalid(err.Error())
 	}
 
+	if err := validateFlatManifestPlan(request); err != nil {
+		return invalid(err.Error())
+	}
+	if err := validateSupportedExistingNodes(request.RootKey, refs); err != nil {
+		return invalid(err.Error())
+	}
 	preconditions := make(map[string]domain.TrackerDependencyGraphNodePrecondition, len(refs))
+	rootBody := ""
 	for key, number := range refs {
 		issue, getErr := p.tracker.GetDependencyIssue(ctx, repo, number)
 		if getErr != nil {
@@ -245,97 +250,38 @@ func (p *Planner) validatePlan(ctx context.Context, projectID domain.ProjectID, 
 		if issue.Number != number || issue.DatabaseID <= 0 || issue.IsPullRequest || !strings.EqualFold(issue.State, "open") || strings.TrimSpace(issue.Title) == "" {
 			return invalid(fmt.Sprintf("node %q must reference an open issue, not a pull request", key))
 		}
-		parent, getErr := p.tracker.GetParentIssue(ctx, repo, number)
-		if getErr != nil {
-			return validatedPlan{}, apierr.Unavailable("DEPENDENCY_GRAPH_PARENT_READ", "Could not verify native GitHub parent relationships")
-		}
-		blocked, getErr := p.tracker.ListNativeBlockedBy(ctx, repo, number)
-		if getErr != nil {
-			return validatedPlan{}, apierr.Unavailable("DEPENDENCY_GRAPH_EDGE_READ", "Could not verify native GitHub prerequisite relationships")
-		}
-		pre := domain.TrackerDependencyGraphNodePrecondition{
+		preconditions[key] = domain.TrackerDependencyGraphNodePrecondition{
 			Number: number, DatabaseID: issue.DatabaseID, Title: issue.Title, BodySHA256: digestString(issue.Body),
 			State: issue.State, StateReason: issue.StateReason, Assignees: sortedStrings(issue.Assignees),
-			BlockedBy: referencesForRepo(blocked, repository),
+			BlockedBy: []int{}, Children: []int{},
 		}
-		if parent != nil {
-			if !strings.EqualFold(parent.Repository, repository) {
-				return invalid(fmt.Sprintf("node %q has a foreign native parent", key))
+		if key == request.RootKey {
+			rootBody = issue.Body
+			if _, extractErr := dagmanifest.Extract(issue.Body, number); !errors.Is(extractErr, dagmanifest.ErrNoManifest) {
+				return invalid("the root issue body already contains an ao-dag manifest; this publication creates the initial manifest only, and editing an existing manifest is unsupported")
 			}
-			pre.ParentIssue = parent.Number
 		}
-		if len(referencesForRepo(blocked, repository)) != len(blocked) {
-			return invalid(fmt.Sprintf("node %q has a foreign native prerequisite", key))
-		}
-		preconditions[key] = pre
-	}
-	for key, number := range refs {
-		children, childrenErr := p.tracker.ListSubIssues(ctx, repo, number)
-		if childrenErr != nil {
-			return validatedPlan{}, apierr.Unavailable("DEPENDENCY_GRAPH_CHILD_READ", "Could not verify native GitHub sub-issues")
-		}
-		if len(referencesForRepo(children, repository)) != len(children) {
-			return invalid(fmt.Sprintf("node %q has a foreign native sub-issue", key))
-		}
-		pre := preconditions[key]
-		pre.Children = referencesForRepo(children, repository)
-		preconditions[key] = pre
 	}
 	preconditionBytes, err := json.Marshal(preconditions)
 	if err != nil || len(preconditionBytes) > domain.MaxTrackerDependencyPlanBytes {
-		return invalid("current GitHub graph facts exceed the bounded plan snapshot size")
+		return invalid("current GitHub issue facts exceed the bounded plan snapshot size")
+	}
+	if rootNode := nodeByKey[request.RootKey]; rootNode.NewIssue != nil {
+		rootBody = dependencyGraphIssueBody(rootNode.NewIssue.Body, domain.TrackerDependencyGraphIssueCreationMarker(strings.Repeat("0", graphOperationIDBytes*2), request.RootKey))
+	}
+	if err := validateProjectedManifestBody(request, refs, rootBody); err != nil {
+		return invalid(err.Error())
 	}
 	plannedIssues := make([]int, 0, len(refs))
-	knownBlockers := make(map[int][]int, len(preconditions))
-	for _, precondition := range preconditions {
-		plannedIssues = append(plannedIssues, precondition.Number)
-		knownBlockers[precondition.Number] = append([]int(nil), precondition.BlockedBy...)
+	for _, number := range refs {
+		plannedIssues = append(plannedIssues, number)
 	}
 	sort.Ints(plannedIssues)
-	knownChildren := make(map[int][]int, len(preconditions))
-	knownParents := make(map[int]int, len(preconditions))
-	for _, precondition := range preconditions {
-		knownChildren[precondition.Number] = append([]int(nil), precondition.Children...)
-		knownParents[precondition.Number] = precondition.ParentIssue
-	}
-	currentSubIssues, subIssueErr := p.currentSubIssueGraph(ctx, repo, plannedIssues, knownChildren, knownParents)
-	if errors.Is(subIssueErr, errSubIssueScanLimit) || errors.Is(subIssueErr, errInvalidSubIssueRef) {
-		return invalid("could not safely verify current GitHub parent paths: " + subIssueErr.Error())
-	}
-	if subIssueErr != nil {
-		return validatedPlan{}, apierr.Unavailable("DEPENDENCY_GRAPH_CHILD_READ", "Could not verify current GitHub parent and child relationships")
-	}
-	currentBlockers, blockerErr := p.currentBlockedByGraph(ctx, repo, plannedIssues, knownBlockers)
-	if errors.Is(blockerErr, errBlockerGraphScanLimit) || errors.Is(blockerErr, errInvalidBlockerGraphRef) {
-		return invalid("could not safely verify current GitHub prerequisite paths: " + blockerErr.Error())
-	}
-	if blockerErr != nil {
-		return validatedPlan{}, apierr.Unavailable("DEPENDENCY_GRAPH_EDGE_READ", "Could not verify current GitHub prerequisite paths")
-	}
-	blockerBytes, err := json.Marshal(currentBlockers)
-	if err != nil || len(preconditionBytes)+len(blockerBytes) > domain.MaxTrackerDependencyPlanBytes {
-		return invalid("current GitHub prerequisite paths exceed the bounded plan snapshot size")
-	}
-	if err := validateCurrentAndPlannedCycles(nodeByKey, refs, currentSubIssues, currentBlockers); err != nil {
-		return invalid(err.Error())
-	}
-	if err := validateCurrentIssueOrder(currentSubIssues, currentBlockers); err != nil {
-		return invalid(err.Error())
-	}
-	if err := validatePlannedRelationships(request, nodeByKey, refs, preconditions); err != nil {
-		return invalid(err.Error())
-	}
-	if err := validateSupportedExistingNodes(request.RootKey, refs, preconditions); err != nil {
-		return invalid(err.Error())
-	}
-	if err := validateSubIssueFanout(nodeByKey, refs, preconditions); err != nil {
-		return invalid(err.Error())
-	}
-	if boundsErr := p.validateProjectedResolverBounds(ctx, repo, intake.DependencyRoots, expectedBase, request, refs, currentBlockers, plannedIssues); boundsErr != nil {
+	if boundsErr := p.validateProjectedResolverBounds(ctx, repo, intake.DependencyRoots, request, refs, plannedIssues); boundsErr != nil {
 		if errors.Is(boundsErr, errResolverBounds) {
 			return invalid(boundsErr.Error())
 		}
-		return validatedPlan{}, apierr.Unavailable("DEPENDENCY_GRAPH_RESOLVER_GRAPH_UNAVAILABLE", "Could not verify configured dependency root graphs")
+		return validatedPlan{}, apierr.Unavailable("DEPENDENCY_GRAPH_RESOLVER_GRAPH_UNAVAILABLE", "Could not verify configured dependency root manifests")
 	}
 	normalizedNodes := make([]domain.TrackerDependencyGraphPlanNode, 0, len(request.Nodes))
 	for _, node := range request.Nodes {
@@ -361,21 +307,17 @@ func (p *Planner) validatePlan(ctx context.Context, projectID domain.ProjectID, 
 		ExpectedBase string
 		Plan         domain.TrackerDependencyGraphPlanRequest
 		Facts        map[string]domain.TrackerDependencyGraphNodePrecondition
-		SubIssues    map[int][]int
-		Blockers     map[int][]int
 		Roots        []domain.TrackerDependencyRoot
-	}{projectID, repository, identity, policy, expectedBase, request, preconditions, currentSubIssues, currentBlockers, sortedDependencyRoots(intake.DependencyRoots)}
+	}{projectID, repository, identity, policy, expectedBase, request, preconditions, sortedDependencyRoots(intake.DependencyRoots)}
 	canonical, err := json.Marshal(digestInput)
 	if err != nil {
 		return validatedPlan{}, apierr.InternalCause("DEPENDENCY_GRAPH_HASH", "Could not hash dependency graph plan", err)
 	}
 	planHash := digestString(string(canonical))
 	snapshotBytes, _ := json.Marshal(struct {
-		Facts     map[string]domain.TrackerDependencyGraphNodePrecondition
-		SubIssues map[int][]int
-		Blockers  map[int][]int
-		Roots     []domain.TrackerDependencyRoot
-	}{preconditions, currentSubIssues, currentBlockers, sortedDependencyRoots(intake.DependencyRoots)})
+		Facts map[string]domain.TrackerDependencyGraphNodePrecondition
+		Roots []domain.TrackerDependencyRoot
+	}{preconditions, sortedDependencyRoots(intake.DependencyRoots)})
 	preview := domain.TrackerDependencyGraphPreview{
 		ProjectID: projectID, Repository: repository, Identity: identity, CompletionPolicy: policy,
 		ExpectedBase: expectedBase, PlanHash: planHash, SnapshotDigest: digestString(string(snapshotBytes)),
@@ -384,7 +326,8 @@ func (p *Planner) validatePlan(ctx context.Context, projectID domain.ProjectID, 
 	if number, ok := refs[request.RootKey]; ok {
 		preview.RootIssue = number
 	}
-	return validatedPlan{preview: preview, plan: request, preconditions: preconditions, blockerGraph: currentBlockers, issueNumbers: refs, defaultBranch: defaultBranchSetting}, nil
+	preview.Manifest = domain.TrackerDependencyGraphManifestPreview{Schema: dagmanifest.SchemaV1, RootBodySha256: digestString(rootBody), Members: len(request.Nodes) - 1, Edges: planPrerequisiteEdges(request)}
+	return validatedPlan{preview: preview, plan: request, preconditions: preconditions, blockerGraph: map[int][]int{}, issueNumbers: refs, defaultBranch: defaultBranchSetting}, nil
 }
 
 func validateIssueCreationBodies(request domain.TrackerDependencyGraphPlanRequest, operationID string) error {
@@ -604,333 +547,12 @@ func validateKnownPlanIssueOrder(nodes []domain.TrackerDependencyGraphPlanNode, 
 	return nil
 }
 
-// validateCurrentIssueOrder checks observed GitHub closures using AO's edge
-// direction. GitHub stores blocked_by in the opposite direction, so blockers
-// are the source and the blocked issue is the destination here.
-func validateCurrentIssueOrder(subIssues, blockers map[int][]int) error {
-	for parent, children := range subIssues {
-		for _, child := range children {
-			if parent >= child {
-				return fmt.Errorf("current GitHub parent edge #%d -> #%d does not increase issue numbers", parent, child)
-			}
-		}
-	}
-	for issue, issueBlockers := range blockers {
-		for _, blocker := range issueBlockers {
-			if blocker >= issue {
-				return fmt.Errorf("current GitHub prerequisite edge #%d -> #%d does not increase issue numbers", blocker, issue)
-			}
-		}
-	}
-	return nil
-}
-
-// validateSupportedExistingNodes deliberately limits this first publication
-// slice to a new tree or a single isolated existing root. Historical nodes
-// and their relationship closures remain under their existing owner.
-func validateSupportedExistingNodes(rootKey string, existing map[string]int, facts map[string]domain.TrackerDependencyGraphNodePrecondition) error {
-	if len(existing) == 0 {
-		return nil
-	}
-	if len(existing) != 1 || existing[rootKey] <= 0 {
-		return fmt.Errorf("managed publication supports only a new tree or one isolated existing root with new descendants; existing prerequisite nodes and mixed historical graphs are unsupported")
-	}
-	root := facts[rootKey]
-	if root.ParentIssue != 0 || len(root.Children) != 0 || len(root.BlockedBy) != 0 {
-		return fmt.Errorf("an existing managed root must be isolated from historical parent, child, and prerequisite relationships")
-	}
-	return nil
-}
-
-func (p *Planner) currentBlockedByGraph(ctx context.Context, repo domain.TrackerRepo, starts []int, known map[int][]int) (map[int][]int, error) {
-	visited := make(map[int]struct{}, len(starts))
-	queue := make([]int, 0, len(starts))
-	for _, number := range starts {
-		if number <= 0 {
-			return nil, errInvalidBlockerGraphRef
-		}
-		if _, exists := visited[number]; exists {
-			continue
-		}
-		visited[number] = struct{}{}
-		queue = append(queue, number)
-	}
-	if len(visited) > domain.MaxTrackerDependencyPlanNodes {
-		return nil, errBlockerGraphScanLimit
-	}
-
-	graph := make(map[int][]int, len(visited))
-	edgeCount := 0
-	for index := 0; index < len(queue); index++ {
-		issue := queue[index]
-		blockers, cached := known[issue]
-		if !cached {
-			references, err := p.tracker.ListNativeBlockedBy(ctx, repo, issue)
-			if err != nil {
-				return nil, err
-			}
-			blockers = make([]int, 0, len(references))
-			for _, reference := range references {
-				if reference.Number <= 0 || !strings.EqualFold(reference.Repository, repo.Native) {
-					return nil, errInvalidBlockerGraphRef
-				}
-				blockers = append(blockers, reference.Number)
-			}
-		}
-
-		unique := make([]int, 0, len(blockers))
-		seenBlockers := make(map[int]struct{}, len(blockers))
-		for _, blocker := range blockers {
-			if blocker <= 0 {
-				return nil, errInvalidBlockerGraphRef
-			}
-			if _, exists := seenBlockers[blocker]; exists {
-				continue
-			}
-			seenBlockers[blocker] = struct{}{}
-			unique = append(unique, blocker)
-			edgeCount++
-			if edgeCount > domain.MaxTrackerDependencyPlanEdges {
-				return nil, errBlockerGraphScanLimit
-			}
-			if _, exists := visited[blocker]; exists {
-				continue
-			}
-			if len(visited) >= domain.MaxTrackerDependencyPlanNodes {
-				return nil, errBlockerGraphScanLimit
-			}
-			visited[blocker] = struct{}{}
-			queue = append(queue, blocker)
-		}
-		sort.Ints(unique)
-		graph[issue] = unique
-	}
-	return graph, nil
-}
-
-// currentSubIssueGraph follows descendants and each planned issue's ancestor
-// chain. The traversal is bounded so Preview and Apply fail closed instead of
-// approving a cycle whose current GitHub path could not be fully inspected.
-func (p *Planner) currentSubIssueGraph(ctx context.Context, repo domain.TrackerRepo, starts []int, knownChildren map[int][]int, knownParents map[int]int) (map[int][]int, error) {
-	walker := subissuetree.New(subissuetree.Policy{
-		Repository:                        repo.Native,
-		MatchesRepository:                 strings.EqualFold,
-		MaxNodes:                          domain.MaxTrackerDependencyPlanNodes,
-		MaxEdges:                          domain.MaxTrackerDependencyPlanEdges,
-		SortChildren:                      true,
-		ValidateReferencesBeforeTraversal: true,
-	})
-	if err := walker.Walk(ctx, starts, func(ctx context.Context, parent int) ([]ports.GitHubIssueReference, error) {
-		if children, cached := knownChildren[parent]; cached {
-			references := make([]ports.GitHubIssueReference, 0, len(children))
-			for _, child := range children {
-				references = append(references, ports.GitHubIssueReference{Repository: repo.Native, Number: child})
-			}
-			return references, nil
-		}
-		return p.tracker.ListSubIssues(ctx, repo, parent)
-	}); err != nil {
-		return nil, mapSubIssueTraversalError(err)
-	}
-	parentWalkDone := make(map[int]struct{})
-	for _, start := range starts {
-		issue := start
-		path := make(map[int]struct{})
-		for {
-			if _, exists := path[issue]; exists {
-				return nil, errInvalidSubIssueRef
-			}
-			if _, complete := parentWalkDone[issue]; complete {
-				break
-			}
-			path[issue] = struct{}{}
-			parent, cached := knownParents[issue]
-			if !cached {
-				reference, err := p.tracker.GetParentIssue(ctx, repo, issue)
-				if err != nil {
-					return nil, err
-				}
-				if reference != nil {
-					if err := walker.ValidateReference(*reference); err != nil {
-						return nil, errInvalidSubIssueRef
-					}
-					parent = reference.Number
-				}
-			}
-			if parent == 0 {
-				break
-			}
-			if err := walker.AddObservedEdge(parent, issue); err != nil {
-				return nil, mapSubIssueTraversalError(err)
-			}
-			issue = parent
-		}
-		for issue := range path {
-			parentWalkDone[issue] = struct{}{}
-		}
-	}
-	return walker.Graph().Edges, nil
-}
-
-func mapSubIssueTraversalError(err error) error {
-	switch {
-	case errors.Is(err, subissuetree.ErrInvalidReference),
-		errors.Is(err, subissuetree.ErrRootCycle),
-		errors.Is(err, subissuetree.ErrDepthLimit),
-		errors.Is(err, subissuetree.ErrMultipleParents):
-		return errInvalidSubIssueRef
-	case errors.Is(err, subissuetree.ErrNodeLimit), errors.Is(err, subissuetree.ErrEdgeLimit):
-		return errSubIssueScanLimit
-	default:
-		return err
-	}
-}
-
-func validateCurrentAndPlannedCycles(nodes map[string]domain.TrackerDependencyGraphPlanNode, refs map[string]int, currentSubIssues, currentBlockers map[int][]int) error {
-	keys := make([]string, 0, len(nodes))
-	for key := range nodes {
-		keys = append(keys, key)
-	}
-	sort.Strings(keys)
-
-	graphNode := make(map[string]int, len(nodes))
-	nextSynthetic := -1
-	for _, key := range keys {
-		if number := refs[key]; number > 0 {
-			graphNode[key] = number
-			continue
-		}
-		graphNode[key] = nextSynthetic
-		nextSynthetic--
-	}
-	adj := make(map[int][]int, len(nodes)+len(currentBlockers))
-	for _, key := range keys {
-		node := nodes[key]
-		if node.ParentKey != "" {
-			adj[graphNode[node.ParentKey]] = append(adj[graphNode[node.ParentKey]], graphNode[key])
-		}
-		for _, prerequisite := range node.PrerequisiteKeys {
-			adj[graphNode[prerequisite]] = append(adj[graphNode[prerequisite]], graphNode[key])
-		}
-	}
-	for parent, children := range currentSubIssues {
-		adj[parent] = append(adj[parent], children...)
-	}
-	for issue, blockers := range currentBlockers {
-		for _, blocker := range blockers {
-			adj[blocker] = append(adj[blocker], issue)
-		}
-	}
-
-	vertices := make(map[int]struct{}, len(nodes)+len(currentBlockers))
-	for _, issue := range graphNode {
-		vertices[issue] = struct{}{}
-	}
-	for issue, next := range adj {
-		vertices[issue] = struct{}{}
-		for _, neighbor := range next {
-			vertices[neighbor] = struct{}{}
-		}
-	}
-	ordered := make([]int, 0, len(vertices))
-	for issue := range vertices {
-		ordered = append(ordered, issue)
-	}
-	sort.Ints(ordered)
-	state := make(map[int]uint8, len(ordered))
-	var visit func(int) error
-	visit = func(issue int) error {
-		if state[issue] == 1 {
-			return fmt.Errorf("current GitHub relationships combined with the plan contain a cycle")
-		}
-		if state[issue] == 2 {
-			return nil
-		}
-		state[issue] = 1
-		for _, next := range adj[issue] {
-			if err := visit(next); err != nil {
-				return err
-			}
-		}
-		state[issue] = 2
-		return nil
-	}
-	for _, issue := range ordered {
-		if err := visit(issue); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func validatePlannedRelationships(request domain.TrackerDependencyGraphPlanRequest, nodes map[string]domain.TrackerDependencyGraphPlanNode, refs map[string]int, facts map[string]domain.TrackerDependencyGraphNodePrecondition) error {
-	for key, node := range nodes {
-		if node.ParentKey != "" {
-			if pre, exists := facts[key]; exists && pre.ParentIssue > 0 && pre.ParentIssue != refs[node.ParentKey] {
-				return fmt.Errorf("node %q already has a different native parent; parent replacement is forbidden", key)
-			}
-			if parentFacts, exists := facts[node.ParentKey]; exists {
-				childFacts, childExists := facts[key]
-				childListed := containsNumber(parentFacts.Children, refs[key])
-				childParentMatches := childExists && childFacts.ParentIssue == refs[node.ParentKey]
-				if childListed != childParentMatches {
-					return fmt.Errorf("node %q has inconsistent native parent and child relationships", key)
-				}
-			}
-		}
-		for _, prerequisite := range node.PrerequisiteKeys {
-			if pre, exists := facts[key]; exists && containsNumber(pre.BlockedBy, refs[prerequisite]) {
-				continue
-			}
-		}
-	}
-	if root := nodes[request.RootKey]; root.ParentKey != "" {
-		return fmt.Errorf("root must not have a parent")
-	}
-	if pre, exists := facts[request.RootKey]; exists && pre.ParentIssue != 0 {
-		return fmt.Errorf("root issue already has a native parent; it cannot be moved to a project root")
-	}
-	return nil
-}
-
-func validateSubIssueFanout(nodes map[string]domain.TrackerDependencyGraphPlanNode, refs map[string]int, facts map[string]domain.TrackerDependencyGraphNodePrecondition) error {
-	plannedAdditions := make(map[string]int)
-	for _, node := range nodes {
-		if node.ParentKey == "" {
-			continue
-		}
-		childNumber := refs[node.Key]
-		if parentFacts, exists := facts[node.ParentKey]; exists && childNumber > 0 && containsNumber(parentFacts.Children, childNumber) {
-			continue
-		}
-		plannedAdditions[node.ParentKey]++
-	}
-
-	parents := make([]string, 0, len(plannedAdditions))
-	for parent := range plannedAdditions {
-		parents = append(parents, parent)
-	}
-	sort.Strings(parents)
-	for _, parent := range parents {
-		currentChildren := len(facts[parent].Children)
-		total := currentChildren + plannedAdditions[parent]
-		if total > domain.MaxTrackerDependencySubIssuesPerParent {
-			return fmt.Errorf("parent node %q would have %d sub-issues; GitHub allows at most %d", parent, total, domain.MaxTrackerDependencySubIssuesPerParent)
-		}
-	}
-	return nil
-}
-
 func makePlanPreview(request domain.TrackerDependencyGraphPlanRequest, facts map[string]domain.TrackerDependencyGraphNodePrecondition) ([]domain.TrackerDependencyGraphPlanPreviewNode, []domain.TrackerDependencyGraphPlannedMutation) {
 	nodes := append([]domain.TrackerDependencyGraphPlanNode(nil), request.Nodes...)
-	byKey := make(map[string]domain.TrackerDependencyGraphPlanNode, len(nodes))
-	for _, node := range nodes {
-		byKey[node.Key] = node
-	}
 	preview := make([]domain.TrackerDependencyGraphPlanPreviewNode, 0, len(nodes))
-	mutations := make([]domain.TrackerDependencyGraphPlannedMutation, 0, len(nodes)*2)
+	mutations := make([]domain.TrackerDependencyGraphPlannedMutation, 0, len(nodes)+2)
 	for _, node := range nodes {
-		item := domain.TrackerDependencyGraphPlanPreviewNode{Key: node.Key, WillCreate: node.NewIssue != nil, PlannedParentKey: node.ParentKey, PlannedBlockedBy: append([]string(nil), node.PrerequisiteKeys...)}
+		item := domain.TrackerDependencyGraphPlanPreviewNode{Key: node.Key, WillCreate: node.NewIssue != nil, PlannedParentKey: node.ParentKey, PlannedBlockedBy: append([]string(nil), node.PrerequisiteKeys...), ExistingBlockedBy: []int{}}
 		sort.Strings(item.PlannedBlockedBy)
 		if node.NewIssue != nil {
 			item.Title = node.NewIssue.Title
@@ -939,40 +561,119 @@ func makePlanPreview(request domain.TrackerDependencyGraphPlanRequest, facts map
 			pre := facts[node.Key]
 			item.IssueNumber, item.Title, item.State = pre.Number, pre.Title, pre.State
 			item.Assignees = append([]string(nil), pre.Assignees...)
-			item.ExistingParent = pre.ParentIssue
-			item.ExistingBlockedBy = append([]int(nil), pre.BlockedBy...)
-		}
-		if node.ParentKey != "" {
-			mutations = append(mutations, domain.TrackerDependencyGraphPlannedMutation{Kind: "add_parent", NodeKey: node.Key, RelatedNodeKey: node.ParentKey})
-		}
-		for _, prerequisite := range item.PlannedBlockedBy {
-			mutations = append(mutations, domain.TrackerDependencyGraphPlannedMutation{Kind: "add_blocked_by", NodeKey: node.Key, RelatedNodeKey: prerequisite})
 		}
 		preview = append(preview, item)
 	}
-	mutations = append(mutations, domain.TrackerDependencyGraphPlannedMutation{Kind: "register_root", NodeKey: request.RootKey})
-	_ = byKey
+	// One coherent root-body update publishes every membership and prerequisite
+	// edge; there are no per-edge provider writes.
+	mutations = append(mutations,
+		domain.TrackerDependencyGraphPlannedMutation{Kind: "publish_manifest", NodeKey: request.RootKey},
+		domain.TrackerDependencyGraphPlannedMutation{Kind: "register_root", NodeKey: request.RootKey},
+	)
 	return preview, mutations
 }
 
-func referencesForRepo(refs []ports.GitHubIssueReference, repository string) []int {
-	values := make([]int, 0, len(refs))
-	for _, ref := range refs {
-		if strings.EqualFold(ref.Repository, repository) && ref.Number > 0 {
-			values = append(values, ref.Number)
+// validateFlatManifestPlan enforces the ao-dag/v1 shape: membership is flat, so
+// every non-root node's parent is the root. A nested tree is rejected rather
+// than silently flattened, and the root cannot be a prerequisite.
+func validateFlatManifestPlan(request domain.TrackerDependencyGraphPlanRequest) error {
+	for _, node := range request.Nodes {
+		if node.Key == request.RootKey {
+			continue
+		}
+		if node.ParentKey != request.RootKey {
+			return fmt.Errorf("node %q must have the root as its parent: ao-dag/v1 membership is flat and nested sub-issue trees are unsupported", node.Key)
+		}
+		for _, prerequisite := range node.PrerequisiteKeys {
+			if prerequisite == request.RootKey {
+				return fmt.Errorf("node %q cannot depend on the root issue", node.Key)
+			}
 		}
 	}
-	sort.Ints(values)
-	return values
+	for _, node := range request.Nodes {
+		if node.Key == request.RootKey && len(node.PrerequisiteKeys) != 0 {
+			return fmt.Errorf("the root node cannot have prerequisites")
+		}
+	}
+	return nil
 }
 
-func containsNumber(values []int, number int) bool {
-	for _, value := range values {
-		if value == number {
-			return true
-		}
+// validateSupportedExistingNodes limits this publication to a new tree or one
+// existing root with new descendants; historical member issues stay under
+// their existing owner.
+func validateSupportedExistingNodes(rootKey string, existing map[string]int) error {
+	if len(existing) == 0 {
+		return nil
 	}
-	return false
+	if len(existing) != 1 || existing[rootKey] <= 0 {
+		return fmt.Errorf("managed publication supports only a new tree or one existing root with new descendants; existing member or prerequisite issues are unsupported")
+	}
+	return nil
+}
+
+func planPrerequisiteEdges(request domain.TrackerDependencyGraphPlanRequest) int {
+	edges := 0
+	for _, node := range request.Nodes {
+		edges += len(node.PrerequisiteKeys)
+	}
+	return edges
+}
+
+// buildPlanManifest renders the plan's membership and edges with the given
+// issue numbers. Every non-root node is a member; the root is the manifest
+// owner.
+func buildPlanManifest(request domain.TrackerDependencyGraphPlanRequest, numbers map[string]int) (dagmanifest.Manifest, error) {
+	manifest := dagmanifest.Manifest{Nodes: make(map[int][]int, len(request.Nodes))}
+	for _, node := range request.Nodes {
+		if node.Key == request.RootKey {
+			continue
+		}
+		number := numbers[node.Key]
+		if number <= 0 {
+			return dagmanifest.Manifest{}, fmt.Errorf("node %q has no issue number", node.Key)
+		}
+		deps := make([]int, 0, len(node.PrerequisiteKeys))
+		for _, prerequisite := range node.PrerequisiteKeys {
+			if numbers[prerequisite] <= 0 {
+				return dagmanifest.Manifest{}, fmt.Errorf("prerequisite %q has no issue number", prerequisite)
+			}
+			deps = append(deps, numbers[prerequisite])
+		}
+		sort.Ints(deps)
+		manifest.Nodes[number] = deps
+	}
+	if err := manifest.Validate(numbers[request.RootKey]); err != nil {
+		return dagmanifest.Manifest{}, err
+	}
+	return manifest, nil
+}
+
+// validateProjectedManifestBody proves the root body with the manifest block
+// appended fits GitHub's body limit, using worst-case-width placeholder numbers
+// for issues that do not exist yet.
+func validateProjectedManifestBody(request domain.TrackerDependencyGraphPlanRequest, refs map[string]int, rootBody string) error {
+	numbers := make(map[string]int, len(request.Nodes))
+	next := 1_000_000_000
+	for _, node := range request.Nodes {
+		if number := refs[node.Key]; number > 0 {
+			numbers[node.Key] = number
+			continue
+		}
+		numbers[node.Key] = next
+		next++
+	}
+	manifest, err := buildPlanManifest(request, numbers)
+	if err != nil {
+		return err
+	}
+	body, err := dagmanifest.Embed(rootBody, manifest)
+	if err != nil {
+		return err
+	}
+	if len(body) > domain.MaxTrackerDependencyRootBodyBytes {
+		return fmt.Errorf("the root issue body with the manifest would be %d bytes; GitHub allows at most %d", len(body), domain.MaxTrackerDependencyRootBodyBytes)
+	}
+	return nil
 }
 
 func sortedStrings(values []string) []string {

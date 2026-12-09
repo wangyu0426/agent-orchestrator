@@ -124,82 +124,68 @@ func (o *Observer) noteRateLimit(err error, now time.Time) bool {
 // revalidation.
 //
 // Freshness: a memo is created for each release attempt and discarded when it
-// ends, so every prerequisite, blocker and sub-issue parent consulted for a
-// candidate is read from GitHub during that candidate's own attempt. Nothing is
-// shared between candidates: a prerequisite that one candidate's revalidation
-// saw as DONE is read again for the next candidate, because GitHub may have
-// changed between the two attempts (including as a side effect of the previous
-// assignment). The memo only collapses repeated reads inside one attempt, such
-// as a prerequisite reachable through two blockers. It is never consulted by
-// observation, intake, or a later cycle, and failed reads are never memoized.
+// ends, so every configured root manifest and every prerequisite consulted for
+// a candidate is read from GitHub during that candidate's own attempt. Nothing
+// is shared between candidates: a prerequisite that one candidate's
+// revalidation saw as DONE is read again for the next candidate, because
+// GitHub may have changed between the two attempts (including as a side effect
+// of the previous assignment). The memo only collapses repeated reads inside
+// one attempt, such as a prerequisite reachable through two blockers. It is
+// never consulted by observation, intake, or a later cycle, and failed reads
+// are never memoized.
 type candidateMemo struct {
 	byIssue map[int]ports.GitHubDependencyObservation
-	parents map[int]*ports.GitHubIssueReference
 }
 
 func newCandidateMemo() *candidateMemo {
-	return &candidateMemo{byIssue: make(map[int]ports.GitHubDependencyObservation), parents: make(map[int]*ports.GitHubIssueReference)}
+	return &candidateMemo{byIssue: make(map[int]ports.GitHubDependencyObservation)}
 }
 
-// parentReader is the optional capability used to verify root membership
-// from GitHub at release time. Without it releases fail closed.
-type parentReader interface {
-	GetParentIssue(ctx context.Context, repo domain.TrackerRepo, issue int) (*ports.GitHubIssueReference, error)
+// freshRoots is every configured root's manifest, re-read for one release
+// attempt, with the fresh root bodies for publication-fence checks.
+type freshRoots struct {
+	manifests manifestSet
+	bodies    map[int]string
 }
 
-// maxMembershipChain bounds the fresh parent walk: a candidate sits at most
-// MaxTrackerDependencyDepth levels below its root, and the walk continues
-// above that root to detect a configured root nested under another one.
-const maxMembershipChain = 2*domain.MaxTrackerDependencyDepth + 1
+// readFreshRoots re-reads every configured root once. These GETs are the
+// explicit safety recheck of the release path (one per root per attempt); no
+// child-issue topology request exists.
+func readFreshRoots(ctx context.Context, dependencies ports.GitHubDependencyTracker, repo domain.TrackerRepo, roots []domain.TrackerDependencyRoot) (freshRoots, error) {
+	fresh := freshRoots{manifests: newManifestSet(), bodies: make(map[int]string, len(roots))}
+	for _, root := range roots {
+		issue, err := dependencies.GetDependencyIssue(ctx, repo, root.Issue)
+		if err != nil {
+			return freshRoots{}, fmt.Errorf("read root #%d: %w", root.Issue, err)
+		}
+		if issue.IsPullRequest {
+			fresh.manifests.invalid[root.Issue] = "root is a pull request"
+			continue
+		}
+		fresh.bodies[root.Issue] = issue.Body
+		fresh.manifests.add(root.Issue, issue.Body, root.ApprovedManifestHash)
+	}
+	return fresh, nil
+}
 
-// verifyMembership re-reads the candidate's sub-issue parent chain from
-// GitHub and confirms it is still in exactly one configured root's tree, the
-// root it was observed under. Observation may use cached child lists of
-// completed parents, so membership is never taken from the snapshot alone.
-// A non-empty reason means the candidate must not be released.
-func (m *candidateMemo) verifyMembership(ctx context.Context, dependencies ports.GitHubDependencyTracker, repo domain.TrackerRepo, candidate, root int, configured map[int]bool) (string, error) {
-	reader, ok := dependencies.(parentReader)
-	if !ok {
-		return "root membership cannot be verified: GitHub sub-issue parent reads are unavailable", nil
+// verifyMembership confirms against the fresh manifests that the candidate is
+// still a member of exactly the root it was observed under. A root whose
+// manifest is invalid claims nothing. A non-empty reason means the candidate
+// must not be released.
+func (f freshRoots) verifyMembership(candidate, root int) string {
+	if reason, bad := f.manifests.invalid[root]; bad {
+		return manifestFailure(root, reason)
 	}
-	var roots []int
-	current := candidate
-	for steps := 0; ; steps++ {
-		if steps >= maxMembershipChain {
-			return fmt.Sprintf("sub-issue parent chain exceeds %d levels", maxMembershipChain), nil
-		}
-		parent, cached := m.parents[current]
-		if !cached {
-			var err error
-			parent, err = reader.GetParentIssue(ctx, repo, current)
-			if err != nil {
-				return "", fmt.Errorf("read sub-issue parent of #%d: %w", current, err)
-			}
-			m.parents[current] = parent
-		}
-		if parent == nil {
-			break
-		}
-		if parent.Number <= 0 || !sameRepo(parent.Repository, repo.Native) {
-			return fmt.Sprintf("issue #%d has an unsupported parent %s#%d", current, parent.Repository, parent.Number), nil
-		}
-		if parent.Number == candidate {
-			return fmt.Sprintf("sub-issue parent chain of #%d is cyclic", candidate), nil
-		}
-		if configured[parent.Number] {
-			roots = append(roots, parent.Number)
-		}
-		current = parent.Number
-	}
+	owners := f.manifests.owners(candidate)
 	switch {
-	case len(roots) == 0:
-		return fmt.Sprintf("root membership changed: issue is no longer under configured root #%d", root), nil
-	case len(roots) > 1:
-		return "issue belongs to more than one configured root", nil
-	case roots[0] != root:
-		return fmt.Sprintf("root membership changed: issue moved from configured root #%d to #%d", root, roots[0]), nil
+	case len(owners) == 0:
+		return fmt.Sprintf("root membership changed: issue is no longer listed in the manifest of configured root #%d", root)
+	case len(owners) > 1:
+		return "issue belongs to more than one configured root"
+	case owners[0] != root:
+		return fmt.Sprintf("root membership changed: issue moved from configured root #%d to #%d", root, owners[0])
 	}
-	return "", nil
+	return ""
 }
 
 // releaseObserver returns the strict revalidation reader for one candidate.
@@ -387,7 +373,7 @@ func (o *Observer) releasePhase(ctx context.Context, in releaseInputs, now time.
 		state.lastAttemptAt = attemptAt
 		candidateCtx, cancel := o.withTimeout(ctx, o.candidateTimeout)
 		memo := newCandidateMemo()
-		outcome, err := o.release(candidateCtx, in.project, in.repo, in.dependencies, memo, in.expectedBase, candidate, in.rootIDs, in.cfg.NoPRCompletionPolicy, in.active, in.snapshotID)
+		outcome, err := o.release(candidateCtx, in.project, in.repo, in.dependencies, memo, in.expectedBase, candidate, in.cfg.DependencyRoots, in.cfg.NoPRCompletionPolicy, in.active, in.snapshotID)
 		cancel()
 		// Each attempt's fresh reads refresh the observation cache. Later
 		// attempts never read them back.

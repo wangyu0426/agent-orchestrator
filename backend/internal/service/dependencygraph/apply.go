@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/aoagents/agent-orchestrator/backend/internal/dagmanifest"
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/apierr"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
@@ -136,7 +137,7 @@ func (p *Planner) resumeOperation(ctx context.Context, operation domain.TrackerD
 		if errors.As(err, &repair) {
 			return p.persistFailure(ctx, operation, repair.message, true)
 		}
-		return p.persistFailure(ctx, operation, "GitHub graph state could not be verified; retry apply", false)
+		return p.persistFailure(ctx, operation, "GitHub issue state could not be verified; retry apply", false)
 	}
 	if err := p.createPlannedIssues(ctx, repo, &operation); err != nil {
 		var repair *repairError
@@ -150,24 +151,27 @@ func (p *Planner) resumeOperation(ctx context.Context, operation domain.TrackerD
 		if errors.As(err, &repair) {
 			return p.persistFailure(ctx, operation, repair.message, true)
 		}
-		return p.persistFailure(ctx, operation, "GitHub graph state could not be rechecked before relationship writes; retry apply", false)
+		return p.persistFailure(ctx, operation, "GitHub issue state could not be rechecked before the manifest write; retry apply", false)
 	}
 	if err := validateMappedPlanIssueOrder(operation.Plan, operation.IssueNumbers); err != nil {
 		return p.persistFailure(ctx, operation, err.Error(), true)
 	}
-	if err := p.addPlannedEdges(ctx, repo, &operation); err != nil {
+	if err := p.publishManifest(ctx, repo, &operation); err != nil {
 		var repair *repairError
 		if errors.As(err, &repair) {
 			return p.persistFailure(ctx, operation, repair.message, true)
 		}
-		return p.persistFailure(ctx, operation, "GitHub graph publication is incomplete; retry apply", false)
+		if errors.Is(err, errManifestAwaitingHuman) {
+			return p.persistFailure(ctx, operation, fmt.Sprintf("AO never writes a root issue body: add the manifestBlock from this response to root #%d's body, then retry apply with the same idempotency key", operation.IssueNumbers[operation.Plan.RootKey]), false)
+		}
+		return p.persistFailure(ctx, operation, "root manifest publication could not be confirmed; retry apply", false)
 	}
 	if err := p.verifyCurrentFacts(ctx, repo, operation, true); err != nil {
 		var repair *repairError
 		if errors.As(err, &repair) {
 			return p.persistFailure(ctx, operation, repair.message, true)
 		}
-		return p.persistFailure(ctx, operation, "GitHub graph verification is temporarily unavailable; retry apply", false)
+		return p.persistFailure(ctx, operation, "manifest verification is temporarily unavailable; retry apply", false)
 	}
 	if err := p.verifyExpectedBase(ctx, repo, operation); err != nil {
 		var repair *repairError
@@ -176,6 +180,11 @@ func (p *Planner) resumeOperation(ctx context.Context, operation domain.TrackerD
 		}
 		return p.persistFailure(ctx, operation, "project or repository base could not be verified before publication; retry apply", false)
 	}
+	approvedManifest, err := p.expectedManifest(operation)
+	if err != nil {
+		return p.persistFailure(ctx, operation, "the approved manifest could not be derived from the plan; retry apply", false)
+	}
+	operation.ManifestHash = approvedManifest.Hash()
 	operation.GraphVerified = true
 	if err := p.saveOperation(ctx, &operation); err != nil {
 		return domain.TrackerDependencyGraphOperationResult{}, err
@@ -296,371 +305,6 @@ func (p *Planner) recordCreatedIssue(ctx context.Context, operation *domain.Trac
 	return p.saveOperation(ctx, operation)
 }
 
-func (p *Planner) addPlannedEdges(ctx context.Context, repo domain.TrackerRepo, operation *domain.TrackerDependencyGraphOperation) error {
-	orderedNodes, err := orderedPlanNodes(operation.Plan.Nodes)
-	if err != nil {
-		return &repairError{message: "approved dependency graph no longer has a valid relationship order; operator repair is required"}
-	}
-	for _, node := range orderedNodes {
-		issueNumber := operation.IssueNumbers[node.Key]
-		if issueNumber <= 0 {
-			return &repairError{message: "an approved plan issue has no resolved GitHub issue number; operator repair is required"}
-		}
-		if node.ParentKey != "" {
-			parentNumber := operation.IssueNumbers[node.ParentKey]
-			if parentNumber <= 0 {
-				return &repairError{message: "an approved parent has no resolved GitHub issue number; operator repair is required"}
-			}
-			parent, err := p.tracker.GetParentIssue(ctx, repo, issueNumber)
-			if err != nil {
-				return err
-			}
-			switch {
-			case parent != nil && strings.EqualFold(parent.Repository, operation.Repository) && parent.Number == parentNumber:
-				p.recordVerifiedMutation(operation, "parent:"+node.Key+":"+node.ParentKey)
-			case parent != nil:
-				return &repairError{message: "a planned issue acquired a conflicting native parent; operator repair is required"}
-			default:
-				childIssue, getErr := p.tracker.GetDependencyIssue(ctx, repo, issueNumber)
-				if getErr != nil || childIssue.DatabaseID <= 0 {
-					return fmt.Errorf("read planned child issue: %w", getErr)
-				}
-				if err := p.recordEdgeMutationAttempt(ctx, operation, "parent:"+node.Key+":"+node.ParentKey); err != nil {
-					return err
-				}
-				writeErr := p.tracker.AddSubIssue(ctx, repo, parentNumber, childIssue.DatabaseID)
-				verified, verifyErr := p.tracker.GetParentIssue(ctx, repo, issueNumber)
-				if verifyErr != nil {
-					if writeErr != nil {
-						return writeErr
-					}
-					return verifyErr
-				}
-				if verified == nil || !strings.EqualFold(verified.Repository, operation.Repository) || verified.Number != parentNumber {
-					if writeErr != nil {
-						return writeErr
-					}
-					return &repairError{message: "GitHub did not confirm the planned native parent edge; operator repair is required"}
-				}
-				p.recordVerifiedMutation(operation, "parent:"+node.Key+":"+node.ParentKey)
-			}
-			if err := p.saveOperation(ctx, operation); err != nil {
-				return err
-			}
-		}
-		for _, prerequisiteKey := range node.PrerequisiteKeys {
-			blockerNumber := operation.IssueNumbers[prerequisiteKey]
-			if blockerNumber <= 0 {
-				return &repairError{message: "an approved prerequisite has no resolved GitHub issue number; operator repair is required"}
-			}
-			blockedBy, err := p.tracker.ListNativeBlockedBy(ctx, repo, issueNumber)
-			if err != nil {
-				return err
-			}
-			if hasIssueReference(blockedBy, operation.Repository, blockerNumber) {
-				p.recordVerifiedMutation(operation, "blocked_by:"+node.Key+":"+prerequisiteKey)
-				if err := p.saveOperation(ctx, operation); err != nil {
-					return err
-				}
-				continue
-			}
-			blocker, getErr := p.tracker.GetDependencyIssue(ctx, repo, blockerNumber)
-			if getErr != nil || blocker.DatabaseID <= 0 {
-				return fmt.Errorf("read planned prerequisite issue: %w", getErr)
-			}
-			if err := p.recordEdgeMutationAttempt(ctx, operation, "blocked_by:"+node.Key+":"+prerequisiteKey); err != nil {
-				return err
-			}
-			writeErr := p.tracker.AddBlockedBy(ctx, repo, issueNumber, blocker.DatabaseID)
-			verified, verifyErr := p.tracker.ListNativeBlockedBy(ctx, repo, issueNumber)
-			if verifyErr != nil {
-				if writeErr != nil {
-					return writeErr
-				}
-				return verifyErr
-			}
-			if !hasIssueReference(verified, operation.Repository, blockerNumber) {
-				if writeErr != nil {
-					return writeErr
-				}
-				return &repairError{message: "GitHub did not confirm the planned native blocked-by edge; operator repair is required"}
-			}
-			p.recordVerifiedMutation(operation, "blocked_by:"+node.Key+":"+prerequisiteKey)
-			if err := p.saveOperation(ctx, operation); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
-func (p *Planner) verifyCurrentFacts(ctx context.Context, repo domain.TrackerRepo, operation domain.TrackerDependencyGraphOperation, requirePlannedEdges bool) error {
-	if err := validateSupportedOperation(operation); err != nil {
-		return err
-	}
-	starts := make([]int, 0, len(operation.IssueNumbers))
-	knownBlockers := make(map[int][]int, len(operation.IssueNumbers))
-	knownParents := make(map[int]int, len(operation.IssueNumbers))
-	knownChildren := make(map[int][]int, len(operation.IssueNumbers))
-	for _, node := range operation.Plan.Nodes {
-		number := operation.IssueNumbers[node.Key]
-		if number == 0 {
-			continue
-		}
-		if precondition, exists := operation.Preconditions[node.Key]; exists && precondition.Number == number {
-			starts = append(starts, number)
-		}
-		issue, err := p.tracker.GetDependencyIssue(ctx, repo, number)
-		if err != nil {
-			return err
-		}
-		if issue.Number != number || issue.IsPullRequest || !strings.EqualFold(issue.State, "open") {
-			return &repairError{message: "a planned issue is no longer an open issue; operator repair is required"}
-		}
-		if node.NewIssue != nil {
-			marker := domain.TrackerDependencyGraphIssueCreationMarker(operation.ID, node.Key)
-			if err := validateCreatedIssue(issue, node, marker); err != nil {
-				return &repairError{message: "a created issue changed after approval; operator repair is required"}
-			}
-		} else {
-			pre := operation.Preconditions[node.Key]
-			if issue.Title != pre.Title || digestString(issue.Body) != pre.BodySHA256 || !equalStringsFold(sortedStrings(issue.Assignees), pre.Assignees) || !strings.EqualFold(issue.State, pre.State) || issue.StateReason != pre.StateReason {
-				return &repairError{message: "an existing issue changed after preview; operator repair is required"}
-			}
-		}
-		parent, err := p.tracker.GetParentIssue(ctx, repo, number)
-		if err != nil {
-			return err
-		}
-		actualParent := 0
-		if parent != nil {
-			if !strings.EqualFold(parent.Repository, operation.Repository) {
-				return &repairError{message: "a planned issue has a foreign native parent; operator repair is required"}
-			}
-			actualParent = parent.Number
-		}
-		baselineParent := operation.Preconditions[node.Key].ParentIssue
-		wantParent := baselineParent
-		if node.ParentKey != "" {
-			wantParent = operation.IssueNumbers[node.ParentKey]
-		}
-		if actualParent != baselineParent && actualParent != wantParent || requirePlannedEdges && actualParent != wantParent {
-			return &repairError{message: "native parent relationships differ from the approved additive plan; operator repair is required"}
-		}
-		knownParents[number] = actualParent
-		blocked, err := p.tracker.ListNativeBlockedBy(ctx, repo, number)
-		if err != nil {
-			return err
-		}
-		actualBlocked := referencesForRepo(blocked, operation.Repository)
-		if len(actualBlocked) != len(blocked) {
-			return &repairError{message: "a planned issue has a foreign native prerequisite; operator repair is required"}
-		}
-		knownBlockers[number] = actualBlocked
-		baselineBlocked := append([]int(nil), operation.Preconditions[node.Key].BlockedBy...)
-		wantBlocked := append([]int(nil), baselineBlocked...)
-		plannedBlocked := make([]int, 0, len(node.PrerequisiteKeys))
-		for _, prerequisite := range node.PrerequisiteKeys {
-			plannedBlocked = appendUniqueNumber(plannedBlocked, operation.IssueNumbers[prerequisite])
-			wantBlocked = appendUniqueNumber(wantBlocked, operation.IssueNumbers[prerequisite])
-		}
-		sort.Ints(wantBlocked)
-		if requirePlannedEdges {
-			if !equalNumbers(actualBlocked, wantBlocked) {
-				return &repairError{message: "native blocked-by relationships differ from the approved additive plan; operator repair is required"}
-			}
-		} else if !containsAllNumbers(actualBlocked, baselineBlocked) || !containsOnlyNumbers(actualBlocked, appendUniqueNumbers(baselineBlocked, plannedBlocked)) {
-			return &repairError{message: "native blocked-by relationships differ from the approved additive plan; operator repair is required"}
-		}
-		children, err := p.tracker.ListSubIssues(ctx, repo, number)
-		if err != nil {
-			return err
-		}
-		actualChildren := referencesForRepo(children, operation.Repository)
-		if len(actualChildren) != len(children) {
-			return &repairError{message: "a planned issue has a foreign native sub-issue; operator repair is required"}
-		}
-		knownChildren[number] = append([]int(nil), actualChildren...)
-		baselineChildren := append([]int(nil), operation.Preconditions[node.Key].Children...)
-		wantChildren := append([]int(nil), baselineChildren...)
-		plannedChildren := make([]int, 0)
-		for _, child := range operation.Plan.Nodes {
-			if child.ParentKey == node.Key && operation.IssueNumbers[child.Key] > 0 {
-				childNumber := operation.IssueNumbers[child.Key]
-				plannedChildren = appendUniqueNumber(plannedChildren, childNumber)
-				wantChildren = appendUniqueNumber(wantChildren, childNumber)
-			}
-		}
-		sort.Ints(wantChildren)
-		if requirePlannedEdges {
-			if !equalNumbers(actualChildren, wantChildren) {
-				return &repairError{message: "native sub-issues differ from the approved additive plan; operator repair is required"}
-			}
-		} else if !containsAllNumbers(actualChildren, baselineChildren) || !containsOnlyNumbers(actualChildren, appendUniqueNumbers(baselineChildren, plannedChildren)) {
-			return &repairError{message: "native sub-issues differ from the approved additive plan; operator repair is required"}
-		}
-	}
-	if operation.BlockerGraph == nil {
-		return &repairError{message: "the approved prerequisite paths are unavailable; a new preview and operator repair are required"}
-	}
-	blockerScanKnown := make(map[int][]int, len(knownBlockers))
-	for issue, blockers := range knownBlockers {
-		blockerScanKnown[issue] = append([]int(nil), blockers...)
-	}
-	for _, node := range operation.Plan.Nodes {
-		issue := operation.IssueNumbers[node.Key]
-		approvedBlockers := operation.BlockerGraph[issue]
-		for _, prerequisiteKey := range node.PrerequisiteKeys {
-			blocker := operation.IssueNumbers[prerequisiteKey]
-			if blocker > 0 && !containsNumber(approvedBlockers, blocker) {
-				blockerScanKnown[issue] = withoutNumber(blockerScanKnown[issue], blocker)
-			}
-		}
-	}
-	currentBlockers, blockerErr := p.currentBlockedByGraph(ctx, repo, starts, blockerScanKnown)
-	if errors.Is(blockerErr, errBlockerGraphScanLimit) || errors.Is(blockerErr, errInvalidBlockerGraphRef) {
-		return &repairError{message: "current GitHub prerequisite paths could not be safely verified; operator repair is required"}
-	}
-	if blockerErr != nil {
-		return blockerErr
-	}
-	approvedClosure, closureErr := approvedBlockerClosure(currentBlockers, operation)
-	if closureErr != nil || !equalBlockerGraphs(approvedClosure, operation.BlockerGraph) {
-		return &repairError{message: "current GitHub prerequisite paths differ from the approved preview; operator repair is required"}
-	}
-	subIssueStarts := make([]int, 0, len(operation.IssueNumbers))
-	for _, number := range operation.IssueNumbers {
-		if number > 0 {
-			subIssueStarts = append(subIssueStarts, number)
-		}
-	}
-	sort.Ints(subIssueStarts)
-	currentSubIssues, subIssueErr := p.currentSubIssueGraph(ctx, repo, subIssueStarts, knownChildren, knownParents)
-	if errors.Is(subIssueErr, errSubIssueScanLimit) || errors.Is(subIssueErr, errInvalidSubIssueRef) {
-		return &repairError{message: "current GitHub parent paths could not be safely verified; operator repair is required"}
-	}
-	if subIssueErr != nil {
-		return subIssueErr
-	}
-	observedBlockers := make(map[int][]int, len(currentBlockers)+len(knownBlockers))
-	for issue, blockers := range currentBlockers {
-		observedBlockers[issue] = append([]int(nil), blockers...)
-	}
-	for issue, blockers := range knownBlockers {
-		observedBlockers[issue] = append([]int(nil), blockers...)
-	}
-	nodes := make(map[string]domain.TrackerDependencyGraphPlanNode, len(operation.Plan.Nodes))
-	for _, node := range operation.Plan.Nodes {
-		nodes[node.Key] = node
-	}
-	refs := make(map[string]int, len(operation.IssueNumbers))
-	for key, number := range operation.IssueNumbers {
-		if number > 0 {
-			refs[key] = number
-		}
-	}
-	if err := validateCurrentAndPlannedCycles(nodes, refs, currentSubIssues, currentBlockers); err != nil {
-		return &repairError{message: "current GitHub parent or prerequisite paths and the approved plan contain a cycle; operator repair is required"}
-	}
-	if err := validateCurrentIssueOrder(currentSubIssues, observedBlockers); err != nil {
-		return &repairError{message: err.Error() + "; operator repair is required"}
-	}
-	return nil
-}
-
-func validateSupportedOperation(operation domain.TrackerDependencyGraphOperation) error {
-	existingKeys := make([]string, 0, len(operation.Preconditions))
-	for _, node := range operation.Plan.Nodes {
-		if node.NewIssue == nil {
-			existingKeys = append(existingKeys, node.Key)
-		}
-	}
-	if len(existingKeys) == 0 {
-		return nil
-	}
-	if len(existingKeys) != 1 || existingKeys[0] != operation.Plan.RootKey {
-		return &repairError{message: "operation contains mixed historical issues; operator repair is required"}
-	}
-	root := operation.Preconditions[operation.Plan.RootKey]
-	if root.Number <= 0 || root.ParentIssue != 0 || len(root.Children) != 0 || len(root.BlockedBy) != 0 {
-		return &repairError{message: "operation root was not isolated from historical relationships at preview; operator repair is required"}
-	}
-	return nil
-}
-
-func approvedBlockerClosure(current map[int][]int, operation domain.TrackerDependencyGraphOperation) (map[int][]int, error) {
-	filtered := make(map[int][]int, len(current))
-	for issue, blockers := range current {
-		filtered[issue] = append([]int(nil), blockers...)
-	}
-	for _, node := range operation.Plan.Nodes {
-		issue := operation.IssueNumbers[node.Key]
-		if issue <= 0 {
-			continue
-		}
-		approvedBlockers := operation.BlockerGraph[issue]
-		for _, prerequisiteKey := range node.PrerequisiteKeys {
-			blocker := operation.IssueNumbers[prerequisiteKey]
-			if blocker <= 0 || containsNumber(approvedBlockers, blocker) {
-				continue
-			}
-			filtered[issue] = withoutNumber(filtered[issue], blocker)
-		}
-	}
-
-	roots := make([]int, 0, len(operation.Preconditions))
-	for _, precondition := range operation.Preconditions {
-		if precondition.Number > 0 {
-			roots = append(roots, precondition.Number)
-		}
-	}
-	sort.Ints(roots)
-	closure := make(map[int][]int, len(operation.BlockerGraph))
-	queue := append([]int(nil), roots...)
-	for _, root := range roots {
-		closure[root] = nil
-	}
-	for index := 0; index < len(queue); index++ {
-		issue := queue[index]
-		blockers, exists := filtered[issue]
-		if !exists {
-			return nil, fmt.Errorf("current prerequisite closure omitted issue %d", issue)
-		}
-		closure[issue] = append([]int(nil), blockers...)
-		for _, blocker := range blockers {
-			if _, seen := closure[blocker]; seen {
-				continue
-			}
-			closure[blocker] = nil
-			queue = append(queue, blocker)
-		}
-	}
-	return closure, nil
-}
-
-func withoutNumber(values []int, number int) []int {
-	filtered := make([]int, 0, len(values))
-	for _, value := range values {
-		if value != number {
-			filtered = append(filtered, value)
-		}
-	}
-	return filtered
-}
-
-func equalBlockerGraphs(left, right map[int][]int) bool {
-	if len(left) != len(right) {
-		return false
-	}
-	for issue, blockers := range left {
-		other, exists := right[issue]
-		if !exists || !equalNumbers(blockers, other) {
-			return false
-		}
-	}
-	return true
-}
-
 func (p *Planner) verifyExpectedBase(ctx context.Context, repo domain.TrackerRepo, operation domain.TrackerDependencyGraphOperation) error {
 	if operation.DefaultBranchSetting == domain.DefaultBranchAuto {
 		branch, err := p.tracker.DefaultBranch(ctx, repo)
@@ -707,7 +351,7 @@ func (p *Planner) verifyExpectedBase(ctx context.Context, repo domain.TrackerRep
 			plannedIssues = append(plannedIssues, number)
 		}
 	}
-	if boundsErr := p.validateProjectedResolverBounds(ctx, repo, effective.DependencyRoots, operation.ExpectedBase, operation.Plan, operation.IssueNumbers, operation.BlockerGraph, plannedIssues); boundsErr != nil {
+	if boundsErr := p.validateProjectedResolverBounds(ctx, repo, effective.DependencyRoots, operation.Plan, operation.IssueNumbers, plannedIssues); boundsErr != nil {
 		if errors.Is(boundsErr, errResolverBounds) {
 			return &repairError{message: boundsErr.Error() + "; operator repair is required"}
 		}
@@ -750,17 +394,6 @@ func (p *Planner) saveOperation(ctx context.Context, operation *domain.TrackerDe
 	return nil
 }
 
-func (p *Planner) recordEdgeMutationAttempt(ctx context.Context, operation *domain.TrackerDependencyGraphOperation, key string) error {
-	for _, current := range operation.EdgeMutationAttempted {
-		if current == key {
-			return nil
-		}
-	}
-	operation.EdgeMutationAttempted = append(operation.EdgeMutationAttempted, key)
-	sort.Strings(operation.EdgeMutationAttempted)
-	return p.saveOperation(ctx, operation)
-}
-
 func (p *Planner) persistFailure(ctx context.Context, operation domain.TrackerDependencyGraphOperation, message string, repair bool) (domain.TrackerDependencyGraphOperationResult, error) {
 	operation.LastError = message
 	operation.RepairRequired = repair
@@ -778,12 +411,18 @@ func operationResult(operation domain.TrackerDependencyGraphOperation) domain.Tr
 	for key, number := range operation.IssueNumbers {
 		issues[key] = number
 	}
-	return domain.TrackerDependencyGraphOperationResult{
+	result := domain.TrackerDependencyGraphOperationResult{
 		OperationID: operation.ID, ProjectID: operation.ProjectID, Repository: operation.Repository,
 		Identity: operation.Identity, PlanHash: operation.PlanHash, IdempotencyKey: operation.IdempotencyKey,
 		State: operation.State, IssueNumbers: issues, LastError: operation.LastError,
 		RepairRequired: operation.RepairRequired, UpdatedAt: operation.UpdatedAt,
 	}
+	if operation.State == "applying" && allIssuesMapped(operation) {
+		if manifest, err := buildPlanManifest(operation.Plan, operation.IssueNumbers); err == nil {
+			result.ManifestBlock = manifest.Block()
+		}
+	}
+	return result
 }
 
 func canonicalPlanForRepository(plan domain.TrackerDependencyGraphPlanRequest, repository string, policy domain.TrackerNoPRCompletionPolicy) (domain.TrackerDependencyGraphPlanRequest, error) {
@@ -862,63 +501,6 @@ func (p *Planner) recordVerifiedMutation(operation *domain.TrackerDependencyGrap
 	sort.Strings(operation.VerifiedMutations)
 }
 
-func hasIssueReference(values []ports.GitHubIssueReference, repository string, number int) bool {
-	for _, value := range values {
-		if value.Number == number && strings.EqualFold(value.Repository, repository) {
-			return true
-		}
-	}
-	return false
-}
-
-func appendUniqueNumber(values []int, number int) []int {
-	if number <= 0 || containsNumber(values, number) {
-		return values
-	}
-	return append(values, number)
-}
-
-func appendUniqueNumbers(values, additions []int) []int {
-	for _, number := range additions {
-		values = appendUniqueNumber(values, number)
-	}
-	return values
-}
-
-func containsAllNumbers(values, expected []int) bool {
-	for _, number := range expected {
-		if !containsNumber(values, number) {
-			return false
-		}
-	}
-	return true
-}
-
-func containsOnlyNumbers(values, allowed []int) bool {
-	for _, number := range values {
-		if !containsNumber(allowed, number) {
-			return false
-		}
-	}
-	return true
-}
-
-func equalNumbers(left, right []int) bool {
-	if len(left) != len(right) {
-		return false
-	}
-	left = append([]int(nil), left...)
-	right = append([]int(nil), right...)
-	sort.Ints(left)
-	sort.Ints(right)
-	for i := range left {
-		if left[i] != right[i] {
-			return false
-		}
-	}
-	return true
-}
-
 func equalStringsFold(left, right []string) bool {
 	if len(left) != len(right) {
 		return false
@@ -934,3 +516,144 @@ func equalStringsFold(left, right []string) bool {
 type repairError struct{ message string }
 
 func (e *repairError) Error() string { return e.message }
+
+// rootState classifies a root issue body relative to one operation.
+type rootState int
+
+const (
+	rootUnpublished rootState = iota
+	rootPublished
+	rootChanged
+)
+
+// classifyRootBody decides whether the root body already carries exactly the
+// approved manifest (published), still lacks a valid manifest (unpublished: the
+// operator has not added it yet, and may be editing prose meanwhile), or carries
+// a different valid manifest (changed: a conflict that needs repair). AO never
+// writes a root body, so there is no "original body" to compare against.
+func classifyRootBody(rootNumber int, body string, expected dagmanifest.Manifest) rootState {
+	manifest, err := dagmanifest.Extract(body, rootNumber)
+	switch {
+	case err != nil:
+		return rootUnpublished
+	case manifest.Hash() == expected.Hash():
+		return rootPublished
+	default:
+		return rootChanged
+	}
+}
+
+// expectedManifest returns the manifest the operation must publish.
+func (p *Planner) expectedManifest(operation domain.TrackerDependencyGraphOperation) (dagmanifest.Manifest, error) {
+	manifest, err := buildPlanManifest(operation.Plan, operation.IssueNumbers)
+	if err != nil {
+		return dagmanifest.Manifest{}, &repairError{message: "the approved manifest cannot be built from the mapped issues: " + err.Error() + "; operator repair is required"}
+	}
+	return manifest, nil
+}
+
+// errManifestAwaitingHuman means the approved manifest must be added to the
+// root issue body by a human. It is retryable, not a repair.
+var errManifestAwaitingHuman = errors.New("root manifest awaits a human edit")
+
+// publishManifest verifies that the root body carries the approved manifest.
+// AO never writes a root issue body: GitHub offers no conditional issue edit,
+// so any AO read-modify-write could silently discard a concurrent human edit,
+// whether the root pre-existed or was created by this operation. The operator
+// adds the manifest block (returned in the operation result) and retries Apply;
+// a different manifest in the body needs repair.
+func (p *Planner) publishManifest(ctx context.Context, repo domain.TrackerRepo, operation *domain.TrackerDependencyGraphOperation) error {
+	rootNumber := operation.IssueNumbers[operation.Plan.RootKey]
+	if rootNumber <= 0 {
+		return &repairError{message: "the approved root has no resolved GitHub issue number; operator repair is required"}
+	}
+	expected, err := p.expectedManifest(*operation)
+	if err != nil {
+		return err
+	}
+	root, err := p.tracker.GetDependencyIssue(ctx, repo, rootNumber)
+	if err != nil {
+		return err
+	}
+	switch classifyRootBody(rootNumber, root.Body, expected) {
+	case rootPublished:
+		p.recordVerifiedMutation(operation, "manifest:root")
+		return p.saveOperation(ctx, operation)
+	case rootChanged:
+		return &repairError{message: "the root issue body carries a different manifest than the approved one; operator repair or a new preview is required"}
+	}
+	return errManifestAwaitingHuman
+}
+
+// verifyCurrentFacts rechecks every mapped issue and the root body against the
+// approval. requirePublished additionally requires the approved manifest in the
+// root body.
+func (p *Planner) verifyCurrentFacts(ctx context.Context, repo domain.TrackerRepo, operation domain.TrackerDependencyGraphOperation, requirePublished bool) error {
+	for _, node := range operation.Plan.Nodes {
+		number := operation.IssueNumbers[node.Key]
+		if number == 0 {
+			continue
+		}
+		issue, err := p.tracker.GetDependencyIssue(ctx, repo, number)
+		if err != nil {
+			return err
+		}
+		if issue.Number != number || issue.IsPullRequest || !strings.EqualFold(issue.State, "open") {
+			return &repairError{message: "a planned issue is no longer an open issue; operator repair is required"}
+		}
+		if node.Key == operation.Plan.RootKey {
+			if node.NewIssue != nil {
+				if issue.Title != node.NewIssue.Title || len(issue.Assignees) != 0 {
+					return &repairError{message: "a created issue changed after approval; operator repair is required"}
+				}
+				// The operator edits the created root to add the manifest, and may
+				// drop AO's marker while doing so; the approved manifest in the body
+				// then identifies the root instead.
+				if !strings.Contains(issue.Body, domain.TrackerDependencyGraphIssueCreationMarker(operation.ID, node.Key)) && !p.rootCarriesApprovedManifest(operation, number, issue.Body) {
+					return &repairError{message: "a created issue changed after approval; operator repair is required"}
+				}
+			} else if pre := operation.Preconditions[node.Key]; issue.Title != pre.Title || !equalStringsFold(sortedStrings(issue.Assignees), pre.Assignees) || !strings.EqualFold(issue.State, pre.State) || issue.StateReason != pre.StateReason {
+				return &repairError{message: "an existing issue changed after preview; operator repair is required"}
+			}
+			if operation.IssueNumbers[node.Key] > 0 && allIssuesMapped(operation) {
+				expected, err := p.expectedManifest(operation)
+				if err != nil {
+					return err
+				}
+				state := classifyRootBody(number, issue.Body, expected)
+				if state == rootChanged || requirePublished && state != rootPublished {
+					return &repairError{message: "the root issue body does not match the approved original or the approved manifest; operator repair is required"}
+				}
+			}
+			continue
+		}
+		if node.NewIssue != nil {
+			marker := domain.TrackerDependencyGraphIssueCreationMarker(operation.ID, node.Key)
+			if err := validateCreatedIssue(issue, node, marker); err != nil {
+				return &repairError{message: "a created issue changed after approval; operator repair is required"}
+			}
+			continue
+		}
+		return &repairError{message: "operation contains mixed historical issues; operator repair is required"}
+	}
+	return nil
+}
+
+// rootCarriesApprovedManifest reports whether body already has the approved
+// manifest (only knowable once every planned issue has a number).
+func (p *Planner) rootCarriesApprovedManifest(operation domain.TrackerDependencyGraphOperation, rootNumber int, body string) bool {
+	if !allIssuesMapped(operation) {
+		return false
+	}
+	expected, err := p.expectedManifest(operation)
+	return err == nil && classifyRootBody(rootNumber, body, expected) == rootPublished
+}
+
+func allIssuesMapped(operation domain.TrackerDependencyGraphOperation) bool {
+	for _, node := range operation.Plan.Nodes {
+		if operation.IssueNumbers[node.Key] <= 0 {
+			return false
+		}
+	}
+	return true
+}

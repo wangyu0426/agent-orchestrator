@@ -91,6 +91,7 @@ type dependencyGraphPreviewResult struct {
 	RootIssue        int             `json:"rootIssue,omitempty"`
 	Nodes            json.RawMessage `json:"nodes"`
 	Mutations        json.RawMessage `json:"mutations"`
+	Manifest         json.RawMessage `json:"manifest"`
 }
 
 type dependencyGraphApplyResult struct {
@@ -104,7 +105,10 @@ type dependencyGraphApplyResult struct {
 	IssueNumbers   map[string]int `json:"issueNumbers"`
 	LastError      string         `json:"lastError,omitempty"`
 	RepairRequired bool           `json:"repairRequired"`
-	UpdatedAt      string         `json:"updatedAt"`
+	// ManifestBlock is the exact ao-dag block the operator must add to the root
+	// issue body before retrying apply; AO never writes a root body.
+	ManifestBlock string `json:"manifestBlock,omitempty"`
+	UpdatedAt     string `json:"updatedAt"`
 }
 
 type dependencyGraphResponse struct {
@@ -233,8 +237,9 @@ type trackerIntakeConfig struct {
 }
 
 type trackerDependencyRoot struct {
-	Issue           int    `json:"issue"`
-	ReleaseAssignee string `json:"releaseAssignee"`
+	Issue                int    `json:"issue"`
+	ReleaseAssignee      string `json:"releaseAssignee"`
+	ApprovedManifestHash string `json:"approvedManifestHash,omitempty"`
 }
 
 // reviewerConfig mirrors domain.ReviewerConfig.
@@ -469,6 +474,9 @@ func newProjectDependencyGraphCommand(ctx *commandContext) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "dependency-graph <id>",
 		Short: "Read a project's last dependency resolver graph snapshot",
+		Long: "Read the last dependency resolver graph snapshot and scheduler status, including each root's manifest revision and parse errors.\n\n" +
+			"The scheduling graph is the `ao-dag/v1` YAML manifest in each configured root issue body; native GitHub sub-issues, blocked-by links and issue prose are not scheduling inputs. " +
+			"Do not edit a configured root's manifest, or apply a plan, without the owner's approval. Format, bounds, workflow and fail-closed behavior: the using-ao skill, commands/dependency-dag.md.",
 		Args: func(cmd *cobra.Command, args []string) error {
 			if err := cobra.ExactArgs(1)(cmd, args); err != nil {
 				return usageError{err}
@@ -494,6 +502,7 @@ func newProjectDependencyGraphCommand(ctx *commandContext) *cobra.Command {
 	cmd.Flags().BoolVar(&opts.json, "json", false, "Output dependency graph as JSON")
 	cmd.AddCommand(newProjectDependencyGraphPreviewCommand(ctx))
 	cmd.AddCommand(newProjectDependencyGraphApplyCommand(ctx))
+	cmd.AddCommand(newProjectDependencyGraphApproveManifestCommand(ctx))
 	cmd.AddCommand(newProjectDependencyGraphOperationCommand(ctx))
 	cmd.AddCommand(newProjectDependencyGraphRecoverCommand(ctx))
 	return cmd
@@ -504,6 +513,8 @@ func newProjectDependencyGraphPreviewCommand(ctx *commandContext) *cobra.Command
 	cmd := &cobra.Command{
 		Use:   "preview <id>",
 		Short: "Validate a declarative dependency DAG without changing GitHub",
+		Long: "Validate a plan and show the manifest it would publish (members, edges, root body hash). Writes nothing. " +
+			"Supports a new pipeline or a root with no manifest yet; appending to a published manifest is not supported (#173). See the using-ao skill, commands/dependency-dag.md.",
 		Args: func(cmd *cobra.Command, args []string) error {
 			if err := cobra.ExactArgs(1)(cmd, args); err != nil {
 				return usageError{err}
@@ -543,6 +554,8 @@ func newProjectDependencyGraphApplyCommand(ctx *commandContext) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "apply <id>",
 		Short: "Apply an explicitly approved dependency DAG and resume the same operation safely",
+		Long: "Apply a previewed plan only with the owner's explicit approval. AO creates the child issues unassigned and returns a manifestBlock; AO never writes a root issue body. " +
+			"Add that exact block to the root issue body, then rerun apply with the same idempotency key to verify it and register the root. See the using-ao skill, commands/dependency-dag.md.",
 		Args: func(cmd *cobra.Command, args []string) error {
 			if err := cobra.ExactArgs(1)(cmd, args); err != nil {
 				return usageError{err}
@@ -583,7 +596,12 @@ func newProjectDependencyGraphApplyCommand(ctx *commandContext) *cobra.Command {
 				}
 			}
 			if response.LastError != "" {
-				_, err := fmt.Fprintf(cmd.OutOrStdout(), "Status: %s\nRepair required: %t\n", response.LastError, response.RepairRequired)
+				if _, err := fmt.Fprintf(cmd.OutOrStdout(), "Status: %s\nRepair required: %t\n", response.LastError, response.RepairRequired); err != nil {
+					return err
+				}
+			}
+			if response.ManifestBlock != "" {
+				_, err := fmt.Fprintf(cmd.OutOrStdout(), "Add this block to the root issue body, then retry apply with the same idempotency key:\n%s\n", response.ManifestBlock)
 				return err
 			}
 			return nil
@@ -595,6 +613,89 @@ func newProjectDependencyGraphApplyCommand(ctx *commandContext) *cobra.Command {
 	cmd.Flags().StringVar(&opts.approvalToken, "approval-token", "", "Short-lived approvalToken returned by preview (required for a new operation; omit when resuming)")
 	cmd.Flags().StringVar(&opts.idempotencyKey, "idempotency-key", "", "Exact idempotencyKey returned by preview, reused for every retry")
 	cmd.Flags().BoolVar(&opts.json, "json", true, "Output operation result as JSON")
+	return cmd
+}
+
+type dependencyManifestApprovalOptions struct {
+	root             int
+	manifestHash     string
+	previousHash     string
+	approvedIdentity string
+	approvalToken    string
+	json             bool
+}
+
+func newProjectDependencyGraphApproveManifestCommand(ctx *commandContext) *cobra.Command {
+	var opts dependencyManifestApprovalOptions
+	cmd := &cobra.Command{
+		Use:   "approve-manifest <id>",
+		Short: "Preview, then approve, the exact manifest revision a dependency root may schedule",
+		Long: "The root issue body can be edited by anyone with write access, so a valid manifest schedules nothing until its revision (hash) is the owner-approved one. " +
+			"Without --manifest-hash this reads the root's current manifest and prints its hash, the currently approved hash and a short-lived approval token (read-only). " +
+			"With --manifest-hash, --previous-hash (empty for the first approval), --approved-identity and --approval-token it records the approval in AO configuration; " +
+			"it fails if the root body or the approved revision changed since the preview. AO never writes the root issue. Only run it with the owner's explicit approval. " +
+			"See the using-ao skill, commands/dependency-dag.md.",
+		Args: func(cmd *cobra.Command, args []string) error {
+			if err := cobra.ExactArgs(1)(cmd, args); err != nil {
+				return usageError{err}
+			}
+			if strings.TrimSpace(args[0]) == "" || opts.root <= 0 {
+				return usageError{errors.New("usage: project dependency-graph approve-manifest <id> --root <issue> [--manifest-hash <hash> [--previous-hash <hash>] --approved-identity <login> --approval-token <token>]")}
+			}
+			if strings.TrimSpace(opts.manifestHash) != "" && (strings.TrimSpace(opts.approvedIdentity) == "" || strings.TrimSpace(opts.approvalToken) == "") {
+				return usageError{errors.New("approving requires --approved-identity and --approval-token from the preview")}
+			}
+			return nil
+		},
+		RunE: func(cmd *cobra.Command, args []string) error {
+			id := strings.TrimSpace(args[0])
+			body := struct {
+				Root             int    `json:"root"`
+				ManifestHash     string `json:"manifestHash,omitempty"`
+				PreviousHash     string `json:"previousHash,omitempty"`
+				ApprovedIdentity string `json:"approvedIdentity,omitempty"`
+				ApprovalToken    string `json:"approvalToken,omitempty"`
+			}{opts.root, strings.TrimSpace(opts.manifestHash), strings.TrimSpace(opts.previousHash), strings.TrimSpace(opts.approvedIdentity), strings.TrimSpace(opts.approvalToken)}
+			path := "projects/" + url.PathEscape(id) + "/dependency-graph/manifest-approval"
+			if body.ManifestHash == "" {
+				path += "/preview"
+			}
+			var response struct {
+				ProjectID     string `json:"projectId"`
+				Repository    string `json:"repository"`
+				Root          int    `json:"root"`
+				Identity      string `json:"identity"`
+				ManifestHash  string `json:"manifestHash"`
+				PreviousHash  string `json:"previousHash"`
+				Nodes         int    `json:"nodes"`
+				Edges         int    `json:"edges"`
+				ManifestBlock string `json:"manifestBlock"`
+				Approved      bool   `json:"approved"`
+				ApprovalToken string `json:"approvalToken"`
+				ExpiresAt     string `json:"expiresAt"`
+			}
+			if err := ctx.postJSON(cmd.Context(), path, body, &response); err != nil {
+				return err
+			}
+			if opts.json {
+				return writeJSON(cmd.OutOrStdout(), response)
+			}
+			out := cmd.OutOrStdout()
+			if body.ManifestHash != "" {
+				_, err := fmt.Fprintf(out, "Approved manifest revision %s for root #%d (previously %q).\n", response.ManifestHash, response.Root, response.PreviousHash)
+				return err
+			}
+			_, err := fmt.Fprintf(out, "Root #%d (%s): %d members, %d edges\nManifest hash: %s\nCurrently approved: %q\nApproved: %t\nPlanner: %s\nApproval token: %s\nExpires: %s\n\nReview this exact manifest before approving:\n%s\n",
+				response.Root, response.Repository, response.Nodes, response.Edges, response.ManifestHash, response.PreviousHash, response.Approved, response.Identity, response.ApprovalToken, response.ExpiresAt, response.ManifestBlock)
+			return err
+		},
+	}
+	cmd.Flags().IntVar(&opts.root, "root", 0, "Configured dependency root issue number")
+	cmd.Flags().StringVar(&opts.manifestHash, "manifest-hash", "", "Exact manifestHash returned by the preview, to approve it")
+	cmd.Flags().StringVar(&opts.previousHash, "previous-hash", "", "The currently approved hash from the preview (empty for the first approval)")
+	cmd.Flags().StringVar(&opts.approvedIdentity, "approved-identity", "", "GitHub identity that approved the revision")
+	cmd.Flags().StringVar(&opts.approvalToken, "approval-token", "", "Short-lived approvalToken returned by the preview")
+	cmd.Flags().BoolVar(&opts.json, "json", false, "Output as JSON")
 	return cmd
 }
 

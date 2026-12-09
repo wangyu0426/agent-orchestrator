@@ -31,6 +31,10 @@ func fullSchedulerStatus(now time.Time) domain.TrackerDependencySchedulerStatus 
 			Error: "boom", ObserveMillis: 85400, ReleaseMillis: 12000, ObserveRequests: 122, ReleaseRequests: 9,
 			Ready: 3, Attempted: 3, Released: 0, Failed: 3, Deferred: 1, StalledCycles: 2,
 			ObservationCache: domain.TrackerDependencySchedulerCacheStats{Entries: 54, Hits: 50, Misses: 4, RollingRechecked: 5, FeedEvicted: 1, ReleaseEvicted: 2, FeedStatus: "ok", StructureRetry: true, Flushed: true},
+			Manifests: []domain.TrackerDependencySchedulerManifest{
+				{Root: 394, Hash: "abc123", Nodes: 40, Edges: 52},
+				{Root: 213, Nodes: 0, Edges: 0, Error: "no ao-dag manifest block"},
+			},
 		},
 		Candidates: []domain.TrackerDependencySchedulerCandidate{{
 			Issue: 410, Root: 394, ReadySince: now.Add(-20 * time.Minute), Failures: 2,

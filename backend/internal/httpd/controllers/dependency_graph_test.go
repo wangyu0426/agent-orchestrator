@@ -60,6 +60,7 @@ type dependencyGraphPlannerFake struct {
 	request        domain.TrackerDependencyGraphPlanRequest
 	apply          domain.TrackerDependencyGraphApplyRequest
 	recovery       domain.TrackerDependencyGraphRecoveryRequest
+	approval       domain.TrackerDependencyManifestApprovalRequest
 	project        domain.ProjectID
 	operationID    string
 	idempotencyKey string
@@ -88,6 +89,38 @@ func (f *dependencyGraphPlannerFake) GetOperationByKey(_ context.Context, projec
 func (f *dependencyGraphPlannerFake) Recover(_ context.Context, project domain.ProjectID, operationID string, request domain.TrackerDependencyGraphRecoveryRequest) (domain.TrackerDependencyGraphOperation, error) {
 	f.project, f.operationID, f.recovery = project, operationID, request
 	return f.operation, nil
+}
+
+func (f *dependencyGraphPlannerFake) PreviewManifestApproval(_ context.Context, project domain.ProjectID, request domain.TrackerDependencyManifestApprovalRequest) (domain.TrackerDependencyManifestApproval, error) {
+	f.project, f.approval = project, request
+	return domain.TrackerDependencyManifestApproval{ProjectID: project, Root: request.Root, ManifestHash: strings.Repeat("a", 64), ApprovalToken: "token"}, nil
+}
+
+func (f *dependencyGraphPlannerFake) ApproveManifest(_ context.Context, project domain.ProjectID, request domain.TrackerDependencyManifestApprovalRequest) (domain.TrackerDependencyManifestApproval, error) {
+	f.project, f.approval = project, request
+	return domain.TrackerDependencyManifestApproval{ProjectID: project, Root: request.Root, ManifestHash: request.ManifestHash, Approved: true}, nil
+}
+
+func TestProjectsManifestApprovalEndpointsAreProjectScopedAndStrict(t *testing.T) {
+	planner := &dependencyGraphPlannerFake{}
+	router := chi.NewRouter()
+	(&controllers.ProjectsController{DependencyGraphPlans: planner}).Register(router)
+	preview := httptest.NewRecorder()
+	router.ServeHTTP(preview, httptest.NewRequest(http.MethodPost, "/projects/demo/dependency-graph/manifest-approval/preview", strings.NewReader(`{"root":100}`)))
+	if preview.Code != http.StatusOK || planner.project != "demo" || planner.approval.Root != 100 {
+		t.Fatalf("preview status=%d project=%q request=%#v body=%s", preview.Code, planner.project, planner.approval, preview.Body.String())
+	}
+	hash := strings.Repeat("b", 64)
+	approve := httptest.NewRecorder()
+	router.ServeHTTP(approve, httptest.NewRequest(http.MethodPost, "/projects/demo/dependency-graph/manifest-approval", strings.NewReader(`{"root":100,"manifestHash":"`+hash+`","approvedIdentity":"alice","approvalToken":"token"}`)))
+	if approve.Code != http.StatusOK || planner.approval.ManifestHash != hash || planner.approval.ApprovedIdentity != "alice" {
+		t.Fatalf("approve status=%d request=%#v body=%s", approve.Code, planner.approval, approve.Body.String())
+	}
+	unknown := httptest.NewRecorder()
+	router.ServeHTTP(unknown, httptest.NewRequest(http.MethodPost, "/projects/demo/dependency-graph/manifest-approval", strings.NewReader(`{"root":100,"arbitrary":true}`)))
+	if unknown.Code != http.StatusBadRequest {
+		t.Fatalf("unknown field status=%d body=%s", unknown.Code, unknown.Body.String())
+	}
 }
 
 func TestProjectsDependencyGraphPreviewAndApplyAreProjectScoped(t *testing.T) {

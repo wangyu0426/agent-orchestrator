@@ -86,11 +86,6 @@ func TestSchedulerStatusReportsIsolatedCandidateFailureAsDegraded(t *testing.T) 
 	if status.Health != domain.TrackerDependencySchedulerDegraded {
 		t.Fatalf("health = %s %v, want degraded: other lanes still progress", status.Health, reasonCodes(status))
 	}
-	// The cold first cycle observes the whole history and is reported as
-	// close to its budget; that is an accurate early warning.
-	if !hasReason(status, domain.TrackerDependencySchedulerObservationNearBudget, 0) {
-		t.Fatalf("reasons = %+v, want the cold observation reported near its budget", status.Reasons)
-	}
 	if !hasReason(status, domain.TrackerDependencySchedulerCandidateBackoff, 410) {
 		t.Fatalf("reasons = %+v, want candidate_backoff for #410", status.Reasons)
 	}

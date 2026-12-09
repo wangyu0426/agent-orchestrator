@@ -292,6 +292,11 @@ func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord
 	var dependencyTracker ports.GitHubDependencyTracker
 	var expectedBase string
 	rootIssues := make(map[int]bool, len(cfg.DependencyRoots))
+	// Root manifests are the only dependency source. They are read lazily, at
+	// most once per project poll, and only when an assigned issue needs a
+	// dependency admission decision.
+	var rootManifests *dependencyresolver.Manifests
+	var rootManifestsErr error
 	if len(cfg.DependencyRoots) > 0 {
 		if repo.Provider != domain.TrackerProviderGitHub {
 			o.logger.Error("tracker intake: dependency roots require GitHub", "project", project.ID, "provider", repo.Provider)
@@ -448,7 +453,14 @@ func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord
 				o.clearQuotaDeferral(ctx, project.ID, issueID, deferrals, "configured dependency root")
 				continue
 			}
-			admission, err := dependencyresolver.CheckAdmissionWithPolicy(ctx, dependencyTracker, repo, number, expectedBase, activeDependencies, cfg.NoPRCompletionPolicy)
+			if rootManifests == nil && rootManifestsErr == nil {
+				rootManifests, rootManifestsErr = dependencyresolver.ReadManifests(ctx, dependencyTracker, repo, cfg.DependencyRoots)
+			}
+			var admission dependencyresolver.Result
+			err := rootManifestsErr
+			if err == nil {
+				admission, err = dependencyresolver.CheckAdmissionWithPolicy(ctx, dependencyTracker, repo, rootManifests, number, expectedBase, activeDependencies, cfg.NoPRCompletionPolicy)
+			}
 			if err != nil {
 				o.logger.Error("tracker intake: dependency admission check failed", "project", project.ID, "issue", issueID, "err", err)
 				spawnFailed = true

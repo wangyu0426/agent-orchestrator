@@ -1185,6 +1185,60 @@ func TestManager_SetConfigCanAddAndExplicitlyClearDependencyRoots(t *testing.T) 
 	}
 }
 
+// approvedManifestHash is authority to dispatch whatever a root body says, so
+// generic project writes can neither set it for a new root nor change it for an
+// existing one; only the approval operation or an approved plan publication can.
+func TestManager_GenericConfigWritesCannotSetOrChangeApprovedManifestHash(t *testing.T) {
+	ctx := context.Background()
+	store, err := sqlitetest.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	approved, forged := strings.Repeat("a", 64), strings.Repeat("f", 64)
+	config := domain.ProjectConfig{
+		DefaultBranch: "auto",
+		TrackerIntake: domain.TrackerIntakeConfig{
+			Enabled: true, Provider: domain.TrackerProviderGitHub, Repo: "acme/demo", Assignee: "*",
+			NoPRCompletionPolicy: domain.TrackerNoPRCompletionClosedCompleted,
+			DependencyRoots:      []domain.TrackerDependencyRoot{{Issue: 100, ReleaseAssignee: "alice", ApprovedManifestHash: approved}},
+		},
+	}
+	if err := store.UpsertProject(ctx, domain.ProjectRecord{
+		ID: "demo", Path: "/tmp/demo", RepoOriginURL: "https://github.com/acme/demo.git",
+		DisplayName: "Demo", RegisteredAt: time.Now().UTC(), Config: config,
+	}); err != nil {
+		t.Fatalf("seed project: %v", err)
+	}
+	manager := project.New(store)
+	requested := config
+	requested.TrackerIntake.DependencyRoots = []domain.TrackerDependencyRoot{
+		{Issue: 100, ReleaseAssignee: "alice", ApprovedManifestHash: forged}, // change an approved root
+		{Issue: 200, ReleaseAssignee: "alice", ApprovedManifestHash: forged}, // add a root pre-approved
+	}
+	check := func(label string) {
+		t.Helper()
+		stored, _, err := store.GetProject(ctx, "demo")
+		if err != nil {
+			t.Fatal(err)
+		}
+		roots := stored.Config.TrackerIntake.DependencyRoots
+		if len(roots) != 2 || roots[0].Issue != 100 || roots[0].ApprovedManifestHash != approved || roots[1].Issue != 200 || roots[1].ApprovedManifestHash != "" {
+			t.Fatalf("%s: roots = %#v, want #100 keeping its approved hash and #200 unapproved", label, roots)
+		}
+	}
+	if _, err := manager.SetConfig(ctx, "demo", project.SetConfigInput{Config: requested}); err != nil {
+		t.Fatalf("SetConfig: %v", err)
+	}
+	check("SetConfig")
+	reset := requested
+	reset.TrackerIntake.DependencyRoots = []domain.TrackerDependencyRoot{{Issue: 100, ReleaseAssignee: "alice", ApprovedManifestHash: forged}, {Issue: 200, ReleaseAssignee: "alice", ApprovedManifestHash: forged}}
+	if _, err := manager.UpdateSettings(ctx, "demo", project.UpdateSettingsInput{DisplayName: "Demo", Config: reset}); err != nil {
+		t.Fatalf("UpdateSettings: %v", err)
+	}
+	check("UpdateSettings")
+}
+
 func TestManager_Add_DisplayNameValidationAndTruncation(t *testing.T) {
 	ctx := context.Background()
 	m := newManager(t)

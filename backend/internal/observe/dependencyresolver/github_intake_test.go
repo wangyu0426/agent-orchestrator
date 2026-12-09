@@ -13,14 +13,16 @@ import (
 	"testing"
 
 	githubtracker "github.com/aoagents/agent-orchestrator/backend/internal/adapters/tracker/github"
+	"github.com/aoagents/agent-orchestrator/backend/internal/dagmanifest"
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 )
 
 func TestPollReleasesPoRDownstreamAfterUpstreamPRMergeDespiteInformationalMention(t *testing.T) {
 	fixture := &porChainGitHubFixture{assignees: map[int][]string{}}
 	tracker, server := newPoRFixtureTracker(t, fixture)
 	defer server.Close()
-	project := poRDependencyProject()
+	project := approvePoRProject(poRDependencyProject(), tracker)
 
 	// Use the real adapter under the resolver by constructing its provider
 	// resolver directly; this fixture covers the timeline and release path end
@@ -31,7 +33,7 @@ func TestPollReleasesPoRDownstreamAfterUpstreamPRMergeDespiteInformationalMentio
 	})
 	check := func(issue int) Result {
 		t.Helper()
-		result, err := CheckAdmissionWithPolicy(context.Background(), tracker, testRepoFor("yuworker/path-of-reasoning"), issue, "main", nil, domain.TrackerNoPRCompletionNever)
+		result, err := checkPoRAdmission(tracker, issue, nil, domain.TrackerNoPRCompletionNever)
 		if err != nil {
 			t.Fatalf("CheckAdmissionWithPolicy #%d: %v", issue, err)
 		}
@@ -69,6 +71,9 @@ func TestPollReleasesPoRDownstreamAfterUpstreamPRMergeDespiteInformationalMentio
 	if fixture.assignmentCalls != 1 || !equalInts(fixture.assignedIssues, []int{218}) {
 		t.Fatalf("repeated poll assignment calls=%d issues=%v, want idempotent #218 release", fixture.assignmentCalls, fixture.assignedIssues)
 	}
+	if fixture.nativeCalls != 0 {
+		t.Fatalf("native sub-issue/blocked-by/parent requests = %d, want none: the root manifest is the only graph source", fixture.nativeCalls)
+	}
 }
 
 func TestInformationalPRDoesNotHideIndependentActiveIssueOrNoPRPolicy(t *testing.T) {
@@ -76,7 +81,7 @@ func TestInformationalPRDoesNotHideIndependentActiveIssueOrNoPRPolicy(t *testing
 		fixture := &porChainGitHubFixture{merged: true, assignees: map[int][]string{}}
 		tracker, server := newPoRFixtureTracker(t, fixture)
 		defer server.Close()
-		project := poRDependencyProject()
+		project := approvePoRProject(poRDependencyProject(), tracker)
 		store := &resolverFakeStore{
 			projects: []domain.ProjectRecord{project},
 			sessions: []domain.SessionRecord{{ID: "active-218", IssueID: "github:yuworker/path-of-reasoning#218"}},
@@ -88,7 +93,7 @@ func TestInformationalPRDoesNotHideIndependentActiveIssueOrNoPRPolicy(t *testing
 		if fixture.assignmentCalls != 0 {
 			t.Fatalf("assignment calls = %d, want active issue #218 left alone", fixture.assignmentCalls)
 		}
-		result, err := CheckAdmissionWithPolicy(context.Background(), tracker, testRepoFor("yuworker/path-of-reasoning"), 218, "main", ActiveIssueKeys(store.sessions), domain.TrackerNoPRCompletionNever)
+		result, err := checkPoRAdmission(tracker, 218, ActiveIssueKeys(store.sessions), domain.TrackerNoPRCompletionNever)
 		if err != nil {
 			t.Fatalf("CheckAdmissionWithPolicy: %v", err)
 		}
@@ -101,7 +106,7 @@ func TestInformationalPRDoesNotHideIndependentActiveIssueOrNoPRPolicy(t *testing
 		fixture := &porChainGitHubFixture{merged: true, closed218: true, assignees: map[int][]string{}}
 		tracker, server := newPoRFixtureTracker(t, fixture)
 		defer server.Close()
-		result, err := CheckAdmissionWithPolicy(context.Background(), tracker, testRepoFor("yuworker/path-of-reasoning"), 218, "main", nil, domain.TrackerNoPRCompletionNever)
+		result, err := checkPoRAdmission(tracker, 218, nil, domain.TrackerNoPRCompletionNever)
 		if err != nil {
 			t.Fatalf("CheckAdmissionWithPolicy: %v", err)
 		}
@@ -109,6 +114,38 @@ func TestInformationalPRDoesNotHideIndependentActiveIssueOrNoPRPolicy(t *testing
 			t.Fatalf("admission = %+v, want closed informational-reference issue rejected under never policy", result)
 		}
 	})
+}
+
+// servedRootHash is the hash of the manifest a real adapter currently serves
+// for a root: the fixture owner approves exactly that revision.
+func servedRootHash(tracker ports.GitHubDependencyTracker, repo domain.TrackerRepo, root int) string {
+	issue, err := tracker.GetDependencyIssue(context.Background(), repo, root)
+	if err != nil {
+		return ""
+	}
+	manifest, err := dagmanifest.Extract(issue.Body, root)
+	if err != nil {
+		return ""
+	}
+	return manifest.Hash()
+}
+
+func approvePoRProject(project domain.ProjectRecord, tracker ports.GitHubDependencyTracker) domain.ProjectRecord {
+	roots := append([]domain.TrackerDependencyRoot(nil), project.Config.TrackerIntake.DependencyRoots...)
+	for i := range roots {
+		roots[i].ApprovedManifestHash = servedRootHash(tracker, testRepoFor("yuworker/path-of-reasoning"), roots[i].Issue)
+	}
+	project.Config.TrackerIntake.DependencyRoots = roots
+	return project
+}
+
+func checkPoRAdmission(tracker *githubtracker.Tracker, issue int, active map[string]bool, policy domain.TrackerNoPRCompletionPolicy) (Result, error) {
+	repo := testRepoFor("yuworker/path-of-reasoning")
+	manifests, err := ReadManifests(context.Background(), tracker, repo, []domain.TrackerDependencyRoot{{Issue: 213, ApprovedManifestHash: servedRootHash(tracker, repo, 213)}})
+	if err != nil {
+		return Result{}, err
+	}
+	return CheckAdmissionWithPolicy(context.Background(), tracker, repo, manifests, issue, "main", active, policy)
 }
 
 func newPoRFixtureTracker(t *testing.T, fixture *porChainGitHubFixture) (*githubtracker.Tracker, *httptest.Server) {
@@ -145,7 +182,13 @@ type porChainGitHubFixture struct {
 	assignees       map[int][]string
 	assignmentCalls int
 	assignedIssues  []int
+	nativeCalls     int
 }
+
+// poRManifestBody is root #213's body: prose plus the ao-dag manifest that
+// reproduces the former native topology (#218 after #217, #219 after #218).
+const poRManifestBody = "# PoR milestone\n\nProse mentioning #218 and Depends on #219 is not metadata.\n\n" +
+	"<!-- ao-dag:begin -->\n```yaml\nschema: ao-dag/v1\nnodes:\n  217: []\n  218: [217]\n  219: [218]\n```\n<!-- ao-dag:end -->\n"
 
 func (f *porChainGitHubFixture) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
@@ -206,33 +249,9 @@ func (f *porChainGitHubFixture) serveHTTP(w http.ResponseWriter, r *http.Request
 		writePoRFixtureJSON(w, f.issuePayload(issue))
 		return
 	}
-	if len(parts) == 6 && parts[5] == "parent" && r.Method == http.MethodGet {
-		if issue < 217 || issue > 219 {
-			http.NotFound(w, r)
-			return
-		}
-		writePoRFixtureJSON(w, f.childPayload(213))
-		return
-	}
-	if len(parts) == 6 && parts[5] == "sub_issues" && r.Method == http.MethodGet {
-		if issue == 213 {
-			writePoRFixtureJSON(w, []map[string]any{
-				f.childPayload(217), f.childPayload(218), f.childPayload(219),
-			})
-		} else {
-			writePoRFixtureJSON(w, []any{})
-		}
-		return
-	}
-	if len(parts) == 7 && parts[5] == "dependencies" && parts[6] == "blocked_by" && r.Method == http.MethodGet {
-		switch issue {
-		case 218:
-			writePoRFixtureJSON(w, []map[string]any{f.childPayload(217)})
-		case 219:
-			writePoRFixtureJSON(w, []map[string]any{f.childPayload(218)})
-		default:
-			writePoRFixtureJSON(w, []any{})
-		}
+	if len(parts) >= 6 && (parts[5] == "parent" || parts[5] == "sub_issues" || parts[5] == "dependencies") {
+		f.nativeCalls++
+		http.NotFound(w, r)
 		return
 	}
 	if len(parts) == 6 && parts[5] == "timeline" && r.Method == http.MethodGet {
@@ -259,14 +278,14 @@ func (f *porChainGitHubFixture) issuePayload(issue int) map[string]any {
 	for _, login := range f.assignees[issue] {
 		assignees = append(assignees, map[string]string{"login": login})
 	}
+	body := ""
+	if issue == 213 {
+		body = poRManifestBody
+	}
 	return map[string]any{
 		"number": issue, "repository_url": "https://api.github.com/repos/yuworker/path-of-reasoning",
-		"state": state, "state_reason": stateReason, "assignees": assignees,
+		"state": state, "state_reason": stateReason, "assignees": assignees, "body": body,
 	}
-}
-
-func (*porChainGitHubFixture) childPayload(issue int) map[string]any {
-	return map[string]any{"number": issue, "repository_url": "https://api.github.com/repos/yuworker/path-of-reasoning"}
 }
 
 func writePoRFixtureJSON(w http.ResponseWriter, value any) {

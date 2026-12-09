@@ -38,6 +38,7 @@ func makeGraphSnapshot(projectID, snapshotID string, observedAt time.Time, confi
 			if snapshot.root == root.Issue {
 				entry.Title = limitedText(snapshot.rootIssue.Title, maxGraphTitleBytes)
 				entry.IssueState = limitedText(snapshot.rootIssue.State, maxGraphTextBytes)
+				entry.ManifestHash = snapshot.manifestHash
 				break
 			}
 		}

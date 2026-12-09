@@ -3,6 +3,10 @@ package domain
 // These are the resolver's observation limits. Keep consumers that project
 // resolver work (such as dependency graph Preview) on the same policy.
 const (
+	// MaxTrackerDependencyRootBodyBytes is GitHub's issue body limit; a root body
+	// carrying a manifest must stay within it.
+	MaxTrackerDependencyRootBodyBytes = 65536
+
 	// MaxTrackerDependencyIssuesPerRoot bounds a root's sub-issue tree and
 	// blocker closure observations.
 	MaxTrackerDependencyIssuesPerRoot = 500
