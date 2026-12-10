@@ -230,7 +230,7 @@ class RouteTests(IngressTestCase):
             "/api/v1//projects/demo/roadmap",
             f"/{SNAPSHOT_PATH}",
             f"http://127.0.0.1{SNAPSHOT_PATH}",
-            f"{SNAPSHOT_PATH}?root=" + "1" * 300,
+            f"{SNAPSHOT_PATH}?root=" + "1" * 600,
         ):
             with self.subTest(path=path):
                 status, headers, body = self.request(path)
@@ -257,6 +257,30 @@ class RouteTests(IngressTestCase):
         status, headers, body = self.request("/healthz", jwt=False)
         self.assertEqual((status, json.loads(body)), (200, {"status": "ok"}))
         self.assert_private(headers)
+        self.assertEqual(self.upstream.requests, [])
+
+
+class ProjectIdTests(IngressTestCase):
+    # Mirrors validateProjectID in backend/internal/service/project.
+    VALID = ("my.repo", "a", "9lives", "App_v2.1-final", "repo.", "x" * 255)
+    INVALID = (".", "..", ".hidden", "-lead", "_lead", "a..b", "a...", "a%2eb", "a~b")
+    config_overrides = {"principals": {"operator@example.com": list(VALID)}}
+
+    def test_every_daemon_project_id_can_be_granted_and_served(self):
+        for project in self.VALID:
+            path = f"/api/v1/projects/{project}/roadmap"
+            body = json.dumps({"version": "roadmap.v1", "projectId": project, "graph": {}})
+            self.upstream.responses[path] = (200, body.encode())
+            with self.subTest(project=project):
+                self.assertEqual(self.request(path)[0], 200)
+                self.assertEqual(self.upstream.requests[-1][1], path)
+
+    def test_unsafe_ids_are_neither_configurable_nor_routable(self):
+        for project in self.INVALID:
+            with self.subTest(project=project):
+                with self.assertRaises(ingress.ConfigError):
+                    ingress.parse_config(config_document(principals={"a@example.com": [project]}))
+                self.assertEqual(self.request(f"/api/v1/projects/{project}/roadmap")[0], 404)
         self.assertEqual(self.upstream.requests, [])
 
 

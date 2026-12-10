@@ -34,7 +34,7 @@ Everything else is refused without reaching the daemon: other methods (405, or
 (404), and unlisted `Origin` values (403). There are no write routes, and the
 daemon's roadmap GET neither scans nor dispatches.
 
-- **Bounds:** 256-byte request target, 16 concurrent connections, 10 s client and
+- **Bounds:** 512-byte request target, 16 concurrent connections, 10 s client and
   upstream socket timeouts, 4 MiB upstream response.
 - **Rate limits:** `requestsPerMinute` per identity, and five times that across
   all requests before authentication. State is in memory.
@@ -60,7 +60,8 @@ keys are cached for an hour, refetched at most once a minute for an unknown key,
 and kept at most 24 hours through an outage; without keys the answer is 503.
 
 Project authorization is explicit. `principals` maps an Access identity (user
-email, or a service token's client ID) to project IDs. There are no wildcards,
+email, or a service token's client ID) to project IDs, using the daemon's ID
+rules (for example `my.repo`). There are no wildcards,
 and an ungranted project gets the same 403 as a nonexistent one. Project names
 are not listed by any route.
 

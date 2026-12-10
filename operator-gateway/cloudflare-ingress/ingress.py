@@ -24,7 +24,7 @@ DEFAULT_UPSTREAM_PORT = 3301
 UPSTREAM_TIMEOUT_SECONDS = 10
 CLIENT_TIMEOUT_SECONDS = 10
 MAX_RESPONSE_BYTES = 4 * 1024 * 1024
-MAX_TARGET_BYTES = 256
+MAX_TARGET_BYTES = 512  # fits a project ID as long as a directory name
 MAX_CONNECTIONS = 16
 # All callers arrive from the tunnel on loopback, so the pre-auth bucket is
 # global and sized well above any one principal's allowance.
@@ -32,7 +32,9 @@ GLOBAL_RATE_FACTOR = 5
 ROADMAP_VERSION = "roadmap.v1"
 TOKEN_HEADER = "Cf-Access-Jwt-Assertion"
 
-_PROJECT_ID = r"[A-Za-z0-9_-]{1,64}"
+# The daemon's project ID contract (service/project validateProjectID): starts
+# alphanumeric, then letters, digits, ".", "_" or "-", never "..".
+_PROJECT_ID = r"[A-Za-z0-9](?:\.?[A-Za-z0-9_-])*\.?"
 _ROUTE = re.compile(rf"/api/v1/projects/({_PROJECT_ID})/roadmap(/issues/[1-9][0-9]{{0,8}})?\Z")
 _QUERY_PARAM = re.compile(r"(root|limit)=([1-9][0-9]{0,8})\Z")
 _ORIGIN = re.compile(r"https://[a-z0-9.-]+(:[0-9]{1,5})?\Z")
