@@ -5,7 +5,8 @@ Agent Orchestrator runs as a long-running Go backend daemon
 supervises coding-agent sessions and exposes daemon control, project/session
 state, terminal streaming, and CDC/event infrastructure.
 
-Start with [architecture.md](architecture.md) for the current backend model and
+Start with [system-architecture.md](system-architecture.md) for the fork's execution control plane,
+[architecture.md](architecture.md) for the current backend model and
 [cli/README.md](cli/README.md) for the CLI surface.
 
 ## Long-term direction
@@ -26,6 +27,7 @@ in [gemini-cli.md](gemini-cli.md).
 | [documentation-map.md](documentation-map.md)           | Human-facing docs vs the machine-readable contract layer, source of truth per concern, and the CI gates that hold it. |
 | [documentation-coverage.md](documentation-coverage.md) | Stable-release baseline, covered user paths, and hands-on verification still needed. |
 | [Public manual sources](../frontend/src/docs/content/index.mdx) | Existing user guides, configuration, capability catalog, CLI reference, and mobile access pages. |
+| [system-architecture.md](system-architecture.md) | Deterministic control plane, DAG scheduling, work–review feedback and API overview. |
 | [architecture.md](architecture.md)                     | Current backend model, package layout, status derivation, persistence/CDC, and load-bearing rules.                    |
 | [dependency-graph-api.md](dependency-graph-api.md) | Project-scoped resolver graph API, snapshot freshness, bounds, and dashboard gateway contract. |
 | [dependency-manifest-cutover.md](dependency-manifest-cutover.md) | Operator runbook for moving dependency roots from native GitHub relationships to the root `ao-dag` manifest: migration audit, cutover, rollback, request-cost evidence and the live BVT checklist. |
