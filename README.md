@@ -12,6 +12,24 @@ Run Claude Code, Codex, AGY, OpenCode and other supported harnesses as independe
 
 > An independent fork of [OrchestratorInc/agent-orchestrator](https://github.com/OrchestratorInc/agent-orchestrator). We retain portions of the upstream desktop/mobile UI and runtime architecture, with a different focus: deterministic execution, unattended scheduling, resource management and explicit human authority. Compatibility is partial, not a guarantee of drop-in interchangeability with upstream clients or releases.
 
+## Task-centric orchestration
+
+**Humans define goals and govern risk. Tasks drive execution. Agents are replaceable execution resources.**
+
+AO is task-centric rather than human-centric or agent-centric. A human-centric workflow organizes execution around an operator's interactions with agent sessions. AO organizes execution around durable tasks, approved dependencies and verifiable deliverables. The operator retains authority without having to coordinate every execution step.
+
+| | Human-centric orchestration | Task-centric orchestration (AO) |
+| --- | --- | --- |
+| Primary abstraction | Human / agent session | Task / dependency DAG |
+| Execution trigger | Operator directs the next step | Task becomes eligible under approved policy |
+| Agent selection | Operator chooses a session or model | Role-specific resource and quota routing |
+| Progress | Session activity | Task state and delivery evidence |
+| Human attention | Ongoing coordination | Direction, approvals and exceptions |
+
+A task's identity, dependencies and acceptance criteria are independent of any particular agent session. Agents can stop or be replaced through supported recovery paths without redefining the engineering goal. Once a pipeline is approved, deterministic software advances eligible work; LLMs handle work that requires reasoning, and humans retain the required approval and risk gates.
+
+The aim is not zero human involvement. It is to keep routine coordination from growing linearly with the number of tasks. A roadmap is a view of execution state, not a checklist that an operator must manually schedule.
+
 ## What's different in this fork
 
 | Capability | What AO does |
