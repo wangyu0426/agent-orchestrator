@@ -27,7 +27,9 @@ Authorization is the daemon's existing rule for project GETs: the primary
 loopback listener is local and unauthenticated; the opt-in LAN listener
 requires its bearer password. The repository-managed operator gateway
 allowlist is **not** widened by these routes; exposing them there needs its
-own route approval (see `operator-gateway/README.md`).
+own route approval (see `operator-gateway/README.md`). A separate, disabled by
+default listener serves only these two routes behind Cloudflare Access; see
+[`operator-gateway/cloudflare-ingress`](../operator-gateway/cloudflare-ingress/README.md).
 
 ## Contract artifacts
 

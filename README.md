@@ -113,7 +113,7 @@ ao project dependency-graph <project-id> --json
 ao project get <project-id> --json
 ```
 
-[Dependency graph API](docs/dependency-graph-api.md) · [Roadmap API and schema](docs/roadmap-api.md) · [Read-only operator gateway](operator-gateway/README.md)
+[Dependency graph API](docs/dependency-graph-api.md) · [Roadmap API and schema](docs/roadmap-api.md) · [Read-only operator gateway](operator-gateway/README.md) · [Cloudflare ingress readiness](operator-gateway/cloudflare-ingress/README.md)
 
 ## Quickstart
 

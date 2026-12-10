@@ -1,0 +1,16 @@
+# Template only. The operator creates the tunnel, DNS record and Access
+# application; nothing in this repository does. Create the Access application
+# and its policy BEFORE routing the hostname to the tunnel.
+tunnel: <tunnel-uuid>
+credentials-file: /home/<user>/.cloudflared/<tunnel-uuid>.json
+
+ingress:
+  - hostname: <roadmap.example.com>
+    service: http://127.0.0.1:3312 # never 3301 (daemon) or 3311 (tailnet gateway)
+    originRequest:
+      access:
+        required: true
+        teamName: <team>
+        audTag:
+          - <64-character Access application AUD tag>
+  - service: http_status:404
