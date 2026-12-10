@@ -8,7 +8,7 @@ Run Claude Code, Codex, AGY, OpenCode and other supported harnesses as independe
 
 [![GitHub stars](https://img.shields.io/github/stars/wangyu0426/agent-orchestrator?style=flat)](https://github.com/wangyu0426/agent-orchestrator/stargazers) [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 
-[Configuration handbook](docs/configuration.md) · [Quickstart](#quickstart) · [CLI](docs/cli/README.md) · [Issues](https://github.com/wangyu0426/agent-orchestrator/issues)
+[System architecture](docs/system-architecture.md) · [Configuration handbook](docs/configuration.md) · [Quickstart](#quickstart) · [CLI](docs/cli/README.md) · [Issues](https://github.com/wangyu0426/agent-orchestrator/issues)
 
 > An independent fork of [OrchestratorInc/agent-orchestrator](https://github.com/OrchestratorInc/agent-orchestrator). We retain portions of the upstream desktop/mobile UI and runtime architecture, with a different focus: deterministic execution, unattended scheduling, resource management and explicit human authority. Compatibility is partial, not a guarantee of drop-in interchangeability with upstream clients or releases.
 
