@@ -125,9 +125,12 @@ A `401` means it reached the listener, so **Access is not enforcing the
 hostname**: remove the route and fix the application first.
 
 For the authenticated path, export credentials in your own shell (never in
-arguments or files in the repository) and run the same `check https://<hostname>`:
+arguments or files in the repository) and run the same `check https://<hostname>`.
+Credentials are sent only to `http://127.0.0.1` or to the exact hostname in
+`AO_BVT_ACCESS_HOST`; any other target is refused before a request is made.
 
 ```bash
+export AO_BVT_ACCESS_HOST=<hostname>
 export AO_BVT_ACCESS_TOKEN="$(cloudflared access token -app=https://<hostname>)"
 # or a service token (add a Service Auth policy and list its client ID in principals):
 #   CF_ACCESS_CLIENT_ID and CF_ACCESS_CLIENT_SECRET

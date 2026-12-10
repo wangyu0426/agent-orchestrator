@@ -1,13 +1,17 @@
 import base64
+import contextlib
 import hashlib
 import http.client
+import io
 import json
+import os
 import random
 import socket
 import sys
 import threading
 import time
 import unittest
+from unittest.mock import patch
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -481,6 +485,71 @@ class ConfigTests(unittest.TestCase):
         ):
             with self.subTest(override=override), self.assertRaises(ingress.ConfigError):
                 ingress.parse_config(config_document(**override))
+
+
+class BvtCredentialTests(unittest.TestCase):
+    TRUSTED = "roadmap.example.com"
+
+    def check(self, url, env):
+        sent = []
+
+        def fake_request(target, headers, method="GET"):
+            sent.append(headers)
+            return 401, {}, b""
+
+        with patch.dict(os.environ, env, clear=True), patch.object(bvt, "request", fake_request):
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                code = bvt.main(["check", url])
+        return code, sent
+
+    def test_credentials_are_never_sent_to_an_unnamed_host(self):
+        for secrets in (
+            {"AO_BVT_ACCESS_TOKEN": "synthetic"},
+            {"CF_ACCESS_CLIENT_ID": "synthetic", "CF_ACCESS_CLIENT_SECRET": "synthetic"},
+        ):
+            for url, named in (
+                (f"https://{self.TRUSTED}", None),
+                ("https://roadmap.example.co", self.TRUSTED),
+                (f"https://{self.TRUSTED}.evil.test", self.TRUSTED),
+                (f"https://{self.TRUSTED}@evil.test", self.TRUSTED),
+                (f"https://evil.test\\@{self.TRUSTED}", self.TRUSTED),
+                (f"http://{self.TRUSTED}", self.TRUSTED),
+                ("http://127.0.0.1@evil.test", self.TRUSTED),
+            ):
+                env = dict(secrets, **({"AO_BVT_ACCESS_HOST": named} if named else {}))
+                with self.subTest(url=url, named=named, kind=list(secrets)[0]):
+                    self.assertEqual(self.check(url, env), (2, []))
+
+    def test_named_host_and_loopback_receive_credentials(self):
+        env = {"AO_BVT_ACCESS_TOKEN": "synthetic", "AO_BVT_ACCESS_HOST": self.TRUSTED}
+        for url in (f"https://{self.TRUSTED}", "http://127.0.0.1:3312"):
+            with self.subTest(url=url):
+                _, sent = self.check(url, env)
+                self.assertTrue(any("cf-access-token" in headers for headers in sent))
+
+    def test_anonymous_checks_need_no_trusted_host(self):
+        code, sent = self.check("https://anything.example.net", {})
+        self.assertEqual((code, sent), (0, [{}, {}, {}]))
+
+    def test_loopback_requests_ignore_proxy_settings(self):
+        proxied = []
+
+        class Proxy(BaseHTTPRequestHandler):
+            def do_GET(self):
+                proxied.append(self.path)
+                self.send_error(502)
+
+            def log_message(self, _format, *_args):
+                return
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), Proxy) as server:
+            serve(server)
+            proxy = f"http://127.0.0.1:{server.server_address[1]}"
+            with patch.dict(os.environ, {"http_proxy": proxy}, clear=True):
+                bvt.request(f"{proxy}/direct", {})
+            server.shutdown()
+        # Reached directly (origin-form target), not as a proxy request.
+        self.assertEqual(proxied, ["/direct"])
 
 
 class BvtTests(IngressTestCase):

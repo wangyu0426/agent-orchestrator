@@ -5,6 +5,8 @@
 
 Credentials for the authenticated checks come only from the environment:
 AO_BVT_ACCESS_TOKEN, or CF_ACCESS_CLIENT_ID with CF_ACCESS_CLIENT_SECRET.
+They are sent only to http://127.0.0.1 or to the https hostname named in
+AO_BVT_ACCESS_HOST.
 """
 
 from __future__ import annotations
@@ -48,7 +50,10 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 def request(url: str, headers: dict[str, str], method: str = "GET"):
-    opener = urllib.request.build_opener(_NoRedirect)
+    handlers = [_NoRedirect]
+    if url.startswith("http:"):  # loopback only; a proxy would see the token
+        handlers.append(urllib.request.ProxyHandler({}))
+    opener = urllib.request.build_opener(*handlers)
     try:
         headers = {"User-Agent": "ao-ingress-bvt", **headers}
         with opener.open(urllib.request.Request(url, headers=headers, method=method), timeout=15) as r:
@@ -66,6 +71,24 @@ def credentials(env: dict[str, str]) -> dict[str, str]:
     if client and secret:
         return {"CF-Access-Client-Id": client, "CF-Access-Client-Secret": secret}
     return {}
+
+
+def target_error(target: str, auth: dict[str, str], trusted_host: str) -> str | None:
+    """Explain why this target must not be checked, if it must not."""
+    url = urllib.parse.urlsplit(target)
+    # Reject forms that URL parsers can disagree about.
+    if "@" in url.netloc or "\\" in url.netloc:
+        return "the URL must not contain user information or backslashes"
+    if url.scheme == "http" and url.hostname == "127.0.0.1":
+        return None
+    if url.scheme != "https" or not url.hostname:
+        return "use https (or http://127.0.0.1)"
+    if auth and url.hostname != trusted_host.strip().lower():
+        return (
+            "refusing to send credentials: set AO_BVT_ACCESS_HOST to your Access "
+            "hostname, or unset the credentials for anonymous checks"
+        )
+    return None
 
 
 def run_checks(base: str, project: str, issue: int, auth: dict[str, str]) -> list[tuple[str, bool, int]]:
@@ -116,11 +139,10 @@ def main(argv: list[str] | None = None) -> int:
             server.serve_forever()
         return 0
 
-    url = urllib.parse.urlsplit(args.url)
-    if url.scheme != "https" and not (url.scheme == "http" and url.hostname == "127.0.0.1"):
-        print("refusing to send credentials: use https (or http://127.0.0.1)", file=sys.stderr)
-        return 2
     auth = credentials(dict(os.environ))
+    if error := target_error(args.url, auth, os.environ.get("AO_BVT_ACCESS_HOST", "")):
+        print(error, file=sys.stderr)
+        return 2
     results = run_checks(args.url.rstrip("/"), args.project, args.issue, auth)
     for name, ok, status in results:
         print(f"{'PASS' if ok else 'FAIL'} {status} {name}")
