@@ -23,7 +23,31 @@ The worker credential broker extends [GitHub App Authentication for AO Daemon](g
   - Read-only and other supported `gh` operations run through a session-scoped `gh` shim (`ao github-broker gh`) that fetches a fresh token on demand, injects it into only that child `gh` process, and sets `GH_CONFIG_DIR` to an isolated temporary directory.
   - `gh pr create` is parsed and sent to the daemon's loopback-only `/internal/github/broker/pull-requests` operation. The daemon binds the request to the session's durable repository and head branch, creates with a separate Worker App token (`contents:read`, `pull_requests:write`, `metadata:read`), and verifies the returned repository, head, base, and author. The ordinary worker token has no `pull_requests:write` permission.
   - The brokered command accepts explicit `--title`, optional `--body`/`--body-file`, `--base`, `--head`, `--repo`, and `--draft`; unsupported prompt, fill, web, and direct `gh api POST .../pulls` flows fail closed. If AO has no durable base branch, pass `--base`.
+  - Inline review replies are sent to the daemon's loopback-only `/internal/github/broker/review-replies` operation (see [Inline review replies](#inline-review-replies)).
   - Sessions exceeding the 1-hour GitHub App token lifetime refresh transparently.
+
+## Inline review replies
+
+A worker answers an existing inline review finding with the usual REST call:
+
+```sh
+gh api repos/{owner}/{repo}/pulls/<pull-number>/comments/<comment-id>/replies -f body="Fixed in <sha>."
+```
+
+`<comment-id>` is the numeric REST id of the **top-level** comment (from `gh api repos/{owner}/{repo}/pulls/<pull-number>/comments`). The body may be given as `-f body=...`, `-F body=@file` (`@-` for stdin), or `--input` with a JSON object containing only `body`. `--method POST`, `--hostname`, `--silent`, and the `Accept` / `X-GitHub-Api-Version` headers are also accepted. Other options, including `--jq`, are rejected before anything is sent. The command prints the reply's `id`, `html_url`, `in_reply_to_id`, `body`, and `user.login` as JSON.
+
+Authorization boundary. The daemon requires all of the following, and fails closed otherwise:
+
+- a valid broker capability for an active **worker** session (not an orchestrator);
+- a repository bound to that session, its registered project, and the App allowlist;
+- a pull request that Orchestrator durably associates with that session (attach one with `ao session claim-pr`);
+- a target that is a top-level inline review comment on exactly that pull request.
+
+The reply is posted with a daemon-held, single-repository token (`pull_requests:write`, `metadata:read`) that is never returned to the worker, and is reported as successful only when GitHub attributes it to the Worker App. The generic worker token keeps `pull_requests:read`. This operation cannot submit review verdicts, resolve threads, edit or delete comments, or merge. No configuration or new App permission is needed: the Worker App already requires `Pull requests: write` for PR creation. Ordinary PR conversation comments (`gh pr comment`) are unchanged.
+
+Retries. If the newest reply in the thread is already the Worker App's with the same body, it is returned instead of posting another. When GitHub's response is lost or is a server error, the broker looks for the reply once and otherwise reports `GITHUB_BROKER_REPLY_OUTCOME_UNKNOWN`; check the thread before retrying. A target or association problem returns `403 GITHUB_BROKER_REVIEW_TARGET_FORBIDDEN`.
+
+Not yet verified against live GitHub: coverage uses a fake GitHub API. A live smoke needs an operator-authorized disposable repository: reply once to an inline comment on a worker-owned PR, confirm the author is the Worker App bot, repeat the command and confirm no duplicate appears, then confirm a comment id from another PR is rejected.
 
 ## Configuration
 
