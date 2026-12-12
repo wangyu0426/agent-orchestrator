@@ -16,6 +16,7 @@ import (
 
 	"golang.org/x/sync/singleflight"
 
+	"github.com/aoagents/agent-orchestrator/backend/internal/capacity"
 	"github.com/aoagents/agent-orchestrator/backend/internal/deliverytelemetry"
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/apierr"
@@ -2237,6 +2238,16 @@ func toSpawnAPIError(err error) error {
 	var setupErr *sessionmanager.SetupStepError
 	if errors.As(err, &setupErr) {
 		return apierr.Conflict("WORKSPACE_PROVISION_FAILED", setupErr.Error(), nil)
+	}
+	var capFull *capacity.FullError
+	if errors.As(err, &capFull) {
+		apiErr := apierr.Unavailable("WORKER_CAPACITY_FULL", capFull.Error())
+		apiErr.Details = map[string]any{
+			"role": capFull.Role, "scope": capFull.Scope, "projectId": capFull.ProjectID,
+			"limit": capFull.Limit, "used": capFull.Used, "reason": capFull.Reason,
+			"availableMemoryBytes": capFull.AvailableBytes, "resumeMemoryBytes": capFull.ResumeBytes,
+		}
+		return apiErr
 	}
 	switch {
 	case errors.Is(err, workerquota.ErrNoReadyRoute):

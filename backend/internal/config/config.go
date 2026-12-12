@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/aoagents/agent-orchestrator/backend/internal/capacity"
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/structuredreview"
 	"github.com/aoagents/agent-orchestrator/backend/internal/workerquota"
@@ -275,8 +276,10 @@ type Config struct {
 	// project-root dependency resolver (AO_TRACKER_DEPENDENCY_RESOLVER_INTERVAL).
 	TrackerDependencyResolverInterval time.Duration
 	WorkerQuota                       *workerquota.Policy
-	ReviewerQuota                     *workerquota.Policy
-	OrchestratorQuota                 *workerquota.Policy
+	// Capacity bounds resident worker/reviewer processes (AO_MAX_WORKERS etc.).
+	Capacity          capacity.Limits
+	ReviewerQuota     *workerquota.Policy
+	OrchestratorQuota *workerquota.Policy
 	// StructuredReview controls opt-in parsing and authorization of structured
 	// AO-REVIEW review-body decisions on submitted COMMENTED reviews.
 	StructuredReview structuredreview.Policy
@@ -738,6 +741,9 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 	cfg.WorkerQuota = quotas.Worker
+	if cfg.Capacity, err = loadCapacity(); err != nil {
+		return Config{}, err
+	}
 	cfg.ReviewerQuota = quotas.Reviewer
 	cfg.OrchestratorQuota = quotas.Orchestrator
 

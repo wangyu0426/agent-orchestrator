@@ -8,8 +8,10 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"net/url"
 	"reflect"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -138,6 +140,7 @@ type Observer struct {
 	clock                        func() time.Time
 	logger                       *slog.Logger
 	backoffUntil                 map[string]time.Time
+	rotation                     int
 }
 
 // New constructs an Observer with safe defaults.
@@ -236,6 +239,13 @@ func (o *Observer) Poll(ctx context.Context) error {
 
 	seen := seenIssueIDs(sessions)
 	activeDependencies := dependencyresolver.ActiveIssueKeys(sessions)
+	// Rotate the starting project each poll so a project listed first cannot
+	// take every freed slot while later projects starve.
+	if n := len(enabledProjects); n > 1 {
+		start := o.rotation % n
+		o.rotation++
+		enabledProjects = append(append([]domain.ProjectRecord{}, enabledProjects[start:]...), enabledProjects[:start]...)
+	}
 	for _, project := range enabledProjects {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -371,9 +381,15 @@ func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord
 			}
 		}
 	}
+	// Provider list order is unspecified. Admit oldest (lowest number) first so
+	// the queue is FIFO and a capacity-refused issue stays at the head across polls.
+	issues = sortIssuesOldestFirst(issues)
 	authorized := make(map[domain.IssueID]bool, len(issues))
 	processed := make(map[domain.IssueID]bool, len(issues))
 	var spawnFailed bool
+	// capacityFull latches on the first capacity refusal in this poll: later
+	// issues stay queued behind it so intake order (FIFO) is never inverted.
+	var capacityFull bool
 	for _, issue := range issues {
 		if ctx.Err() != nil {
 			return true
@@ -566,12 +582,31 @@ func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord
 				spawnCfg.EffortOverride = true
 			}
 		}
+		if capacityFull {
+			if releaseGraphGate != nil {
+				releaseGraphGate()
+			}
+			continue
+		}
 		session, _, _, spawnErr := o.spawner.Spawn(ctx, spawnCfg)
 		if releaseGraphGate != nil {
 			releaseGraphGate()
 		}
 		if err := spawnErr; err != nil {
 			var apiErr *apierr.Error
+			if errors.As(err, &apiErr) && apiErr.Code == "WORKER_CAPACITY_FULL" {
+				// Not a failure: leave the issue unclaimed and unspawned. The next
+				// poll (and any capacity release) re-evaluates it from scratch, so
+				// nothing is persisted that could go stale or starve.
+				capacityFull = true
+				if hasSched {
+					o.updateScheduledIntakeStatus(ctx, schedStore, sched, domain.TrackerScheduledIntakeScheduled, "waiting for worker capacity: "+apiErr.Message, now)
+				}
+				o.logger.Info("tracker intake: issue queued for worker capacity",
+					"project", project.ID, "issue", issueID, "scope", apiErr.Details["scope"],
+					"limit", apiErr.Details["limit"], "used", apiErr.Details["used"], "reason", apiErr.Details["reason"])
+				continue
+			}
 			if errors.As(err, &apiErr) && apiErr.Code == "WORKER_QUOTA_DEFERRED" {
 				deferral := quotaDeferralFromError(project.ID, issueID, err, apiErr, now, o.quotaDeferralRecheckInterval)
 				if saveErr := o.store.UpsertTrackerIntakeQuotaDeferral(ctx, deferral); saveErr != nil {
@@ -1096,4 +1131,29 @@ func cleanRepoPath(path string, provider domain.TrackerProvider) string {
 		return ""
 	}
 	return owner + "/" + repo
+}
+
+// sortIssuesOldestFirst returns a copy ordered by issue number ascending (issue
+// numbers grow with creation), then by id for a total, deterministic order.
+func sortIssuesOldestFirst(issues []domain.Issue) []domain.Issue {
+	out := append([]domain.Issue(nil), issues...)
+	number := func(i domain.Issue) int {
+		_, n, ok := strings.Cut(i.ID.Native, "#")
+		if !ok {
+			return math.MaxInt
+		}
+		v, err := strconv.Atoi(n)
+		if err != nil {
+			return math.MaxInt
+		}
+		return v
+	}
+	sort.SliceStable(out, func(a, b int) bool {
+		na, nb := number(out[a]), number(out[b])
+		if na != nb {
+			return na < nb
+		}
+		return out[a].ID.Native < out[b].ID.Native
+	})
+	return out
 }

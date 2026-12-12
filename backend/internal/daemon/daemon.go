@@ -740,7 +740,8 @@ func Run(buildVersion string) (retErr error) {
 		}
 		return fmt.Errorf("reviewer resolver: %w", err)
 	}
-	sessionSvc, reviewSvc, wiredSessMgr, err := startSession(ctx, cfg, ghAuth, runtimeAdapter, store, lcStack.LCM, lcStack.ArtifactVersions, messenger, telemetrySink, notificationWriter, agents, agentSvc, managedPreview, browserLifecycle, browserAuthority, chatLauncher{svc: chatSvc, persistentHostReconcileDone: persistentHostsReconciled}, reviewerChatsRecovered, settingsSvc, tracker, codexOperationGate, reviewers, reviewRefresher, log)
+	capacityGate := newCapacityGate(cfg, store)
+	sessionSvc, reviewSvc, wiredSessMgr, err := startSession(ctx, cfg, ghAuth, runtimeAdapter, store, lcStack.LCM, lcStack.ArtifactVersions, messenger, telemetrySink, notificationWriter, agents, agentSvc, managedPreview, browserLifecycle, browserAuthority, chatLauncher{svc: chatSvc, persistentHostReconcileDone: persistentHostsReconciled}, reviewerChatsRecovered, settingsSvc, tracker, codexOperationGate, reviewers, reviewRefresher, capacityGate, log)
 	if err != nil {
 		stop()
 		lcStack.Stop()
@@ -1256,6 +1257,7 @@ func Run(buildVersion string) (retErr error) {
 	lcStack.automationDone = automationDone
 	autoReview := autoreview.New(store, reviewSvc, autoreview.Config{
 		Logger:          log,
+		Capacity:        capacityGate,
 		Quota:           cfg.ReviewerQuota,
 		QuotaFailures:   store.WorkerQuotaFailures,
 		ProjectDefaults: cfg.ProjectDefaults,
