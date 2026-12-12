@@ -44,7 +44,7 @@ Environment=AO_ADMISSION_RESUME_AVAILABLE_MEMORY_MB=3072
 
 | Path | When full |
 | --- | --- |
-| Tracker intake | The issue is left unspawned and unclaimed. Later issues in that project stay queued behind it (oldest first). The next poll retries, which also covers capacity released by a finished session. Nothing is persisted that could go stale. The project start order rotates every poll so one project cannot monopolise freed slots. |
+| Tracker intake | The issue is left unspawned and unclaimed. Issues are admitted oldest first (lowest issue number, independent of provider list order); later issues in that project stay queued behind a refused one. The next poll retries, which also covers capacity released by a finished session. Nothing is persisted that could go stale. The project start order rotates every poll so one project cannot monopolise freed slots. |
 | Automatic review | The review is skipped with reason `reviewer_capacity_deferred` and re-evaluated on the next sweep. Re-notifying a reviewer that is already resident never needs a new slot. |
 | Manual / agent spawn (`ao spawn`, UI) | Enforced like automatic spawns and refused with `WORKER_CAPACITY_FULL` (HTTP 503) naming the scope (`global`, `project` or `memory`), limit and usage. Programmatic callers may set `SpawnConfig.CapacityOverride`; it is not exposed over HTTP yet, so an operator who needs more room raises the cap and restarts. |
 | Manual review trigger | An explicit user action; counted once resident but not refused. |
