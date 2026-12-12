@@ -1189,6 +1189,19 @@ func (m *Manager) Spawn(ctx context.Context, cfg ports.SpawnConfig) (result doma
 	// returns, so concurrent spawns cannot overshoot the resident-process cap.
 	// The reservation is released on return; a successful spawn has by then
 	// persisted its session row, which the usage source counts.
+	// A retry of an automation run that already completed must adopt its
+	// session (idempotent recovery) rather than compete for a new slot.
+	if cfg.AutomationRunID != nil && m.capacity != nil {
+		if lookup, ok := m.store.(interface {
+			GetSessionByAutomationRunID(context.Context, domain.AutomationRunID) (domain.SessionRecord, bool, error)
+		}); ok {
+			if prior, found, err := lookup.GetSessionByAutomationRunID(ctx, *cfg.AutomationRunID); err != nil {
+				return domain.SessionRecord{}, 0, 0, fmt.Errorf("spawn: %w", err)
+			} else if found && prior.AutomationLaunchCompleted {
+				return prior, 0, 0, nil
+			}
+		}
+	}
 	if cfg.Kind == domain.KindWorker {
 		reservation, capErr := m.capacity.Reserve(ctx, capacity.Request{
 			Role: capacity.RoleWorker, ProjectID: string(cfg.ProjectID), Key: string(cfg.IssueID),

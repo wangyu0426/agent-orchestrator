@@ -91,3 +91,40 @@ func TestSpawnFailureReleasesItsSlot(t *testing.T) {
 		t.Fatalf("slot leaked by failed spawn: %v", err)
 	}
 }
+
+// runLookupStore adds the durable automation-run lookup the real store has.
+type runLookupStore struct{ *fakeStore }
+
+func (s runLookupStore) GetSessionByAutomationRunID(_ context.Context, id domain.AutomationRunID) (domain.SessionRecord, bool, error) {
+	for _, r := range s.sessions {
+		if r.AutomationRunID != nil && *r.AutomationRunID == id {
+			return r, true, nil
+		}
+	}
+	return domain.SessionRecord{}, false, nil
+}
+
+func TestSpawnRetryOfCompletedAutomationRunAdoptsSessionAtCap(t *testing.T) {
+	m, st := capacityManager(t, capacity.Limits{Workers: 1})
+	m.store = runLookupStore{st}
+	run := domain.AutomationRunID("run-1")
+	cfg := ports.SpawnConfig{ProjectID: "mer", Kind: domain.KindWorker, CreatedBy: domain.SessionCreatedByAutomation, AutomationRunID: &run}
+	first, _, _, err := m.Spawn(context.Background(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Mark the launch complete, as the final lifecycle commit does.
+	rec := st.sessions[first.ID]
+	rec.AutomationLaunchCompleted = true
+	st.sessions[first.ID] = rec
+
+	got, _, _, err := m.Spawn(context.Background(), cfg) // cap is now full
+	if err != nil || got.ID != first.ID {
+		t.Fatalf("retry must adopt %s despite the full cap, got %v err=%v", first.ID, got.ID, err)
+	}
+	other := domain.AutomationRunID("run-2")
+	cfg.AutomationRunID = &other
+	if _, _, _, err := m.Spawn(context.Background(), cfg); !errors.Is(err, capacity.ErrFull) {
+		t.Fatalf("a different run still needs a slot: %v", err)
+	}
+}
