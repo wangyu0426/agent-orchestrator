@@ -23,7 +23,7 @@ func capacityManager(t *testing.T, limits capacity.Limits) (*Manager, *fakeStore
 		recs, _ := st.ListAllSessions(context.Background())
 		u := capacity.Usage{ProjectWorkers: map[string]int{}}
 		for _, r := range recs {
-			if r.Kind == domain.KindWorker && !r.IsTerminated {
+			if r.Kind == domain.KindWorker && !r.IsTerminated && !r.IsTaskPreparation {
 				u.Workers++
 				u.ProjectWorkers[string(r.ProjectID)]++
 			}
@@ -159,5 +159,46 @@ func TestSpawnDoesNotDoubleCountLaunchOnceRowIsVisible(t *testing.T) {
 	}
 	if pending != 0 || second != nil {
 		t.Fatalf("launch counted twice while provisioning: pending=%d concurrent reserve=%v", pending, second)
+	}
+}
+
+// promoteProbeStore runs probe just before a claimed preparation is promoted,
+// the window in which the row is still excluded from resident usage.
+type promoteProbeStore struct {
+	*fakeStore
+	probe func()
+}
+
+func (s promoteProbeStore) PromoteTaskPreparation(ctx context.Context, id domain.SessionID, rec domain.SessionRecord) (bool, error) {
+	s.probe()
+	return s.fakeStore.PromoteTaskPreparation(ctx, id, rec)
+}
+
+func TestPreparedSpawnKeepsReservationUntilPromotion(t *testing.T) {
+	m, st := capacityManager(t, capacity.Limits{Workers: 1})
+	m.runBackground = func(work func()) { work() }
+	project := st.projects["mer"]
+	token, err := m.PrepareTaskWorkspace(context.Background(), project)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var concurrent error
+	m.store = promoteProbeStore{fakeStore: st, probe: func() {
+		// The prepared row is not counted yet; only the held reservation
+		// stops a concurrent start from taking the single slot.
+		if r, err := m.capacity.Reserve(context.Background(), capacity.Request{Role: capacity.RoleWorker, ProjectID: "mer"}); err != nil {
+			concurrent = err
+		} else {
+			r.Release()
+		}
+	}}
+	if _, _, _, err := m.Spawn(context.Background(), ports.SpawnConfig{ProjectID: "mer", Kind: domain.KindWorker, TaskPreparation: token}); err != nil {
+		t.Fatal(err)
+	}
+	if !errors.Is(concurrent, capacity.ErrFull) {
+		t.Fatalf("concurrent start during promotion must be refused, got %v", concurrent)
+	}
+	if s := m.capacity.Snapshot(context.Background()); s.Pending != 0 || s.Usage.Workers != 1 {
+		t.Fatalf("after promotion: pending=%d counted=%d, want 0 and 1", s.Pending, s.Usage.Workers)
 	}
 }
