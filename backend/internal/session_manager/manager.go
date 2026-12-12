@@ -1187,8 +1187,9 @@ func (m *Manager) Spawn(ctx context.Context, cfg ports.SpawnConfig) (result doma
 	}
 	// Admission: every worker launch holds one slot from here until Spawn
 	// returns, so concurrent spawns cannot overshoot the resident-process cap.
-	// The reservation is released on return; a successful spawn has by then
-	// persisted its session row, which the usage source counts.
+	// The reservation is handed over as soon as the session row exists (the
+	// usage source counts that row, so holding both would count the launch
+	// twice) and is released on any earlier return.
 	// A retry of an automation run that already completed must adopt its
 	// session (idempotent recovery) rather than compete for a new slot.
 	if cfg.AutomationRunID != nil && m.capacity != nil {
@@ -1202,8 +1203,11 @@ func (m *Manager) Spawn(ctx context.Context, cfg ports.SpawnConfig) (result doma
 			}
 		}
 	}
+	var reservation *capacity.Reservation
+	defer func() { reservation.Release() }()
 	if cfg.Kind == domain.KindWorker {
-		reservation, capErr := m.capacity.Reserve(ctx, capacity.Request{
+		var capErr error
+		reservation, capErr = m.capacity.Reserve(ctx, capacity.Request{
 			Role: capacity.RoleWorker, ProjectID: string(cfg.ProjectID), Key: string(cfg.IssueID),
 			Automatic: cfg.CreatedBy == domain.SessionCreatedByAutomation || cfg.AutomationRunID != nil,
 			Override:  cfg.CapacityOverride,
@@ -1211,7 +1215,6 @@ func (m *Manager) Spawn(ctx context.Context, cfg ports.SpawnConfig) (result doma
 		if capErr != nil {
 			return domain.SessionRecord{}, 0, 0, fmt.Errorf("spawn: %w", capErr)
 		}
-		defer reservation.Release()
 	}
 	quota, quotaErr := m.selectWorkerQuota(ctx, &cfg, &project)
 	if quotaErr != nil {
@@ -1447,6 +1450,8 @@ func (m *Manager) Spawn(ctx context.Context, cfg ports.SpawnConfig) (result doma
 		// the current resolved policy before it is promoted into a live session.
 		rec.TerminateOnPRMerge = *cfg.TerminateOnPRMerge
 	}
+	// The row is now durable and counted; drop the in-flight reservation.
+	reservation.Release()
 	id := rec.ID
 	if m.agentAccounts != nil || cfg.AgentAccountID != "" {
 		err := ports.ErrAgentAccountUnknown
