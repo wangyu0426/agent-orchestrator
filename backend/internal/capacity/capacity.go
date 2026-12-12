@@ -22,7 +22,9 @@ import (
 type Role string
 
 const (
-	RoleWorker   Role = "worker"
+	// RoleWorker is a resident worker session.
+	RoleWorker Role = "worker"
+	// RoleReviewer is a resident reviewer process or controller.
 	RoleReviewer Role = "reviewer"
 )
 
@@ -30,9 +32,12 @@ const (
 type Scope string
 
 const (
-	ScopeGlobal  Scope = "global"
+	// ScopeGlobal is the daemon-wide per-role cap.
+	ScopeGlobal Scope = "global"
+	// ScopeProject is the per-project worker cap.
 	ScopeProject Scope = "project"
-	ScopeMemory  Scope = "memory"
+	// ScopeMemory is the host available-memory guard.
+	ScopeMemory Scope = "memory"
 )
 
 // ErrFull is wrapped by every *FullError so callers can test with errors.Is.

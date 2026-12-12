@@ -49,8 +49,8 @@ func loadCapacity() (capacity.Limits, error) {
 	if err != nil {
 		return l, err
 	}
-	l.MemoryPauseBytes = uint64(pause) << 20
-	l.MemoryResumeBytes = uint64(resume) << 20
+	l.MemoryPauseBytes = uint64(pause) << 20   //nolint:gosec // validated non-negative above
+	l.MemoryResumeBytes = uint64(resume) << 20 //nolint:gosec // validated non-negative above
 	if l.MemoryResumeBytes != 0 && l.MemoryResumeBytes <= l.MemoryPauseBytes {
 		return l, fmt.Errorf("AO_ADMISSION_RESUME_AVAILABLE_MEMORY_MB must be greater than AO_ADMISSION_MIN_AVAILABLE_MEMORY_MB")
 	}
