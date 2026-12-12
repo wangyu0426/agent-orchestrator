@@ -319,7 +319,7 @@ func (c *Coordinator) EvaluateSession(ctx context.Context, id domain.SessionID) 
 			Detail:       detail,
 		}, nil
 	}
-	if c.capacity != nil && !c.reviewerResident(ctx, id, harness) {
+	if c.capacity != nil && !c.launchNeedsNoNewSlot(ctx, id, harness, runs) {
 		reservation, capErr := c.capacity.Reserve(ctx, capacity.Request{
 			Role: capacity.RoleReviewer, ProjectID: string(session.ProjectID), Key: string(id), Automatic: true,
 		})
@@ -868,10 +868,13 @@ func (c *Coordinator) Start(ctx context.Context) <-chan struct{} {
 	return done
 }
 
-// reviewerResident reports whether the reviewer this launch would use already
-// holds a process or controller. Such a launch re-notifies it and needs no new
-// slot. Unknown residency is treated as not resident, so the cap errs strict.
-func (c *Coordinator) reviewerResident(ctx context.Context, id domain.SessionID, harness domain.ReviewerHarness) bool {
+// launchNeedsNoNewSlot reports whether this review adds no resident reviewer.
+// That holds when the reviewer it would use already holds a process or
+// controller (it is re-notified), or when another harness's reviewer on the
+// same worker is idle: the engine destroys idle other-harness reviewers before
+// starting a different one, so the launch replaces it rather than adding one.
+// Unknown residency is treated as needing a slot, so the cap errs strict.
+func (c *Coordinator) launchNeedsNoNewSlot(ctx context.Context, id domain.SessionID, harness domain.ReviewerHarness, runs []domain.ReviewRun) bool {
 	lister, ok := c.store.(interface {
 		ListReviewsBySession(context.Context, domain.SessionID) ([]domain.Review, error)
 	})
@@ -883,8 +886,28 @@ func (c *Coordinator) reviewerResident(ctx context.Context, id domain.SessionID,
 		return false
 	}
 	for _, r := range reviews {
-		if r.Harness == harness && !r.IsArchived &&
-			((r.ReviewerHandleID != "" && r.ReviewerActivityState != domain.ActivityExited) || (r.InterfaceMode == domain.ReviewerInterfaceChat && r.ControllerGeneration != "")) {
+		if r.IsArchived || !reviewerHoldsResources(r) {
+			continue
+		}
+		if r.Harness == harness {
+			return true
+		}
+		if !reviewHasRunningRun(runs, r) {
+			return true // idle other-harness reviewer is reclaimed by the engine
+		}
+	}
+	return false
+}
+
+func reviewerHoldsResources(r domain.Review) bool {
+	return (r.ReviewerHandleID != "" && r.ReviewerActivityState != domain.ActivityExited) ||
+		(r.InterfaceMode == domain.ReviewerInterfaceChat && r.ControllerGeneration != "")
+}
+
+// reviewHasRunningRun mirrors the engine's idle test for replacement.
+func reviewHasRunningRun(runs []domain.ReviewRun, r domain.Review) bool {
+	for _, run := range runs {
+		if run.Status == domain.ReviewRunRunning && (run.ReviewID == r.ID || run.Harness == r.Harness) {
 			return true
 		}
 	}
