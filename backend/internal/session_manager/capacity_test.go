@@ -128,3 +128,36 @@ func TestSpawnRetryOfCompletedAutomationRunAdoptsSessionAtCap(t *testing.T) {
 		t.Fatalf("a different run still needs a slot: %v", err)
 	}
 }
+
+// probeWorkspace reports the gate's in-flight reservations at the moment the
+// workspace is being provisioned, i.e. after the session row is countable.
+type probeWorkspace struct {
+	*fakeWorkspace
+	probe func()
+}
+
+func (w probeWorkspace) Create(ctx context.Context, cfg ports.WorkspaceConfig) (ports.WorkspaceInfo, error) {
+	w.probe()
+	return w.fakeWorkspace.Create(ctx, cfg)
+}
+
+func TestSpawnDoesNotDoubleCountLaunchOnceRowIsVisible(t *testing.T) {
+	m, _ := capacityManager(t, capacity.Limits{Workers: 2})
+	var pending = -1
+	var second error
+	m.workspace = probeWorkspace{fakeWorkspace: &fakeWorkspace{}, probe: func() {
+		pending = m.capacity.Snapshot(context.Background()).Pending
+		// One spawn is provisioning; with cap 2 a concurrent one must fit.
+		if r, err := m.capacity.Reserve(context.Background(), capacity.Request{Role: capacity.RoleWorker, ProjectID: "mer"}); err != nil {
+			second = err
+		} else {
+			r.Release()
+		}
+	}}
+	if _, _, _, err := m.Spawn(context.Background(), ports.SpawnConfig{ProjectID: "mer", Kind: domain.KindWorker}); err != nil {
+		t.Fatal(err)
+	}
+	if pending != 0 || second != nil {
+		t.Fatalf("launch counted twice while provisioning: pending=%d concurrent reserve=%v", pending, second)
+	}
+}
