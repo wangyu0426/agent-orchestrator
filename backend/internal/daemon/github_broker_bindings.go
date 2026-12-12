@@ -148,6 +148,37 @@ func githubBrokerSessionBranches(ctx context.Context, store *sqlite.Store, host 
 	return branches, nil
 }
 
+// githubBrokerSessionPullRequest verifies that repository#number is a pull
+// request durably owned (claimed or discovered) by an active worker session
+// whose registered project binds that repository exactly once.
+func githubBrokerSessionPullRequest(ctx context.Context, store *sqlite.Store, host string, sessionID domain.SessionID, grantProjectID domain.ProjectID, repository string, number int) error {
+	if _, err := githubBrokerWorkerPermissionScope(ctx, store, host, sessionID, grantProjectID, repository, nil); err != nil {
+		return err
+	}
+	rec, found, err := store.GetSession(ctx, sessionID)
+	if err != nil {
+		return fmt.Errorf("read durable session binding: %w", err)
+	}
+	if !found || rec.Kind != domain.KindWorker {
+		return fmt.Errorf("%w: only worker sessions may reply to review comments", githubbroker.ErrForbiddenReviewTarget)
+	}
+	prs, err := store.ListPRsBySession(ctx, sessionID)
+	if err != nil {
+		return fmt.Errorf("read durable session pull requests: %w", err)
+	}
+	matches := 0
+	for _, pr := range prs {
+		if pr.Number == number && strings.EqualFold(pr.Provider, "github") &&
+			strings.EqualFold(pr.Host, host) && strings.EqualFold(pr.Repo, repository) {
+			matches++
+		}
+	}
+	if matches != 1 {
+		return fmt.Errorf("%w: %s#%d is not associated with this session; attach it with `ao session claim-pr`", githubbroker.ErrForbiddenReviewTarget, repository, number)
+	}
+	return nil
+}
+
 // githubBrokerSessionLocalCommit resolves the full 40-char commit SHA for
 // refs/heads/<branch> in the session's registered worktree for repository.
 // It deliberately never falls back to HEAD so an unrelated checked-out commit

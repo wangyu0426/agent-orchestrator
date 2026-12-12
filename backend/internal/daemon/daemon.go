@@ -676,6 +676,9 @@ func Run(buildVersion string) (retErr error) {
 		ghAuth.workerBroker.SetWorkerPermissionScopeResolver(func(checkCtx context.Context, sessionID domain.SessionID, projectID domain.ProjectID, repository string) (githubbroker.WorkerPermissionScope, error) {
 			return githubBrokerWorkerPermissionScope(checkCtx, store, ghAuth.workerBroker.GitHubHost(), sessionID, projectID, repository, cfg.GitHubApp.WorkerWorkflowWriteBindings)
 		})
+		ghAuth.workerBroker.SetSessionPullRequestChecker(func(checkCtx context.Context, sessionID domain.SessionID, projectID domain.ProjectID, repository string, number int) error {
+			return githubBrokerSessionPullRequest(checkCtx, store, ghAuth.workerBroker.GitHubHost(), sessionID, projectID, repository, number)
+		})
 		ghAuth.workerBroker.SetPublicationStateRecorder(func(recCtx context.Context, id domain.SessionID, state *domain.SessionPublicationBlocked) error {
 			_, setErr := store.SetSessionPublicationBlocked(recCtx, id, state, time.Now().UTC())
 			return setErr
