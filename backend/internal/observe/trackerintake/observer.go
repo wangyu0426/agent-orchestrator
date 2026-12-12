@@ -8,8 +8,10 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"net/url"
 	"reflect"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -379,6 +381,9 @@ func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord
 			}
 		}
 	}
+	// Provider list order is unspecified. Admit oldest (lowest number) first so
+	// the queue is FIFO and a capacity-refused issue stays at the head across polls.
+	issues = sortIssuesOldestFirst(issues)
 	authorized := make(map[domain.IssueID]bool, len(issues))
 	processed := make(map[domain.IssueID]bool, len(issues))
 	var spawnFailed bool
@@ -1126,4 +1131,29 @@ func cleanRepoPath(path string, provider domain.TrackerProvider) string {
 		return ""
 	}
 	return owner + "/" + repo
+}
+
+// sortIssuesOldestFirst returns a copy ordered by issue number ascending (issue
+// numbers grow with creation), then by id for a total, deterministic order.
+func sortIssuesOldestFirst(issues []domain.Issue) []domain.Issue {
+	out := append([]domain.Issue(nil), issues...)
+	number := func(i domain.Issue) int {
+		_, n, ok := strings.Cut(i.ID.Native, "#")
+		if !ok {
+			return math.MaxInt
+		}
+		v, err := strconv.Atoi(n)
+		if err != nil {
+			return math.MaxInt
+		}
+		return v
+	}
+	sort.SliceStable(out, func(a, b int) bool {
+		na, nb := number(out[a]), number(out[b])
+		if na != nb {
+			return na < nb
+		}
+		return out[a].ID.Native < out[b].ID.Native
+	})
+	return out
 }

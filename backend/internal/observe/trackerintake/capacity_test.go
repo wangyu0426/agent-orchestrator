@@ -160,3 +160,29 @@ func (s *orderSpawner) Spawn(_ context.Context, cfg ports.SpawnConfig) (domain.S
 	e.Details = map[string]any{}
 	return domain.Session{}, 0, 0, e
 }
+
+func TestIntakeOrderIsOldestFirstRegardlessOfProviderOrder(t *testing.T) {
+	now := time.Now()
+	store := &fakeStore{projects: []domain.ProjectRecord{quotaIntakeProject()}}
+	// A newest-first provider that also reshuffles between polls.
+	tracker := &fakeTracker{issues: []domain.Issue{quotaIssue(10), quotaIssue(2), quotaIssue(9), quotaIssue(3)}}
+	spawner := &gatedSpawner{store: store}
+	spawner.gate = capacity.New(capacity.Limits{Workers: 1}, func(context.Context) (capacity.Usage, error) {
+		return capacity.Usage{Workers: spawner.live()}, nil
+	}, nil)
+	observer := New(singleResolver(tracker), store, spawner, quotaIntakeConfig(&now))
+	if err := observer.Poll(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if len(store.sessions) != 1 || store.sessions[0].IssueID != CanonicalIssueID(quotaIssue(2).ID) {
+		t.Fatalf("oldest issue (#2) must win the slot, got %+v", store.sessions)
+	}
+	store.sessions[0].IsTerminated = true
+	tracker.issues = []domain.Issue{quotaIssue(3), quotaIssue(10), quotaIssue(9)} // #2 closed; order changed
+	if err := observer.Poll(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if len(store.sessions) != 2 || store.sessions[1].IssueID != CanonicalIssueID(quotaIssue(3).ID) {
+		t.Fatalf("next refill must be #3, got %+v", store.sessions)
+	}
+}
