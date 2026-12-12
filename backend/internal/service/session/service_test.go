@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/aoagents/agent-orchestrator/backend/internal/capacity"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -6893,5 +6894,17 @@ func TestWorkspaceGitRecoveryIsScopedToOperation(t *testing.T) {
 		if !sentryobs.IsRepeat(read("diff")) {
 			t.Error("successful status rearmed unrelated diff")
 		}
+	}
+}
+
+func TestToSpawnAPIErrorMapsWorkerCapacityFull(t *testing.T) {
+	full := &capacity.FullError{Role: capacity.RoleWorker, Scope: capacity.ScopeProject, ProjectID: "p", Limit: 2, Used: 2, Reason: "project p worker limit reached (2 of 2 resident)"}
+	mapped := toSpawnAPIError(fmt.Errorf("spawn: %w", full))
+	var apiError *apierr.Error
+	if !errors.As(mapped, &apiError) || apiError.Code != "WORKER_CAPACITY_FULL" {
+		t.Fatalf("mapped = %v, want WORKER_CAPACITY_FULL", mapped)
+	}
+	if apiError.Details["scope"] != capacity.ScopeProject || apiError.Details["limit"] != 2 || apiError.Details["used"] != 2 || apiError.Details["projectId"] != "p" {
+		t.Fatalf("details = %+v", apiError.Details)
 	}
 }

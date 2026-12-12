@@ -138,6 +138,7 @@ type Observer struct {
 	clock                        func() time.Time
 	logger                       *slog.Logger
 	backoffUntil                 map[string]time.Time
+	rotation                     int
 }
 
 // New constructs an Observer with safe defaults.
@@ -236,6 +237,13 @@ func (o *Observer) Poll(ctx context.Context) error {
 
 	seen := seenIssueIDs(sessions)
 	activeDependencies := dependencyresolver.ActiveIssueKeys(sessions)
+	// Rotate the starting project each poll so a project listed first cannot
+	// take every freed slot while later projects starve.
+	if n := len(enabledProjects); n > 1 {
+		start := o.rotation % n
+		o.rotation++
+		enabledProjects = append(append([]domain.ProjectRecord{}, enabledProjects[start:]...), enabledProjects[:start]...)
+	}
 	for _, project := range enabledProjects {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -374,6 +382,9 @@ func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord
 	authorized := make(map[domain.IssueID]bool, len(issues))
 	processed := make(map[domain.IssueID]bool, len(issues))
 	var spawnFailed bool
+	// capacityFull latches on the first capacity refusal in this poll: later
+	// issues stay queued behind it so intake order (FIFO) is never inverted.
+	var capacityFull bool
 	for _, issue := range issues {
 		if ctx.Err() != nil {
 			return true
@@ -566,12 +577,31 @@ func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord
 				spawnCfg.EffortOverride = true
 			}
 		}
+		if capacityFull {
+			if releaseGraphGate != nil {
+				releaseGraphGate()
+			}
+			continue
+		}
 		session, _, _, spawnErr := o.spawner.Spawn(ctx, spawnCfg)
 		if releaseGraphGate != nil {
 			releaseGraphGate()
 		}
 		if err := spawnErr; err != nil {
 			var apiErr *apierr.Error
+			if errors.As(err, &apiErr) && apiErr.Code == "WORKER_CAPACITY_FULL" {
+				// Not a failure: leave the issue unclaimed and unspawned. The next
+				// poll (and any capacity release) re-evaluates it from scratch, so
+				// nothing is persisted that could go stale or starve.
+				capacityFull = true
+				if hasSched {
+					o.updateScheduledIntakeStatus(ctx, schedStore, sched, domain.TrackerScheduledIntakeScheduled, "waiting for worker capacity: "+apiErr.Message, now)
+				}
+				o.logger.Info("tracker intake: issue queued for worker capacity",
+					"project", project.ID, "issue", issueID, "scope", apiErr.Details["scope"],
+					"limit", apiErr.Details["limit"], "used", apiErr.Details["used"], "reason", apiErr.Details["reason"])
+				continue
+			}
 			if errors.As(err, &apiErr) && apiErr.Code == "WORKER_QUOTA_DEFERRED" {
 				deferral := quotaDeferralFromError(project.ID, issueID, err, apiErr, now, o.quotaDeferralRecheckInterval)
 				if saveErr := o.store.UpsertTrackerIntakeQuotaDeferral(ctx, deferral); saveErr != nil {

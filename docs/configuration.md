@@ -170,7 +170,7 @@ Do not start an orchestrator, dispatch a worker, edit the root body, approve a m
 | Symptom | Inspect first |
 | --- | --- |
 | CLI talks to wrong instance or daemon unavailable | `ao version`, `ao status`, service unit and `AO_DATA_DIR`/`AO_RUN_FILE` |
-| No new worker despite intake | `ao doctor`, project intake gate, repository/assignee and harness readiness |
+| No new worker despite intake | `ao doctor`, project intake gate, repository/assignee and harness readiness, and [resident-capacity](resident-capacity.md) caps (`WORKER_CAPACITY_FULL` in the daemon log) |
 | DAG stopped after root edit | Graph snapshot, manifest validity and observed vs approved hash |
 | Unexpected model/harness | Explicit session overrides, role settings and daemon quota primary/fallback ordering |
 | Reviews stopped | Project/session review toggle, eligible HEAD, quota deferral, round cap, provider identity |

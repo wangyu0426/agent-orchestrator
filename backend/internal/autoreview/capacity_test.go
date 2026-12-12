@@ -1,0 +1,80 @@
+package autoreview
+
+import (
+	"context"
+	"testing"
+	"time"
+
+	"github.com/aoagents/agent-orchestrator/backend/internal/capacity"
+	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+)
+
+type residencyStore struct {
+	fakeStore
+	reviews []domain.Review
+}
+
+func (s *residencyStore) ListReviewsBySession(context.Context, domain.SessionID) ([]domain.Review, error) {
+	return s.reviews, nil
+}
+
+func capacityFixture(now time.Time) *residencyStore {
+	return &residencyStore{fakeStore: fakeStore{
+		session: domain.SessionRecord{ID: "s1", ProjectID: "p1", Kind: domain.KindWorker, Harness: domain.AgentHarness("codex"), AutoReviewEnabled: true, Activity: domain.Activity{State: domain.ActivityIdle, LastActivityAt: now.Add(-time.Minute)}},
+		project: domain.ProjectRecord{ID: "p1"},
+		prs:     []domain.PullRequest{{URL: "pr1", Number: 1, HeadSHA: "sha1"}},
+	}}
+}
+
+func TestAutoReviewDefersAtReviewerCapAndRefills(t *testing.T) {
+	now := time.Date(2026, 8, 5, 12, 0, 0, 0, time.UTC)
+	store := capacityFixture(now)
+	resident := 1 // another worker's reviewer already holds the only slot
+	gate := capacity.New(capacity.Limits{Reviewers: 1}, func(context.Context) (capacity.Usage, error) {
+		return capacity.Usage{Reviewers: resident}, nil
+	}, nil)
+	trigger := &fakeTrigger{}
+	c := New(store, trigger, Config{Clock: func() time.Time { return now }, Capacity: gate})
+
+	res, err := c.EvaluateSession(context.Background(), "s1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Triggered || trigger.calls != 0 || res.Reason != "reviewer_capacity_deferred" || res.Detail == "" {
+		t.Fatalf("at cap must defer without launching: %+v calls=%d", res, trigger.calls)
+	}
+	// The deferral is stateless: the next sweep re-evaluates, so releasing a
+	// slot starts the review with no stale record to expire.
+	resident = 0
+	res, err = c.EvaluateSession(context.Background(), "s1")
+	if err != nil || !res.Triggered || trigger.calls != 1 {
+		t.Fatalf("after release: %+v err=%v calls=%d", res, err, trigger.calls)
+	}
+	// The reservation is released when evaluation returns.
+	if s := gate.Snapshot(context.Background()); s.Pending != 0 {
+		t.Fatalf("pending reservations leaked: %d", s.Pending)
+	}
+}
+
+func TestAutoReviewResidentReviewerNeedsNoNewSlot(t *testing.T) {
+	now := time.Date(2026, 8, 5, 12, 0, 0, 0, time.UTC)
+	store := capacityFixture(now)
+	store.reviews = []domain.Review{{Harness: domain.ReviewerCodex, ReviewerHandleID: "h"}}
+	gate := capacity.New(capacity.Limits{Reviewers: 1}, func(context.Context) (capacity.Usage, error) {
+		return capacity.Usage{Reviewers: 1}, nil // this very reviewer is the one resident
+	}, nil)
+	trigger := &fakeTrigger{}
+	res, err := New(store, trigger, Config{Clock: func() time.Time { return now }, Capacity: gate}).EvaluateSession(context.Background(), "s1")
+	if err != nil || !res.Triggered {
+		t.Fatalf("re-notifying a resident reviewer must not be refused: %+v %v", res, err)
+	}
+}
+
+func TestAutoReviewWithoutGateIsUnchanged(t *testing.T) {
+	now := time.Date(2026, 8, 5, 12, 0, 0, 0, time.UTC)
+	trigger := &fakeTrigger{}
+	res, err := New(capacityFixture(now), trigger, Config{Clock: func() time.Time { return now }}).EvaluateSession(context.Background(), "s1")
+	if err != nil || !res.Triggered {
+		t.Fatalf("%+v %v", res, err)
+	}
+}

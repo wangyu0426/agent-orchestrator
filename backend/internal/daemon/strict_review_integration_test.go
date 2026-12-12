@@ -666,7 +666,7 @@ func startStrictDaemonTestHarness(
 	notifications := &strictFakeNotifications{}
 	sessSvc, revSvc, _, err := startSessionWithReviewReceipts(
 		context.Background(), cfg, ghAuth, rt, store, lcm, nil, messenger, telemetryadapter.NoopSink{},
-		notifications, agents, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, &strictFakeThreadRefresher{}, receipts, log,
+		notifications, agents, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, &strictFakeThreadRefresher{}, nil, receipts, log,
 	)
 	if err != nil {
 		t.Fatalf("startSessionWithReviewReceipts: %v", err)
