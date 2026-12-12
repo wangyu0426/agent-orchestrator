@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/aoagents/agent-orchestrator/backend/internal/capacity"
 	"io/fs"
 	"log/slog"
 	"os"
@@ -431,6 +432,7 @@ type conversationSettingsStore interface {
 // the outbound ports. User-facing read-model assembly lives in the service package.
 type Manager struct {
 	workerQuota       *workerquota.Policy
+	capacity          *capacity.Gate
 	orchestratorQuota *workerquota.Policy
 	projectDefaults   domain.ProjectDefaults
 	runtime           runtimeController
@@ -921,7 +923,9 @@ const (
 
 // Deps are the collaborators a Session Manager needs; New wires them together.
 type Deps struct {
-	WorkerQuota       *workerquota.Policy
+	WorkerQuota *workerquota.Policy
+	// Capacity optionally bounds resident worker processes. Nil disables it.
+	Capacity          *capacity.Gate
 	OrchestratorQuota *workerquota.Policy
 	Runtime           runtimeController
 	Agents            ports.AgentResolver
@@ -1011,6 +1015,7 @@ func New(d Deps) *Manager {
 	mergePolicyDefaults, _ := d.Defaults.(SessionMergePolicyDefaults)
 	m := &Manager{
 		workerQuota:                    d.WorkerQuota,
+		capacity:                       d.Capacity,
 		orchestratorQuota:              d.OrchestratorQuota,
 		runtime:                        d.Runtime,
 		agents:                         d.Agents,
@@ -1179,6 +1184,21 @@ func (m *Manager) Spawn(ctx context.Context, cfg ports.SpawnConfig) (result doma
 			return domain.SessionRecord{}, 0, 0, fmt.Errorf("spawn: %w", err)
 		}
 		cfg.AgentConfig.Permissions = permissions
+	}
+	// Admission: every worker launch holds one slot from here until Spawn
+	// returns, so concurrent spawns cannot overshoot the resident-process cap.
+	// The reservation is released on return; a successful spawn has by then
+	// persisted its session row, which the usage source counts.
+	if cfg.Kind == domain.KindWorker {
+		reservation, capErr := m.capacity.Reserve(ctx, capacity.Request{
+			Role: capacity.RoleWorker, ProjectID: string(cfg.ProjectID), Key: string(cfg.IssueID),
+			Automatic: cfg.CreatedBy == domain.SessionCreatedByAutomation || cfg.AutomationRunID != nil,
+			Override:  cfg.CapacityOverride,
+		})
+		if capErr != nil {
+			return domain.SessionRecord{}, 0, 0, fmt.Errorf("spawn: %w", capErr)
+		}
+		defer reservation.Release()
 	}
 	quota, quotaErr := m.selectWorkerQuota(ctx, &cfg, &project)
 	if quotaErr != nil {

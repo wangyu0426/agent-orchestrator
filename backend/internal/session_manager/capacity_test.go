@@ -1,0 +1,93 @@
+package sessionmanager
+
+import (
+	"context"
+	"errors"
+	"sync"
+	"testing"
+
+	"github.com/aoagents/agent-orchestrator/backend/internal/capacity"
+	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
+)
+
+// capacityManager returns a Manager whose gate counts the fake store's live
+// worker sessions, the same durable-fact rule the daemon uses.
+func capacityManager(t *testing.T, limits capacity.Limits) (*Manager, *fakeStore) {
+	t.Helper()
+	m, st, _, _ := newManager()
+	var mu sync.Mutex
+	usage := func(context.Context) (capacity.Usage, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		recs, _ := st.ListAllSessions(context.Background())
+		u := capacity.Usage{ProjectWorkers: map[string]int{}}
+		for _, r := range recs {
+			if r.Kind == domain.KindWorker && !r.IsTerminated {
+				u.Workers++
+				u.ProjectWorkers[string(r.ProjectID)]++
+			}
+		}
+		return u, nil
+	}
+	m.capacity = capacity.New(limits, usage, nil)
+	return m, st
+}
+
+func TestSpawnEnforcesWorkerCapForAutomaticAndManualLaunches(t *testing.T) {
+	m, _ := capacityManager(t, capacity.Limits{Workers: 2})
+	spawn := func(cfg ports.SpawnConfig) error {
+		cfg.ProjectID, cfg.Kind = "mer", domain.KindWorker
+		_, _, _, err := m.Spawn(context.Background(), cfg)
+		return err
+	}
+	if err := spawn(ports.SpawnConfig{CreatedBy: domain.SessionCreatedByAutomation}); err != nil {
+		t.Fatal(err)
+	}
+	if err := spawn(ports.SpawnConfig{}); err != nil { // manual
+		t.Fatal(err)
+	}
+	for name, cfg := range map[string]ports.SpawnConfig{
+		"automatic": {CreatedBy: domain.SessionCreatedByAutomation},
+		"manual":    {},
+	} {
+		err := spawn(cfg)
+		var full *capacity.FullError
+		if !errors.As(err, &full) || full.Scope != capacity.ScopeGlobal {
+			t.Fatalf("%s spawn at the cap must be refused with a capacity error, got %v", name, err)
+		}
+	}
+	// Explicit override is the only way past the cap, and is recorded.
+	if err := spawn(ports.SpawnConfig{CapacityOverride: true}); err != nil {
+		t.Fatalf("explicit override: %v", err)
+	}
+}
+
+func TestSpawnProjectCapAndOrchestratorsAreNotCounted(t *testing.T) {
+	m, st := capacityManager(t, capacity.Limits{ProjectWorkers: 1})
+	st.projects["other"] = domain.ProjectRecord{ID: "other", Config: testRoleAgents()}
+	ctx := context.Background()
+	if _, _, _, err := m.Spawn(ctx, ports.SpawnConfig{ProjectID: "mer", Kind: domain.KindWorker}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := m.Spawn(ctx, ports.SpawnConfig{ProjectID: "mer", Kind: domain.KindWorker}); !errors.Is(err, capacity.ErrFull) {
+		t.Fatalf("second worker in the project: %v", err)
+	}
+	if _, _, _, err := m.Spawn(ctx, ports.SpawnConfig{ProjectID: "other", Kind: domain.KindWorker}); err != nil {
+		t.Fatalf("another project has its own cap: %v", err)
+	}
+	if _, _, _, err := m.Spawn(ctx, ports.SpawnConfig{ProjectID: "mer", Kind: domain.KindOrchestrator}); err != nil {
+		t.Fatalf("orchestrators are outside the worker cap: %v", err)
+	}
+}
+
+func TestSpawnFailureReleasesItsSlot(t *testing.T) {
+	m, st := capacityManager(t, capacity.Limits{Workers: 1})
+	st.projects["noagent"] = domain.ProjectRecord{ID: "noagent"} // no harness: fails after admission
+	if _, _, _, err := m.Spawn(context.Background(), ports.SpawnConfig{ProjectID: "noagent", Kind: domain.KindWorker}); !errors.Is(err, ErrMissingHarness) {
+		t.Fatalf("want ErrMissingHarness after admission, got %v", err)
+	}
+	if _, _, _, err := m.Spawn(context.Background(), ports.SpawnConfig{ProjectID: "mer", Kind: domain.KindWorker}); err != nil {
+		t.Fatalf("slot leaked by failed spawn: %v", err)
+	}
+}

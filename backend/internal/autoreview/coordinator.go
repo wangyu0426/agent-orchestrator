@@ -4,7 +4,9 @@ package autoreview
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"github.com/aoagents/agent-orchestrator/backend/internal/capacity"
 	"log/slog"
 	"sync"
 	"time"
@@ -80,6 +82,7 @@ type Coordinator struct {
 	quotaFailures   func(context.Context, time.Time) ([]workerquota.Failure, error)
 	routeReady      func(context.Context, workerquota.Target) bool
 	projectDefaults domain.ProjectDefaults
+	capacity        *capacity.Gate
 
 	deferMu         sync.Mutex
 	deferredUntil   map[domain.SessionID]time.Time
@@ -96,6 +99,10 @@ type Config struct {
 	QuotaFailures   func(context.Context, time.Time) ([]workerquota.Failure, error)
 	RouteReady      func(context.Context, workerquota.Target) bool
 	ProjectDefaults domain.ProjectDefaults
+	// Capacity optionally bounds resident reviewer processes. A review that
+	// needs a new process while the cap is reached is deferred to the next
+	// sweep; reviews for an already-resident reviewer are never refused.
+	Capacity *capacity.Gate
 }
 
 // New constructs an auto-review coordinator.
@@ -111,6 +118,7 @@ func New(store Store, reviews Trigger, cfg Config) *Coordinator {
 		quotaFailures:   cfg.QuotaFailures,
 		routeReady:      cfg.RouteReady,
 		projectDefaults: cfg.ProjectDefaults,
+		capacity:        cfg.Capacity,
 		deferredUntil:   make(map[domain.SessionID]time.Time),
 		lastDeferralSig: make(map[domain.SessionID]string),
 	}
@@ -310,6 +318,21 @@ func (c *Coordinator) EvaluateSession(ctx context.Context, id domain.SessionID) 
 			AttemptCount: blockedDecision.AttemptCount,
 			Detail:       detail,
 		}, nil
+	}
+	if c.capacity != nil && !c.reviewerResident(ctx, id, harness) {
+		reservation, capErr := c.capacity.Reserve(ctx, capacity.Request{
+			Role: capacity.RoleReviewer, ProjectID: string(session.ProjectID), Key: string(id), Automatic: true,
+		})
+		var full *capacity.FullError
+		if errors.As(capErr, &full) {
+			c.logger.Info("auto-review: deferred for reviewer capacity",
+				"session_id", id, "scope", full.Scope, "limit", full.Limit, "used", full.Used, "reason", full.Reason)
+			return Result{Reason: "reviewer_capacity_deferred", Detail: full.Reason}, nil
+		}
+		if capErr != nil {
+			return Result{}, fmt.Errorf("reviewer capacity for %s: %w", id, capErr)
+		}
+		defer reservation.Release()
 	}
 	var result reviewcore.TriggerResult
 	if selectedRoute != nil {
@@ -843,4 +866,27 @@ func (c *Coordinator) Start(ctx context.Context) <-chan struct{} {
 		}
 	}()
 	return done
+}
+
+// reviewerResident reports whether the reviewer this launch would use already
+// holds a process or controller. Such a launch re-notifies it and needs no new
+// slot. Unknown residency is treated as not resident, so the cap errs strict.
+func (c *Coordinator) reviewerResident(ctx context.Context, id domain.SessionID, harness domain.ReviewerHarness) bool {
+	lister, ok := c.store.(interface {
+		ListReviewsBySession(context.Context, domain.SessionID) ([]domain.Review, error)
+	})
+	if !ok {
+		return false
+	}
+	reviews, err := lister.ListReviewsBySession(ctx, id)
+	if err != nil {
+		return false
+	}
+	for _, r := range reviews {
+		if r.Harness == harness && !r.IsArchived &&
+			(r.ReviewerHandleID != "" || (r.InterfaceMode == domain.ReviewerInterfaceChat && r.ControllerGeneration != "")) {
+			return true
+		}
+	}
+	return false
 }

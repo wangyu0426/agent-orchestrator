@@ -1042,3 +1042,37 @@ func TestInsertReviewRunAllowsRerunAfterApproval(t *testing.T) {
 		t.Fatalf("approval history = %+v, %v", runs, err)
 	}
 }
+
+func TestCountResidentReviewers(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	seedProject(t, s, "mer")
+	rec, err := s.CreateSession(ctx, sampleRecord("mer"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+	if n, err := s.CountResidentReviewers(ctx); err != nil || n != 0 {
+		t.Fatalf("empty = %d, %v", n, err)
+	}
+	// A reviewer row with no handle or controller holds nothing.
+	idle := domain.Review{ID: "r-none", SessionID: rec.ID, ProjectID: rec.ProjectID, Harness: domain.ReviewerCodex, CreatedAt: now, UpdatedAt: now}
+	live := domain.Review{ID: "r-live", SessionID: rec.ID, ProjectID: rec.ProjectID, Harness: domain.ReviewerClaudeCode, ReviewerHandleID: "h1", CreatedAt: now, UpdatedAt: now}
+	for _, r := range []domain.Review{idle, live} {
+		if err := s.UpsertReview(ctx, r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n, _ := s.CountResidentReviewers(ctx); n != 1 {
+		t.Fatalf("one live TUI reviewer, got %d", n)
+	}
+	if _, err := s.CreateReviewConversation(ctx, "conv", idle.ID, rec.ProjectID, rec.ID, now); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := s.ClaimReviewChatController(ctx, idle.ID, "p", "gen", now); err != nil || !ok {
+		t.Fatalf("claim: %v %v", ok, err)
+	}
+	if n, _ := s.CountResidentReviewers(ctx); n != 2 {
+		t.Fatalf("chat reviewer with controller must count, got %d", n)
+	}
+}
