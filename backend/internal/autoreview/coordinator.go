@@ -884,7 +884,7 @@ func (c *Coordinator) reviewerResident(ctx context.Context, id domain.SessionID,
 	}
 	for _, r := range reviews {
 		if r.Harness == harness && !r.IsArchived &&
-			(r.ReviewerHandleID != "" || (r.InterfaceMode == domain.ReviewerInterfaceChat && r.ControllerGeneration != "")) {
+			((r.ReviewerHandleID != "" && r.ReviewerActivityState != domain.ActivityExited) || (r.InterfaceMode == domain.ReviewerInterfaceChat && r.ControllerGeneration != "")) {
 			return true
 		}
 	}

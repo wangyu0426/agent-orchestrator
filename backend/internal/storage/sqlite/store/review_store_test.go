@@ -1075,4 +1075,13 @@ func TestCountResidentReviewers(t *testing.T) {
 	if n, _ := s.CountResidentReviewers(ctx); n != 2 {
 		t.Fatalf("chat reviewer with controller must count, got %d", n)
 	}
+	// A TUI reviewer confirmed dead keeps its handle id for restore but no
+	// longer holds a process, so it must not hold a slot.
+	dead := domain.Review{ID: "r-dead", SessionID: rec.ID, ProjectID: rec.ProjectID, Harness: domain.ReviewerCursor, ReviewerHandleID: "h-dead", ReviewerActivityState: domain.ActivityExited, CreatedAt: now, UpdatedAt: now}
+	if err := s.UpsertReview(ctx, dead); err != nil {
+		t.Fatal(err)
+	}
+	if n, _ := s.CountResidentReviewers(ctx); n != 2 {
+		t.Fatalf("exited TUI reviewer must not count, got %d", n)
+	}
 }

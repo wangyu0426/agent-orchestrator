@@ -34,7 +34,7 @@ Environment=AO_ADMISSION_RESUME_AVAILABLE_MEMORY_MB=3072
   slot is therefore a *resident-process* slot, not an "actively running" slot;
   the resident cap also bounds concurrently active work. Orchestrator sessions
   are not counted.
-* **Reviewers:** review rows that own a live terminal handle or a Chat
+* **Reviewers:** review rows that own a terminal handle not confirmed exited (a dead reviewer keeps its handle id for restore but holds no slot) or a Chat
   controller and are not archived, working or idle.
 * A launch in flight holds a reservation until it returns, so concurrent
   launches cannot overshoot a cap. After a daemon restart the counts are
