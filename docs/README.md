@@ -15,6 +15,9 @@ long-term goal: deterministic task execution and recovery without requiring an
 orchestrator LLM to remain online. It is a vision, not shipped functionality or
 a mandate to rewrite the existing architecture.
 
+[Architecture V2 proposal](execution-os-v2/README.md) audits restart behavior and
+proposes deployment boundaries, recovery gates and a draft delivery graph.
+
 ## Reference docs
 
 Gemini CLI setup, permission mapping, and current capability limits are documented
