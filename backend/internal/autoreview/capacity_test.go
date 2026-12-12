@@ -92,3 +92,33 @@ func TestAutoReviewExitedReviewerHandleIsNotResident(t *testing.T) {
 		t.Fatalf("a dead handle needs a new process, so the cap applies: %+v %v", res, err)
 	}
 }
+
+func TestAutoReviewReclaimsIdleOtherHarnessReviewerAtCap(t *testing.T) {
+	now := time.Date(2026, 8, 5, 12, 0, 0, 0, time.UTC)
+	store := capacityFixture(now)
+	// An idle claude reviewer holds the only slot; policy selects codex.
+	store.reviews = []domain.Review{{ID: "rv-a", Harness: domain.ReviewerClaudeCode, ReviewerHandleID: "h"}}
+	gate := capacity.New(capacity.Limits{Reviewers: 1}, func(context.Context) (capacity.Usage, error) {
+		return capacity.Usage{Reviewers: 1}, nil
+	}, nil)
+	trigger := &fakeTrigger{}
+	res, err := New(store, trigger, Config{Clock: func() time.Time { return now }, Capacity: gate}).EvaluateSession(context.Background(), "s1")
+	if err != nil || !res.Triggered {
+		t.Fatalf("engine replaces the idle reviewer, so the review must proceed: %+v %v", res, err)
+	}
+}
+
+func TestAutoReviewDefersWhenOtherHarnessReviewerIsStillRunning(t *testing.T) {
+	now := time.Date(2026, 8, 5, 12, 0, 0, 0, time.UTC)
+	store := capacityFixture(now)
+	store.reviews = []domain.Review{{ID: "rv-a", Harness: domain.ReviewerClaudeCode, ReviewerHandleID: "h"}}
+	store.runs = []domain.ReviewRun{{ReviewID: "rv-a", Harness: domain.ReviewerClaudeCode, PRURL: "other", TargetSHA: "x", Status: domain.ReviewRunRunning, CreatedAt: now}}
+	gate := capacity.New(capacity.Limits{Reviewers: 1}, func(context.Context) (capacity.Usage, error) {
+		return capacity.Usage{Reviewers: 1}, nil
+	}, nil)
+	trigger := &fakeTrigger{}
+	res, err := New(store, trigger, Config{Clock: func() time.Time { return now }, Capacity: gate}).EvaluateSession(context.Background(), "s1")
+	if err != nil || res.Triggered || res.Reason != "reviewer_capacity_deferred" {
+		t.Fatalf("a working reviewer is never reclaimed: %+v %v", res, err)
+	}
+}
