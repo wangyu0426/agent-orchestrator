@@ -1,0 +1,14 @@
+{
+  "enabled": false,
+  "access": {
+    "teamDomain": "https://<team>.cloudflareaccess.com",
+    "audience": "<64-character Access application AUD tag>"
+  },
+  "principals": {
+    "operator@example.com": ["demo"]
+  },
+  "allowedOrigins": [],
+  "listenPort": 3312,
+  "upstreamPort": 3399,
+  "requestsPerMinute": 60
+}
