@@ -1,9 +1,12 @@
 package review
 
 import (
+	"archive/tar"
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -545,6 +548,21 @@ func (l *agentLauncher) launchReviewerTerminalWithMode(ctx context.Context, spec
 	if !ok {
 		return LaunchResult{}, fmt.Errorf("no reviewer adapter for harness %q", spec.Harness)
 	}
+	plan, snapshotPath, pinned, err := l.terminalReviewEvidence(ctx, spec, restoring)
+	if err != nil {
+		return LaunchResult{}, err
+	}
+	if pinned {
+		workspacePath, err := l.writableReviewWorkspace(ctx, plan, snapshotPath)
+		if err != nil {
+			return LaunchResult{}, err
+		}
+		// Adapter prelaunch hooks and the reviewer process need a writable
+		// workspace. The task prompt still points at the immutable snapshot and
+		// pinned diff carried by ReviewQueue.
+		spec.WorkspacePath = workspacePath
+		inv.WorkspacePath = workspacePath
+	}
 	// Some adapters deliver the task in argv rather than InitialMessage.
 	// A replacement must start idle regardless of the delivery strategy.
 	if spec.DeferInitialMessage {
@@ -642,6 +660,238 @@ func (l *agentLauncher) launchReviewerTerminalWithMode(ctx context.Context, spec
 		agentSessionID = strings.TrimSpace(spec.AgentSessionID)
 	}
 	return LaunchResult{HandleID: handle.ID, LaunchID: strings.TrimSpace(spec.LaunchID), AgentSessionID: agentSessionID, NativeResumed: nativeResumed}, nil
+}
+
+func (l *agentLauncher) terminalReviewEvidence(ctx context.Context, spec LaunchSpec, restoring bool) (domain.ReviewEvidencePlan, string, bool, error) {
+	store := NewGitReviewEvidenceStore(l.dataDir)
+	if !restoring {
+		if len(spec.ReviewQueue) == 0 {
+			return domain.ReviewEvidencePlan{}, "", false, nil
+		}
+		if spec.ReviewIndex < 0 || spec.ReviewIndex >= len(spec.ReviewQueue) {
+			return domain.ReviewEvidencePlan{}, "", false, errors.New("review evidence: terminal launch queue index is invalid")
+		}
+		task := spec.ReviewQueue[spec.ReviewIndex]
+		if task.RunID != spec.RunID || task.TargetSHA != spec.TargetSHA || task.PRURL != spec.PRURL ||
+			!task.Evidence.MatchesRun(domain.ReviewRun{ID: task.RunID, PRURL: task.PRURL, TargetSHA: task.TargetSHA}) {
+			return domain.ReviewEvidencePlan{}, "", false, errors.New("review evidence: terminal launch does not match its queued run")
+		}
+		view, err := store.Resolve(ctx, task.Evidence)
+		if err != nil {
+			return domain.ReviewEvidencePlan{}, "", false, fmt.Errorf("resolve terminal review evidence for run %s: %w", task.RunID, err)
+		}
+		if filepath.Clean(view.WorkspacePath) != filepath.Clean(task.SnapshotPath) {
+			return domain.ReviewEvidencePlan{}, "", false, errors.New("review evidence: queued snapshot path does not match its content-addressed plan")
+		}
+		return task.Evidence, view.WorkspacePath, true, nil
+	}
+
+	var running []domain.ReviewRun
+	for _, run := range spec.PreviousRuns {
+		if run.Status == domain.ReviewRunRunning {
+			running = append(running, run)
+		}
+	}
+	if len(running) == 0 {
+		return domain.ReviewEvidencePlan{}, "", false, nil
+	}
+	if strings.TrimSpace(spec.WorkspacePath) == "" {
+		return domain.ReviewEvidencePlan{}, "", false, errors.New("review evidence: pinned snapshot path is required to restore a running review")
+	}
+	var matchedPlan domain.ReviewEvidencePlan
+	var matchedPath string
+	matches := 0
+	for _, run := range running {
+		if run.EvidencePlan == nil || !run.EvidencePlan.MatchesRun(run) {
+			return domain.ReviewEvidencePlan{}, "", false, fmt.Errorf("review evidence: running review %s has no matching persisted evidence plan", run.ID)
+		}
+		view, err := store.Resolve(ctx, *run.EvidencePlan)
+		if err != nil {
+			return domain.ReviewEvidencePlan{}, "", false, fmt.Errorf("resolve restored review evidence for run %s: %w", run.ID, err)
+		}
+		if filepath.Clean(view.WorkspacePath) == filepath.Clean(spec.WorkspacePath) {
+			matchedPlan = *run.EvidencePlan
+			matchedPath = view.WorkspacePath
+			matches++
+		}
+	}
+	if matches != 1 {
+		return domain.ReviewEvidencePlan{}, "", false, errors.New("review evidence: restored workspace does not identify exactly one running review plan")
+	}
+	return matchedPlan, matchedPath, true, nil
+}
+
+func (l *agentLauncher) writableReviewWorkspace(ctx context.Context, plan domain.ReviewEvidencePlan, snapshotPath string) (string, error) {
+	if strings.TrimSpace(l.dataDir) == "" {
+		return "", errors.New("review evidence: AO data directory is required for a writable reviewer workspace")
+	}
+	store := NewGitReviewEvidenceStore(l.dataDir)
+	view, err := store.Resolve(ctx, plan)
+	if err != nil {
+		return "", fmt.Errorf("verify pinned review evidence before workspace setup: %w", err)
+	}
+	if filepath.Clean(view.WorkspacePath) != filepath.Clean(snapshotPath) {
+		return "", errors.New("review evidence: reviewer workspace source does not match its content-addressed plan")
+	}
+
+	key := digestHex([]byte(plan.RunID + "\x00" + plan.EvidenceID))
+	workspaceRoot := filepath.Join(l.dataDir, "review-workspaces", "runs", key)
+	workspacePath := filepath.Join(workspaceRoot, "workspace")
+	manifestPath := filepath.Join(workspaceRoot, "evidence-plan")
+	expectedManifest := plan.EvidenceID + "\n" + plan.ArchiveSHA256 + "\n" + plan.SnapshotSHA256 + "\n"
+	if manifest, err := os.ReadFile(manifestPath); err == nil {
+		info, statErr := os.Lstat(workspacePath)
+		if string(manifest) != expectedManifest || statErr != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+			return "", errors.New("review evidence: existing writable reviewer workspace does not match its pinned plan")
+		}
+		return workspacePath, nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", fmt.Errorf("read writable reviewer workspace plan: %w", err)
+	}
+	if _, err := os.Lstat(workspaceRoot); err == nil {
+		return "", errors.New("review evidence: writable reviewer workspace exists without a verified plan")
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", fmt.Errorf("inspect writable reviewer workspace: %w", err)
+	}
+	if err := os.MkdirAll(filepath.Dir(workspaceRoot), 0o700); err != nil {
+		return "", fmt.Errorf("create writable reviewer workspace root: %w", err)
+	}
+	stage, err := os.MkdirTemp(filepath.Dir(workspaceRoot), ".review-workspace-")
+	if err != nil {
+		return "", fmt.Errorf("create writable reviewer workspace staging directory: %w", err)
+	}
+	defer func() { _ = os.RemoveAll(stage) }()
+	stageWorkspace := filepath.Join(stage, "workspace")
+	archivePath := filepath.Join(store.evidenceDir(plan.EvidenceID), "snapshot.tar")
+	if err := materializeReviewTreeArchive(ctx, archivePath, stageWorkspace, plan.ArchiveSHA256, plan.SnapshotSHA256); err != nil {
+		return "", fmt.Errorf("materialize writable reviewer workspace from pinned archive: %w", err)
+	}
+	if err := os.WriteFile(filepath.Join(stage, "evidence-plan"), []byte(expectedManifest), 0o600); err != nil {
+		return "", fmt.Errorf("record writable reviewer workspace plan: %w", err)
+	}
+	if err := os.Rename(stage, workspaceRoot); err != nil {
+		if manifest, readErr := os.ReadFile(manifestPath); readErr == nil && string(manifest) == expectedManifest {
+			if info, statErr := os.Lstat(workspacePath); statErr == nil && info.IsDir() && info.Mode()&os.ModeSymlink == 0 {
+				return workspacePath, nil
+			}
+		}
+		return "", fmt.Errorf("publish writable reviewer workspace: %w", err)
+	}
+	return workspacePath, nil
+}
+
+func materializeReviewTreeArchive(ctx context.Context, archivePath, destination, expectedArchiveSHA256, expectedTreeSHA256 string) error {
+	archiveSHA256, err := hashFile(archivePath)
+	if err != nil {
+		return fmt.Errorf("read pinned source archive: %w", err)
+	}
+	if archiveSHA256 != expectedArchiveSHA256 {
+		return errors.New("pinned source archive changed before workspace materialization")
+	}
+	if err := os.Mkdir(destination, 0o700); err != nil {
+		return err
+	}
+	file, err := os.Open(archivePath)
+	if err != nil {
+		return err
+	}
+	fileClosed := false
+	defer func() {
+		if !fileClosed {
+			_ = file.Close()
+		}
+	}()
+	reader := tar.NewReader(file)
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		header, err := reader.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return err
+		}
+		if !safeReviewTreePath(header.Name) || header.Mode < 0 || header.Mode&^0o777 != 0 {
+			return fmt.Errorf("unsafe entry in pinned source archive: %q", header.Name)
+		}
+		fullPath := filepath.Join(destination, filepath.FromSlash(header.Name))
+		if !pathWithin(destination, fullPath) {
+			return fmt.Errorf("unsafe path in pinned source archive: %q", header.Name)
+		}
+		if err := makeReviewWorkspaceParents(destination, filepath.Dir(fullPath)); err != nil {
+			return err
+		}
+		switch header.Typeflag {
+		case tar.TypeReg:
+			if header.Size < 0 {
+				return fmt.Errorf("invalid file size in pinned source archive: %q", header.Name)
+			}
+			mode := fs.FileMode(0o600)
+			if header.Mode&0o111 != 0 {
+				mode = 0o700
+			}
+			out, err := os.OpenFile(fullPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, mode)
+			if err != nil {
+				return err
+			}
+			_, copyErr := io.CopyN(out, reader, header.Size)
+			closeErr := out.Close()
+			if err := errors.Join(copyErr, closeErr); err != nil {
+				return err
+			}
+		case tar.TypeSymlink:
+			if !safeReviewSymlinkTarget(header.Name, header.Linkname) {
+				return fmt.Errorf("unsafe symlink in pinned source archive: %q", header.Name)
+			}
+			if err := os.Symlink(header.Linkname, fullPath); err != nil {
+				return err
+			}
+		default:
+			return fmt.Errorf("unsupported entry in pinned source archive: %q", header.Name)
+		}
+	}
+	if err := file.Close(); err != nil {
+		return err
+	}
+	fileClosed = true
+	treeSHA256, err := hashReviewTree(destination)
+	if err != nil {
+		return err
+	}
+	if treeSHA256 != expectedTreeSHA256 {
+		return errors.New("materialized reviewer workspace does not match the pinned source tree")
+	}
+	return nil
+}
+
+func makeReviewWorkspaceParents(root, parent string) error {
+	relative, err := filepath.Rel(root, parent)
+	if err != nil || relative == ".." || strings.HasPrefix(relative, ".."+string(filepath.Separator)) || filepath.IsAbs(relative) {
+		return errors.New("unsafe parent path in pinned source archive")
+	}
+	current := root
+	if relative == "." {
+		return nil
+	}
+	for _, component := range strings.Split(relative, string(filepath.Separator)) {
+		current = filepath.Join(current, component)
+		info, err := os.Lstat(current)
+		if errors.Is(err, os.ErrNotExist) {
+			if err := os.Mkdir(current, 0o700); err != nil {
+				return err
+			}
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("non-directory parent in pinned source archive: %q", current)
+		}
+	}
+	return nil
 }
 
 func (l *agentLauncher) waitForPromptReadiness(ctx context.Context, reviewer ports.Reviewer, handle ports.RuntimeHandle) error {

@@ -133,7 +133,9 @@ type ReviewInvocation struct {
 	ReviewIndex int
 	// Config carries the reviewer's resolved agent configuration override.
 	Config domain.AgentConfig
-	// WorkspacePath is the AO-owned immutable source snapshot the reviewer reads.
+	// WorkspacePath is the reviewer process working directory. Pinned terminal
+	// reviews use a writable AO-owned copy for adapter setup; ReviewQueue retains
+	// the canonical immutable snapshot and diff paths used as evidence.
 	WorkspacePath string
 	// DataDir is AO's owned state root. Reviewer prelaunch hooks may use it for
 	// profile installation but must not write outside AO/workspace boundaries.
@@ -190,7 +192,7 @@ type ReviewCommandSpec struct {
 	// InitialMessage is injected after the process starts. Interactive-only
 	// reviewers use this instead of placing a task on the command line.
 	InitialMessage string
-	// WorkingDirectory overrides the evidence snapshot as the process working
+	// WorkingDirectory overrides the launch workspace as the process working
 	// directory. This routing field is not itself a process sandbox.
 	WorkingDirectory string
 }

@@ -361,11 +361,15 @@ type fakePreLaunchReviewer struct {
 	fakeReviewer
 	prelaunched bool
 	gotPre      ports.ReviewInvocation
+	preLaunch   func(context.Context, ports.ReviewInvocation) error
 }
 
-func (f *fakePreLaunchReviewer) PreLaunch(_ context.Context, inv ports.ReviewInvocation) error {
+func (f *fakePreLaunchReviewer) PreLaunch(ctx context.Context, inv ports.ReviewInvocation) error {
 	f.prelaunched = true
 	f.gotPre = inv
+	if f.preLaunch != nil {
+		return f.preLaunch(ctx, inv)
+	}
 	return nil
 }
 
@@ -901,6 +905,109 @@ func TestLauncherSpawnRunsReviewerPreLaunch(t *testing.T) {
 	}
 	if rt.createCfg.WorkspacePath == "" {
 		t.Fatal("runtime should still be created after pre-launch")
+	}
+}
+
+func TestLauncherTerminalPreLaunchUsesWritablePinnedWorkspaceAndRestoresIt(t *testing.T) {
+	repo := createEvidenceRepo(t, filepath.Join(t.TempDir(), "repo"), "https://github.com/acme/widget.git", "src.go")
+	store := newTestGitReviewEvidenceStore(t)
+	dataDir := filepath.Dir(filepath.Dir(store.root))
+	request := evidenceRequest(repo, "run-pinned-launch", "https://github.com/acme/widget/pull/41", "acme/widget")
+	plan, err := store.Capture(context.Background(), request)
+	if err != nil {
+		t.Fatalf("Capture: %v", err)
+	}
+	view, err := store.Resolve(context.Background(), plan)
+	if err != nil {
+		t.Fatalf("Resolve: %v", err)
+	}
+	if got := view.WorkspacePath; got == "" {
+		t.Fatal("Resolve returned an empty snapshot path")
+	}
+
+	// The worker can resume and dirty its checkout while the reviewer is being
+	// launched. The terminal workspace must still come from the captured tree.
+	writeEvidenceFile(t, repo.path, "src.go", "worker mutation after capture\n")
+	run := domain.ReviewRun{ID: plan.RunID, PRURL: request.RunPRURL, TargetSHA: plan.TargetSHA, Status: domain.ReviewRunRunning}
+	task := ports.ReviewTask{RunID: run.ID, PRURL: run.PRURL, TargetSHA: run.TargetSHA, Evidence: plan, SnapshotPath: view.WorkspacePath, PatchPath: view.PatchPath}
+	spec := launchSpec()
+	spec.RunID = run.ID
+	spec.PRURL = run.PRURL
+	spec.TargetSHA = run.TargetSHA
+	spec.WorkspacePath = view.WorkspacePath
+	spec.ReviewQueue = []ports.ReviewTask{task}
+	spec.ReviewIndex = 0
+
+	var hookPath string
+	reviewer := &fakePreLaunchReviewer{preLaunch: func(_ context.Context, inv ports.ReviewInvocation) error {
+		info, err := os.Stat(inv.WorkspacePath)
+		if err != nil {
+			return err
+		}
+		if info.Mode().Perm()&0o200 == 0 {
+			return errors.New("adapter setup workspace is not writable")
+		}
+		hookPath = filepath.Join(inv.WorkspacePath, ".claude", "settings.local.json")
+		if err := os.MkdirAll(filepath.Dir(hookPath), 0o700); err != nil {
+			return err
+		}
+		return os.WriteFile(hookPath, []byte("{}\n"), 0o600)
+	}}
+	rt := &fakeRuntime{}
+	launcher := NewLauncher(fakeReviewerResolver{reviewer: reviewer, ok: true}, rt, dataDir)
+
+	if _, err := launcher.Spawn(context.Background(), spec); err != nil {
+		t.Fatalf("Spawn: %v", err)
+	}
+	writablePath := reviewer.gotPre.WorkspacePath
+	if writablePath == view.WorkspacePath || !strings.HasPrefix(writablePath, filepath.Join(dataDir, "review-workspaces", "runs")) {
+		t.Fatalf("prelaunch workspace = %q, want an AO-owned copy separate from %q", writablePath, view.WorkspacePath)
+	}
+	if rt.createCfg.WorkspacePath != writablePath {
+		t.Fatalf("runtime workspace = %q, want prelaunch workspace %q", rt.createCfg.WorkspacePath, writablePath)
+	}
+	if _, err := os.Stat(hookPath); err != nil {
+		t.Fatalf("adapter hook was not written: %v", err)
+	}
+	if got, err := os.ReadFile(filepath.Join(writablePath, "src.go")); err != nil || string(got) != "review target\n" {
+		t.Fatalf("writable workspace source = %q err=%v, want captured target", got, err)
+	}
+	if got, err := os.ReadFile(filepath.Join(view.WorkspacePath, "src.go")); err != nil || string(got) != "review target\n" {
+		t.Fatalf("immutable snapshot source = %q err=%v, want captured target", got, err)
+	}
+	if _, err := os.Stat(filepath.Join(view.WorkspacePath, ".claude", "settings.local.json")); !os.IsNotExist(err) {
+		t.Fatalf("adapter hook mutated immutable snapshot: err=%v", err)
+	}
+	info, err := os.Stat(view.WorkspacePath)
+	if err != nil {
+		t.Fatalf("stat immutable snapshot: %v", err)
+	}
+	if info.Mode().Perm()&0o222 != 0 {
+		t.Fatalf("immutable snapshot permissions = %v, want read-only", info.Mode().Perm())
+	}
+	taskPrompt, err := os.ReadFile(reviewer.gotInv.TaskPromptFile)
+	if err != nil {
+		t.Fatalf("read task prompt: %v", err)
+	}
+	if !strings.Contains(string(taskPrompt), view.WorkspacePath) || !strings.Contains(string(taskPrompt), view.PatchPath) || strings.Contains(string(taskPrompt), writablePath) {
+		t.Fatalf("task prompt does not retain canonical evidence paths: %s", taskPrompt)
+	}
+
+	// Recovery resolves the persisted plan and reuses the same writable path;
+	// the canonical source and diff remain the only evidence listed in prompts.
+	restoredRun := run
+	restoredRun.EvidencePlan = &plan
+	if _, err := launcher.RestoreTerminal(context.Background(), LaunchSpec{
+		ReviewSessionID: "review-1", WorkerID: "mer-1", ProjectID: "mer", Harness: domain.ReviewerClaudeCode,
+		WorkspacePath: view.WorkspacePath, PreviousRuns: []domain.ReviewRun{restoredRun},
+	}); err != nil {
+		t.Fatalf("RestoreTerminal: %v", err)
+	}
+	if reviewer.gotPre.WorkspacePath != writablePath || rt.createCfg.WorkspacePath != writablePath {
+		t.Fatalf("restored workspace prelaunch=%q runtime=%q, want stable path %q", reviewer.gotPre.WorkspacePath, rt.createCfg.WorkspacePath, writablePath)
+	}
+	if _, err := store.Resolve(context.Background(), plan); err != nil {
+		t.Fatalf("immutable evidence changed after prelaunch and recovery: %v", err)
 	}
 }
 
