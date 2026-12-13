@@ -66,6 +66,12 @@ type EvidenceCaptureStateReader interface {
 	ListReviewEvidenceCaptureStatesBySession(context.Context, domain.SessionID) ([]domain.ReviewEvidenceCaptureState, error)
 }
 
+// ReuseClassifier reports whether a trigger can reuse its selected
+// reviewer process without spawning a replacement.
+type ReuseClassifier interface {
+	ReusesAutoReviewProcess(context.Context, domain.SessionID, reviewcore.TriggerOptions) (bool, error)
+}
+
 // Result describes whether an evaluation started a review and why it skipped
 // or triggered.
 type Result struct {
@@ -347,13 +353,28 @@ func (c *Coordinator) EvaluateSession(ctx context.Context, id domain.SessionID) 
 			Detail:       detail,
 		}, nil
 	}
+	triggerOptions := reviewcore.TriggerOptions{Harness: harness, Source: domain.ReviewTriggerAuto}
+	if selectedRoute != nil {
+		triggerOptions.Config = domain.AgentConfig{Model: selectedRoute.Model, Effort: selectedRoute.Effort}
+		triggerOptions.InterfaceMode = domain.ReviewerInterfaceMode(selectedRoute.Mode)
+		triggerOptions.DeduplicateAcrossHarnesses = true
+	}
 	if c.capacity != nil {
 		request := capacity.Request{Role: capacity.RoleReviewer, ProjectID: string(session.ProjectID), Key: string(id), Automatic: true}
 		var reservation *capacity.Reservation
 		var capErr error
 		switch c.reviewerAdmissionFor(ctx, id, harness, runs) {
-		case reviewerAdmissionReuseResident:
-			// The selected harness already owns a process or controller.
+		case reviewerAdmissionSelectedResident:
+			// Skip admission only when the engine confirms it will reuse the
+			// current live surface. A replacement of this row stays slot-neutral
+			// but still has to pass memory admission.
+			reuses := false
+			if classifier, ok := c.reviews.(ReuseClassifier); ok {
+				reuses, capErr = classifier.ReusesAutoReviewProcess(ctx, id, triggerOptions)
+			}
+			if capErr == nil && !reuses {
+				capErr = c.capacity.CheckMemory(request)
+			}
 		case reviewerAdmissionReplaceIdle:
 			// The engine releases an idle other-harness reviewer before launching
 			// this one. The resident count stays flat, but a new process still
@@ -378,13 +399,7 @@ func (c *Coordinator) EvaluateSession(ctx context.Context, id domain.SessionID) 
 	var result reviewcore.TriggerResult
 	if selectedRoute != nil {
 		if optTrigger, ok := c.reviews.(OptionsTrigger); ok {
-			result, err = optTrigger.TriggerAutoWithOptions(ctx, id, reviewcore.TriggerOptions{
-				Harness:                    harness,
-				Config:                     domain.AgentConfig{Model: selectedRoute.Model, Effort: selectedRoute.Effort},
-				InterfaceMode:              domain.ReviewerInterfaceMode(selectedRoute.Mode),
-				Source:                     domain.ReviewTriggerAuto,
-				DeduplicateAcrossHarnesses: true,
-			})
+			result, err = optTrigger.TriggerAutoWithOptions(ctx, id, triggerOptions)
 		} else {
 			result, err = c.reviews.TriggerAuto(ctx, id, harness)
 		}
@@ -1014,13 +1029,13 @@ type reviewerAdmission uint8
 
 const (
 	reviewerAdmissionNeedsSlot reviewerAdmission = iota
-	reviewerAdmissionReuseResident
+	reviewerAdmissionSelectedResident
 	reviewerAdmissionReplaceIdle
 )
 
-// reviewerAdmissionFor distinguishes reuse, replacement and a new resident
-// reviewer. Unknown residency is treated as needing a slot, so the cap errs
-// strict.
+// reviewerAdmissionFor distinguishes a selected resident reviewer, an idle
+// other-harness reviewer the engine will replace, and a new resident reviewer.
+// Unknown residency is treated as needing a slot, so the cap errs strict.
 func (c *Coordinator) reviewerAdmissionFor(ctx context.Context, id domain.SessionID, harness domain.ReviewerHarness, runs []domain.ReviewRun) reviewerAdmission {
 	lister, ok := c.store.(interface {
 		ListReviewsBySession(context.Context, domain.SessionID) ([]domain.Review, error)
@@ -1038,7 +1053,7 @@ func (c *Coordinator) reviewerAdmissionFor(ctx context.Context, id domain.Sessio
 			continue
 		}
 		if r.Harness == harness {
-			return reviewerAdmissionReuseResident
+			return reviewerAdmissionSelectedResident
 		}
 		if !reviewHasRunningRun(runs, r) {
 			replaceIdle = true

@@ -59,14 +59,31 @@ func TestAutoReviewDefersAtReviewerCapAndRefills(t *testing.T) {
 func TestAutoReviewResidentReviewerNeedsNoNewSlot(t *testing.T) {
 	now := time.Date(2026, 8, 5, 12, 0, 0, 0, time.UTC)
 	store := capacityFixture(now)
-	store.reviews = []domain.Review{{Harness: domain.ReviewerCodex, ReviewerHandleID: "h"}}
-	gate := capacity.New(capacity.Limits{Reviewers: 1}, func(context.Context) (capacity.Usage, error) {
+	store.reviews = []domain.Review{{Harness: domain.ReviewerCodex, ReviewerHandleID: "h", AgentSessionID: "agent-session"}}
+	gate := capacity.New(capacity.Limits{Reviewers: 1, MemoryPauseBytes: 1 << 30}, func(context.Context) (capacity.Usage, error) {
 		return capacity.Usage{Reviewers: 1}, nil // this very reviewer is the one resident
-	}, nil)
-	trigger := &fakeTrigger{}
+	}, func() (uint64, bool) { return 0, true })
+	trigger := &fakeTrigger{reuse: true}
 	res, err := New(store, trigger, Config{Clock: func() time.Time { return now }, Capacity: gate}).EvaluateSession(context.Background(), "s1")
 	if err != nil || !res.Triggered {
 		t.Fatalf("re-notifying a resident reviewer must not be refused: %+v %v", res, err)
+	}
+}
+
+func TestAutoReviewSelectedReviewerReplacementChecksMemoryGuard(t *testing.T) {
+	now := time.Date(2026, 8, 5, 12, 0, 0, 0, time.UTC)
+	store := capacityFixture(now)
+	store.reviews = []domain.Review{{Harness: domain.ReviewerCodex, ReviewerHandleID: "h"}}
+	gate := capacity.New(capacity.Limits{Reviewers: 1, MemoryPauseBytes: 1 << 30}, func(context.Context) (capacity.Usage, error) {
+		return capacity.Usage{Reviewers: 1}, nil
+	}, func() (uint64, bool) { return 512 << 20, true })
+	trigger := &fakeTrigger{}
+	res, err := New(store, trigger, Config{Clock: func() time.Time { return now }, Capacity: gate}).EvaluateSession(context.Background(), "s1")
+	if err != nil || res.Triggered || res.Reason != "reviewer_capacity_deferred" || res.Detail == "" || trigger.calls != 0 {
+		t.Fatalf("selected reviewer replacement below memory threshold must defer: %+v err=%v calls=%d", res, err, trigger.calls)
+	}
+	if s := gate.Snapshot(context.Background()); s.Pending != 0 || !s.MemoryPaused || len(s.Queue) != 1 || s.Queue[0].Scope != capacity.ScopeMemory {
+		t.Fatalf("replacement memory refusal should not reserve another slot: %+v", s)
 	}
 }
 

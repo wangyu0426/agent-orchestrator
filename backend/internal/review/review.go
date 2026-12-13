@@ -419,6 +419,123 @@ type TriggerOptions struct {
 	DeduplicateAcrossHarnesses bool
 }
 
+type reviewerTriggerSelection struct {
+	harness            domain.ReviewerHarness
+	config             domain.AgentConfig
+	hasHarnessOverride bool
+	configOverride     bool
+	hasConfigOverride  bool
+	selectedMode       domain.ReviewerInterfaceMode
+	modeChanging       bool
+	reviewRows         []domain.Review
+	reviewRow          domain.Review
+	hasReview          bool
+}
+
+func (e *Engine) selectReviewerForTrigger(ctx stdctx.Context, worker domain.SessionRecord, opts TriggerOptions) (reviewerTriggerSelection, error) {
+	if err := opts.Config.Validate(); err != nil {
+		return reviewerTriggerSelection{}, fmt.Errorf("%w: reviewer config: %w", ErrInvalid, err)
+	}
+
+	harness, config, err := e.reviewerSelection(ctx, worker)
+	if err != nil {
+		return reviewerTriggerSelection{}, err
+	}
+	resolvedHarness, resolvedConfig := harness, config
+	hasHarnessOverride := opts.Harness != ""
+	configOverride := false
+	if hasHarnessOverride {
+		harness = opts.Harness
+		if opts.Harness == resolvedHarness {
+			config = mergeReviewerAgentConfig(resolvedConfig, opts.Config)
+			configOverride = config != resolvedConfig
+		} else if !opts.Config.IsZero() {
+			config = mergeReviewerAgentConfig(domain.AgentConfig{}, opts.Config)
+		} else {
+			config = domain.AgentConfig{}
+		}
+	} else if !opts.Config.IsZero() {
+		config = mergeReviewerAgentConfig(config, opts.Config)
+		configOverride = config != resolvedConfig
+	}
+
+	reviewRows, err := e.store.ListReviewsBySession(ctx, worker.ID)
+	if err != nil {
+		return reviewerTriggerSelection{}, err
+	}
+	reviewRow, hasReview, err := e.store.GetReviewBySessionAndHarness(ctx, worker.ID, harness)
+	if err != nil {
+		return reviewerTriggerSelection{}, err
+	}
+	selectedMode := opts.InterfaceMode
+	if selectedMode == "" && hasReview {
+		selectedMode = reviewRow.InterfaceMode
+	}
+	if selectedMode == "" {
+		selectedMode = e.launcher.InterfaceMode(harness)
+	}
+	if selectedMode == domain.ReviewerInterfaceChat && e.launcher.InterfaceMode(harness) != domain.ReviewerInterfaceChat {
+		if opts.InterfaceMode != "" {
+			return reviewerTriggerSelection{}, fmt.Errorf("%w: reviewer %q does not support Chat", ErrInvalid, harness)
+		}
+		selectedMode = domain.ReviewerInterfaceTUI
+	}
+	modeChanging := hasReview && reviewRow.InterfaceMode != "" && reviewRow.InterfaceMode != selectedMode
+	hasConfigOverride := configOverride || modeChanging
+	return reviewerTriggerSelection{
+		harness:            harness,
+		config:             config,
+		hasHarnessOverride: hasHarnessOverride,
+		configOverride:     configOverride,
+		hasConfigOverride:  hasConfigOverride,
+		selectedMode:       selectedMode,
+		modeChanging:       modeChanging,
+		reviewRows:         reviewRows,
+		reviewRow:          reviewRow,
+		hasReview:          hasReview,
+	}, nil
+}
+
+// ReusesAutoReviewProcess reports whether the automatic trigger can reuse the
+// selected harness's current live reviewer surface. Admission callers use it
+// to distinguish a notification from a replacement launch; TriggerWithOptions
+// still performs its own launch checks before acting.
+func (e *Engine) ReusesAutoReviewProcess(ctx stdctx.Context, workerID domain.SessionID, opts TriggerOptions) (bool, error) {
+	if workerID == "" {
+		return false, fmt.Errorf("%w: worker session id is required", ErrInvalid)
+	}
+	if err := e.waitForChatRecovery(ctx); err != nil {
+		return false, err
+	}
+	unlock := e.lockWorker(workerID)
+	defer unlock()
+
+	worker, ok, err := e.sessions.GetSession(ctx, workerID)
+	if err != nil {
+		return false, err
+	}
+	if !ok {
+		return false, fmt.Errorf("%w: worker session %q", ErrNotFound, workerID)
+	}
+	selection, err := e.selectReviewerForTrigger(ctx, worker, opts)
+	if err != nil {
+		return false, err
+	}
+	if !selection.hasReview || selection.reviewRow.IsArchived || selection.hasConfigOverride {
+		return false, nil
+	}
+	runs, err := e.store.ListReviewRunsBySession(ctx, workerID)
+	if err != nil {
+		return false, err
+	}
+	hadRunningReviewer := reviewRunsContainRunningForHarness(runs, selection.harness)
+	if selection.reviewRow.ReviewerHandleID == "" || !e.launcher.Reusable(selection.harness) ||
+		!reviewerPaneReusable(selection.reviewRow, hadRunningReviewer) {
+		return false, nil
+	}
+	return e.launcher.Alive(ctx, selection.reviewRow.ReviewerHandleID, selection.reviewRow.ReviewerLaunchID)
+}
+
 // TriggerWithOptions starts reviews for every PR on the worker session that needs review.
 // It reuses running/up-to-date runs, retries failed/current changes-requested
 // heads, and uses one reviewer pane for every new run in the batch. Automatic
@@ -429,7 +546,7 @@ type TriggerOptions struct {
 // one session cannot change what any other session in the project runs. The
 // harness-change path below already handles the swap by respawning the pane.
 func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionID, opts TriggerOptions) (TriggerResult, error) {
-	override, overrideConfig, source, mode := opts.Harness, opts.Config, opts.Source, opts.InterfaceMode
+	override, source, mode := opts.Harness, opts.Source, opts.InterfaceMode
 	if source == "" {
 		source = domain.ReviewTriggerManual
 	}
@@ -525,65 +642,27 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 		autoRoundLimit, autoRoundLimitSource = projectConfig.EffectiveAutoReviewRoundLimit(e.projectDefaults, nil)
 	}
 
-	if err := overrideConfig.Validate(); err != nil {
-		return TriggerResult{}, fmt.Errorf("%w: reviewer config: %w", ErrInvalid, err)
-	}
-
-	harness, config, err := e.reviewerSelection(ctx, worker)
+	selection, err := e.selectReviewerForTrigger(ctx, worker, opts)
 	if err != nil {
 		return TriggerResult{}, err
 	}
-	resolvedHarness := harness
-	resolvedConfig := config
-	hasHarnessOverride := override != ""
-	hasConfigOverride := false
-	if hasHarnessOverride {
-		harness = override
-		if override == resolvedHarness {
-			config = mergeReviewerAgentConfig(resolvedConfig, overrideConfig)
-			hasConfigOverride = config != resolvedConfig
-		} else if !overrideConfig.IsZero() {
-			config = mergeReviewerAgentConfig(domain.AgentConfig{}, overrideConfig)
-		} else {
-			config = domain.AgentConfig{}
-		}
-	} else if !overrideConfig.IsZero() {
-		config = mergeReviewerAgentConfig(config, overrideConfig)
-		hasConfigOverride = config != resolvedConfig
-	}
-	reviewRows, err := e.store.ListReviewsBySession(ctx, workerID)
-	if err != nil {
-		return TriggerResult{}, err
-	}
-	reviewRow, hasReview, err := e.store.GetReviewBySessionAndHarness(ctx, workerID, harness)
-	if err != nil {
-		return TriggerResult{}, err
-	}
+	harness := selection.harness
+	config := selection.config
+	hasHarnessOverride := selection.hasHarnessOverride
+	hasConfigOverride := selection.hasConfigOverride
+	selectedMode := selection.selectedMode
+	reviewRows := selection.reviewRows
+	reviewRow := selection.reviewRow
+	hasReview := selection.hasReview
 	previousReview := reviewRow
-	selectedMode := mode
-	if selectedMode == "" && hasReview {
-		selectedMode = reviewRow.InterfaceMode
-	}
-	if selectedMode == "" {
-		selectedMode = e.launcher.InterfaceMode(harness)
-	}
-	if selectedMode == domain.ReviewerInterfaceChat && e.launcher.InterfaceMode(harness) != domain.ReviewerInterfaceChat {
-		if mode != "" {
-			return TriggerResult{}, fmt.Errorf("%w: reviewer %q does not support Chat", ErrInvalid, harness)
-		}
-		selectedMode = domain.ReviewerInterfaceTUI
-	}
 	// Another reviewer that is still working keeps running: a worker may ask
 	// several reviewers for opinions on the same commit at once. Only idle
 	// panes of other reviewers are released.
 	if err := e.destroyIdleOtherReviewerHandles(ctx, workerID, harness, reviewRows, runs); err != nil {
 		return TriggerResult{}, err
 	}
-	modeChanging := hasReview && reviewRow.InterfaceMode != "" && reviewRow.InterfaceMode != selectedMode
-	secondOpinionOverride := hasConfigOverride || (modeChanging && mode != "")
-	if modeChanging {
-		hasConfigOverride = true
-	}
+	modeChanging := selection.modeChanging
+	secondOpinionOverride := selection.configOverride || (modeChanging && mode != "")
 	if stale, err := e.cancelStaleRunningRuns(ctx, workerID, harness, reviewRow, hasReview, runs); err != nil {
 		return TriggerResult{}, err
 	} else if stale {

@@ -857,6 +857,13 @@ func (s *Service) TriggerAutoWithOptions(ctx context.Context, workerID domain.Se
 	return s.triggerWithOptions(ctx, workerID, opts)
 }
 
+// ReusesAutoReviewProcess reports whether the engine would reuse its current
+// reviewer surface for these automatic trigger options.
+func (s *Service) ReusesAutoReviewProcess(ctx context.Context, workerID domain.SessionID, opts reviewcore.TriggerOptions) (bool, error) {
+	opts.Source = domain.ReviewTriggerAuto
+	return s.engine.ReusesAutoReviewProcess(ctx, workerID, opts)
+}
+
 // triggerWithOptions is the single instrumented trigger path. Every entry
 // point routes through it so an automatic pass is never invisible: before
 // this, only the manual Trigger emitted, which made auto-review

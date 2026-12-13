@@ -880,6 +880,55 @@ func newEngineForTest(store Store, sessions Sessions, prs PRs, projects Projects
 	})
 }
 
+func TestReusesAutoReviewProcessRequiresLiveReusableUnchangedSurface(t *testing.T) {
+	cases := []struct {
+		name          string
+		agentSession  string
+		runs          []domain.ReviewRun
+		alive         bool
+		config        domain.AgentConfig
+		mode          domain.ReviewerInterfaceMode
+		launcherMode  domain.ReviewerInterfaceMode
+		wantReuse     bool
+		wantAliveCall bool
+	}{
+		{name: "live reusable surface", agentSession: "agent-session", alive: true, wantReuse: true, wantAliveCall: true},
+		{name: "running reviewer can be reused", runs: []domain.ReviewRun{{SessionID: "mer-1", ReviewID: "rv-1", Harness: domain.ReviewerCodex, Status: domain.ReviewRunRunning}}, alive: true, wantReuse: true, wantAliveCall: true},
+		{name: "quota route changed model", agentSession: "agent-session", alive: true, config: domain.AgentConfig{Model: "new-model"}, wantAliveCall: false},
+		{name: "confirmed dead handle", agentSession: "agent-session", alive: false, wantAliveCall: true},
+		{name: "pane without reusable agent session", alive: true, wantAliveCall: false},
+		{name: "mode changed", agentSession: "agent-session", alive: true, mode: domain.ReviewerInterfaceChat, launcherMode: domain.ReviewerInterfaceChat, wantAliveCall: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			store := &fakeStore{runs: tc.runs, reviews: map[domain.ReviewerHarness]domain.Review{
+				domain.ReviewerCodex: {
+					ID: "rv-1", SessionID: "mer-1", Harness: domain.ReviewerCodex,
+					ReviewerHandleID: "handle-1", ReviewerLaunchID: "launch-1",
+					AgentSessionID: tc.agentSession, InterfaceMode: domain.ReviewerInterfaceTUI,
+				},
+			}}
+			launcher := &fakeLauncher{alive: tc.alive, interfaceMode: tc.launcherMode}
+			project := fakeProjects{cfg: domain.ProjectConfig{Reviewers: []domain.ReviewerConfig{{
+				Harness: domain.ReviewerCodex, AgentConfig: domain.AgentConfig{Model: "current-model"},
+			}}}}
+			engine := newEngineForTest(store, fakeSessions{rec: liveWorker(), ok: true}, prAt("sha-1"), project, launcher)
+			got, err := engine.ReusesAutoReviewProcess(context.Background(), "mer-1", TriggerOptions{
+				Harness: domain.ReviewerCodex, Config: tc.config, InterfaceMode: tc.mode, Source: domain.ReviewTriggerAuto,
+			})
+			if err != nil {
+				t.Fatalf("ReusesAutoReviewProcess: %v", err)
+			}
+			if got != tc.wantReuse {
+				t.Fatalf("reuse = %t, want %t", got, tc.wantReuse)
+			}
+			if launcher.aliveChecked != tc.wantAliveCall {
+				t.Fatalf("alive checked = %t, want %t", launcher.aliveChecked, tc.wantAliveCall)
+			}
+		})
+	}
+}
+
 func prAt(sha string) fakePRs {
 	return fakePRs{prs: []domain.PullRequest{{URL: "https://github.com/o/r/pull/1", Number: 1, HeadSHA: sha}}}
 }
