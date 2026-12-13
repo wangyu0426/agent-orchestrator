@@ -709,6 +709,9 @@ func TestLauncherRestoreTerminalStartsIdlePane(t *testing.T) {
 	if reviewer.gotInv.DataDir != dataDir {
 		t.Fatalf("restore invocation data dir = %q, want %q", reviewer.gotInv.DataDir, dataDir)
 	}
+	if got := reviewer.gotInv.WorkspacePath; !strings.HasPrefix(got, filepath.Join(dataDir, "review-workspaces", "idle")) || got == spec.WorkspacePath {
+		t.Fatalf("idle reviewer workspace = %q, want AO-owned neutral path outside the worker workspace", got)
+	}
 }
 
 // A restored native PTY must be destroyed using the persisted *versioned*

@@ -69,7 +69,10 @@ type PullRequest struct {
 	// renames or transfers.
 	ProviderID string
 
-	SourceBranch    string
+	SourceBranch string
+	// HeadRepo is the provider-observed repository containing the PR's source
+	// branch. It differs from Repo for pull requests opened from a fork.
+	HeadRepo        string
 	TargetBranch    string
 	HeadSHA         string
 	Title           string

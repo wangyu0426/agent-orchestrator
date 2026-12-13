@@ -21,6 +21,7 @@ type fakeStore struct {
 	review                  domain.Review
 	reviewOK                bool
 	batchRuns               []domain.ReviewRun
+	omitEvidence            bool
 	prs                     []domain.PullRequest
 	prReviews               map[string][]domain.PullRequestReview
 	prComments              map[string][]domain.PullRequestComment
@@ -74,13 +75,52 @@ func (f *fakeStore) UpdateReviewActivity(_ context.Context, id string, state dom
 func (f *fakeStore) GetReviewRun(_ context.Context, id string) (domain.ReviewRun, bool, error) {
 	for _, run := range f.batchRuns {
 		if run.ID == id {
+			if run.EvidencePlan == nil && !f.omitEvidence {
+				run.EvidencePlan = reviewEvidenceFixture(run)
+			}
 			return run, true, nil
 		}
 	}
 	if f.ok && f.run.ID == id {
-		return f.run, true, nil
+		run := f.run
+		if run.EvidencePlan == nil && !f.omitEvidence {
+			run.EvidencePlan = reviewEvidenceFixture(run)
+		}
+		return run, true, nil
 	}
 	return domain.ReviewRun{}, false, nil
+}
+
+func reviewEvidenceFixture(run domain.ReviewRun) *domain.ReviewEvidencePlan {
+	provider, host, repository, number := "github", "github.com", "test/repo", 1
+	if ref, err := domain.ParseChangeRequestURL(run.PRURL); err == nil {
+		provider, host, repository, number = ref.Provider, ref.Host, ref.Repository, ref.Number
+	}
+	return &domain.ReviewEvidencePlan{
+		Version: 1, RunID: run.ID, RunPRURL: run.PRURL, PRURL: run.PRURL, Provider: provider, Host: host,
+		Repository: repository, PRNumber: number, BaseSHA: "base", MergeBaseSHA: "merge-base",
+		HeadRepository: repository, WorkspaceRepositoryPath: ".",
+		TargetSHA: run.TargetSHA, TargetTreeSHA: "tree", ArchiveSHA256: "archive",
+		SnapshotSHA256: "snapshot", PatchSHA256: "patch", EvidenceID: "evidence-" + run.ID,
+	}
+}
+
+type fakeEvidenceStore struct{ resolveErr error }
+
+func (f fakeEvidenceStore) Capture(context.Context, reviewcore.EvidenceRequest) (domain.ReviewEvidencePlan, error) {
+	return domain.ReviewEvidencePlan{}, errors.New("capture is not used by submit tests")
+}
+
+func (f fakeEvidenceStore) Resolve(_ context.Context, plan domain.ReviewEvidencePlan) (reviewcore.EvidenceView, error) {
+	if f.resolveErr != nil {
+		return reviewcore.EvidenceView{}, f.resolveErr
+	}
+	return reviewcore.EvidenceView{WorkspacePath: "/ao/evidence/" + plan.EvidenceID, PatchPath: "/ao/evidence/" + plan.EvidenceID + ".diff"}, nil
+}
+
+func newTestService(engine *reviewcore.Engine, store Store, options ...Option) *Service {
+	defaults := []Option{WithReviewEvidenceStore(fakeEvidenceStore{})}
+	return New(engine, store, append(defaults, options...)...)
 }
 
 func (f *fakeStore) GetSession(_ context.Context, id domain.SessionID) (domain.SessionRecord, bool, error) {
@@ -231,7 +271,7 @@ func TestResolveReviewCommentResolvesTrackedThread(t *testing.T) {
 		},
 	}
 	resolver := &fakeReviewResolver{}
-	svc := New(nil, store, WithReviewResolver(resolver))
+	svc := newTestService(nil, store, WithReviewResolver(resolver))
 
 	if err := svc.ResolveReviewComment(context.Background(), "mer-1", prURL, commentURL); err != nil {
 		t.Fatal(err)
@@ -260,7 +300,7 @@ func TestResolveReviewCommentMarksThreadWhenCommentIsAlreadyResolved(t *testing.
 		},
 	}
 	resolver := &fakeReviewResolver{}
-	svc := New(nil, store, WithReviewResolver(resolver))
+	svc := newTestService(nil, store, WithReviewResolver(resolver))
 
 	if err := svc.ResolveReviewComment(context.Background(), "mer-1", prURL, commentURL); err != nil {
 		t.Fatal(err)
@@ -283,7 +323,7 @@ func TestResolveReviewCommentDoesNotPersistWhenProviderFails(t *testing.T) {
 		},
 	}
 	resolver := &fakeReviewResolver{err: errors.New("provider down")}
-	svc := New(nil, store, WithReviewResolver(resolver))
+	svc := newTestService(nil, store, WithReviewResolver(resolver))
 
 	if err := svc.ResolveReviewComment(context.Background(), "mer-1", prURL, commentURL); err == nil {
 		t.Fatal("ResolveReviewComment error = nil, want provider failure")
@@ -311,7 +351,7 @@ func TestRequestRereviewRequestsReviewerForTrackedPR(t *testing.T) {
 		},
 	}
 	requester := &fakeReviewRequester{}
-	svc := New(nil, store, WithReviewRequester(requester))
+	svc := newTestService(nil, store, WithReviewRequester(requester))
 
 	if err := svc.RequestRereview(context.Background(), "mer-1", prURL, "@prateek"); err != nil {
 		t.Fatal(err)
@@ -327,7 +367,7 @@ func TestRequestRereviewRejectsUnknownReviewer(t *testing.T) {
 		prs:       []domain.PullRequest{{URL: prURL, Number: 7, Provider: "github", Repo: "acme/widget"}},
 		prReviews: map[string][]domain.PullRequestReview{prURL: {{Author: "someone-else"}}},
 	}
-	svc := New(nil, store, WithReviewRequester(&fakeReviewRequester{}))
+	svc := newTestService(nil, store, WithReviewRequester(&fakeReviewRequester{}))
 
 	if err := svc.RequestRereview(context.Background(), "mer-1", prURL, "prateek"); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("error = %v, want ErrInvalid", err)
@@ -340,10 +380,10 @@ func TestRequestRereviewRejectsUnknownReviewer(t *testing.T) {
 func TestSubmitRecordsTheResultWithoutASeparateDelivery(t *testing.T) {
 	st := &fakeStore{
 		ok:  true,
-		run: domain.ReviewRun{ID: "run-1", SessionID: "mer-1", BatchID: "batch-1", PRURL: "pr1", TargetSHA: "sha1", Status: domain.ReviewRunRunning},
-		prs: []domain.PullRequest{{URL: "pr1", HeadSHA: "sha1"}},
+		run: domain.ReviewRun{ID: "run-1", SessionID: "mer-1", BatchID: "batch-1", PRURL: "https://github.com/test/repo/pull/1", TargetSHA: "sha1", Status: domain.ReviewRunRunning},
+		prs: []domain.PullRequest{{URL: "https://github.com/test/repo/pull/1", HeadSHA: "sha1"}},
 	}
-	svc := New(nil, st)
+	svc := newTestService(nil, st)
 
 	for _, verdict := range []domain.ReviewVerdict{domain.VerdictChangesRequested, domain.VerdictApproved} {
 		st.run.Status, st.run.Verdict, st.run.Body = domain.ReviewRunRunning, domain.VerdictNone, ""
@@ -357,12 +397,62 @@ func TestSubmitRecordsTheResultWithoutASeparateDelivery(t *testing.T) {
 	}
 }
 
+func TestSubmitRejectsRunsWithoutPinnedEvidence(t *testing.T) {
+	for _, native := range []bool{false, true} {
+		t.Run(map[bool]string{false: "legacy", true: "native"}[native], func(t *testing.T) {
+			store := &fakeStore{ok: true, omitEvidence: true, run: domain.ReviewRun{
+				ID: "run-unpinned", SessionID: "mer-1", PRURL: "https://github.com/test/repo/pull/1", TargetSHA: "sha1", Status: domain.ReviewRunRunning,
+			}}
+			var options []Option
+			if native {
+				options = append(options, WithNativeReviewSubmitter(nativeReviewFixture{}))
+			}
+			service := newTestService(nil, store, options...)
+			_, err := service.Submit(context.Background(), "mer-1", "run-unpinned", domain.VerdictApproved, "looks good", "")
+			if !errors.Is(err, ErrInvalid) || store.updateCalls != 0 {
+				t.Fatalf("Submit() = %v, updates=%d; want evidence rejection before either submission path", err, store.updateCalls)
+			}
+		})
+	}
+}
+
+func TestSubmitRejectsWhenEvidenceVerifierIsUnavailable(t *testing.T) {
+	store := &fakeStore{ok: true, run: domain.ReviewRun{
+		ID: "run-no-verifier", SessionID: "mer-1", PRURL: "https://github.com/test/repo/pull/1", TargetSHA: "sha1", Status: domain.ReviewRunRunning,
+	}}
+	service := New(nil, store)
+	_, err := service.Submit(context.Background(), "mer-1", "run-no-verifier", domain.VerdictApproved, "reviewed", "")
+	if !errors.Is(err, ErrInvalid) || !strings.Contains(err.Error(), "review evidence verifier is unavailable") || store.updateCalls != 0 {
+		t.Fatalf("Submit() = %v updates=%d; want fail-closed verifier error", err, store.updateCalls)
+	}
+}
+
+func TestSubmitRejectsMissingOrChangedRetainedEvidenceOnLegacyAndNativePaths(t *testing.T) {
+	for _, native := range []bool{false, true} {
+		t.Run(map[bool]string{false: "legacy", true: "native"}[native], func(t *testing.T) {
+			store := &fakeStore{ok: true, run: domain.ReviewRun{
+				ID: "run-evidence", SessionID: "mer-1", PRURL: "https://github.com/test/repo/pull/1", TargetSHA: "sha1", Status: domain.ReviewRunRunning,
+			}}
+			var options []Option
+			if native {
+				options = append(options, WithNativeReviewSubmitter(nativeReviewFixture{}))
+			}
+			options = append(options, WithReviewEvidenceStore(fakeEvidenceStore{resolveErr: errors.New("retained snapshot changed")}))
+			service := newTestService(nil, store, options...)
+			_, err := service.Submit(context.Background(), "mer-1", "run-evidence", domain.VerdictApproved, "reviewed", "")
+			if !errors.Is(err, ErrInvalid) || !strings.Contains(err.Error(), "retained snapshot changed") || store.updateCalls != 0 {
+				t.Fatalf("Submit() = %v updates=%d; want evidence rejection before result recording", err, store.updateCalls)
+			}
+		})
+	}
+}
+
 func TestApplyReviewActivitySignalPersistsNativeReviewerSessionID(t *testing.T) {
 	st := &fakeStore{
 		reviewOK: true,
 		review:   domain.Review{ID: "review-1", SessionID: "worker-1", Harness: domain.ReviewerOpenCode, AgentSessionID: "old-native"},
 	}
-	svc := New(nil, st)
+	svc := newTestService(nil, st)
 
 	if err := svc.ApplyReviewActivitySignal(context.Background(), "review-1", ActivitySignal{
 		Event:          "session-start",
@@ -383,7 +473,7 @@ func TestApplyReviewActivitySignalPersistsReviewerActivityState(t *testing.T) {
 		reviewOK: true,
 		review:   domain.Review{ID: "review-1", SessionID: "worker-1", Harness: domain.ReviewerOpenCode},
 	}
-	svc := New(nil, st)
+	svc := newTestService(nil, st)
 
 	if err := svc.ApplyReviewActivitySignal(context.Background(), "review-1", ActivitySignal{
 		Event: "stop",
@@ -407,7 +497,7 @@ func TestApplyReviewActivitySignalIgnoresStaleLaunchGeneration(t *testing.T) {
 			ReviewerActivityState: domain.ActivityActive,
 		},
 	}
-	svc := New(nil, st)
+	svc := newTestService(nil, st)
 
 	if err := svc.ApplyReviewActivitySignal(context.Background(), "review-1", ActivitySignal{
 		Event:    "stop",
@@ -436,7 +526,7 @@ func TestApplyReviewActivitySignalIgnoresMissingLaunchIDAfterGenerationClaimed(t
 			AgentSessionID:        "native-current",
 		},
 	}
-	svc := New(nil, st)
+	svc := newTestService(nil, st)
 
 	if err := svc.ApplyReviewActivitySignal(context.Background(), "review-1", ActivitySignal{
 		Event:          "session-start",
@@ -453,7 +543,7 @@ func TestApplyReviewActivitySignalIgnoresMissingLaunchIDAfterGenerationClaimed(t
 }
 
 func TestApplyReviewActivitySignalRequiresExistingReviewSession(t *testing.T) {
-	svc := New(nil, &fakeStore{})
+	svc := newTestService(nil, &fakeStore{})
 
 	err := svc.ApplyReviewActivitySignal(context.Background(), "missing-review", ActivitySignal{AgentSessionID: "native-1"})
 	if !errors.Is(err, ErrNotFound) {
@@ -467,11 +557,11 @@ func TestSubmitSnapshotsDisabledPolicyAndNeverDeliversOnRetry(t *testing.T) {
 		ok:                      true,
 		sessionAutoInjectReview: &disabled,
 		run: domain.ReviewRun{
-			ID: "run-1", SessionID: "mer-1", BatchID: "batch-1", PRURL: "pr1", TargetSHA: "sha1", Status: domain.ReviewRunRunning,
+			ID: "run-1", SessionID: "mer-1", BatchID: "batch-1", PRURL: "https://github.com/test/repo/pull/1", TargetSHA: "sha1", Status: domain.ReviewRunRunning,
 		},
-		prs: []domain.PullRequest{{URL: "pr1", HeadSHA: "sha1"}},
+		prs: []domain.PullRequest{{URL: "https://github.com/test/repo/pull/1", HeadSHA: "sha1"}},
 	}
-	svc := New(nil, st)
+	svc := newTestService(nil, st)
 
 	run, err := svc.Submit(context.Background(), "mer-1", "run-1", domain.VerdictChangesRequested, "fix it", "987")
 	if err != nil {
@@ -499,7 +589,7 @@ func TestSubmitEmitsIdempotentReviewResultNotification(t *testing.T) {
 		prs: []domain.PullRequest{{URL: "https://github.com/acme/app/pull/42", Number: 42, Title: "Fix checkout"}},
 	}
 	sink := &fakeNotificationSink{}
-	svc := New(nil, st, WithNotificationSink(sink))
+	svc := newTestService(nil, st, WithNotificationSink(sink))
 
 	for range 2 {
 		if _, err := svc.Submit(context.Background(), "mer-1", "run-1", domain.VerdictApproved, "looks good", "987"); err != nil {
@@ -521,7 +611,7 @@ func TestSubmitEmitsChangesRequestedNotification(t *testing.T) {
 		ID: "run-2", SessionID: "mer-1", PRURL: "https://github.com/acme/app/pull/43", Status: domain.ReviewRunRunning,
 	}}
 	sink := &fakeNotificationSink{}
-	svc := New(nil, st, WithNotificationSink(sink))
+	svc := newTestService(nil, st, WithNotificationSink(sink))
 
 	if _, err := svc.Submit(context.Background(), "mer-1", "run-2", domain.VerdictChangesRequested, "fix it", ""); err != nil {
 		t.Fatalf("Submit: %v", err)
@@ -536,14 +626,14 @@ func TestSubmitManySkipsSupersededRunAndRecordsSiblings(t *testing.T) {
 	st := &fakeStore{
 		ok: true,
 		batchRuns: []domain.ReviewRun{
-			{ID: "run-1", SessionID: "mer-1", BatchID: "batch-1", PRURL: "pr1", TargetSHA: "sha1", Status: domain.ReviewRunRunning},
+			{ID: "run-1", SessionID: "mer-1", BatchID: "batch-1", PRURL: "https://github.com/test/repo/pull/1", TargetSHA: "sha1", Status: domain.ReviewRunRunning},
 			// A newer-commit trigger superseded run-2 while the reviewer was still
 			// working on the original batch.
-			{ID: "run-2", SessionID: "mer-1", BatchID: "batch-1", PRURL: "pr2", TargetSHA: "sha2", Status: domain.ReviewRunFailed},
+			{ID: "run-2", SessionID: "mer-1", BatchID: "batch-1", PRURL: "https://github.com/test/repo/pull/2", TargetSHA: "sha2", Status: domain.ReviewRunFailed},
 		},
-		prs: []domain.PullRequest{{URL: "pr1", HeadSHA: "sha1"}, {URL: "pr2", HeadSHA: "sha2-new"}},
+		prs: []domain.PullRequest{{URL: "https://github.com/test/repo/pull/1", HeadSHA: "sha1"}, {URL: "https://github.com/test/repo/pull/2", HeadSHA: "sha2-new"}},
 	}
-	svc := New(nil, st, WithClock(func() time.Time { return now }))
+	svc := newTestService(nil, st, WithClock(func() time.Time { return now }))
 
 	runs, err := svc.SubmitMany(context.Background(), "mer-1", []SubmittedReview{
 		{RunID: "run-1", Verdict: domain.VerdictChangesRequested, Body: "fix pr1"},
@@ -561,10 +651,10 @@ func TestSubmitManyRejectsOnlySupersededRuns(t *testing.T) {
 	st := &fakeStore{
 		ok: true,
 		batchRuns: []domain.ReviewRun{{
-			ID: "run-1", SessionID: "mer-1", BatchID: "batch-1", PRURL: "pr1", TargetSHA: "sha1", Status: domain.ReviewRunCancelled,
+			ID: "run-1", SessionID: "mer-1", BatchID: "batch-1", PRURL: "https://github.com/test/repo/pull/1", TargetSHA: "sha1", Status: domain.ReviewRunCancelled,
 		}},
 	}
-	svc := New(nil, st)
+	svc := newTestService(nil, st)
 
 	if _, err := svc.SubmitMany(context.Background(), "mer-1", []SubmittedReview{{
 		RunID: "run-1", Verdict: domain.VerdictApproved,
@@ -587,11 +677,11 @@ func TestSubmitCompletedRetryRejectsDifferentRecordedFields(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			st := &fakeStore{ok: true, run: domain.ReviewRun{
-				ID: "run-1", SessionID: "mer-1", PRURL: "pr1", TargetSHA: "sha1",
+				ID: "run-1", SessionID: "mer-1", PRURL: "https://github.com/test/repo/pull/1", TargetSHA: "sha1",
 				Status: domain.ReviewRunComplete, Verdict: domain.VerdictChangesRequested,
 				Body: "fix it", GithubReviewID: "987",
 			}}
-			svc := New(nil, st)
+			svc := newTestService(nil, st)
 
 			if _, err := svc.Submit(context.Background(), "mer-1", "run-1", domain.VerdictChangesRequested, tt.body, tt.githubReviewID); !errors.Is(err, ErrInvalid) {
 				t.Fatalf("err = %v, want ErrInvalid", err)
@@ -634,7 +724,7 @@ func TestSubmitReportsReviewOutcome(t *testing.T) {
 		},
 	}
 	sink := &recordingSink{}
-	svc := New(nil, store,
+	svc := newTestService(nil, store,
 		WithTelemetry(sink),
 		WithClock(func() time.Time { return created.Add(90 * time.Second) }),
 	)
@@ -685,7 +775,7 @@ func TestSubmitNeverReportsReviewProseOrRepoIdentifiers(t *testing.T) {
 		},
 	}
 	sink := &recordingSink{}
-	svc := New(nil, store, WithTelemetry(sink))
+	svc := newTestService(nil, store, WithTelemetry(sink))
 
 	body := "leaks credentials in src/config/prod.ts"
 	if _, err := svc.Submit(context.Background(), "worker-1", "run-1",
@@ -720,12 +810,12 @@ func TestResubmitDoesNotDoubleReport(t *testing.T) {
 	store := &fakeStore{
 		ok: true,
 		run: domain.ReviewRun{
-			ID: "run-1", SessionID: "worker-1", Status: domain.ReviewRunRunning,
+			ID: "run-1", SessionID: "worker-1", PRURL: "https://github.com/test/repo/pull/1", TargetSHA: "head-1", Status: domain.ReviewRunRunning,
 			Harness: "opencode", CreatedAt: time.Now().UTC(),
 		},
 	}
 	sink := &recordingSink{}
-	svc := New(nil, store, WithTelemetry(sink))
+	svc := newTestService(nil, store, WithTelemetry(sink))
 
 	for i := 0; i < 3; i++ {
 		if _, err := svc.Submit(context.Background(), "worker-1", "run-1",
@@ -743,9 +833,9 @@ func TestResubmitDoesNotDoubleReport(t *testing.T) {
 func TestServiceWithoutTelemetrySinkStaysSilent(t *testing.T) {
 	store := &fakeStore{
 		ok:  true,
-		run: domain.ReviewRun{ID: "run-1", SessionID: "worker-1", Status: domain.ReviewRunRunning},
+		run: domain.ReviewRun{ID: "run-1", SessionID: "worker-1", PRURL: "https://github.com/test/repo/pull/1", TargetSHA: "head-1", Status: domain.ReviewRunRunning},
 	}
-	svc := New(nil, store)
+	svc := newTestService(nil, store)
 	if _, err := svc.Submit(context.Background(), "worker-1", "run-1", domain.VerdictApproved, "", ""); err != nil {
 		t.Fatalf("Submit without a sink: %v", err)
 	}
@@ -794,7 +884,7 @@ func TestTriggerReportsWhoStartedThePass(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			sink := &recordingSink{}
-			svc := New(nil, &fakeStore{}, WithTelemetry(sink))
+			svc := newTestService(nil, &fakeStore{}, WithTelemetry(sink))
 			svc.engineTrigger = func(
 				_ context.Context, _ domain.SessionID, _ reviewcore.TriggerOptions,
 			) (reviewcore.TriggerResult, error) {
@@ -822,7 +912,7 @@ func TestTriggerReportsWhoStartedThePass(t *testing.T) {
 
 func TestTriggerFailureReportsWhichPassFailed(t *testing.T) {
 	sink := &recordingSink{}
-	svc := New(nil, &fakeStore{}, WithTelemetry(sink))
+	svc := newTestService(nil, &fakeStore{}, WithTelemetry(sink))
 	svc.engineTrigger = func(
 		_ context.Context, _ domain.SessionID, _ reviewcore.TriggerOptions,
 	) (reviewcore.TriggerResult, error) {
@@ -846,7 +936,7 @@ func TestTriggerFailureReportsWhichPassFailed(t *testing.T) {
 
 func TestTriggerRejectsInvalidReviewerConfigBeforeEngine(t *testing.T) {
 	sink := &recordingSink{}
-	svc := New(nil, &fakeStore{}, WithTelemetry(sink))
+	svc := newTestService(nil, &fakeStore{}, WithTelemetry(sink))
 	called := false
 	svc.engineTrigger = func(
 		_ context.Context, _ domain.SessionID, _ reviewcore.TriggerOptions,
@@ -877,13 +967,13 @@ func TestSubmitReportsPassShapeNotItsContents(t *testing.T) {
 	store := &fakeStore{
 		ok: true,
 		run: domain.ReviewRun{
-			ID: "run-1", SessionID: "worker-1", Status: domain.ReviewRunRunning,
+			ID: "run-1", SessionID: "worker-1", PRURL: "https://github.com/test/repo/pull/1", TargetSHA: "head-1", Status: domain.ReviewRunRunning,
 			Harness: "codex", TriggerSource: domain.ReviewTriggerAuto, CreatedAt: time.Now().UTC(),
 		},
 		sessionAutoInjectReview: &policyOff,
 	}
 	sink := &recordingSink{}
-	svc := New(nil, store, WithTelemetry(sink))
+	svc := newTestService(nil, store, WithTelemetry(sink))
 
 	body := "rename this symbol"
 	if _, err := svc.Submit(context.Background(), "worker-1", "run-1",
@@ -903,7 +993,7 @@ func TestSubmitReportsPassShapeNotItsContents(t *testing.T) {
 }
 func TestRestartedManualPassIsNotReportedAsReused(t *testing.T) {
 	sink := &recordingSink{}
-	svc := New(nil, &fakeStore{}, WithTelemetry(sink))
+	svc := newTestService(nil, &fakeStore{}, WithTelemetry(sink))
 	svc.engineTrigger = func(
 		_ context.Context, _ domain.SessionID, _ reviewcore.TriggerOptions,
 	) (reviewcore.TriggerResult, error) {
@@ -924,7 +1014,7 @@ func TestRestartedManualPassIsNotReportedAsReused(t *testing.T) {
 
 func TestReusedManualPassDoesNotReportNewReview(t *testing.T) {
 	sink := &recordingSink{}
-	svc := New(nil, &fakeStore{}, WithTelemetry(sink))
+	svc := newTestService(nil, &fakeStore{}, WithTelemetry(sink))
 	svc.engineTrigger = func(
 		_ context.Context, _ domain.SessionID, _ reviewcore.TriggerOptions,
 	) (reviewcore.TriggerResult, error) {
@@ -961,7 +1051,7 @@ func TestReusedOrSkippedAutoPassDoesNotCountAsTriggered(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			sink := &recordingSink{}
-			svc := New(nil, &fakeStore{}, WithTelemetry(sink))
+			svc := newTestService(nil, &fakeStore{}, WithTelemetry(sink))
 			svc.engineTrigger = func(
 				_ context.Context, _ domain.SessionID, _ reviewcore.TriggerOptions,
 			) (reviewcore.TriggerResult, error) {
@@ -988,7 +1078,7 @@ func TestTriggerRequestedEnablesAutoInjectOnlyAfterAPassStarts(t *testing.T) {
 	off := false
 	st := &fakeStore{sessionAutoInjectReview: &off}
 	sink := &recordingSink{}
-	svc := New(nil, st, WithTelemetry(sink))
+	svc := newTestService(nil, st, WithTelemetry(sink))
 	var gotOpts reviewcore.TriggerOptions
 	svc.engineTrigger = func(_ context.Context, _ domain.SessionID, opts reviewcore.TriggerOptions) (reviewcore.TriggerResult, error) {
 		gotOpts = opts
@@ -1024,7 +1114,7 @@ func TestTriggerRequestedEnablesAutoInjectOnlyAfterAPassStarts(t *testing.T) {
 func TestTriggerRequestedLeavesAutoInjectWhenTheTriggerIsRejected(t *testing.T) {
 	off := false
 	st := &fakeStore{sessionAutoInjectReview: &off}
-	svc := New(nil, st)
+	svc := newTestService(nil, st)
 	svc.engineTrigger = func(_ context.Context, _ domain.SessionID, _ reviewcore.TriggerOptions) (reviewcore.TriggerResult, error) {
 		return reviewcore.TriggerResult{}, fmt.Errorf("%w: PR #1 head abc was already reviewed", reviewcore.ErrHeadAlreadyReviewed)
 	}
@@ -1042,7 +1132,7 @@ func TestTriggerRequestedLeavesAutoInjectWhenTheTriggerIsRejected(t *testing.T) 
 }
 
 func TestTriggerRequestedRejectsDaemonOnlySourceAndContradictoryPolicy(t *testing.T) {
-	svc := New(nil, &fakeStore{})
+	svc := newTestService(nil, &fakeStore{})
 	svc.engineTrigger = func(_ context.Context, _ domain.SessionID, _ reviewcore.TriggerOptions) (reviewcore.TriggerResult, error) {
 		t.Fatal("engine must not run")
 		return reviewcore.TriggerResult{}, nil
@@ -1093,7 +1183,7 @@ func TestTriggerRequestedRefreshesOpenPRsBeforePlanning(t *testing.T) {
 		{URL: "https://api/pr/2", HTMLURL: "https://github.com/o/r/pull/2", Merged: true},
 	}}
 	refresher := &fakePRRefresher{order: &order, err: map[string]error{"https://github.com/o/r/pull/1": errors.New("provider down")}}
-	svc := New(nil, st, WithPRRefresher(refresher))
+	svc := newTestService(nil, st, WithPRRefresher(refresher))
 	svc.engineTrigger = func(_ context.Context, _ domain.SessionID, _ reviewcore.TriggerOptions) (reviewcore.TriggerResult, error) {
 		order = append(order, "trigger")
 		return reviewcore.TriggerResult{Created: true}, nil
@@ -1120,7 +1210,7 @@ func TestTriggerRequestedRefreshesOpenPRsBeforePlanning(t *testing.T) {
 func TestTriggerRequestedNamedPRAttachesItAndTargetsIt(t *testing.T) {
 	st := &fakeStore{}
 	refresher := &fakePRRefresher{}
-	svc := New(nil, st, WithPRRefresher(refresher))
+	svc := newTestService(nil, st, WithPRRefresher(refresher))
 	var got reviewcore.TriggerOptions
 	svc.engineTrigger = func(_ context.Context, _ domain.SessionID, opts reviewcore.TriggerOptions) (reviewcore.TriggerResult, error) {
 		got = opts
@@ -1154,7 +1244,7 @@ func TestSubmitRequestsReviewRefreshForProviderPostedReview(t *testing.T) {
 		prs: []domain.PullRequest{{URL: prURL, Number: 42}},
 	}
 	refresher := &recordingReviewRefresher{}
-	svc := New(nil, st, WithThreadRefresher(refresher))
+	svc := newTestService(nil, st, WithThreadRefresher(refresher))
 
 	for range 2 {
 		if _, err := svc.Submit(context.Background(), "mer-1", "run-1", domain.VerdictApproved, "looks good", "987"); err != nil {
@@ -1181,7 +1271,7 @@ func TestTriggerRequestedAttachesTheBranchPRWhenNoneIsTracked(t *testing.T) {
 	var order []string
 	url := "https://github.com/o/r/pull/9"
 	refresher := &fakePRRefresher{order: &order, branchPRs: []string{url}}
-	svc := New(nil, &fakeStore{}, WithPRRefresher(refresher))
+	svc := newTestService(nil, &fakeStore{}, WithPRRefresher(refresher))
 	svc.engineTrigger = func(_ context.Context, _ domain.SessionID, _ reviewcore.TriggerOptions) (reviewcore.TriggerResult, error) {
 		order = append(order, "trigger")
 		return reviewcore.TriggerResult{Created: true}, nil
@@ -1213,7 +1303,7 @@ func TestTriggerRequestedReportsABranchPRThatCouldNotBeAttached(t *testing.T) {
 	url := "https://github.com/o/r/pull/9"
 	claimErr := fmt.Errorf("%w: pull request %s was not found on the provider", ErrNotFound, url)
 	refresher := &fakePRRefresher{branchPRs: []string{url}, err: map[string]error{url: claimErr}}
-	svc := New(nil, &fakeStore{}, WithPRRefresher(refresher))
+	svc := newTestService(nil, &fakeStore{}, WithPRRefresher(refresher))
 	svc.engineTrigger = func(context.Context, domain.SessionID, reviewcore.TriggerOptions) (reviewcore.TriggerResult, error) {
 		t.Fatal("a PR that could not be attached must not start a review")
 		return reviewcore.TriggerResult{}, nil
@@ -1239,10 +1329,10 @@ func TestTriggerRequestedTellsTheEngineWhetherTheBranchLookupFoundNone(t *testin
 	}
 	open := &fakeStore{prs: []domain.PullRequest{{URL: "https://github.com/o/r/pull/8"}}}
 	for _, svc := range []*Service{
-		New(nil, &fakeStore{}, WithPRRefresher(&fakePRRefresher{})),
-		New(nil, &fakeStore{}, WithPRRefresher(namedPRRefresher{})),
-		New(nil, open, WithPRRefresher(&fakePRRefresher{})),
-		New(nil, &fakeStore{}),
+		newTestService(nil, &fakeStore{}, WithPRRefresher(&fakePRRefresher{})),
+		newTestService(nil, &fakeStore{}, WithPRRefresher(namedPRRefresher{})),
+		newTestService(nil, open, WithPRRefresher(&fakePRRefresher{})),
+		newTestService(nil, &fakeStore{}),
 	} {
 		svc.engineTrigger = trigger
 		if _, err := svc.TriggerRequested(context.Background(), "mer-1", TriggerRequest{Source: domain.ReviewTriggerAgent}); err != nil {
@@ -1267,7 +1357,7 @@ func TestTriggerRequestedAttachesTheBranchPRWhenOnlyAClosedPRIsTracked(t *testin
 	url := "https://github.com/o/r/pull/9"
 	st := &fakeStore{prs: []domain.PullRequest{{URL: "https://api/pr/8", HTMLURL: "https://github.com/o/r/pull/8", Closed: true}}}
 	refresher := &fakePRRefresher{order: &order, branchPRs: []string{url}}
-	svc := New(nil, st, WithPRRefresher(refresher))
+	svc := newTestService(nil, st, WithPRRefresher(refresher))
 	svc.engineTrigger = func(_ context.Context, _ domain.SessionID, _ reviewcore.TriggerOptions) (reviewcore.TriggerResult, error) {
 		order = append(order, "trigger")
 		return reviewcore.TriggerResult{Created: true}, nil
@@ -1282,7 +1372,7 @@ func TestTriggerRequestedAttachesTheBranchPRWhenOnlyAClosedPRIsTracked(t *testin
 
 func TestTriggerRequestedNamesEachBranchPRWhenSeveralAreOpen(t *testing.T) {
 	refresher := &fakePRRefresher{branchPRs: []string{"https://github.com/o/r/pull/9", "https://github.com/o/r/pull/10"}}
-	svc := New(nil, &fakeStore{}, WithPRRefresher(refresher))
+	svc := newTestService(nil, &fakeStore{}, WithPRRefresher(refresher))
 	svc.engineTrigger = func(context.Context, domain.SessionID, reviewcore.TriggerOptions) (reviewcore.TriggerResult, error) {
 		t.Fatal("ambiguous branch PRs must not start a review")
 		return reviewcore.TriggerResult{}, nil
@@ -1307,7 +1397,7 @@ func TestTriggerRequestedNamesEachBranchPRWhenSeveralAreOpen(t *testing.T) {
 func TestTriggerRequestedDoesNotAttachAnotherAuthorsBranchPR(t *testing.T) {
 	url := "https://github.com/o/r/pull/9"
 	refresher := &fakePRRefresher{otherAuthorPRs: []string{url}}
-	svc := New(nil, &fakeStore{}, WithPRRefresher(refresher))
+	svc := newTestService(nil, &fakeStore{}, WithPRRefresher(refresher))
 	svc.engineTrigger = func(context.Context, domain.SessionID, reviewcore.TriggerOptions) (reviewcore.TriggerResult, error) {
 		t.Fatal("another author's PR must not start a review")
 		return reviewcore.TriggerResult{}, nil
@@ -1332,7 +1422,7 @@ func TestTriggerRequestedAttachesTheOwnBranchPRBesideAnotherAuthors(t *testing.T
 	var order []string
 	own := "https://github.com/o/r/pull/9"
 	refresher := &fakePRRefresher{order: &order, branchPRs: []string{own}, otherAuthorPRs: []string{"https://github.com/o/r/pull/10"}}
-	svc := New(nil, &fakeStore{}, WithPRRefresher(refresher))
+	svc := newTestService(nil, &fakeStore{}, WithPRRefresher(refresher))
 	svc.engineTrigger = func(context.Context, domain.SessionID, reviewcore.TriggerOptions) (reviewcore.TriggerResult, error) {
 		order = append(order, "trigger")
 		return reviewcore.TriggerResult{Created: true}, nil
@@ -1351,7 +1441,7 @@ func TestTriggerRequestedNamedPRSkipsTheBranchLookup(t *testing.T) {
 	var order []string
 	url := "https://github.com/o/r/pull/9"
 	refresher := &fakePRRefresher{order: &order, otherAuthorPRs: []string{url}}
-	svc := New(nil, &fakeStore{}, WithPRRefresher(refresher))
+	svc := newTestService(nil, &fakeStore{}, WithPRRefresher(refresher))
 	svc.engineTrigger = func(_ context.Context, _ domain.SessionID, opts reviewcore.TriggerOptions) (reviewcore.TriggerResult, error) {
 		order = append(order, "trigger "+opts.PRURL)
 		return reviewcore.TriggerResult{Created: true}, nil

@@ -99,6 +99,7 @@ type Service struct {
 	prRefresher        PRRefresher
 	reviewRefresher    ThreadRefresher
 	nativeReviewer     NativeReviewSubmitter
+	evidence           reviewcore.EvidenceStore
 	handoff            NativeReviewHandoff
 	submitLockMu       sync.Mutex
 	submitLocks        map[string]*sync.Mutex
@@ -198,6 +199,12 @@ type NativeReviewSubmitter interface {
 // submissions. Legacy mode keeps its existing reviewer CLI behavior.
 func WithNativeReviewSubmitter(submitter NativeReviewSubmitter) Option {
 	return func(s *Service) { s.nativeReviewer = submitter }
+}
+
+// WithReviewEvidenceStore verifies the retained content-addressed source before
+// accepting either legacy or native reviewer results.
+func WithReviewEvidenceStore(evidence reviewcore.EvidenceStore) Option {
+	return func(s *Service) { s.evidence = evidence }
 }
 
 // WithThreadRefresher refreshes a PR's review threads as soon as an AO review
@@ -1053,6 +1060,9 @@ func (s *Service) submitOne(ctx context.Context, workerID domain.SessionID, revi
 	if run.SessionID != workerID {
 		return domain.ReviewRun{}, fmt.Errorf("%w: review run %q does not belong to worker %q", ErrInvalid, runID, workerID)
 	}
+	if err := s.verifyReviewEvidence(ctx, run); err != nil {
+		return domain.ReviewRun{}, fmt.Errorf("%w: %w", ErrInvalid, err)
+	}
 	if s.nativeReviewer != nil {
 		return s.submitNative(ctx, run, verdict, providerEvent, body, review.Comments)
 	}
@@ -1097,6 +1107,20 @@ func (s *Service) submitOne(ctx context.Context, workerID domain.SessionID, revi
 		s.emitReviewNotification(ctx, run)
 	}
 	return run, nil
+}
+
+func (s *Service) verifyReviewEvidence(ctx context.Context, run domain.ReviewRun) error {
+	plan := run.EvidencePlan
+	if plan == nil || !plan.MatchesRun(run) {
+		return errors.New("review run has no complete immutable evidence plan")
+	}
+	if s.evidence == nil {
+		return errors.New("review evidence verifier is unavailable")
+	}
+	if _, err := s.evidence.Resolve(ctx, *plan); err != nil {
+		return fmt.Errorf("review evidence is unavailable or changed: %w", err)
+	}
+	return nil
 }
 
 func (s *Service) reviewCommitted(ctx context.Context, run domain.ReviewRun) {

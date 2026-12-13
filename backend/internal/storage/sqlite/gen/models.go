@@ -592,6 +592,7 @@ type PR struct {
 	ProviderID               string
 	AuthorAvatarURL          string
 	ReviewPartial            bool
+	HeadRepo                 string
 }
 
 type PRCheck struct {
@@ -819,6 +820,7 @@ type ReviewRun struct {
 	GithubReviewExpectedActor      string
 	GithubReviewPRAuthor           string
 	WorkerHandoff                  string
+	ReviewEvidenceJson             string
 }
 
 type ReviewerQuotaDeferral struct {

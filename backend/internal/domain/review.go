@@ -85,9 +85,12 @@ type ReviewRun struct {
 	TriggerSource ReviewTriggerSource `json:"triggerSource" enum:"manual,agent,auto"`
 	PRURL         string              `json:"prUrl"`
 	// TargetSHA is the PR head commit this pass reviewed.
-	TargetSHA string          `json:"targetSha"`
-	Status    ReviewRunStatus `json:"status"`
-	Verdict   ReviewVerdict   `json:"verdict"`
+	TargetSHA string `json:"targetSha"`
+	// EvidencePlan pins the immutable source snapshot used by this run. It is
+	// persisted with the run but is not exposed through review APIs.
+	EvidencePlan *ReviewEvidencePlan `json:"-"`
+	Status       ReviewRunStatus     `json:"status"`
+	Verdict      ReviewVerdict       `json:"verdict"`
 	// Body is the review text the reviewer submitted. It is recorded for AO's
 	// own tracking; the reviewer also posts the review to the PR itself.
 	Body string `json:"body"`
@@ -119,6 +122,69 @@ type ReviewRun struct {
 	// AutoInjectReview snapshots the session policy when this result is first
 	// recorded. Later toggle changes must not rewrite or deliver this run.
 	AutoInjectReview bool `json:"autoInjectReview"`
+}
+
+// ReviewEvidencePlan identifies the exact PR metadata and content-addressed
+// source evidence prepared before a reviewer is launched.
+type ReviewEvidencePlan struct {
+	Version int    `json:"version"`
+	RunID   string `json:"runId"`
+	// RunPRURL is the exact PR URL stored on the review_run row. PRURL is the
+	// canonical provider web URL used to identify the repository and PR.
+	RunPRURL   string `json:"runPrUrl"`
+	PRURL      string `json:"prUrl"`
+	Provider   string `json:"provider"`
+	Host       string `json:"host"`
+	Repository string `json:"repository"`
+	// HeadRepository pins the provider-observed source repository, which can
+	// differ from Repository for a fork PR.
+	HeadRepository string `json:"headRepository"`
+	// WorkspaceRepositoryPath identifies the registered root/child repository
+	// whose Git object database supplied this run's immutable evidence. The root
+	// repository is represented by ".".
+	WorkspaceRepositoryPath string `json:"workspaceRepositoryPath"`
+	PRNumber                int    `json:"prNumber"`
+	BaseSHA                 string `json:"baseSha"`
+	MergeBaseSHA            string `json:"mergeBaseSha"`
+	TargetSHA               string `json:"targetSha"`
+	TargetTreeSHA           string `json:"targetTreeSha"`
+	ArchiveSHA256           string `json:"archiveSha256"`
+	SnapshotSHA256          string `json:"snapshotSha256"`
+	PatchSHA256             string `json:"patchSha256"`
+	EvidenceID              string `json:"evidenceId"`
+}
+
+// MatchesRun confirms the persisted evidence belongs to the exact review run
+// and canonical PR identity it claims to cover.
+func (p ReviewEvidencePlan) MatchesRun(run ReviewRun) bool {
+	if p.Version != 1 || p.RunID != run.ID || p.TargetSHA != run.TargetSHA || p.EvidenceID == "" ||
+		p.BaseSHA == "" || p.MergeBaseSHA == "" || p.TargetTreeSHA == "" || p.Provider == "" || p.Host == "" || p.Repository == "" || p.HeadRepository == "" || p.WorkspaceRepositoryPath == "" || p.PRNumber <= 0 {
+		return false
+	}
+	if p.RunPRURL != run.PRURL {
+		return false
+	}
+	planPR, err := ParseChangeRequestURL(p.PRURL)
+	if err != nil {
+		return false
+	}
+	if !strings.EqualFold(p.Provider, planPR.Provider) || !strings.EqualFold(p.Host, planPR.Host) ||
+		!strings.EqualFold(p.Repository, planPR.Repository) || p.PRNumber != planPR.Number {
+		return false
+	}
+	headRepository, err := ParseRepositoryIdentity("https://" + p.Host + "/" + p.HeadRepository)
+	if err != nil || !strings.EqualFold(headRepository.Provider, p.Provider) || !strings.EqualFold(headRepository.Host, p.Host) ||
+		!strings.EqualFold(headRepository.Namespace+"/"+headRepository.Name, p.HeadRepository) {
+		return false
+	}
+	runPR, err := ParseChangeRequestURL(run.PRURL)
+	if err != nil {
+		// Some trackers persist an opaque API URL as their run key. The evidence
+		// identity is still canonical and was checked above; bind that key exactly.
+		return p.RunPRURL == run.PRURL
+	}
+	return planPR.Key() == runPR.Key() && strings.EqualFold(p.Provider, planPR.Provider) && strings.EqualFold(p.Host, planPR.Host) &&
+		strings.EqualFold(p.Repository, planPR.Repository) && p.PRNumber == planPR.Number
 }
 
 // AutoReviewRoundBudget is the durable per-PR convergence summary shown to

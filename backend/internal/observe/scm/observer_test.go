@@ -363,7 +363,7 @@ func testStoreWithSession() *fakeStore {
 func testObs(num int) ports.SCMObservation {
 	return ports.SCMObservation{
 		Fetched: true, Provider: "github", Host: "github.com", Repo: "o/r",
-		PR:           ports.SCMPRObservation{URL: "https://github.com/o/r/pull/" + fmt.Sprint(num), Number: num, State: "open", SourceBranch: "feat", TargetBranch: "main", HeadSHA: "sha" + fmt.Sprint(num), Title: "PR"},
+		PR:           ports.SCMPRObservation{URL: "https://github.com/o/r/pull/" + fmt.Sprint(num), Number: num, State: "open", SourceBranch: "feat", HeadRepo: "o/r", BaseRepo: "o/r", TargetBranch: "main", HeadSHA: "sha" + fmt.Sprint(num), Title: "PR"},
 		CI:           ports.SCMCIObservation{Summary: string(domain.CIPassing), HeadSHA: "sha" + fmt.Sprint(num), Checks: []ports.SCMCheckObservation{{Name: "build", Status: string(domain.PRCheckPassed), Conclusion: "success", URL: "ci"}}},
 		Review:       ports.SCMReviewObservation{Decision: string(domain.ReviewNone)},
 		Mergeability: ports.SCMMergeabilityObservation{State: string(domain.MergeMergeable), Mergeable: true},
@@ -408,6 +408,20 @@ func TestDomainFromObservationCarriesPRDetailsWithTheObservationTime(t *testing.
 // Providers read details only when none are stored or the PR's updatedAt
 // moved, so the hash leaves them out: a poll that skipped them must not look
 // like a change, and an edit still changes the hash through updatedAt.
+func TestDomainFromObservationCarriesForkHeadRepository(t *testing.T) {
+	obs := ports.SCMObservation{
+		Provider: "github", Host: "github.com", Repo: "acme/widget",
+		PR: ports.SCMPRObservation{
+			URL: "https://github.com/acme/widget/pull/7", Number: 7,
+			HeadRepo: "contributor/widget",
+		},
+	}
+	pr, _, _, _, _ := domainFromObservation("s-1", domain.SessionRecord{}, obs, domain.PullRequest{}, persistenceOptions{}, time.Unix(1, 0).UTC())
+	if pr.HeadRepo != "contributor/widget" {
+		t.Fatalf("PR head repository = %q, want contributor/widget", pr.HeadRepo)
+	}
+}
+
 func TestMetadataHashLeavesOutPRDetails(t *testing.T) {
 	base := ports.SCMObservation{Provider: "github", Repo: "o/r", PR: ports.SCMPRObservation{URL: "u", Number: 1, UpdatedAtProvider: time.Unix(50, 0).UTC()}}
 	withDetails := base
@@ -829,6 +843,9 @@ func TestPoll_RepoETag200DiscoversPRAndRefreshesSamePoll(t *testing.T) {
 	}
 	if store.writes[0].pr.ProviderID != "PR_stable_1" {
 		t.Fatalf("discovery ProviderID = %q, want PR_stable_1", store.writes[0].pr.ProviderID)
+	}
+	if store.writes[len(store.writes)-1].pr.HeadRepo != "o/r" {
+		t.Fatalf("observed PR head repository = %q, want o/r", store.writes[len(store.writes)-1].pr.HeadRepo)
 	}
 	if got := store.writes[0].pr.Author; got != "alice" {
 		t.Fatalf("discovered author = %q, want alice", got)

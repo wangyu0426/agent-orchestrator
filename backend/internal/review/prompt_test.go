@@ -1,9 +1,11 @@
 package review
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
+	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 )
 
@@ -13,9 +15,11 @@ func TestReviewTextsIncludesMultiPRQueue(t *testing.T) {
 	spec.PRURL = "https://github.com/o/r/pull/2"
 	spec.TargetSHA = "sha2"
 	spec.ReviewIndex = 1
+	first := reviewTaskFixture("run-1", "https://github.com/o/r/pull/1", "sha1", 1)
+	second := reviewTaskFixture("run-2", "https://github.com/o/r/pull/2", "sha2", 2)
 	spec.ReviewQueue = []ports.ReviewTask{
-		{RunID: "run-1", PRURL: "https://github.com/o/r/pull/1", TargetSHA: "sha1"},
-		{RunID: "run-2", PRURL: "https://github.com/o/r/pull/2", TargetSHA: "sha2"},
+		first,
+		second,
 	}
 
 	prompt, _ := reviewTexts(spec)
@@ -24,8 +28,8 @@ func TestReviewTextsIncludesMultiPRQueue(t *testing.T) {
 		"Review every queued PR, then submit all results together",
 		"Complete every review task in the queue autonomously",
 		"Do not ask the user whether to continue to the next PR",
-		"* 1. https://github.com/o/r/pull/1 (head commit sha1, run run-1)",
-		"* 2. https://github.com/o/r/pull/2 (head commit sha2, run run-2)",
+		"* 1. https://github.com/o/r/pull/1 (repository github.com/o/r, source repository o/r, workspace repository ., PR 1, base base-1, merge base merge-1, head commit sha1, tree tree-1, evidence evidence-run-1, run run-1; source snapshot /ao/review-evidence/evidence-run-1/snapshot; pinned diff /ao/review-evidence/evidence-run-1/patch.diff)",
+		"* 2. https://github.com/o/r/pull/2 (repository github.com/o/r, source repository o/r, workspace repository ., PR 2, base base-2, merge base merge-2, head commit sha2, tree tree-2, evidence evidence-run-2, run run-2; source snapshot /ao/review-evidence/evidence-run-2/snapshot; pinned diff /ao/review-evidence/evidence-run-2/patch.diff)",
 		"After every PR has its own GitHub review from step 1",
 		"printf '%s'",
 		"do not use a heredoc",
@@ -36,6 +40,20 @@ func TestReviewTextsIncludesMultiPRQueue(t *testing.T) {
 		if !strings.Contains(prompt, want) {
 			t.Fatalf("prompt missing %q:\n%s", want, prompt)
 		}
+	}
+}
+
+func reviewTaskFixture(runID, prURL, targetSHA string, number int) ports.ReviewTask {
+	return ports.ReviewTask{
+		RunID: runID, PRURL: prURL, TargetSHA: targetSHA,
+		Evidence: domain.ReviewEvidencePlan{
+			Version: 1, RunID: runID, RunPRURL: prURL, PRURL: prURL, Provider: "github", Host: "github.com",
+			Repository: "o/r", HeadRepository: "o/r", WorkspaceRepositoryPath: ".", PRNumber: number, BaseSHA: fmt.Sprintf("base-%d", number),
+			MergeBaseSHA: fmt.Sprintf("merge-%d", number), TargetSHA: targetSHA, TargetTreeSHA: fmt.Sprintf("tree-%d", number),
+			EvidenceID: fmt.Sprintf("evidence-%s", runID),
+		},
+		SnapshotPath: fmt.Sprintf("/ao/review-evidence/evidence-%s/snapshot", runID),
+		PatchPath:    fmt.Sprintf("/ao/review-evidence/evidence-%s/patch.diff", runID),
 	}
 }
 
@@ -69,8 +87,12 @@ func TestReviewPromptRequiresInlineCommentsForRequiredChanges(t *testing.T) {
 func TestNativeReviewPromptRoutesOnlyStructuredAOResult(t *testing.T) {
 	spec := launchSpec()
 	spec.NativeReviewSubmission = true
+	spec.ReviewQueue = []ports.ReviewTask{reviewTaskFixture("run-1", "https://github.com/o/r/pull/1", "sha1", 1)}
 	prompt, system := reviewTexts(spec)
 	for _, want := range []string{
+		"repository github.com/o/r, source repository o/r, workspace repository ., PR 1, base base-1, merge base merge-1, head commit sha1, tree tree-1",
+		"source snapshot /ao/review-evidence/evidence-run-1/snapshot",
+		"pinned diff /ao/review-evidence/evidence-run-1/patch.diff",
 		"Never call gh, gh api, git credential helpers, or any provider mutation API",
 		"pair approved with APPROVE and changes_requested with REQUEST_CHANGES",
 		`"side": "RIGHT"`,

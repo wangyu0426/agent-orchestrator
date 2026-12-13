@@ -60,6 +60,35 @@ func TestCreateReviewConversationClaimsChatMode(t *testing.T) {
 	}
 }
 
+func TestManualReviewRunPersistsImmutableEvidencePlan(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	workerID := seedRoundBudgetPR(t, s, "manual-evidence-worker", "manual-evidence-head")
+	now := time.Now().UTC().Truncate(time.Second)
+	run := domain.ReviewRun{
+		ID: "manual-evidence-run", ReviewID: "review-" + string(workerID), SessionID: workerID,
+		Harness: domain.ReviewerCodex, TriggerSource: domain.ReviewTriggerManual,
+		PRURL: roundBudgetPR, TargetSHA: "manual-evidence-head", Status: domain.ReviewRunRunning,
+		Verdict: domain.VerdictNone, CreatedAt: now,
+	}
+	plan := &domain.ReviewEvidencePlan{
+		Version: 1, RunID: run.ID, RunPRURL: run.PRURL, PRURL: run.PRURL,
+		Provider: "github", Host: "github.com", Repository: "acme/repo", PRNumber: 41,
+		HeadRepository: "contributor/repo", WorkspaceRepositoryPath: "modules/repo",
+		BaseSHA: "base-commit", MergeBaseSHA: "merge-base-commit", TargetSHA: run.TargetSHA,
+		TargetTreeSHA: "target-tree", ArchiveSHA256: "archive-hash", SnapshotSHA256: "snapshot-hash",
+		PatchSHA256: "patch-hash", EvidenceID: "content-addressed-evidence",
+	}
+	run.EvidencePlan = plan
+	if err := s.InsertReviewRun(ctx, run); err != nil {
+		t.Fatalf("insert manual review run: %v", err)
+	}
+	stored, ok, err := s.GetReviewRun(ctx, run.ID)
+	if err != nil || !ok || stored.EvidencePlan == nil || *stored.EvidencePlan != *plan {
+		t.Fatalf("stored evidence plan = %+v found=%v err=%v; want %+v", stored.EvidencePlan, ok, err, plan)
+	}
+}
+
 func TestRestoreReviewLaunchStateRecoversIdentifiersClearedForModeSwitch(t *testing.T) {
 	s := newTestStore(t)
 	ctx := context.Background()

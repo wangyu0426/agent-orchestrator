@@ -352,6 +352,7 @@ func claimRowsFromSCM(sessionID domain.SessionID, obs ports.SCMObservation, revi
 		Host:                     obs.Host,
 		Repo:                     obs.Repo,
 		SourceBranch:             obs.PR.SourceBranch,
+		HeadRepo:                 obs.PR.HeadRepo,
 		TargetBranch:             obs.PR.TargetBranch,
 		HeadSHA:                  obs.PR.HeadSHA,
 		Title:                    obs.PR.Title,

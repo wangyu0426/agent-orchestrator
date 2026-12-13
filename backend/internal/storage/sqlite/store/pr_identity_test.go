@@ -108,6 +108,27 @@ func TestWriteSCMObservationReconcilesTransferredPRAndPreservesRelatedRows(t *te
 	}
 }
 
+func TestWriteSCMObservationPersistsPullRequestHeadRepository(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	seedProject(t, s, "repo")
+	session, err := s.CreateSession(ctx, sampleRecord("repo"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	url := "https://github.com/acme/widget/pull/41"
+	if err := s.WriteSCMObservation(ctx, domain.PullRequest{
+		URL: url, SessionID: session.ID, Number: 41, Provider: "github", Host: "github.com",
+		Repo: "acme/widget", HeadRepo: "contributor/widget", HeadSHA: "head", BaseSHA: "base", UpdatedAt: time.Now().UTC(),
+	}, nil, nil, nil, nil, ports.ReviewWritePreserve); err != nil {
+		t.Fatalf("WriteSCMObservation: %v", err)
+	}
+	stored, ok, err := s.GetPR(ctx, url)
+	if err != nil || !ok || stored.HeadRepo != "contributor/widget" {
+		t.Fatalf("stored head repository = %q found=%v err=%v; want contributor/widget", stored.HeadRepo, ok, err)
+	}
+}
+
 func TestClaimPRChecksStableIdentityOwnerBeforeReconciliation(t *testing.T) {
 	s := newTestStore(t)
 	ctx := context.Background()

@@ -116,7 +116,7 @@ func TestReviewFunnelReachesTheWireWithItsProperties(t *testing.T) {
 			PRURL: "https://github.com/acme/secret-repo/pull/7", TargetSHA: "deadbeefcafe",
 		},
 	}
-	svc := New(nil, store,
+	svc := newTestService(nil, store,
 		WithTelemetry(sink),
 		WithClock(func() time.Time { return created.Add(90 * time.Second) }),
 	)

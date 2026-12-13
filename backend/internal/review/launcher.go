@@ -32,7 +32,7 @@ const EnvRunFile = "AO_RUN_FILE"
 // posted and later reconciled, but this makes the degraded path diagnosable.
 const EnvAOCommandWarning = "AO_REVIEW_AO_COMMAND_WARNING"
 
-// Launcher spawns, re-notifies, and probes a reviewer over a worker's worktree.
+// Launcher spawns, re-notifies, and probes a reviewer over pinned review evidence.
 // It is the side of the engine that talks to the reviewer registry and runtime;
 // the engine owns the orchestration and persistence.
 type Launcher interface {
@@ -158,8 +158,8 @@ type reviewerRuntime interface {
 }
 
 // agentLauncher resolves a reviewer adapter from the registry and drives the
-// runtime. The reviewer reuses the worker's worktree (a fresh session worktree
-// would branch off the default branch and so would not contain the PR changes).
+// runtime. Reviewers receive a pinned AO-owned evidence snapshot instead of the
+// worker worktree, which can change while a review is running.
 type agentLauncher struct {
 	reviewers  ports.ReviewerResolver
 	runtime    reviewerRuntime
@@ -397,6 +397,26 @@ func (l *agentLauncher) prepareInvocation(ctx context.Context, spec LaunchSpec) 
 func (l *agentLauncher) prepareIdleInvocation(spec LaunchSpec) (ports.ReviewInvocation, error) {
 	promptRoot := filepath.Join(l.dataDir, "prompts", string(spec.WorkerID), "reviewer")
 	systemPath := filepath.Join(promptRoot, "system.md")
+	workspacePath := strings.TrimSpace(spec.WorkspacePath)
+	hasRunningRun := false
+	for _, run := range spec.PreviousRuns {
+		if run.Status == domain.ReviewRunRunning {
+			hasRunningRun = true
+			break
+		}
+	}
+	if hasRunningRun && workspacePath == "" {
+		return ports.ReviewInvocation{}, errors.New("pinned evidence workspace is required to restore a running review")
+	}
+	if !hasRunningRun {
+		workspacePath = ""
+	}
+	if workspacePath == "" {
+		workspacePath = filepath.Join(l.dataDir, "review-workspaces", "idle", reviewerHandleID(spec.WorkerID))
+		if err := os.MkdirAll(workspacePath, 0o700); err != nil {
+			return ports.ReviewInvocation{}, fmt.Errorf("create idle reviewer workspace: %w", err)
+		}
+	}
 	systemPromptBase := reviewSystemPrompt()
 	if spec.NativeReviewSubmission {
 		systemPromptBase = nativeReviewSystemPrompt()
@@ -415,7 +435,7 @@ func (l *agentLauncher) prepareIdleInvocation(spec LaunchSpec) (ports.ReviewInvo
 		WorkerSessionID:  spec.WorkerID,
 		AgentSessionID:   spec.AgentSessionID,
 		Config:           spec.AgentConfig,
-		WorkspacePath:    spec.WorkspacePath,
+		WorkspacePath:    workspacePath,
 		DataDir:          l.dataDir,
 		RunFilePath:      l.runFile,
 		Prompt:           prompt,
@@ -508,7 +528,7 @@ func (l *agentLauncher) startReviewerChat(ctx context.Context, spec LaunchSpec, 
 	if spec.DeferInitialMessage {
 		prompt = ""
 	}
-	start := ReviewerChatStart{BatchID: spec.BatchID, ReviewID: spec.ReviewSessionID, WorkerID: spec.WorkerID, ProjectID: spec.ProjectID, Harness: profile.ReviewChatHarness(), Model: spec.AgentConfig.Model, Effort: spec.AgentConfig.Effort, DataDir: l.dataDir, WorkspacePath: spec.WorkspacePath, Env: l.runtimeEnv(ctx, spec, nil, nil), Prompt: prompt, SystemPrompt: string(systemPrompt), ProviderConversationID: providerID}
+	start := ReviewerChatStart{BatchID: spec.BatchID, ReviewID: spec.ReviewSessionID, WorkerID: spec.WorkerID, ProjectID: spec.ProjectID, Harness: profile.ReviewChatHarness(), Model: spec.AgentConfig.Model, Effort: spec.AgentConfig.Effort, DataDir: l.dataDir, WorkspacePath: inv.WorkspacePath, Env: l.runtimeEnv(ctx, spec, nil, nil), Prompt: prompt, SystemPrompt: string(systemPrompt), ProviderConversationID: providerID}
 	if restore {
 		providerID, err = l.chat.RestoreReviewChat(ctx, start)
 	} else {

@@ -1,5 +1,5 @@
-// Package review holds the core code-review logic: triggering a reviewer over a
-// worker's worktree, recording review runs, and accepting submitted results.
+// Package review holds the core code-review logic: triggering a reviewer over
+// pinned review evidence, recording review runs, and accepting submitted results.
 //
 // It is independent of any transport. The daemon's HTTP service
 // (internal/service/review) is a thin boundary over this engine today, and the
@@ -98,15 +98,60 @@ type Projects interface {
 	GetProject(ctx stdctx.Context, id string) (domain.ProjectRecord, bool, error)
 }
 
+// WorkspaceRepos resolves child repositories in workspace projects.
+type WorkspaceRepos interface {
+	ListWorkspaceRepos(ctx stdctx.Context, projectID string) ([]domain.WorkspaceRepoRecord, error)
+}
+
+// EvidenceStore captures and resolves the immutable source evidence for
+// a review run. Resolve verifies the content-addressed files before they are
+// passed to a reviewer or accepted as the basis for a verdict.
+type EvidenceStore interface {
+	Capture(ctx stdctx.Context, request EvidenceRequest) (domain.ReviewEvidencePlan, error)
+	Resolve(ctx stdctx.Context, plan domain.ReviewEvidencePlan) (EvidenceView, error)
+}
+
+// EvidenceRepository is one registered repository candidate in a
+// session workspace. RelativePath is empty for the root repository.
+type EvidenceRepository struct {
+	RelativePath string
+	OriginURL    string
+}
+
+// EvidenceRequest contains the provider-observed PR pins and registered
+// repository candidates used to capture one run's evidence.
+type EvidenceRequest struct {
+	RunID          string
+	RunPRURL       string
+	PRURL          string
+	WorkspaceRoot  string
+	Provider       string
+	Host           string
+	Repository     string
+	HeadRepository string
+	PRNumber       int
+	BaseSHA        string
+	TargetSHA      string
+	Repositories   []EvidenceRepository
+}
+
+// EvidenceView is an isolated tree snapshot plus its pinned diff.
+type EvidenceView struct {
+	WorkspacePath string
+	PatchPath     string
+}
+
 // Deps wires the engine.
 type Deps struct {
 	// HarnessUse, when set, is held across each reviewer launch.
-	HarnessUse HarnessUseGate
-	Store      Store
-	Sessions   Sessions
-	PRs        PRs
-	Projects   Projects
-	Launcher   Launcher
+	HarnessUse     HarnessUseGate
+	Store          Store
+	Sessions       Sessions
+	PRs            PRs
+	Projects       Projects
+	WorkspaceRepos WorkspaceRepos
+	Evidence       EvidenceStore
+	Launcher       Launcher
 	// ChatRecoveryDone gates operations that could mistake a recovering reviewer for an exited one.
 	ChatRecoveryDone <-chan struct{}
 	// ProjectDefaults holds daemon-wide default settings (e.g. AO_DEFAULT_REVIEWERS).
@@ -130,6 +175,8 @@ type Engine struct {
 	sessions               Sessions
 	prs                    PRs
 	projects               Projects
+	workspaceRepos         WorkspaceRepos
+	evidence               EvidenceStore
 	launcher               Launcher
 	clock                  func() time.Time
 	newID                  func() string
@@ -157,15 +204,17 @@ func New(d Deps) *Engine {
 		newID = uuid.NewString
 	}
 	return &Engine{
-		store:        d.Store,
-		harnessUse:   d.HarnessUse,
-		sessions:     d.Sessions,
-		prs:          d.PRs,
-		projects:     d.Projects,
-		launcher:     d.Launcher,
-		clock:        clock,
-		newID:        newID,
-		triggerLocks: make(map[domain.SessionID]*sync.Mutex),
+		store:          d.Store,
+		harnessUse:     d.HarnessUse,
+		sessions:       d.Sessions,
+		prs:            d.PRs,
+		projects:       d.Projects,
+		workspaceRepos: d.WorkspaceRepos,
+		evidence:       d.Evidence,
+		launcher:       d.Launcher,
+		clock:          clock,
+		newID:          newID,
+		triggerLocks:   make(map[domain.SessionID]*sync.Mutex),
 
 		chatRecoveryDone:       d.ChatRecoveryDone,
 		projectDefaults:        d.ProjectDefaults,
@@ -563,6 +612,18 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 			// trigger-time value also makes a running pass truthful in the API.
 			AutoInjectReview: worker.AutoInjectReview,
 		}
+		pr, foundPR := pullRequestForReviewState(prs, reviewState.PRURL)
+		if !foundPR {
+			err := fmt.Errorf("review evidence: tracked pull request %s is unavailable", reviewState.PRURL)
+			failErr := e.failRunningRestoredRuns(ctx, append(append([]domain.ReviewRun{}, restarted...), created...), err.Error())
+			return TriggerResult{}, errors.Join(err, failErr)
+		}
+		evidencePlan, evidenceErr := e.captureReviewEvidence(ctx, worker, pr, run.ID, run.PRURL)
+		if evidenceErr != nil {
+			failErr := e.failRunningRestoredRuns(ctx, append(append([]domain.ReviewRun{}, restarted...), created...), evidenceErr.Error())
+			return TriggerResult{}, errors.Join(evidenceErr, failErr)
+		}
+		run.EvidencePlan = &evidencePlan
 		var insertErr error
 		inserted := false
 		if source == domain.ReviewTriggerAuto {
@@ -678,7 +739,13 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 
 	queueRuns := append([]domain.ReviewRun{}, restarted...)
 	queueRuns = append(queueRuns, created...)
-	queue := reviewQueue(queueRuns)
+	queue, queueErr := e.reviewQueue(ctx, queueRuns)
+	if queueErr != nil {
+		if failErr := e.failRunningRestoredRuns(ctx, queueRuns, queueErr.Error()); failErr != nil {
+			return TriggerResult{}, errors.Join(queueErr, failErr)
+		}
+		return TriggerResult{}, queueErr
+	}
 	launchRun := queueRuns[0]
 	launchAgentSessionID := reviewRow.AgentSessionID
 	if hasConfigOverride || selectedMode == domain.ReviewerInterfaceChat {
@@ -702,7 +769,7 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 			return TriggerResult{}, failRuns(0, err)
 		}
 		defer releaseHarness()
-		if err := e.launcher.Preflight(ctx, harness, worker.Metadata.WorkspacePath, selectedMode); err != nil {
+		if err := e.launcher.Preflight(ctx, harness, queue[0].SnapshotPath, selectedMode); err != nil {
 			return TriggerResult{}, failRuns(0, fmt.Errorf("reviewer preflight: %w", err))
 		}
 		// A review owns one Chat controller. Stop it while its durable fence
@@ -1155,6 +1222,13 @@ func (e *Engine) restoreRecoverableChatReviewer(ctx stdctx.Context, review domai
 }
 
 func (e *Engine) restorePersistedChatReviewerLocked(ctx stdctx.Context, worker domain.SessionRecord, review domain.Review, previousRuns []domain.ReviewRun) (RestoreReviewerResult, error) {
+	workspacePath, evidenceErr := e.recoveryEvidenceWorkspace(ctx, previousRuns)
+	if evidenceErr != nil {
+		reason := fmt.Errorf("review evidence is unavailable during reviewer recovery: %w", evidenceErr)
+		stopErr := e.stopReviewChatWork(ctx, review)
+		failErr := e.failRunningRestoredRuns(ctx, previousRuns, reason.Error())
+		return RestoreReviewerResult{}, errors.Join(reason, stopErr, failErr)
+	}
 	if review.ReviewerHandleID != "" {
 		alive, err := e.launcher.Alive(ctx, review.ReviewerHandleID, review.ReviewerLaunchID)
 		if err != nil {
@@ -1191,7 +1265,7 @@ func (e *Engine) restorePersistedChatReviewerLocked(ctx stdctx.Context, worker d
 		return RestoreReviewerResult{}, err
 	}
 	defer releaseHarness()
-	launch, err := e.launcher.RestoreTerminal(ctx, LaunchSpec{ReviewSessionID: review.ID, LaunchID: launchID, PreviousReviewerHandleID: review.ReviewerHandleID, WorkerID: worker.ID, ProjectID: worker.ProjectID, ProjectEnv: projectEnv, Harness: review.Harness, WorkspacePath: worker.Metadata.WorkspacePath, AgentSessionID: review.AgentSessionID, ProviderConversationID: review.ProviderConversationID, PreviousRuns: previousRuns, InterfaceMode: review.InterfaceMode})
+	launch, err := e.launcher.RestoreTerminal(ctx, LaunchSpec{ReviewSessionID: review.ID, LaunchID: launchID, PreviousReviewerHandleID: review.ReviewerHandleID, WorkerID: worker.ID, ProjectID: worker.ProjectID, ProjectEnv: projectEnv, Harness: review.Harness, WorkspacePath: workspacePath, AgentSessionID: review.AgentSessionID, ProviderConversationID: review.ProviderConversationID, PreviousRuns: previousRuns, InterfaceMode: review.InterfaceMode})
 	if err != nil {
 		return RestoreReviewerResult{}, fmt.Errorf("restore reviewer: %w", err)
 	}
@@ -1251,6 +1325,23 @@ func (e *Engine) restoreReviewerLocked(
 	previousRuns := reviewRunsForHarness(runs, harness)
 	if !hasReview && len(previousRuns) == 0 {
 		return RestoreReviewerResult{}, nil
+	}
+	workspacePath, evidenceErr := e.recoveryEvidenceWorkspace(ctx, previousRuns)
+	if evidenceErr != nil {
+		reason := fmt.Errorf("review evidence is unavailable during reviewer recovery: %w", evidenceErr)
+		var stopErr error
+		if hasReview {
+			if reviewRow.InterfaceMode == domain.ReviewerInterfaceChat {
+				stopErr = e.stopReviewChatWork(ctx, reviewRow)
+			} else if reviewRow.ReviewerHandleID != "" {
+				stopErr = e.launcher.Destroy(ctx, reviewRow.ReviewerHandleID)
+				if stopErr == nil {
+					stopErr = e.store.ClearReviewerHandleByHarness(ctx, workerID, harness)
+				}
+			}
+		}
+		failErr := e.failRunningRestoredRuns(ctx, previousRuns, reason.Error())
+		return RestoreReviewerResult{}, errors.Join(reason, stopErr, failErr)
 	}
 	if hasReview && reviewRow.ReviewerHandleID != "" {
 		alive, err := e.launcher.Alive(ctx, reviewRow.ReviewerHandleID, reviewRow.ReviewerLaunchID)
@@ -1328,7 +1419,7 @@ func (e *Engine) restoreReviewerLocked(
 		ProjectEnv:               projectEnv,
 		Harness:                  harness,
 		AgentConfig:              config,
-		WorkspacePath:            worker.Metadata.WorkspacePath,
+		WorkspacePath:            workspacePath,
 		AgentSessionID:           agentSessionID,
 		RequireNativeHistory:     harness == domain.ReviewerCodex && strings.TrimSpace(agentSessionID) != "",
 		PreviousRuns:             previousRuns,
@@ -1362,6 +1453,26 @@ func (e *Engine) restoreReviewerLocked(
 		return RestoreReviewerResult{}, err
 	}
 	return RestoreReviewerResult{ReviewerHandleID: launch.HandleID, Restored: true}, nil
+}
+
+// recoveryEvidenceWorkspace verifies the exact persisted evidence for every
+// run that can still submit a result. An idle restored reviewer gets no source
+// workspace; its launcher creates an AO-owned empty directory.
+func (e *Engine) recoveryEvidenceWorkspace(ctx stdctx.Context, runs []domain.ReviewRun) (string, error) {
+	var running []domain.ReviewRun
+	for _, run := range runs {
+		if run.Status == domain.ReviewRunRunning {
+			running = append(running, run)
+		}
+	}
+	if len(running) == 0 {
+		return "", nil
+	}
+	queue, err := e.reviewQueue(ctx, running)
+	if err != nil {
+		return "", err
+	}
+	return queue[0].SnapshotPath, nil
 }
 
 func (e *Engine) failRunningRestoredRuns(ctx stdctx.Context, runs []domain.ReviewRun, body string) error {
@@ -1445,6 +1556,115 @@ func reviewRunsForReview(runs []domain.ReviewRun, reviewID string) []domain.Revi
 	return out
 }
 
+func pullRequestForReviewState(prs []domain.PullRequest, prURL string) (domain.PullRequest, bool) {
+	for _, pr := range prs {
+		if pr.URL == prURL || pr.URLAlias == prURL || pr.HTMLURL == prURL {
+			return pr, true
+		}
+	}
+	want, wantErr := domain.ParseChangeRequestURL(prURL)
+	if wantErr != nil {
+		return domain.PullRequest{}, false
+	}
+	for _, pr := range prs {
+		for _, candidate := range []string{pr.URL, pr.URLAlias, pr.HTMLURL} {
+			got, err := domain.ParseChangeRequestURL(candidate)
+			if err == nil && got.Key() == want.Key() {
+				return pr, true
+			}
+		}
+	}
+	return domain.PullRequest{}, false
+}
+
+func (e *Engine) captureReviewEvidence(ctx stdctx.Context, worker domain.SessionRecord, pr domain.PullRequest, runID, runPRURL string) (domain.ReviewEvidencePlan, error) {
+	if e.evidence == nil {
+		return domain.ReviewEvidencePlan{}, errors.New("review evidence store is unavailable; refusing to launch an unpinned review")
+	}
+	if e.projects == nil {
+		return domain.ReviewEvidencePlan{}, errors.New("review evidence project resolver is unavailable")
+	}
+	project, found, err := e.projects.GetProject(ctx, string(worker.ProjectID))
+	if err != nil {
+		return domain.ReviewEvidencePlan{}, fmt.Errorf("resolve review repository: %w", err)
+	}
+	if !found {
+		return domain.ReviewEvidencePlan{}, fmt.Errorf("review evidence: project %s is unavailable", worker.ProjectID)
+	}
+	originURL := project.Config.CanonicalRepoURL
+	if originURL == "" {
+		originURL = project.RepoOriginURL
+	}
+	repositories := []EvidenceRepository{{OriginURL: originURL}}
+	if e.workspaceRepos != nil {
+		children, err := e.workspaceRepos.ListWorkspaceRepos(ctx, string(worker.ProjectID))
+		if err != nil {
+			return domain.ReviewEvidencePlan{}, fmt.Errorf("resolve child review repositories: %w", err)
+		}
+		for _, child := range children {
+			if child.GitStatus == domain.GitStatusNeedsInit {
+				continue
+			}
+			repositories = append(repositories, EvidenceRepository{RelativePath: child.RelativePath, OriginURL: child.RepoOriginURL})
+		}
+	}
+	prURL := pr.URL
+	if prURL == "" {
+		prURL = pr.HTMLURL
+	}
+	canonicalPRURL := ""
+	for _, candidate := range []string{pr.HTMLURL, pr.URLAlias, pr.URL} {
+		if ref, parseErr := domain.ParseChangeRequestURL(candidate); parseErr == nil {
+			canonicalPRURL = ref.URL
+			break
+		}
+	}
+	if canonicalPRURL == "" {
+		return domain.ReviewEvidencePlan{}, fmt.Errorf("review evidence: tracked pull request %s has no canonical provider URL", prURL)
+	}
+	request := EvidenceRequest{
+		RunID: runID, RunPRURL: runPRURL, PRURL: canonicalPRURL, WorkspaceRoot: worker.Metadata.WorkspacePath,
+		Provider: pr.Provider, Host: pr.Host, Repository: pr.Repo, HeadRepository: pr.HeadRepo, PRNumber: pr.Number,
+		BaseSHA: pr.BaseSHA, TargetSHA: pr.HeadSHA, Repositories: repositories,
+	}
+	plan, err := e.evidence.Capture(ctx, request)
+	if err != nil {
+		return domain.ReviewEvidencePlan{}, fmt.Errorf("capture immutable evidence for %s: %w", prURL, err)
+	}
+	if !plan.MatchesRun(domain.ReviewRun{ID: runID, PRURL: request.RunPRURL, TargetSHA: pr.HeadSHA}) {
+		return domain.ReviewEvidencePlan{}, fmt.Errorf("review evidence: capture returned an incomplete or mismatched plan for run %s", runID)
+	}
+	return plan, nil
+}
+
+func (e *Engine) reviewQueue(ctx stdctx.Context, runs []domain.ReviewRun) ([]ports.ReviewTask, error) {
+	if len(runs) == 0 {
+		return nil, errors.New("review evidence: cannot launch an empty review queue")
+	}
+	if e.evidence == nil {
+		return nil, errors.New("review evidence store is unavailable; refusing to launch an unpinned review")
+	}
+	queue := make([]ports.ReviewTask, 0, len(runs))
+	for _, run := range runs {
+		if run.EvidencePlan == nil {
+			return nil, fmt.Errorf("review evidence: run %s has no persisted immutable evidence plan", run.ID)
+		}
+		plan := *run.EvidencePlan
+		if !plan.MatchesRun(run) {
+			return nil, fmt.Errorf("review evidence: run %s does not match its persisted evidence plan", run.ID)
+		}
+		view, err := e.evidence.Resolve(ctx, plan)
+		if err != nil {
+			return nil, fmt.Errorf("resolve immutable evidence for run %s: %w", run.ID, err)
+		}
+		queue = append(queue, ports.ReviewTask{
+			RunID: run.ID, PRURL: run.PRURL, TargetSHA: run.TargetSHA,
+			Evidence: plan, SnapshotPath: view.WorkspacePath, PatchPath: view.PatchPath,
+		})
+	}
+	return queue, nil
+}
+
 // cancelStaleRunningRuns fails this reviewer's running passes when its pane is
 // gone. It is scoped to one reviewer so a dead pane cannot cancel another
 // reviewer that is still working on the same worker.
@@ -1489,6 +1709,10 @@ func reviewLaunchSpec(
 	launchID string,
 	nativeReviewSubmission bool,
 ) LaunchSpec {
+	workspacePath := ""
+	if index >= 0 && index < len(queue) {
+		workspacePath = queue[index].SnapshotPath
+	}
 	return LaunchSpec{
 		RunID:                  run.ID,
 		BatchID:                run.BatchID,
@@ -1498,7 +1722,7 @@ func reviewLaunchSpec(
 		ProjectID:              worker.ProjectID,
 		Harness:                harness,
 		AgentConfig:            config,
-		WorkspacePath:          worker.Metadata.WorkspacePath,
+		WorkspacePath:          workspacePath,
 		AgentSessionID:         agentSessionID,
 		PreviousRuns:           nil,
 		PRURL:                  run.PRURL,
@@ -1507,18 +1731,6 @@ func reviewLaunchSpec(
 		ReviewIndex:            index,
 		NativeReviewSubmission: nativeReviewSubmission,
 	}
-}
-
-func reviewQueue(runs []domain.ReviewRun) []ports.ReviewTask {
-	queue := make([]ports.ReviewTask, 0, len(runs))
-	for _, run := range runs {
-		queue = append(queue, ports.ReviewTask{
-			RunID:     run.ID,
-			PRURL:     run.PRURL,
-			TargetSHA: run.TargetSHA,
-		})
-	}
-	return queue
 }
 
 // secondOpinionWanted reports whether an explicit manual override makes an
