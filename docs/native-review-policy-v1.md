@@ -237,9 +237,13 @@ Completion is separate from findings and provider verdicts:
 - `failed` means the assessment process failed.
 - `unverifiable` means identity, evidence, or comparison could not be trusted.
 
-The submission verdict must agree with blocking findings: `approved` is invalid
-when the assessment contains any `blocking` finding. `changes_requested` may
-accompany blocking findings.
+An `approved` submission requires a `complete` assessment and cannot contain a
+current `blocking` or `hold` finding. A server-issued prior blocker or hold in
+`retained` or `reopened` state, or any prior in `held` state, also prevents
+approval. Owner-authorized deferral continues to use the pinned deferral policy.
+In server-selected legacy mode, the existing result without an assessment
+remains valid. `changes_requested` may accompany incomplete assessments and
+blocking findings.
 
 Coverage units explicitly record `checked`, `gap`, or `unknown`; gaps and
 unknowns carry a reason. Prior finding IDs are server-issued and every open or

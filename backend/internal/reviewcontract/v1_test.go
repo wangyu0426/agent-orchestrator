@@ -528,6 +528,13 @@ func TestIncompleteFailedAndUnverifiableReviewsAreTypedSeparately(t *testing.T) 
 			if err := ValidateAssessment(authority, &assessment); err != nil {
 				t.Fatal(err)
 			}
+			approved := Submission{RunID: authority.RunID, Verdict: "approved", Assessment: ptr(assessment)}
+			assertCode(t, approved.Validate(map[string]RunAuthority{authority.RunID: authority}), CodeIncomplete)
+
+			changesRequested := Submission{RunID: authority.RunID, Verdict: "changes_requested", Assessment: ptr(assessment)}
+			if err := changesRequested.Validate(map[string]RunAuthority{authority.RunID: authority}); err != nil {
+				t.Fatalf("changes_requested with %s assessment was rejected: %v", completion, err)
+			}
 		})
 	}
 
@@ -621,6 +628,60 @@ func TestApprovedSubmissionCannotContainBlockingFinding(t *testing.T) {
 			t.Fatalf("approved verdict with advisory finding was rejected: %v", err)
 		}
 	})
+
+	t.Run("approved rejects hold", func(t *testing.T) {
+		authority := testAuthority()
+		assessment := testAssessment(t, authority)
+		assessment.Consistency = ConsistencyUncertain
+		assessment.Findings = []Finding{{
+			ID: "uncertain-1", RuleID: RuleCorrectness, CoverageUnitID: "component:review-contract",
+			Origin: OriginUnknown, Disposition: ApprovalHold, RepairAuthorization: RepairNone,
+			OwnerAttention: AttentionNone, Obligation: ObligationDisputed, Consequence: ConsequenceS4,
+			Reachability: ReachUnknown, EvidenceStrength: EvidenceIncomparable, Urgency: UrgencyNone,
+			Deferrability: DeferralUnresolved,
+			Claim:         SemanticClaim{Title: "Impact could not be compared", UncertaintyReason: "Baseline input differs."},
+			EvidenceIDs:   []string{},
+		}}
+		if err := ValidateAssessment(authority, &assessment); err != nil {
+			t.Fatalf("complete assessment with explicit hold was rejected: %v", err)
+		}
+		submission := Submission{RunID: authority.RunID, Verdict: "approved", Assessment: ptr(assessment)}
+		assertCode(t, submission.Validate(map[string]RunAuthority{authority.RunID: authority}), CodeInvalidClassification)
+	})
+
+	t.Run("legacy approved result without assessment", func(t *testing.T) {
+		authority := testAuthority()
+		authority.Mode = RunModeLegacy
+		submission := Submission{RunID: authority.RunID, Verdict: "approved"}
+		if err := submission.Validate(map[string]RunAuthority{authority.RunID: authority}); err != nil {
+			t.Fatalf("legacy approved result without assessment was rejected: %v", err)
+		}
+	})
+}
+
+func TestApprovedSubmissionCannotRetainOrReopenPriorBlockerOrHold(t *testing.T) {
+	for _, disposition := range []ApprovalDisposition{ApprovalBlocking, ApprovalHold} {
+		for _, transition := range []PriorTransition{PriorRetained, PriorReopened, PriorHeld} {
+			t.Run(string(disposition)+"/"+string(transition), func(t *testing.T) {
+				authority := testAuthority()
+				authority.PriorFindings = []PriorFindingAuthority{{ID: "F-19", Disposition: disposition, RuleID: RuleCorrectness}}
+				assessment := testAssessment(t, authority)
+				prior := PriorFinding{ID: "F-19", Transition: transition}
+				switch transition {
+				case PriorReopened:
+					prior.EvidenceIDs = []string{"entry"}
+				case PriorHeld:
+					prior.Reason = "The prior obligation remains unresolved."
+				}
+				assessment.Prior = []PriorFinding{prior}
+				if err := ValidateAssessment(authority, &assessment); err != nil {
+					t.Fatalf("valid unresolved prior state was rejected before verdict validation: %v", err)
+				}
+				submission := Submission{RunID: authority.RunID, Verdict: "approved", Assessment: ptr(assessment)}
+				assertCode(t, submission.Validate(map[string]RunAuthority{authority.RunID: authority}), CodeInvalidClassification)
+			})
+		}
+	}
 }
 
 func TestPriorBlockerCannotDisappearOrBecomeAdvisory(t *testing.T) {

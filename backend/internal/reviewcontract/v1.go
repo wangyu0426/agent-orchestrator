@@ -1467,13 +1467,31 @@ func hasSourcePathAtHead(ids []string, refs map[string]EvidenceReference, role E
 	return false
 }
 
-func validateSubmissionVerdict(verdict string, assessment *Assessment, fieldPath string) error {
+func validateSubmissionVerdict(verdict string, authority RunAuthority, assessment *Assessment, fieldPath string) error {
 	if verdict != "approved" || assessment == nil {
 		return nil
 	}
+	if assessment.Completion != CompletionComplete {
+		return invalid(CodeIncomplete, fieldPath+".assessment.completion", "approved verdict requires a complete review assessment")
+	}
 	for i, finding := range assessment.Findings {
-		if finding.Disposition == ApprovalBlocking {
+		switch finding.Disposition {
+		case ApprovalBlocking:
 			return invalid(CodeInvalidClassification, fmt.Sprintf("%s.assessment.findings[%d].disposition", fieldPath, i), "approved verdict cannot contain a blocking finding")
+		case ApprovalHold:
+			return invalid(CodeInvalidClassification, fmt.Sprintf("%s.assessment.findings[%d].disposition", fieldPath, i), "approved verdict cannot contain a held finding")
+		}
+	}
+	priorDispositions := make(map[string]ApprovalDisposition, len(authority.PriorFindings))
+	for _, prior := range authority.PriorFindings {
+		priorDispositions[prior.ID] = prior.Disposition
+	}
+	for i, prior := range assessment.Prior {
+		previous := priorDispositions[prior.ID]
+		retainsPriorBlock := (prior.Transition == PriorRetained || prior.Transition == PriorReopened) &&
+			(previous == ApprovalBlocking || previous == ApprovalHold)
+		if prior.Transition == PriorHeld || retainsPriorBlock {
+			return invalid(CodeInvalidClassification, fmt.Sprintf("%s.assessment.prior[%d].transition", fieldPath, i), "approved verdict cannot retain, reopen, or hold a prior blocking or held finding")
 		}
 	}
 	return nil
@@ -1492,7 +1510,7 @@ func (s Submission) Validate(authorities map[string]RunAuthority) error {
 		if err := ValidateAssessment(authority, s.Assessment); err != nil {
 			return err
 		}
-		return validateSubmissionVerdict(s.Verdict, s.Assessment, "submission")
+		return validateSubmissionVerdict(s.Verdict, authority, s.Assessment, "submission")
 	}
 	if s.RunID != "" || s.Assessment != nil || s.Verdict != "" {
 		return invalid(CodeInvalidSchema, "submission", "batch cannot also contain single-submission fields")
@@ -1513,7 +1531,7 @@ func (s Submission) Validate(authorities map[string]RunAuthority) error {
 		if err := ValidateAssessment(authority, item.Assessment); err != nil {
 			return fmt.Errorf("batch item %s: %w", item.RunID, err)
 		}
-		if err := validateSubmissionVerdict(item.Verdict, item.Assessment, fmt.Sprintf("submission.reviews[%d]", i)); err != nil {
+		if err := validateSubmissionVerdict(item.Verdict, authority, item.Assessment, fmt.Sprintf("submission.reviews[%d]", i)); err != nil {
 			return fmt.Errorf("batch item %s: %w", item.RunID, err)
 		}
 	}
