@@ -713,7 +713,7 @@ func TestLauncherRestoreTerminalStartsIdlePane(t *testing.T) {
 	if reviewer.gotInv.DataDir != dataDir {
 		t.Fatalf("restore invocation data dir = %q, want %q", reviewer.gotInv.DataDir, dataDir)
 	}
-	if got := reviewer.gotInv.WorkspacePath; !strings.HasPrefix(got, filepath.Join(dataDir, "review-workspaces", "idle")) || got == spec.WorkspacePath {
+	if got := reviewer.gotInv.WorkspacePath; !strings.HasPrefix(got, filepath.Join(dataDir, "review-workspaces", "setup")) || got == spec.WorkspacePath {
 		t.Fatalf("idle reviewer workspace = %q, want AO-owned neutral path outside the worker workspace", got)
 	}
 }
@@ -908,7 +908,7 @@ func TestLauncherSpawnRunsReviewerPreLaunch(t *testing.T) {
 	}
 }
 
-func TestLauncherTerminalPreLaunchUsesWritablePinnedWorkspaceAndRestoresIt(t *testing.T) {
+func TestLauncherTerminalPreLaunchUsesWritableSetupWorkspaceAndRestoresIt(t *testing.T) {
 	repo := createEvidenceRepo(t, filepath.Join(t.TempDir(), "repo"), "https://github.com/acme/widget.git", "src.go")
 	store := newTestGitReviewEvidenceStore(t)
 	dataDir := filepath.Dir(filepath.Dir(store.root))
@@ -960,8 +960,8 @@ func TestLauncherTerminalPreLaunchUsesWritablePinnedWorkspaceAndRestoresIt(t *te
 		t.Fatalf("Spawn: %v", err)
 	}
 	writablePath := reviewer.gotPre.WorkspacePath
-	if writablePath == view.WorkspacePath || !strings.HasPrefix(writablePath, filepath.Join(dataDir, "review-workspaces", "runs")) {
-		t.Fatalf("prelaunch workspace = %q, want an AO-owned copy separate from %q", writablePath, view.WorkspacePath)
+	if writablePath == view.WorkspacePath || !strings.HasPrefix(writablePath, filepath.Join(dataDir, "review-workspaces", "setup")) {
+		t.Fatalf("prelaunch workspace = %q, want an AO-owned setup directory separate from %q", writablePath, view.WorkspacePath)
 	}
 	if rt.createCfg.WorkspacePath != writablePath {
 		t.Fatalf("runtime workspace = %q, want prelaunch workspace %q", rt.createCfg.WorkspacePath, writablePath)
@@ -969,8 +969,8 @@ func TestLauncherTerminalPreLaunchUsesWritablePinnedWorkspaceAndRestoresIt(t *te
 	if _, err := os.Stat(hookPath); err != nil {
 		t.Fatalf("adapter hook was not written: %v", err)
 	}
-	if got, err := os.ReadFile(filepath.Join(writablePath, "src.go")); err != nil || string(got) != "review target\n" {
-		t.Fatalf("writable workspace source = %q err=%v, want captured target", got, err)
+	if _, err := os.Stat(filepath.Join(writablePath, "src.go")); !os.IsNotExist(err) {
+		t.Fatalf("writable setup workspace contains review source: err=%v", err)
 	}
 	if got, err := os.ReadFile(filepath.Join(view.WorkspacePath, "src.go")); err != nil || string(got) != "review target\n" {
 		t.Fatalf("immutable snapshot source = %q err=%v, want captured target", got, err)
@@ -1008,6 +1008,15 @@ func TestLauncherTerminalPreLaunchUsesWritablePinnedWorkspaceAndRestoresIt(t *te
 	}
 	if _, err := store.Resolve(context.Background(), plan); err != nil {
 		t.Fatalf("immutable evidence changed after prelaunch and recovery: %v", err)
+	}
+	if err := launcher.Destroy(context.Background(), "ptyhost-v1:review-mer-1"); err != nil {
+		t.Fatalf("Destroy: %v", err)
+	}
+	if rt.destroyed != "ptyhost-v1:review-mer-1" {
+		t.Fatalf("destroyed runtime handle = %q, want persisted versioned handle", rt.destroyed)
+	}
+	if _, err := os.Stat(writablePath); !os.IsNotExist(err) {
+		t.Fatalf("reviewer teardown retained its setup workspace: err=%v", err)
 	}
 }
 

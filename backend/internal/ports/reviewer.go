@@ -134,7 +134,7 @@ type ReviewInvocation struct {
 	// Config carries the reviewer's resolved agent configuration override.
 	Config domain.AgentConfig
 	// WorkspacePath is the reviewer process working directory. Pinned terminal
-	// reviews use a writable AO-owned copy for adapter setup; ReviewQueue retains
+	// reviews use a writable AO-owned setup directory; ReviewQueue retains
 	// the canonical immutable snapshot and diff paths used as evidence.
 	WorkspacePath string
 	// DataDir is AO's owned state root. Reviewer prelaunch hooks may use it for
