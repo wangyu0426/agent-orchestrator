@@ -343,8 +343,8 @@ const (
 type Allowances struct {
 	InitialPackets       *int `json:"initialPackets,omitempty"`
 	InitialFindings      *int `json:"initialFindings,omitempty"`
-	LateRepairPackets    *int `json:"lateRepairPackets,omitempty"`
-	LateRepairFindingIDs *int `json:"lateRepairFindingIds,omitempty"`
+	LateRepairPackets    *int `json:"lateRepairPackets,omitempty"`    // Reserved until server-owned PR packet accounting is available.
+	LateRepairFindingIDs *int `json:"lateRepairFindingIds,omitempty"` // Enforced per assessment by the v1 reference validator.
 	PacketSize           *int `json:"packetSize,omitempty"`
 }
 
@@ -417,6 +417,7 @@ type RunAuthority struct {
 type PriorFindingAuthority struct {
 	ID          string
 	Disposition ApprovalDisposition
+	RuleID      RuleID
 }
 
 // Submission is the optional versioned assessment extension for the existing
@@ -458,10 +459,15 @@ type CoverageUnit struct {
 
 // PriorFinding records the transition and evidence for a server-issued finding ID.
 type PriorFinding struct {
-	ID          string          `json:"id"`
-	Transition  PriorTransition `json:"transition"`
-	EvidenceIDs []string        `json:"evidenceIds,omitempty"`
-	Reason      string          `json:"reason,omitempty"`
+	ID                string          `json:"id"`
+	Transition        PriorTransition `json:"transition"`
+	EvidenceIDs       []string        `json:"evidenceIds,omitempty"`
+	Reason            string          `json:"reason,omitempty"`
+	DeferralPolicyID  string          `json:"deferralPolicyId,omitempty"`
+	DeferralPredicate string          `json:"deferralPredicate,omitempty"`
+	Containment       string          `json:"containment,omitempty"`
+	DeferralExpiry    string          `json:"deferralExpiry,omitempty"`
+	AccountableRole   string          `json:"accountableRole,omitempty"`
 }
 
 // Finding keeps approval, repair, attention, impact, reach, and evidence decisions separate.
@@ -875,12 +881,17 @@ func validateRepairScope(boundary *RepairBoundary, scope *RepairScope, evidenceI
 }
 
 func (p Policy) deferral(id string, rule RuleID) bool {
-	for _, deferral := range p.Deferrals {
+	return p.findDeferral(id, rule) != nil
+}
+
+func (p Policy) findDeferral(id string, rule RuleID) *DeferralPolicy {
+	for i := range p.Deferrals {
+		deferral := &p.Deferrals[i]
 		if deferral.ID == id && containsRule(deferral.RuleIDs, rule) {
-			return true
+			return deferral
 		}
 	}
-	return false
+	return nil
 }
 
 func (p Policy) attentionRule(id string, rule RuleID, level Attention) *AttentionRule {
@@ -947,7 +958,7 @@ func ValidateAssessment(authority RunAuthority, assessment *Assessment) error {
 	if !validCompletion(assessment.Completion) || !validConsistency(assessment.Consistency) {
 		return invalid(CodeInvalidSchema, "assessment.completion", "completion and consistency must use the version 1 enums")
 	}
-	if err := validatePrior(authority.PriorFindings, assessment.Prior, assessment.Findings); err != nil {
+	if err := validatePrior(authority.Policy, authority.PriorFindings, assessment.Prior, assessment.Findings); err != nil {
 		return err
 	}
 	refs, err := validateEvidence(authority.Policy, assessment)
@@ -972,7 +983,7 @@ func ValidateAssessment(authority RunAuthority, assessment *Assessment) error {
 	return nil
 }
 
-func validatePrior(authority []PriorFindingAuthority, submitted []PriorFinding, findings []Finding) error {
+func validatePrior(policy Policy, authority []PriorFindingAuthority, submitted []PriorFinding, findings []Finding) error {
 	allowed := make(map[string]PriorFindingAuthority, len(authority))
 	for _, prior := range authority {
 		if prior.ID == "" {
@@ -1000,6 +1011,17 @@ func validatePrior(authority []PriorFindingAuthority, submitted []PriorFinding, 
 		if (prior.Transition == PriorResolved || prior.Transition == PriorReopened) && len(prior.EvidenceIDs) == 0 {
 			return invalid(CodeMissingEvidence, p+".evidenceIds", "resolution and reopening require current evidence")
 		}
+		if prior.Transition == PriorDeferred {
+			deferral := policy.findDeferral(prior.DeferralPolicyID, previous.RuleID)
+			if deferral == nil || prior.DeferralPredicate != deferral.Predicate || prior.Containment != deferral.Containment || prior.DeferralExpiry != deferral.ExpiryEvent || prior.AccountableRole != deferral.AccountableRole {
+				return invalid(CodeAuthorityMismatch, p+".deferralPolicyId", "deferred prior finding must match an owner-approved deferral policy and its predicate, containment, expiry, and accountable role")
+			}
+			if prior.Reason == "" || len(prior.EvidenceIDs) == 0 {
+				return invalid(CodeMissingEvidence, p, "deferred prior finding requires an applicability reason and current evidence")
+			}
+		} else if prior.DeferralPolicyID != "" || prior.DeferralPredicate != "" || prior.Containment != "" || prior.DeferralExpiry != "" || prior.AccountableRole != "" {
+			return invalid(CodeInvalidSchema, p, "deferral details are valid only for a deferred prior finding")
+		}
 		if prior.Transition == PriorHeld && prior.Reason == "" {
 			return invalid(CodeMissingEvidence, p+".reason", "held prior finding requires a reason")
 		}
@@ -1026,7 +1048,7 @@ func validatePriorEvidence(authority []PriorFindingAuthority, submitted []PriorF
 		if err := requireEvidenceIDs(prior.EvidenceIDs, refs, fmt.Sprintf("assessment.prior[%d].evidenceIds", i)); err != nil {
 			return err
 		}
-		if prior.Transition != PriorResolved && prior.Transition != PriorReopened {
+		if prior.Transition != PriorResolved && prior.Transition != PriorReopened && prior.Transition != PriorDeferred {
 			continue
 		}
 		if previous[prior.ID].Disposition != ApprovalBlocking {
@@ -1134,6 +1156,7 @@ func validateCoverage(required []string, targetSHA string, assessment *Assessmen
 func validateFindings(policy Policy, assessment *Assessment, refs map[string]EvidenceReference) error {
 	selected := policy.selectedRules()
 	seen := map[string]struct{}{}
+	lateRepairFindingIDs := 0
 	for i, finding := range assessment.Findings {
 		p := fmt.Sprintf("assessment.findings[%d]", i)
 		if finding.ID == "" || finding.CoverageUnitID == "" || finding.Claim.Title == "" {
@@ -1146,6 +1169,9 @@ func validateFindings(policy Policy, assessment *Assessment, refs map[string]Evi
 			return invalid(CodeInvalidSchema, p+".id", "duplicate finding id")
 		}
 		seen[finding.ID] = struct{}{}
+		if finding.RepairAuthorization == RepairLateBounded {
+			lateRepairFindingIDs++
+		}
 		if !hasCoverageUnit(assessment.Coverage, finding.CoverageUnitID) {
 			return invalid(CodeAuthorityMismatch, p+".coverageUnitId", "finding must belong to a declared coverage unit")
 		}
@@ -1173,6 +1199,9 @@ func validateFindings(policy Policy, assessment *Assessment, refs map[string]Evi
 		if err := validateDisposition(policy, assessment.TargetSHA, finding, refs, p); err != nil {
 			return err
 		}
+	}
+	if lateRepairFindingIDs > 0 && (policy.PerPRAllowances.LateRepairFindingIDs == nil || lateRepairFindingIDs > *policy.PerPRAllowances.LateRepairFindingIDs) {
+		return invalid(CodeAuthorityMismatch, "assessment.findings", "late-repair finding IDs exceed the owner-configured per-assessment limit")
 	}
 	return nil
 }
@@ -1255,7 +1284,10 @@ func validateFindingEvidence(policy Policy, targetSHA string, finding Finding, r
 			return err
 		}
 	}
-	if finding.RuleID == RuleRegression && finding.EvidenceStrength != EvidencePairedRegression {
+	if finding.Comparison != nil && finding.EvidenceStrength != EvidencePairedRegression {
+		return invalid(CodeInvalidSchema, p+".comparison", "comparison evidence requires paired regression strength")
+	}
+	if finding.RuleID == RuleRegression && finding.Disposition == ApprovalBlocking && finding.EvidenceStrength != EvidencePairedRegression {
 		return invalid(CodeMissingEvidence, p+".comparison", "regression claims require comparable baseline and target evidence")
 	}
 	if finding.EvidenceStrength == EvidenceUnsupported || finding.EvidenceStrength == EvidenceAnchoredIncomplete || finding.EvidenceStrength == EvidenceIncomparable {
@@ -1322,8 +1354,8 @@ func validateDisposition(policy Policy, targetSHA string, finding Finding, refs 
 		if err := validateRepairScope(boundary, finding.RepairScope, finding.EvidenceIDs, refs, targetSHA, p+".repairScope"); err != nil {
 			return err
 		}
-		if finding.RepairAuthorization == RepairLateBounded && (policy.PerPRAllowances.LateRepairPackets == nil || *policy.PerPRAllowances.LateRepairPackets <= 0 || policy.PerPRAllowances.LateRepairFindingIDs == nil || *policy.PerPRAllowances.LateRepairFindingIDs <= 0) {
-			return invalid(CodeAuthorityMismatch, p+".repairAuthorization", "late repair is unavailable without an owner-configured per-PR allowance")
+		if finding.RepairAuthorization == RepairLateBounded && (policy.PerPRAllowances.LateRepairFindingIDs == nil || *policy.PerPRAllowances.LateRepairFindingIDs <= 0) {
+			return invalid(CodeAuthorityMismatch, p+".repairAuthorization", "late repair is unavailable without a positive owner-configured finding-ID allowance")
 		}
 		if finding.RepairAuthorization == RepairLateBounded && finding.Origin != OriginLateDiscovery && finding.Origin != OriginUnknown {
 			return invalid(CodeAuthorityMismatch, p+".repairAuthorization", "late repair applies only to late or unknown-origin findings")

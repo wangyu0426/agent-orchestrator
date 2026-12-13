@@ -140,12 +140,14 @@ name a repair boundary enumerated by owner policy and include concrete files
 and an estimated changed-line count. Every proposed file must match an owner
 allow pattern, avoid forbidden patterns, fit the configured file and line
 limits, and have a target-head repair span. Patterns use repository-relative
-`path.Match` syntax. A regression claim must
-include baseline and target spans and a paired comparison with the same input,
-oracle, fixture, and environment digests. Trusted observation pairs also bind
-to a policy-approved producer receipt over that exact comparison. Missing or
-incomparable evidence remains uncertainty; it cannot be promoted to a blocker
-with repair authority by a severity label.
+`path.Match` syntax. A blocking regression claim must include baseline and
+target spans and a paired comparison with the same input, oracle, fixture, and
+environment digests. Trusted observation pairs also bind to a policy-approved
+producer receipt over that exact comparison. A held or unverifiable regression
+may omit the comparison when the baseline is incomparable, but it must record
+`incomparable` evidence strength and an uncertainty reason. Missing or
+incomparable evidence cannot be promoted to a blocker with repair authority by
+a severity label.
 
 ## Independent finding decisions
 
@@ -180,6 +182,20 @@ expiry event, and accountable role. Owner-attention proposals must cite an
 owner-attention policy entry with required evidence and accountable role. A
 consequence label alone cannot create an attention rule.
 
+The v1 reference validator counts `late_bounded_local` finding IDs within one
+assessment against `LateRepairFindingIDs`; it rejects an assessment over that
+limit. This is an assessment-level check and does not claim to enforce a
+cumulative PR-wide ID budget across multiple assessments.
+
+`LateRepairPackets` is recorded but is not an active authority in v1 because
+`RunAuthority` has no server-owned PR identity or durable packet ledger. For a
+future activation, one accepted top-level submission for one PR is one packet;
+a batch of review items in that submission counts as the same packet, and late
+finding IDs count across the whole batch. The server must supply and persist
+the PR identity and prior packet/ID usage before enforcing those cumulative
+limits. A positive `LateRepairPackets` value alone does not authorize a late
+repair.
+
 Late-repair and packet-size allowances are configurable per PR. The values
 `one late packet`, `three finding IDs`, and `three packet obligations` are
 candidate shadow settings from the design basis only. They are not encoded as
@@ -199,7 +215,10 @@ Completion is separate from findings and provider verdicts:
 
 Coverage units explicitly record `checked`, `gap`, or `unknown`; gaps and
 unknowns carry a reason. Prior finding IDs are server-issued and every open or
-held prior ID must remain represented. Absence is not resolution.
+held prior ID must remain represented. Absence is not resolution. A deferred
+prior finding must carry the server-known rule ID and match an owner-approved
+deferral policy's ID, predicate, containment, expiry, and accountable role; it
+also requires an applicability reason and current evidence.
 
 Legacy mode permits a legacy result without an assessment. Strict mode is
 selected by the server before launch and requires the versioned assessment; a
@@ -234,5 +253,6 @@ invalid classification, stale policy/acceptance/plan/run identities,
 malicious PR policy source, advisory-only and mixed findings, incomplete and
 unverifiable assessments, independent consequence/attention labels, small
 mandatory breaches, reachability and deferral uncertainty, unsupported and
-incomparable evidence, prior ID preservation, strict-mode downgrade attempts,
-and single/batch JSON round trips.
+incomparable evidence, prior ID preservation and owner-authorized deferrals,
+late-repair finding-ID limits, strict-mode downgrade attempts, and single/batch
+JSON round trips.

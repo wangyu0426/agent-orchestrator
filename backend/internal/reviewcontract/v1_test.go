@@ -247,6 +247,28 @@ func TestRegressionRequiresComparablePairedEvidence(t *testing.T) {
 	assertCode(t, ValidateAssessment(authority, &assessment), CodeInvalidReference)
 }
 
+func TestHeldIncomparableRegressionDoesNotRequireComparison(t *testing.T) {
+	authority := testAuthority()
+	assessment := testAssessment(t, authority)
+	finding := testBlocker()
+	finding.RuleID = RuleRegression
+	finding.Obligation = ObligationDisputed
+	finding.AcceptanceClauseID = ""
+	finding.Disposition = ApprovalHold
+	finding.EvidenceStrength = EvidenceIncomparable
+	finding.EvidenceIDs = []string{}
+	finding.Claim.UncertaintyReason = "Baseline and target inputs could not be compared."
+	assessment.Findings = []Finding{finding}
+	if err := ValidateAssessment(authority, &assessment); err != nil {
+		t.Fatalf("held incomparable regression was rejected: %v", err)
+	}
+
+	assessment.Findings[0].Disposition = ApprovalBlocking
+	assessment.Findings[0].EvidenceStrength = EvidenceCurrentStatic
+	assessment.Findings[0].EvidenceIDs = []string{"entry", "branch", "output"}
+	assertCode(t, ValidateAssessment(authority, &assessment), CodeMissingEvidence)
+}
+
 func TestOwnerAttentionIsIndependentOfConsequence(t *testing.T) {
 	for _, consequence := range []Consequence{ConsequenceS0, ConsequenceS4} {
 		for _, attention := range []Attention{AttentionNone, AttentionGrouped, AttentionUrgent} {
@@ -345,13 +367,28 @@ func TestOwnerConfiguredDeferralAndRepairBoundaries(t *testing.T) {
 
 		one, three := 1, 3
 		authority.Policy.PerPRAllowances.LateRepairPackets = &one
+		assessment = testAssessment(t, authority)
+		assessment.Evidence = append(assessment.Evidence, testSpan("repair", authority.TargetSHA, EvidenceRepair, 40))
+		assessment.Findings = []Finding{finding}
+		assertCode(t, ValidateAssessment(authority, &assessment), CodeAuthorityMismatch)
+
 		authority.Policy.PerPRAllowances.LateRepairFindingIDs = &three
+		authority.Policy.PerPRAllowances.LateRepairPackets = nil
 		assessment = testAssessment(t, authority)
 		assessment.Evidence = append(assessment.Evidence, testSpan("repair", authority.TargetSHA, EvidenceRepair, 40))
 		assessment.Findings = []Finding{finding}
 		if err := ValidateAssessment(authority, &assessment); err != nil {
 			t.Fatal(err)
 		}
+
+		onlyOne := 1
+		authority.Policy.PerPRAllowances.LateRepairFindingIDs = &onlyOne
+		assessment = testAssessment(t, authority)
+		assessment.Evidence = append(assessment.Evidence, testSpan("repair", authority.TargetSHA, EvidenceRepair, 40))
+		second := finding
+		second.ID = "candidate-2"
+		assessment.Findings = []Finding{finding, second}
+		assertCode(t, ValidateAssessment(authority, &assessment), CodeAuthorityMismatch)
 	})
 }
 
@@ -436,6 +473,41 @@ func TestPriorBlockerCannotDisappearOrBecomeAdvisory(t *testing.T) {
 	if err := ValidateAssessment(authority, &assessment); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func TestPriorBlockerDeferralRequiresOwnerPolicyAndCurrentEvidence(t *testing.T) {
+	authority := testAuthority()
+	authority.PriorFindings = []PriorFindingAuthority{{ID: "F-17", Disposition: ApprovalBlocking, RuleID: RuleCorrectness}}
+	assessment := testAssessment(t, authority)
+	deferred := PriorFinding{
+		ID: "F-17", Transition: PriorDeferred, EvidenceIDs: []string{"entry"},
+		Reason: "The preview remains disabled for this task.", DeferralPolicyID: "bounded-preview-deferral",
+		DeferralPredicate: "The feature remains disabled by default.",
+		Containment:       "Keep the preview path disabled.",
+		DeferralExpiry:    "Recheck when preview support is enabled.",
+		AccountableRole:   "desktop-owner",
+	}
+	assessment.Prior = []PriorFinding{{
+		ID: "F-17", Transition: PriorDeferred, EvidenceIDs: []string{"entry"},
+		Reason: "The preview remains disabled for this task.",
+	}}
+	assertCode(t, ValidateAssessment(authority, &assessment), CodeAuthorityMismatch)
+
+	assessment.Prior = []PriorFinding{deferred}
+	if err := ValidateAssessment(authority, &assessment); err != nil {
+		t.Fatalf("owner-authorized prior deferral was rejected: %v", err)
+	}
+
+	assessment.Prior[0].DeferralPolicyID = "reviewer-invented"
+	assertCode(t, ValidateAssessment(authority, &assessment), CodeAuthorityMismatch)
+
+	assessment.Prior[0] = deferred
+	assessment.Prior[0].DeferralExpiry = "Never recheck."
+	assertCode(t, ValidateAssessment(authority, &assessment), CodeAuthorityMismatch)
+
+	assessment.Prior[0] = deferred
+	assessment.Prior[0].EvidenceIDs = []string{}
+	assertCode(t, ValidateAssessment(authority, &assessment), CodeMissingEvidence)
 }
 
 func TestSubmissionV1SingleAndBatchJSONRoundTrip(t *testing.T) {
