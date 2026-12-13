@@ -164,6 +164,11 @@ type ReviewInvocation struct {
 	// files for this reviewer. Adapters use it when a long-lived reviewer needs
 	// permission to read request-scoped task files created after launch.
 	TaskPromptRoot string
+	// ReviewEvidencePaths are validated AO-owned content-addressed directories
+	// containing the pinned snapshots and diffs for this launch. Sandbox adapters
+	// may grant read access to these exact paths without opening the worker tree
+	// or the rest of AO's data directory.
+	ReviewEvidencePaths []string
 }
 
 // ReviewTask is one PR/run in a multi-PR review trigger queue.

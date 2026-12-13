@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"time"
 
@@ -551,6 +552,10 @@ func (l *agentLauncher) launchReviewerTerminalWithMode(ctx context.Context, spec
 		return LaunchResult{}, err
 	}
 	if pinned {
+		evidencePaths, err := l.terminalReviewEvidencePaths(ctx, spec, restoring)
+		if err != nil {
+			return LaunchResult{}, err
+		}
 		workspacePath, err := l.reviewerSetupWorkspace(spec.WorkerID)
 		if err != nil {
 			return LaunchResult{}, err
@@ -560,6 +565,7 @@ func (l *agentLauncher) launchReviewerTerminalWithMode(ctx context.Context, spec
 		// snapshot and pinned diff carried by ReviewQueue.
 		spec.WorkspacePath = workspacePath
 		inv.WorkspacePath = workspacePath
+		inv.ReviewEvidencePaths = evidencePaths
 	}
 	// Some adapters deliver the task in argv rather than InitialMessage.
 	// A replacement must start idle regardless of the delivery strategy.
@@ -717,6 +723,70 @@ func (l *agentLauncher) terminalReviewEvidence(ctx context.Context, spec LaunchS
 		return domain.ReviewEvidencePlan{}, "", false, errors.New("review evidence: restored workspace does not identify exactly one running review plan")
 	}
 	return matchedPlan, matchedPath, true, nil
+}
+
+// terminalReviewEvidencePaths returns only content-addressed evidence roots
+// whose persisted plans and materialized files still verify. Sandbox adapters
+// use these paths to expose pinned evidence without granting access to the
+// worker checkout or the broader AO data directory.
+func (l *agentLauncher) terminalReviewEvidencePaths(ctx context.Context, spec LaunchSpec, restoring bool) ([]string, error) {
+	store := NewGitReviewEvidenceStore(l.dataDir)
+	type evidencePlanRef struct {
+		plan         domain.ReviewEvidencePlan
+		run          domain.ReviewRun
+		snapshotPath string
+		patchPath    string
+	}
+	var plans []evidencePlanRef
+	if restoring {
+		for _, run := range spec.PreviousRuns {
+			if run.Status != domain.ReviewRunRunning {
+				continue
+			}
+			if run.EvidencePlan == nil || !run.EvidencePlan.MatchesRun(run) {
+				return nil, fmt.Errorf("review evidence: running review %s has no matching persisted evidence plan", run.ID)
+			}
+			plans = append(plans, evidencePlanRef{plan: *run.EvidencePlan, run: run})
+		}
+	} else {
+		for _, task := range spec.ReviewQueue {
+			run := domain.ReviewRun{ID: task.RunID, PRURL: task.PRURL, TargetSHA: task.TargetSHA}
+			if !task.Evidence.MatchesRun(run) {
+				return nil, fmt.Errorf("review evidence: queued task %s has no matching persisted evidence plan", task.RunID)
+			}
+			plans = append(plans, evidencePlanRef{plan: task.Evidence, run: run, snapshotPath: task.SnapshotPath, patchPath: task.PatchPath})
+		}
+	}
+	if len(plans) == 0 {
+		return nil, errors.New("review evidence: pinned terminal launch has no evidence paths")
+	}
+
+	paths := make([]string, 0, len(plans))
+	seen := make(map[string]struct{}, len(plans))
+	for _, item := range plans {
+		if !item.plan.MatchesRun(item.run) {
+			return nil, fmt.Errorf("review evidence: task %s does not match its persisted evidence plan", item.run.ID)
+		}
+		view, err := store.Resolve(ctx, item.plan)
+		if err != nil {
+			return nil, fmt.Errorf("resolve reviewer sandbox evidence for run %s: %w", item.run.ID, err)
+		}
+		root := store.evidenceDir(item.plan.EvidenceID)
+		if !filepath.IsAbs(root) || filepath.Clean(view.WorkspacePath) != filepath.Join(filepath.Clean(root), "snapshot") || filepath.Clean(view.PatchPath) != filepath.Join(filepath.Clean(root), "patch.diff") {
+			return nil, fmt.Errorf("review evidence: run %s resolved outside its content-addressed evidence root", item.run.ID)
+		}
+		if !restoring && (filepath.Clean(item.snapshotPath) != filepath.Clean(view.WorkspacePath) || filepath.Clean(item.patchPath) != filepath.Clean(view.PatchPath)) {
+			return nil, fmt.Errorf("review evidence: queued paths for run %s do not match its content-addressed plan", item.run.ID)
+		}
+		clean := filepath.Clean(root)
+		if _, exists := seen[clean]; exists {
+			continue
+		}
+		seen[clean] = struct{}{}
+		paths = append(paths, clean)
+	}
+	sort.Strings(paths)
+	return paths, nil
 }
 
 func (l *agentLauncher) reviewerSetupWorkspace(workerID domain.SessionID) (string, error) {

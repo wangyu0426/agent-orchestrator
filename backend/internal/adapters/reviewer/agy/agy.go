@@ -97,8 +97,9 @@ func (*Reviewer) ReviewStartupAuthHints(context.Context) (ports.StartupAuthHints
 }
 
 // ReviewCommand launches Agy's permanent interactive TUI in sandbox mode. The
-// checkout and AO prompt root are explicitly added because this experimental
-// mode is host-trusted rather than contained.
+// writable setup directory, AO prompt root, and exact pinned evidence roots
+// are explicitly added because this experimental mode is host-trusted rather
+// than contained.
 func (r *Reviewer) ReviewCommand(ctx context.Context, inv ports.ReviewInvocation) (ports.ReviewCommandSpec, error) {
 	binary, err := r.resolveBinary(ctx)
 	if err != nil {
@@ -131,7 +132,7 @@ func (r *Reviewer) ReviewCommand(ctx context.Context, inv ports.ReviewInvocation
 		prompt = "Read and follow the reviewer system instructions at `" + filepath.ToSlash(inv.SystemPromptFile) + "`, then " + prompt
 	}
 	return ports.ReviewCommandSpec{
-		Argv:             interactiveArgv(binary, inv.WorkspacePath, inv.TaskPromptRoot, inv.Config, prompt),
+		Argv:             interactiveArgv(binary, inv.WorkspacePath, inv.TaskPromptRoot, inv.ReviewEvidencePaths, inv.Config, prompt),
 		Env:              envVars,
 		WorkingDirectory: inv.WorkspacePath,
 	}, nil
@@ -264,13 +265,18 @@ func (*Reviewer) ReviewCancel(context.Context) (ports.ReviewCancelSpec, error) {
 	return ports.ReviewCancelSpec{Mode: ports.ReviewCancelInterrupt, Interrupts: 1}, nil
 }
 
-func interactiveArgv(binary, workspacePath, promptRoot string, cfg domain.AgentConfig, prompt string) []string {
+func interactiveArgv(binary, workspacePath, promptRoot string, evidencePaths []string, cfg domain.AgentConfig, prompt string) []string {
 	argv := []string{binary, "--sandbox"}
 	if strings.TrimSpace(workspacePath) != "" {
 		argv = append(argv, "--add-dir", workspacePath)
 	}
 	if strings.TrimSpace(promptRoot) != "" {
 		argv = append(argv, "--add-dir", promptRoot)
+	}
+	for _, path := range evidencePaths {
+		if strings.TrimSpace(path) != "" {
+			argv = append(argv, "--add-dir", path)
+		}
 	}
 	// Forward only --model, matching the worker AGY adapter. AGY model IDs
 	// already encode effort (for example claude-sonnet-5-5-low), and older

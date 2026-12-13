@@ -6,6 +6,8 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -917,9 +919,19 @@ func TestLauncherTerminalPreLaunchUsesWritableSetupWorkspaceAndRestoresIt(t *tes
 	if err != nil {
 		t.Fatalf("Capture: %v", err)
 	}
+	request2 := evidenceRequest(repo, "run-pinned-launch-second", "https://github.com/acme/widget/pull/42", "acme/widget")
+	request2.PRNumber = 42
+	plan2, err := store.Capture(context.Background(), request2)
+	if err != nil {
+		t.Fatalf("Capture second queue task: %v", err)
+	}
 	view, err := store.Resolve(context.Background(), plan)
 	if err != nil {
 		t.Fatalf("Resolve: %v", err)
+	}
+	view2, err := store.Resolve(context.Background(), plan2)
+	if err != nil {
+		t.Fatalf("Resolve second queue task: %v", err)
 	}
 	if got := view.WorkspacePath; got == "" {
 		t.Fatal("Resolve returned an empty snapshot path")
@@ -930,12 +942,14 @@ func TestLauncherTerminalPreLaunchUsesWritableSetupWorkspaceAndRestoresIt(t *tes
 	writeEvidenceFile(t, repo.path, "src.go", "worker mutation after capture\n")
 	run := domain.ReviewRun{ID: plan.RunID, PRURL: request.RunPRURL, TargetSHA: plan.TargetSHA, Status: domain.ReviewRunRunning}
 	task := ports.ReviewTask{RunID: run.ID, PRURL: run.PRURL, TargetSHA: run.TargetSHA, Evidence: plan, SnapshotPath: view.WorkspacePath, PatchPath: view.PatchPath}
+	run2 := domain.ReviewRun{ID: plan2.RunID, PRURL: request2.RunPRURL, TargetSHA: plan2.TargetSHA, Status: domain.ReviewRunRunning}
+	task2 := ports.ReviewTask{RunID: run2.ID, PRURL: run2.PRURL, TargetSHA: run2.TargetSHA, Evidence: plan2, SnapshotPath: view2.WorkspacePath, PatchPath: view2.PatchPath}
 	spec := launchSpec()
 	spec.RunID = run.ID
 	spec.PRURL = run.PRURL
 	spec.TargetSHA = run.TargetSHA
 	spec.WorkspacePath = view.WorkspacePath
-	spec.ReviewQueue = []ports.ReviewTask{task}
+	spec.ReviewQueue = []ports.ReviewTask{task, task2}
 	spec.ReviewIndex = 0
 
 	var hookPath string
@@ -965,6 +979,11 @@ func TestLauncherTerminalPreLaunchUsesWritableSetupWorkspaceAndRestoresIt(t *tes
 	}
 	if rt.createCfg.WorkspacePath != writablePath {
 		t.Fatalf("runtime workspace = %q, want prelaunch workspace %q", rt.createCfg.WorkspacePath, writablePath)
+	}
+	wantEvidencePaths := []string{filepath.Dir(view.PatchPath), filepath.Dir(view2.PatchPath)}
+	sort.Strings(wantEvidencePaths)
+	if !slices.Equal(reviewer.gotPre.ReviewEvidencePaths, wantEvidencePaths) {
+		t.Fatalf("sandbox evidence paths = %#v, want exact queued content-addressed directories %#v", reviewer.gotPre.ReviewEvidencePaths, wantEvidencePaths)
 	}
 	if _, err := os.Stat(hookPath); err != nil {
 		t.Fatalf("adapter hook was not written: %v", err)
@@ -997,14 +1016,19 @@ func TestLauncherTerminalPreLaunchUsesWritableSetupWorkspaceAndRestoresIt(t *tes
 	// the canonical source and diff remain the only evidence listed in prompts.
 	restoredRun := run
 	restoredRun.EvidencePlan = &plan
+	restoredRun2 := run2
+	restoredRun2.EvidencePlan = &plan2
 	if _, err := launcher.RestoreTerminal(context.Background(), LaunchSpec{
 		ReviewSessionID: "review-1", WorkerID: "mer-1", ProjectID: "mer", Harness: domain.ReviewerClaudeCode,
-		WorkspacePath: view.WorkspacePath, PreviousRuns: []domain.ReviewRun{restoredRun},
+		WorkspacePath: view.WorkspacePath, PreviousRuns: []domain.ReviewRun{restoredRun, restoredRun2},
 	}); err != nil {
 		t.Fatalf("RestoreTerminal: %v", err)
 	}
 	if reviewer.gotPre.WorkspacePath != writablePath || rt.createCfg.WorkspacePath != writablePath {
 		t.Fatalf("restored workspace prelaunch=%q runtime=%q, want stable path %q", reviewer.gotPre.WorkspacePath, rt.createCfg.WorkspacePath, writablePath)
+	}
+	if !slices.Equal(reviewer.gotPre.ReviewEvidencePaths, wantEvidencePaths) {
+		t.Fatalf("restored sandbox evidence paths = %#v, want exact recovered content-addressed directories %#v", reviewer.gotPre.ReviewEvidencePaths, wantEvidencePaths)
 	}
 	if _, err := store.Resolve(context.Background(), plan); err != nil {
 		t.Fatalf("immutable evidence changed after prelaunch and recovery: %v", err)

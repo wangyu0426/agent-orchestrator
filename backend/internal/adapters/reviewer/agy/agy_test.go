@@ -59,10 +59,14 @@ func TestReviewCommandLaunchesHostTrustedInteractiveTUI(t *testing.T) {
 	r := testReviewer(strings.Join(requiredFlags, "\n"), "1.1.9")
 	r.hostHome = func() (string, error) { return hostHome, nil }
 	spec, err := r.ReviewCommand(context.Background(), ports.ReviewInvocation{
-		DataDir:          dataDir,
-		ReviewerID:       "review-worker-1",
-		TaskPromptRoot:   "/ao/prompts/worker/reviewer",
-		WorkspacePath:    "/worker",
+		DataDir:        dataDir,
+		ReviewerID:     "review-worker-1",
+		TaskPromptRoot: "/ao/prompts/worker/reviewer",
+		WorkspacePath:  "/worker",
+		ReviewEvidencePaths: []string{
+			"/ao/review-evidence/sha256/evidence-one",
+			"/ao/review-evidence/sha256/evidence-two",
+		},
 		SystemPromptFile: "/ao/prompts/worker/reviewer/system.md",
 		Prompt:           "Read and follow `/ao/task.md`.",
 		Config:           domain.AgentConfig{Model: "claude-sonnet-5-5-low"},
@@ -71,7 +75,14 @@ func TestReviewCommandLaunchesHostTrustedInteractiveTUI(t *testing.T) {
 		t.Fatal(err)
 	}
 	wantPrompt := "Read and follow the reviewer system instructions at `/ao/prompts/worker/reviewer/system.md`, then Read and follow `/ao/task.md`."
-	want := []string{"/opt/agy/bin/agy", "--sandbox", "--add-dir", "/worker", "--add-dir", "/ao/prompts/worker/reviewer", "--model", "claude-sonnet-5-5-low", "--prompt-interactive", wantPrompt}
+	want := []string{
+		"/opt/agy/bin/agy", "--sandbox",
+		"--add-dir", "/worker",
+		"--add-dir", "/ao/prompts/worker/reviewer",
+		"--add-dir", "/ao/review-evidence/sha256/evidence-one",
+		"--add-dir", "/ao/review-evidence/sha256/evidence-two",
+		"--model", "claude-sonnet-5-5-low", "--prompt-interactive", wantPrompt,
+	}
 	if !slices.Equal(spec.Argv, want) || spec.WorkingDirectory != "/worker" {
 		t.Fatalf("spec = %+v, want argv %#v", spec, want)
 	}
@@ -119,12 +130,13 @@ func TestReviewCommandAndRestorePropagateModelWithoutInventingEffort(t *testing.
 	r := testReviewer(strings.Join(requiredFlags, "\n"), "1.1.9")
 	r.hostHome = func() (string, error) { return hostHome, nil }
 	inv := ports.ReviewInvocation{
-		DataDir:        dataDir,
-		ReviewerID:     "review-worker-2",
-		TaskPromptRoot: "/ao/prompts/worker/reviewer",
-		WorkspacePath:  "/worker",
-		Prompt:         "Read and follow `/ao/task.md`.",
-		Config:         domain.AgentConfig{Model: "claude-sonnet-5-5-low", Effort: "low"},
+		DataDir:             dataDir,
+		ReviewerID:          "review-worker-2",
+		TaskPromptRoot:      "/ao/prompts/worker/reviewer",
+		WorkspacePath:       "/worker",
+		ReviewEvidencePaths: []string{"/ao/review-evidence/sha256/evidence-one"},
+		Prompt:              "Read and follow `/ao/task.md`.",
+		Config:              domain.AgentConfig{Model: "claude-sonnet-5-5-low", Effort: "low"},
 	}
 	cmd, err := r.ReviewCommand(context.Background(), inv)
 	if err != nil {
@@ -134,7 +146,13 @@ func TestReviewCommandAndRestorePropagateModelWithoutInventingEffort(t *testing.
 	if err != nil || !ok {
 		t.Fatalf("ReviewRestoreCommand = ok:%v err:%v", ok, err)
 	}
-	want := []string{"/opt/agy/bin/agy", "--sandbox", "--add-dir", "/worker", "--add-dir", "/ao/prompts/worker/reviewer", "--model", "claude-sonnet-5-5-low", "--prompt-interactive", "Read and follow `/ao/task.md`."}
+	want := []string{
+		"/opt/agy/bin/agy", "--sandbox",
+		"--add-dir", "/worker",
+		"--add-dir", "/ao/prompts/worker/reviewer",
+		"--add-dir", "/ao/review-evidence/sha256/evidence-one",
+		"--model", "claude-sonnet-5-5-low", "--prompt-interactive", "Read and follow `/ao/task.md`.",
+	}
 	if !slices.Equal(cmd.Argv, want) {
 		t.Fatalf("ReviewCommand argv = %#v, want %#v", cmd.Argv, want)
 	}
@@ -183,7 +201,7 @@ func TestReviewPreflightAndCommandFailClosedWithoutHostAuth(t *testing.T) {
 }
 
 func TestInteractiveArgvIsPermanentTUIOnly(t *testing.T) {
-	argv := interactiveArgv("agy", "/worker", "/ao/prompts", domain.AgentConfig{Model: "claude-sonnet-5-5-low", Effort: "unsupported-effort"}, "Read and follow `/ao/task.md`.")
+	argv := interactiveArgv("agy", "/worker", "/ao/prompts", nil, domain.AgentConfig{Model: "claude-sonnet-5-5-low", Effort: "unsupported-effort"}, "Read and follow `/ao/task.md`.")
 	want := []string{"agy", "--sandbox", "--add-dir", "/worker", "--add-dir", "/ao/prompts", "--model", "claude-sonnet-5-5-low", "--prompt-interactive", "Read and follow `/ao/task.md`."}
 	if !slices.Equal(argv, want) {
 		t.Fatalf("argv = %#v, want %#v", argv, want)
