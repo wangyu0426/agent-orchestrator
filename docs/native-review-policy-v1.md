@@ -18,7 +18,9 @@ The reference envelope preserves the current optional `event`, `body`,
 `githubReviewId`, and `comments` fields on single submissions and batch items.
 Each inline comment retains its `path`, `line`, `side`, and `body` fields, so
 strict decoding accepts the existing envelope while still rejecting unknown
-keys.
+keys. In a batch, these single-result fields belong on each `reviews` item;
+nonempty top-level single-result values are rejected so data cannot be silently
+ignored.
 
 ## Policy ownership and identity
 

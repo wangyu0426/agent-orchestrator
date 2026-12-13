@@ -875,6 +875,41 @@ func TestSubmissionV1SingleAndBatchJSONRoundTrip(t *testing.T) {
 	}
 }
 
+func TestBatchRejectsTopLevelSingleSubmissionFields(t *testing.T) {
+	tests := []struct {
+		name  string
+		apply func(*Submission)
+	}{
+		{name: "run id", apply: func(s *Submission) { s.RunID = "outer-run" }},
+		{name: "verdict", apply: func(s *Submission) { s.Verdict = "approved" }},
+		{name: "assessment", apply: func(s *Submission) { s.Assessment = &Assessment{} }},
+		{name: "event", apply: func(s *Submission) { s.Event = "APPROVE" }},
+		{name: "body", apply: func(s *Submission) { s.Body = "Outer review body." }},
+		{name: "github review id", apply: func(s *Submission) { s.GithubReviewID = "901" }},
+		{name: "comments", apply: func(s *Submission) {
+			s.Comments = []SubmissionComment{{Path: "backend/internal/reviewcontract/v1.go", Line: 1, Side: "RIGHT", Body: "Outer comment."}}
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			authority := testAuthority()
+			batch := Submission{Reviews: []Submission{{
+				RunID: authority.RunID, Verdict: "approved", Assessment: ptr(testAssessment(t, authority)),
+			}}}
+			tt.apply(&batch)
+			encoded, err := json.Marshal(batch)
+			if err != nil {
+				t.Fatal(err)
+			}
+			decoded, err := DecodeSubmission(bytes.NewReader(encoded))
+			if err != nil {
+				t.Fatal(err)
+			}
+			assertCode(t, decoded.Validate(map[string]RunAuthority{authority.RunID: authority}), CodeInvalidSchema)
+		})
+	}
+}
+
 func TestUnsupportedEvidenceCannotBePresentedAsBlocker(t *testing.T) {
 	authority := testAuthority()
 	assessment := testAssessment(t, authority)

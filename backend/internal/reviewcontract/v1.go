@@ -1518,7 +1518,8 @@ func (s Submission) Validate(authorities map[string]RunAuthority) error {
 		}
 		return validateSubmissionVerdict(s.Verdict, authority, s.Assessment, "submission")
 	}
-	if s.RunID != "" || s.Assessment != nil || s.Verdict != "" {
+	if s.RunID != "" || s.Assessment != nil || s.Verdict != "" ||
+		s.Event != "" || s.Body != "" || s.GithubReviewID != "" || len(s.Comments) != 0 {
 		return invalid(CodeInvalidSchema, "submission", "batch cannot also contain single-submission fields")
 	}
 	seen := map[string]struct{}{}
