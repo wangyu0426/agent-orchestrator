@@ -197,11 +197,18 @@ the PR identity and prior packet/ID usage before enforcing those cumulative
 limits. A positive `LateRepairPackets` value alone does not authorize a late
 repair.
 
-Late-repair and packet-size allowances are configurable per PR. The values
-`one late packet`, `three finding IDs`, and `three packet obligations` are
-candidate shadow settings from the design basis only. They are not encoded as
-defaults or protocol invariants; an unset field means no such authority is
-available.
+`InitialPackets` and `InitialFindings` are likewise recorded but inactive in
+v1 because the reference validator has no server-owned PR identity or durable
+cumulative counters. `PacketSize` is inactive because the reference validator
+receives a decoded submission rather than the original HTTP request bytes. None
+of these values caps submissions or grants authority in v1. Activation must
+enforce them at the submission boundary with the required server-owned state.
+
+The allowance values `one late packet`, `three finding IDs`, and `three packet
+obligations` are candidate shadow settings from the design basis only. They
+are not approved defaults or protocol invariants. An unset field creates no
+allowance; of the configured allowance fields, only `LateRepairFindingIDs` is
+currently enforced, within one assessment.
 
 ## Completion and compatibility
 

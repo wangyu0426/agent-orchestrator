@@ -29,6 +29,23 @@ func TestPolicyDigestAndRegistry(t *testing.T) {
 		t.Fatal("policy digest did not change when accepted text changed")
 	}
 
+	configured := testPolicy()
+	initialPackets, initialFindings, latePackets, lateFindingIDs, packetSize := 1, 3, 1, 3, 4096
+	configured.PerPRAllowances = Allowances{
+		InitialPackets:       &initialPackets,
+		InitialFindings:      &initialFindings,
+		LateRepairPackets:    &latePackets,
+		LateRepairFindingIDs: &lateFindingIDs,
+		PacketSize:           &packetSize,
+	}
+	configuredPin, err := configured.Pin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if configuredPin.Digest == pin.Digest {
+		t.Fatal("owner-configured allowance metadata was not included in the policy digest")
+	}
+
 	policy.Rules = append(policy.Rules, RuleDefinition{ID: "reviewer_invented", Description: "Unapproved rule"})
 	if got := ErrorCode(policy.Validate()); got != CodeUnknownRule {
 		t.Fatalf("unknown policy rule code = %q", got)

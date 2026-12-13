@@ -338,14 +338,16 @@ const (
 	AttentionEvidenceReceipt    = "trusted_producer_receipt"
 )
 
-// Allowances holds optional owner-configured per-PR limits. Nil fields have no
-// protocol default; candidate late-packet and packet-size values are not defaults.
+// Allowances holds optional owner-configured per-PR metadata. The v1 reference
+// validator enforces only LateRepairFindingIDs, within one assessment. Other
+// fields are reserved until the submission boundary supplies the required PR
+// identity, durable counters, or raw request bytes.
 type Allowances struct {
-	InitialPackets       *int `json:"initialPackets,omitempty"`
-	InitialFindings      *int `json:"initialFindings,omitempty"`
+	InitialPackets       *int `json:"initialPackets,omitempty"`       // Reserved until server-owned PR packet accounting is available.
+	InitialFindings      *int `json:"initialFindings,omitempty"`      // Reserved until server-owned PR finding accounting is available.
 	LateRepairPackets    *int `json:"lateRepairPackets,omitempty"`    // Reserved until server-owned PR packet accounting is available.
 	LateRepairFindingIDs *int `json:"lateRepairFindingIds,omitempty"` // Enforced per assessment by the v1 reference validator.
-	PacketSize           *int `json:"packetSize,omitempty"`
+	PacketSize           *int `json:"packetSize,omitempty"`           // Reserved until the submission boundary can measure raw request bytes.
 }
 
 // PolicyPin identifies the owner policy revision and its exact digest.
