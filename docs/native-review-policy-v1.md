@@ -69,10 +69,11 @@ assessment with that authority; it never lets a reviewer choose strictness.
 | `essential_test_coverage` | A required behavior lacks essential verification coverage. |
 | `mandatory_project_rule` | An owner-enumerated mandatory project rule. |
 
-Reviewers cannot add rule IDs. `mandatory_project_rule` findings must name a
-matching owner policy entry. Acceptance findings must name a clause from the
-pinned acceptance snapshot. This makes the IDs stable categories, while the
-effective owner policy defines which entries apply to a task.
+Reviewers cannot add rule IDs. `mandatory_project_rule` findings must use the
+mandatory project rule obligation and name a matching owner policy entry.
+Acceptance findings must name a clause from the pinned acceptance snapshot.
+This makes the IDs stable categories, while the effective owner policy defines
+which entries apply to a task.
 
 ## Assessment and evidence shape
 

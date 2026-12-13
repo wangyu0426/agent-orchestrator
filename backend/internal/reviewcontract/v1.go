@@ -1227,6 +1227,9 @@ func validateObligation(policy Policy, taskAcceptance []AcceptanceClause, findin
 	if finding.RuleID == RuleAcceptanceViolation && finding.Obligation != ObligationAcceptance {
 		return invalid(CodeAuthorityMismatch, p+".obligation", "acceptance violation rules must use the mandatory acceptance obligation")
 	}
+	if finding.RuleID == RuleMandatoryProject && finding.Obligation != ObligationProjectRule {
+		return invalid(CodeAuthorityMismatch, p+".obligation", "mandatory project rule findings must use the owner-enumerated project rule obligation")
+	}
 	switch finding.Obligation {
 	case ObligationAcceptance:
 		if finding.RuleID != RuleAcceptanceViolation || finding.AcceptanceClauseID == "" || !policy.hasAcceptance(finding.AcceptanceClauseID) || !hasAcceptanceClause(taskAcceptance, finding.AcceptanceClauseID) {

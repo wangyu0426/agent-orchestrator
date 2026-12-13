@@ -131,6 +131,24 @@ func TestAcceptanceViolationRequiresAcceptanceObligationAndCannotBeAdvisory(t *t
 	})
 }
 
+func TestMandatoryProjectRuleCannotDowngradeToOrdinaryObligation(t *testing.T) {
+	for _, obligation := range []Obligation{ObligationContract, ObligationDisputed} {
+		t.Run(string(obligation), func(t *testing.T) {
+			authority := testAuthority()
+			assessment := testAssessment(t, authority)
+			finding := testBlocker()
+			finding.RuleID = RuleMandatoryProject
+			finding.CoverageUnitID = "component:review-contract"
+			finding.AcceptanceClauseID = ""
+			finding.Obligation = obligation
+			finding.Disposition = ApprovalAdvisory
+			assessment.Findings = []Finding{finding}
+			submission := Submission{RunID: authority.RunID, Verdict: "approved", Assessment: ptr(assessment)}
+			assertCode(t, submission.Validate(map[string]RunAuthority{authority.RunID: authority}), CodeAuthorityMismatch)
+		})
+	}
+}
+
 func TestAssessmentRequiresPinnedRunPolicyAndAcceptance(t *testing.T) {
 	tests := []struct {
 		name string
