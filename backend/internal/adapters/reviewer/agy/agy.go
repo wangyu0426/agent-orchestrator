@@ -3,11 +3,13 @@ package agy
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -22,7 +24,7 @@ import (
 // HarnessID identifies the Agy reviewer adapter.
 const HarnessID domain.ReviewerHarness = "agy"
 
-const minimumVersion = "1.1.6"
+const minimumVersion = "1.1.14"
 
 // HostTrustWarning documents the authority retained by Agy's interactive TUI.
 const HostTrustWarning = "experimental host-trusted reviewer: Agy sandbox mode is not OS isolation and its built-in tools retain host authority"
@@ -96,10 +98,10 @@ func (*Reviewer) ReviewStartupAuthHints(context.Context) (ports.StartupAuthHints
 	}, nil
 }
 
-// ReviewCommand launches Agy's permanent interactive TUI in sandbox mode. The
-// writable setup directory, AO prompt root, and exact pinned evidence roots
-// are explicitly added because this experimental mode is host-trusted rather
-// than contained.
+// ReviewCommand launches Agy's permanent interactive TUI in sandbox mode. Only
+// the writable setup directory is added as a workspace; AO prompt and pinned
+// evidence roots receive read-only filesystem permissions in the private
+// profile.
 func (r *Reviewer) ReviewCommand(ctx context.Context, inv ports.ReviewInvocation) (ports.ReviewCommandSpec, error) {
 	binary, err := r.resolveBinary(ctx)
 	if err != nil {
@@ -122,6 +124,10 @@ func (r *Reviewer) ReviewCommand(ctx context.Context, inv ports.ReviewInvocation
 	if err := bridgeHostOAuthToken(env.ConfigRoot, hostTokenPath); err != nil {
 		return ports.ReviewCommandSpec{}, fmt.Errorf("agy reviewer: bridge host OAuth token: %w", err)
 	}
+	readOnlyPaths := append([]string{inv.TaskPromptRoot}, inv.ReviewEvidencePaths...)
+	if err := writeReviewSandboxSettings(env.ConfigRoot, readOnlyPaths); err != nil {
+		return ports.ReviewCommandSpec{}, fmt.Errorf("agy reviewer: configure read-only review paths: %w", err)
+	}
 	envVars := env.TUIEnvironment()
 	envVars["AO_DATA_DIR"] = env.DataDir
 	if err := r.verifyCompatibility(ctx, binary, envVars); err != nil {
@@ -132,7 +138,7 @@ func (r *Reviewer) ReviewCommand(ctx context.Context, inv ports.ReviewInvocation
 		prompt = "Read and follow the reviewer system instructions at `" + filepath.ToSlash(inv.SystemPromptFile) + "`, then " + prompt
 	}
 	return ports.ReviewCommandSpec{
-		Argv:             interactiveArgv(binary, inv.WorkspacePath, inv.TaskPromptRoot, inv.ReviewEvidencePaths, inv.Config, prompt),
+		Argv:             interactiveArgv(binary, inv.WorkspacePath, inv.Config, prompt),
 		Env:              envVars,
 		WorkingDirectory: inv.WorkspacePath,
 	}, nil
@@ -265,18 +271,10 @@ func (*Reviewer) ReviewCancel(context.Context) (ports.ReviewCancelSpec, error) {
 	return ports.ReviewCancelSpec{Mode: ports.ReviewCancelInterrupt, Interrupts: 1}, nil
 }
 
-func interactiveArgv(binary, workspacePath, promptRoot string, evidencePaths []string, cfg domain.AgentConfig, prompt string) []string {
+func interactiveArgv(binary, workspacePath string, cfg domain.AgentConfig, prompt string) []string {
 	argv := []string{binary, "--sandbox"}
 	if strings.TrimSpace(workspacePath) != "" {
 		argv = append(argv, "--add-dir", workspacePath)
-	}
-	if strings.TrimSpace(promptRoot) != "" {
-		argv = append(argv, "--add-dir", promptRoot)
-	}
-	for _, path := range evidencePaths {
-		if strings.TrimSpace(path) != "" {
-			argv = append(argv, "--add-dir", path)
-		}
 	}
 	// Forward only --model, matching the worker AGY adapter. AGY model IDs
 	// already encode effort (for example claude-sonnet-5-5-low), and older
@@ -285,6 +283,85 @@ func interactiveArgv(binary, workspacePath, promptRoot string, evidencePaths []s
 		argv = append(argv, "--model", model)
 	}
 	return append(argv, "--prompt-interactive", prompt)
+}
+
+type reviewSandboxSettings struct {
+	Permissions struct {
+		Allow []string `json:"allow"`
+		Deny  []string `json:"deny"`
+	} `json:"permissions"`
+}
+
+// writeReviewSandboxSettings grants read-only sandbox access to the AO prompt
+// and pinned evidence directories. They are deliberately not added as
+// workspaces: AGY mounts --add-dir paths read-write inside its sandbox.
+func writeReviewSandboxSettings(configRoot string, readOnlyPaths []string) error {
+	if !filepath.IsAbs(configRoot) || len(readOnlyPaths) == 0 {
+		return errors.New("absolute private config root and at least one read-only path are required")
+	}
+	cliDir := filepath.Join(configRoot, ".gemini", "antigravity-cli")
+	if err := os.MkdirAll(cliDir, 0o700); err != nil {
+		return fmt.Errorf("create private CLI settings directory: %w", err)
+	}
+	info, err := os.Lstat(cliDir)
+	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("private CLI settings path %q is not a real directory", cliDir)
+	}
+	if err := os.Chmod(cliDir, 0o700); err != nil { //nolint:gosec // private owner-only profile directory
+		return fmt.Errorf("secure private CLI settings directory: %w", err)
+	}
+
+	paths := make([]string, 0, len(readOnlyPaths))
+	seen := make(map[string]struct{}, len(readOnlyPaths))
+	for _, candidate := range readOnlyPaths {
+		path := strings.TrimSpace(candidate)
+		if path == "" || !filepath.IsAbs(path) {
+			return fmt.Errorf("read-only sandbox path %q must be absolute", candidate)
+		}
+		path = filepath.Clean(path)
+		info, err := os.Lstat(path)
+		if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("read-only sandbox path %q is not an available regular directory", path)
+		}
+		if _, ok := seen[path]; ok {
+			continue
+		}
+		seen[path] = struct{}{}
+		paths = append(paths, path)
+	}
+	sort.Strings(paths)
+	settings := reviewSandboxSettings{}
+	for _, path := range paths {
+		settings.Permissions.Allow = append(settings.Permissions.Allow, "read_file("+path+")")
+		settings.Permissions.Deny = append(settings.Permissions.Deny, "write_file("+path+")")
+	}
+	encoded, err := json.Marshal(settings)
+	if err != nil {
+		return fmt.Errorf("encode private sandbox settings: %w", err)
+	}
+	settingsPath := filepath.Join(cliDir, "settings.json")
+	if info, err := os.Lstat(settingsPath); err == nil {
+		if !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("private CLI settings path %q is not a regular file", settingsPath)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("inspect private CLI settings: %w", err)
+	}
+	file, err := os.OpenFile(settingsPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600) //nolint:gosec // AO-owned private settings file
+	if err != nil {
+		return fmt.Errorf("write private CLI settings: %w", err)
+	}
+	if _, err := file.Write(encoded); err != nil {
+		_ = file.Close()
+		return fmt.Errorf("write private CLI settings: %w", err)
+	}
+	if err := file.Close(); err != nil {
+		return fmt.Errorf("close private CLI settings: %w", err)
+	}
+	if err := os.Chmod(settingsPath, 0o600); err != nil { //nolint:gosec // private owner-only settings file
+		return fmt.Errorf("secure private CLI settings: %w", err)
+	}
+	return nil
 }
 
 func versionAtLeast(got, minimum string) bool {

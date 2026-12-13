@@ -2,6 +2,7 @@ package agy
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -55,34 +56,35 @@ func TestReviewCommandPreflightShapeOnlyResolvesBinary(t *testing.T) {
 
 func TestReviewCommandLaunchesHostTrustedInteractiveTUI(t *testing.T) {
 	dataDir := t.TempDir()
+	promptRoot := filepath.Join(dataDir, "prompts", "worker", "reviewer")
+	evidenceOne := filepath.Join(dataDir, "review-evidence", "sha256", "evidence-one")
+	evidenceTwo := filepath.Join(dataDir, "review-evidence", "sha256", "evidence-two")
+	for _, path := range []string{promptRoot, evidenceOne, evidenceTwo} {
+		if err := os.MkdirAll(path, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
 	hostHome, hostTokenPath := testHostHomeWithToken(t)
-	r := testReviewer(strings.Join(requiredFlags, "\n"), "1.1.9")
+	r := testReviewer(strings.Join(requiredFlags, "\n"), "1.1.14")
 	r.hostHome = func() (string, error) { return hostHome, nil }
 	spec, err := r.ReviewCommand(context.Background(), ports.ReviewInvocation{
 		DataDir:        dataDir,
 		ReviewerID:     "review-worker-1",
-		TaskPromptRoot: "/ao/prompts/worker/reviewer",
+		TaskPromptRoot: promptRoot,
 		WorkspacePath:  "/worker",
 		ReviewEvidencePaths: []string{
-			"/ao/review-evidence/sha256/evidence-one",
-			"/ao/review-evidence/sha256/evidence-two",
+			evidenceOne,
+			evidenceTwo,
 		},
-		SystemPromptFile: "/ao/prompts/worker/reviewer/system.md",
+		SystemPromptFile: filepath.Join(promptRoot, "system.md"),
 		Prompt:           "Read and follow `/ao/task.md`.",
 		Config:           domain.AgentConfig{Model: "claude-sonnet-5-5-low"},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantPrompt := "Read and follow the reviewer system instructions at `/ao/prompts/worker/reviewer/system.md`, then Read and follow `/ao/task.md`."
-	want := []string{
-		"/opt/agy/bin/agy", "--sandbox",
-		"--add-dir", "/worker",
-		"--add-dir", "/ao/prompts/worker/reviewer",
-		"--add-dir", "/ao/review-evidence/sha256/evidence-one",
-		"--add-dir", "/ao/review-evidence/sha256/evidence-two",
-		"--model", "claude-sonnet-5-5-low", "--prompt-interactive", wantPrompt,
-	}
+	wantPrompt := "Read and follow the reviewer system instructions at `" + filepath.Join(promptRoot, "system.md") + "`, then Read and follow `/ao/task.md`."
+	want := []string{"/opt/agy/bin/agy", "--sandbox", "--add-dir", "/worker", "--model", "claude-sonnet-5-5-low", "--prompt-interactive", wantPrompt}
 	if !slices.Equal(spec.Argv, want) || spec.WorkingDirectory != "/worker" {
 		t.Fatalf("spec = %+v, want argv %#v", spec, want)
 	}
@@ -118,23 +120,57 @@ func TestReviewCommandLaunchesHostTrustedInteractiveTUI(t *testing.T) {
 	if string(gotBytes) != string(wantBytes) {
 		t.Fatalf("private token copy mismatch")
 	}
-	if _, err := os.Lstat(filepath.Join(configRoot, ".gemini", "antigravity-cli", "settings.json")); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("host settings.json must not be bridged into private profile, err=%v", err)
+	settingsPath := filepath.Join(configRoot, ".gemini", "antigravity-cli", "settings.json")
+	settingsBytes, err := os.ReadFile(settingsPath)
+	if err != nil {
+		t.Fatalf("read AO-owned sandbox settings: %v", err)
+	}
+	if strings.Contains(string(settingsBytes), `"host":true`) {
+		t.Fatalf("host settings.json was bridged into private profile: %s", settingsBytes)
+	}
+	var settings struct {
+		Permissions struct {
+			Allow []string `json:"allow"`
+			Deny  []string `json:"deny"`
+		} `json:"permissions"`
+	}
+	if err := json.Unmarshal(settingsBytes, &settings); err != nil {
+		t.Fatalf("decode AO-owned sandbox settings: %v", err)
+	}
+	wantPaths := []string{
+		promptRoot,
+		evidenceOne,
+		evidenceTwo,
+	}
+	if len(settings.Permissions.Allow) != len(wantPaths) || len(settings.Permissions.Deny) != len(wantPaths) {
+		t.Fatalf("sandbox permissions = %+v, want read-only rules for %#v", settings.Permissions, wantPaths)
+	}
+	for _, path := range wantPaths {
+		if !slices.Contains(settings.Permissions.Allow, "read_file("+path+")") || !slices.Contains(settings.Permissions.Deny, "write_file("+path+")") {
+			t.Fatalf("sandbox permissions = %+v, missing read-only rules for %q", settings.Permissions, path)
+		}
 	}
 }
 
 func TestReviewCommandAndRestorePropagateModelWithoutInventingEffort(t *testing.T) {
 	dataDir := t.TempDir()
+	promptRoot := filepath.Join(dataDir, "prompts", "worker", "reviewer")
+	evidencePath := filepath.Join(dataDir, "review-evidence", "sha256", "evidence-one")
+	for _, path := range []string{promptRoot, evidencePath} {
+		if err := os.MkdirAll(path, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
 	hostHome, _ := testHostHomeWithToken(t)
 	// Supported CLI help includes --model and omits --effort.
-	r := testReviewer(strings.Join(requiredFlags, "\n"), "1.1.9")
+	r := testReviewer(strings.Join(requiredFlags, "\n"), "1.1.14")
 	r.hostHome = func() (string, error) { return hostHome, nil }
 	inv := ports.ReviewInvocation{
 		DataDir:             dataDir,
 		ReviewerID:          "review-worker-2",
-		TaskPromptRoot:      "/ao/prompts/worker/reviewer",
+		TaskPromptRoot:      promptRoot,
 		WorkspacePath:       "/worker",
-		ReviewEvidencePaths: []string{"/ao/review-evidence/sha256/evidence-one"},
+		ReviewEvidencePaths: []string{evidencePath},
 		Prompt:              "Read and follow `/ao/task.md`.",
 		Config:              domain.AgentConfig{Model: "claude-sonnet-5-5-low", Effort: "low"},
 	}
@@ -146,13 +182,7 @@ func TestReviewCommandAndRestorePropagateModelWithoutInventingEffort(t *testing.
 	if err != nil || !ok {
 		t.Fatalf("ReviewRestoreCommand = ok:%v err:%v", ok, err)
 	}
-	want := []string{
-		"/opt/agy/bin/agy", "--sandbox",
-		"--add-dir", "/worker",
-		"--add-dir", "/ao/prompts/worker/reviewer",
-		"--add-dir", "/ao/review-evidence/sha256/evidence-one",
-		"--model", "claude-sonnet-5-5-low", "--prompt-interactive", "Read and follow `/ao/task.md`.",
-	}
+	want := []string{"/opt/agy/bin/agy", "--sandbox", "--add-dir", "/worker", "--model", "claude-sonnet-5-5-low", "--prompt-interactive", "Read and follow `/ao/task.md`."}
 	if !slices.Equal(cmd.Argv, want) {
 		t.Fatalf("ReviewCommand argv = %#v, want %#v", cmd.Argv, want)
 	}
@@ -201,8 +231,8 @@ func TestReviewPreflightAndCommandFailClosedWithoutHostAuth(t *testing.T) {
 }
 
 func TestInteractiveArgvIsPermanentTUIOnly(t *testing.T) {
-	argv := interactiveArgv("agy", "/worker", "/ao/prompts", nil, domain.AgentConfig{Model: "claude-sonnet-5-5-low", Effort: "unsupported-effort"}, "Read and follow `/ao/task.md`.")
-	want := []string{"agy", "--sandbox", "--add-dir", "/worker", "--add-dir", "/ao/prompts", "--model", "claude-sonnet-5-5-low", "--prompt-interactive", "Read and follow `/ao/task.md`."}
+	argv := interactiveArgv("agy", "/worker", domain.AgentConfig{Model: "claude-sonnet-5-5-low", Effort: "unsupported-effort"}, "Read and follow `/ao/task.md`.")
+	want := []string{"agy", "--sandbox", "--add-dir", "/worker", "--model", "claude-sonnet-5-5-low", "--prompt-interactive", "Read and follow `/ao/task.md`."}
 	if !slices.Equal(argv, want) {
 		t.Fatalf("argv = %#v, want %#v", argv, want)
 	}
@@ -215,7 +245,7 @@ func TestInteractiveArgvIsPermanentTUIOnly(t *testing.T) {
 
 func TestCompatibilityProbeRequiresCurrentInteractiveSurface(t *testing.T) {
 	help := strings.Join(requiredFlags, "\n")
-	r := testReviewer(help, "1.1.9")
+	r := testReviewer(help, "1.1.14")
 	if err := r.verifyCompatibility(context.Background(), "/opt/agy/bin/agy", map[string]string{"HOME": "/ao/profile"}); err != nil {
 		t.Fatalf("verifyCompatibility: %v", err)
 	}
@@ -224,7 +254,7 @@ func TestCompatibilityProbeRequiresCurrentInteractiveSurface(t *testing.T) {
 	if err := missing.verifyCompatibility(context.Background(), "/opt/agy/bin/agy", nil); err == nil || !strings.Contains(err.Error(), "--prompt-interactive") {
 		t.Fatalf("missing flag err = %v", err)
 	}
-	old := testReviewer(help, "1.1.5")
+	old := testReviewer(help, "1.1.13")
 	if err := old.verifyCompatibility(context.Background(), "/opt/agy/bin/agy", nil); err == nil || !strings.Contains(err.Error(), minimumVersion) {
 		t.Fatalf("old version err = %v", err)
 	}
@@ -263,7 +293,7 @@ func TestVersionAtLeast(t *testing.T) {
 	for _, tc := range []struct {
 		got  string
 		want bool
-	}{{"1.1.6", true}, {"v1.1.9", true}, {"1.2.0", true}, {"2.0.0", true}, {"1.1.5", false}, {"invalid", false}} {
+	}{{"1.1.14", true}, {"v1.1.14", true}, {"1.2.0", true}, {"2.0.0", true}, {"1.1.13", false}, {"invalid", false}} {
 		if got := versionAtLeast(tc.got, minimumVersion); got != tc.want {
 			t.Errorf("versionAtLeast(%q) = %v, want %v", tc.got, got, tc.want)
 		}
