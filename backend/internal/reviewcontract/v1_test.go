@@ -583,6 +583,46 @@ func TestSubmissionAndFindingMustMatchThePinnedRun(t *testing.T) {
 	})
 }
 
+func TestApprovedSubmissionCannotContainBlockingFinding(t *testing.T) {
+	t.Run("single submission", func(t *testing.T) {
+		authority := testAuthority()
+		assessment := testAssessment(t, authority)
+		assessment.Findings = []Finding{testBlocker()}
+		submission := Submission{RunID: authority.RunID, Verdict: "approved", Assessment: ptr(assessment)}
+		assertCode(t, submission.Validate(map[string]RunAuthority{authority.RunID: authority}), CodeInvalidClassification)
+	})
+
+	t.Run("batch submission", func(t *testing.T) {
+		authority := testAuthority()
+		assessment := testAssessment(t, authority)
+		assessment.Findings = []Finding{testBlocker()}
+		submission := Submission{Reviews: []Submission{{RunID: authority.RunID, Verdict: "approved", Assessment: ptr(assessment)}}}
+		assertCode(t, submission.Validate(map[string]RunAuthority{authority.RunID: authority}), CodeInvalidClassification)
+	})
+
+	t.Run("changes requested permits blocker", func(t *testing.T) {
+		authority := testAuthority()
+		assessment := testAssessment(t, authority)
+		assessment.Findings = []Finding{testBlocker()}
+		submission := Submission{RunID: authority.RunID, Verdict: "changes_requested", Assessment: ptr(assessment)}
+		if err := submission.Validate(map[string]RunAuthority{authority.RunID: authority}); err != nil {
+			t.Fatalf("changes_requested verdict with a blocker was rejected: %v", err)
+		}
+	})
+
+	t.Run("approved permits advisory", func(t *testing.T) {
+		authority := testAuthority()
+		assessment := testAssessment(t, authority)
+		advisory := testBlocker()
+		advisory.Disposition = ApprovalAdvisory
+		assessment.Findings = []Finding{advisory}
+		submission := Submission{RunID: authority.RunID, Verdict: "approved", Assessment: ptr(assessment)}
+		if err := submission.Validate(map[string]RunAuthority{authority.RunID: authority}); err != nil {
+			t.Fatalf("approved verdict with advisory finding was rejected: %v", err)
+		}
+	})
+}
+
 func TestPriorBlockerCannotDisappearOrBecomeAdvisory(t *testing.T) {
 	authority := testAuthority()
 	authority.PriorFindings = []PriorFindingAuthority{{ID: "F-17", Disposition: ApprovalBlocking}}

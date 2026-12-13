@@ -231,6 +231,10 @@ Completion is separate from findings and provider verdicts:
 - `failed` means the assessment process failed.
 - `unverifiable` means identity, evidence, or comparison could not be trusted.
 
+The submission verdict must agree with blocking findings: `approved` is invalid
+when the assessment contains any `blocking` finding. `changes_requested` may
+accompany blocking findings.
+
 Coverage units explicitly record `checked`, `gap`, or `unknown`; gaps and
 unknowns carry a reason. Prior finding IDs are server-issued and every open or
 held prior ID must remain represented. Absence is not resolution. A deferred

@@ -1455,6 +1455,18 @@ func hasSourcePathAtHead(ids []string, refs map[string]EvidenceReference, role E
 	return false
 }
 
+func validateSubmissionVerdict(verdict string, assessment *Assessment, fieldPath string) error {
+	if verdict != "approved" || assessment == nil {
+		return nil
+	}
+	for i, finding := range assessment.Findings {
+		if finding.Disposition == ApprovalBlocking {
+			return invalid(CodeInvalidClassification, fmt.Sprintf("%s.assessment.findings[%d].disposition", fieldPath, i), "approved verdict cannot contain a blocking finding")
+		}
+	}
+	return nil
+}
+
 // Validate checks every single or batch result against server-issued authority.
 func (s Submission) Validate(authorities map[string]RunAuthority) error {
 	if len(s.Reviews) == 0 {
@@ -1465,7 +1477,10 @@ func (s Submission) Validate(authorities map[string]RunAuthority) error {
 		if !exists || authority.RunID != s.RunID {
 			return invalid(CodeAuthorityMismatch, "submission.runId", "run is absent from server-issued authority")
 		}
-		return ValidateAssessment(authority, s.Assessment)
+		if err := ValidateAssessment(authority, s.Assessment); err != nil {
+			return err
+		}
+		return validateSubmissionVerdict(s.Verdict, s.Assessment, "submission")
 	}
 	if s.RunID != "" || s.Assessment != nil || s.Verdict != "" {
 		return invalid(CodeInvalidSchema, "submission", "batch cannot also contain single-submission fields")
@@ -1484,6 +1499,9 @@ func (s Submission) Validate(authorities map[string]RunAuthority) error {
 			return invalid(CodeAuthorityMismatch, fmt.Sprintf("submission.reviews[%d].runId", i), "run is absent from server-issued authority")
 		}
 		if err := ValidateAssessment(authority, item.Assessment); err != nil {
+			return fmt.Errorf("batch item %s: %w", item.RunID, err)
+		}
+		if err := validateSubmissionVerdict(item.Verdict, item.Assessment, fmt.Sprintf("submission.reviews[%d]", i)); err != nil {
 			return fmt.Errorf("batch item %s: %w", item.RunID, err)
 		}
 	}
