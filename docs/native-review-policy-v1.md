@@ -186,10 +186,11 @@ Each finding records these decisions separately:
 S0–S4 never maps to P0–P4, repair budget, or owner paging. A small mandatory
 acceptance breach can be `blocking` with `consequence: "S4"`. An advisory must
 have `repairAuthorization: "none"`; advisory findings never ask the worker to
-rework code. A finding under `acceptance_violation` must use the mandatory
-acceptance obligation and cannot be advisory, so an approved assessment cannot
-record a mandatory acceptance breach as advice. A hold records uncertainty and
-cannot be silently treated as a completed clean review.
+rework code. Findings for a mandatory acceptance clause, protected invariant,
+or mandatory project rule cannot be advisory. Use `blocking` when evidence
+establishes the violation, or `hold` while evidence or authority remains
+uncertain. A hold records uncertainty and cannot be silently treated as a
+completed clean review.
 
 For a blocker, `claim` requires a concrete trigger and preconditions, expected
 behavior and oracle, actual behavior, impact and affected scope, considered

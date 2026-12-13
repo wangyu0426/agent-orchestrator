@@ -1247,21 +1247,34 @@ func validateObligation(policy Policy, taskAcceptance []AcceptanceClause, findin
 		if finding.RuleID != RuleAcceptanceViolation || finding.AcceptanceClauseID == "" || !policy.hasAcceptance(finding.AcceptanceClauseID) || !hasAcceptanceClause(taskAcceptance, finding.AcceptanceClauseID) {
 			return invalid(CodeAuthorityMismatch, p+".acceptanceClauseId", "mandatory acceptance findings require a clause from the pinned policy")
 		}
-		if finding.Disposition == ApprovalAdvisory {
-			return invalid(CodeInvalidClassification, p+".disposition", "mandatory acceptance findings cannot be advisory")
+		if err := validateMandatoryObligationDisposition(finding, p); err != nil {
+			return err
 		}
 	case ObligationProtected:
 		if finding.PolicyEntryID == "" || !policy.hasEntry(policy.ProtectedInvariants, finding.PolicyEntryID, finding.RuleID) {
 			return invalid(CodeAuthorityMismatch, p+".policyEntryId", "protected invariant must match a pinned policy entry")
 		}
+		if err := validateMandatoryObligationDisposition(finding, p); err != nil {
+			return err
+		}
 	case ObligationProjectRule:
 		if finding.RuleID != RuleMandatoryProject || finding.PolicyEntryID == "" || !policy.hasEntry(policy.MandatoryRules, finding.PolicyEntryID, finding.RuleID) {
 			return invalid(CodeAuthorityMismatch, p+".policyEntryId", "mandatory project rule must match an owner-enumerated policy entry")
+		}
+		if err := validateMandatoryObligationDisposition(finding, p); err != nil {
+			return err
 		}
 	case ObligationContract, ObligationOptionalGoal, ObligationDisputed:
 		// Stable rule membership is sufficient for ordinary and disputed claims.
 	default:
 		return invalid(CodeInvalidSchema, p+".obligation", "unknown obligation type")
+	}
+	return nil
+}
+
+func validateMandatoryObligationDisposition(finding Finding, p string) error {
+	if finding.Disposition == ApprovalAdvisory {
+		return invalid(CodeInvalidClassification, p+".disposition", "mandatory acceptance, protected invariant, and project rule findings cannot be advisory")
 	}
 	return nil
 }

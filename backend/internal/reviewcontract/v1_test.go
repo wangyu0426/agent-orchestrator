@@ -728,6 +728,74 @@ func TestApprovedSubmissionCannotContainBlockingFinding(t *testing.T) {
 	})
 }
 
+func TestApprovedSubmissionRejectsMandatoryAndProtectedAdvisories(t *testing.T) {
+	findingCases := []struct {
+		name    string
+		finding func() Finding
+	}{
+		{name: "mandatory project rule", finding: testMandatoryProjectBlocker},
+		{name: "protected invariant", finding: testSecurityBlocker},
+	}
+	modes := []struct {
+		name  string
+		batch bool
+	}{{name: "single"}, {name: "batch", batch: true}}
+
+	for _, findingCase := range findingCases {
+		for _, mode := range modes {
+			t.Run(findingCase.name+"/"+mode.name, func(t *testing.T) {
+				authority := testAuthority()
+				assessment := testAssessment(t, authority)
+				advisory := findingCase.finding()
+				advisory.Disposition = ApprovalAdvisory
+				assessment.Findings = []Finding{advisory}
+				item := Submission{RunID: authority.RunID, Verdict: "approved", Assessment: ptr(assessment)}
+				var submission Submission
+				if mode.batch {
+					submission = Submission{Reviews: []Submission{item}}
+				} else {
+					submission = item
+				}
+				assertCode(t, submission.Validate(map[string]RunAuthority{authority.RunID: authority}), CodeInvalidClassification)
+			})
+		}
+	}
+}
+
+func TestAcceptanceProjectAndProtectedFindingsAllowBlockingAndHold(t *testing.T) {
+	findingCases := []struct {
+		name    string
+		finding func() Finding
+	}{
+		{name: "acceptance", finding: testBlocker},
+		{name: "mandatory project rule", finding: testMandatoryProjectBlocker},
+		{name: "protected invariant", finding: testSecurityBlocker},
+	}
+	for _, findingCase := range findingCases {
+		for _, disposition := range []ApprovalDisposition{ApprovalBlocking, ApprovalHold} {
+			t.Run(findingCase.name+"/"+string(disposition), func(t *testing.T) {
+				authority := testAuthority()
+				assessment := testAssessment(t, authority)
+				finding := findingCase.finding()
+				finding.Disposition = disposition
+				if disposition == ApprovalHold {
+					assessment.Consistency = ConsistencyUncertain
+					finding.EvidenceStrength = EvidenceAnchoredIncomplete
+					finding.Claim.UncertaintyReason = "The evidence leaves a required behavior unresolved."
+				}
+				assessment.Findings = []Finding{finding}
+				if err := ValidateAssessment(authority, &assessment); err != nil {
+					t.Fatalf("valid %s finding was rejected: %v", disposition, err)
+				}
+				submission := Submission{RunID: authority.RunID, Verdict: "changes_requested", Assessment: ptr(assessment)}
+				if err := submission.Validate(map[string]RunAuthority{authority.RunID: authority}); err != nil {
+					t.Fatalf("changes_requested with valid %s finding was rejected: %v", disposition, err)
+				}
+			})
+		}
+	}
+}
+
 func TestBatchApprovedSubmissionRejectsAdvisoryAcceptanceFinding(t *testing.T) {
 	authority := testAuthority()
 	assessment := testAssessment(t, authority)
@@ -1082,6 +1150,19 @@ func testBlocker() Finding {
 		},
 		EvidenceIDs: []string{"entry", "branch", "output"},
 	}
+}
+
+func testMandatoryProjectBlocker() Finding {
+	finding := testBlocker()
+	finding.RuleID = RuleMandatoryProject
+	finding.CoverageUnitID = "component:review-contract"
+	finding.AcceptanceClauseID = ""
+	finding.Obligation = ObligationProjectRule
+	finding.PolicyEntryID = "no-route-bypass"
+	finding.Claim.Title = "The CLI bypasses the daemon boundary."
+	finding.Claim.Oracle = "The owner rule requires the daemon HTTP boundary."
+	finding.Claim.WhyDeferralFails = "The owner-enumerated project rule is mandatory."
+	return finding
 }
 
 func testSecurityBlocker() Finding {
