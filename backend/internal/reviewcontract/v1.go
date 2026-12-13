@@ -1048,24 +1048,25 @@ func validatePriorEvidence(authority []PriorFindingAuthority, submitted []PriorF
 		if err := requireEvidenceIDs(prior.EvidenceIDs, refs, fmt.Sprintf("assessment.prior[%d].evidenceIds", i)); err != nil {
 			return err
 		}
-		if prior.Transition != PriorResolved && prior.Transition != PriorReopened && prior.Transition != PriorDeferred {
-			continue
-		}
-		if previous[prior.ID].Disposition != ApprovalBlocking {
+		previousFinding := previous[prior.ID]
+		requiresTargetEvidence := prior.Transition == PriorDeferred ||
+			(previousFinding.Disposition == ApprovalBlocking && (prior.Transition == PriorResolved || prior.Transition == PriorReopened))
+		if !requiresTargetEvidence {
 			continue
 		}
 		current := false
 		for _, id := range prior.EvidenceIDs {
 			ref := refs[id]
-			if ref.Kind == EvidenceSourceSpan && ref.HeadSHA == targetSHA || ref.Kind == EvidenceReceipt {
-				if ref.Kind == EvidenceReceipt && ref.HeadSHA != targetSHA {
-					continue
-				}
+			if ref.HeadSHA == targetSHA && (ref.Kind == EvidenceSourceSpan || ref.Kind == EvidenceReceipt) {
 				current = true
 			}
 		}
 		if !current {
-			return invalid(CodeMissingEvidence, fmt.Sprintf("assessment.prior[%d].evidenceIds", i), "prior blocker resolution or reopening requires current target evidence")
+			message := "prior blocker resolution or reopening requires current target evidence"
+			if prior.Transition == PriorDeferred {
+				message = "prior deferral requires evidence pinned to the current target head"
+			}
+			return invalid(CodeMissingEvidence, fmt.Sprintf("assessment.prior[%d].evidenceIds", i), message)
 		}
 	}
 	return nil
@@ -1289,6 +1290,10 @@ func validateFindingEvidence(policy Policy, targetSHA string, finding Finding, r
 	}
 	if finding.RuleID == RuleRegression && finding.Disposition == ApprovalBlocking && finding.EvidenceStrength != EvidencePairedRegression {
 		return invalid(CodeMissingEvidence, p+".comparison", "regression claims require comparable baseline and target evidence")
+	}
+	if finding.RuleID == RuleRegression && finding.EvidenceStrength != EvidencePairedRegression &&
+		(finding.Disposition != ApprovalHold || finding.EvidenceStrength != EvidenceIncomparable) {
+		return invalid(CodeInvalidClassification, p+".disposition", "a regression without paired comparison evidence must remain held with incomparable evidence")
 	}
 	if finding.EvidenceStrength == EvidenceUnsupported || finding.EvidenceStrength == EvidenceAnchoredIncomplete || finding.EvidenceStrength == EvidenceIncomparable {
 		if finding.Disposition != ApprovalHold || finding.RepairAuthorization != RepairNone {

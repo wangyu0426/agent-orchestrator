@@ -263,9 +263,15 @@ func TestHeldIncomparableRegressionDoesNotRequireComparison(t *testing.T) {
 		t.Fatalf("held incomparable regression was rejected: %v", err)
 	}
 
-	assessment.Findings[0].Disposition = ApprovalBlocking
+	assessment.Findings[0].Disposition = ApprovalAdvisory
 	assessment.Findings[0].EvidenceStrength = EvidenceCurrentStatic
 	assessment.Findings[0].EvidenceIDs = []string{"entry", "branch", "output"}
+	assertCode(t, ValidateAssessment(authority, &assessment), CodeInvalidClassification)
+
+	assessment.Findings[0].Disposition = ApprovalHold
+	assertCode(t, ValidateAssessment(authority, &assessment), CodeInvalidClassification)
+
+	assessment.Findings[0].Disposition = ApprovalBlocking
 	assertCode(t, ValidateAssessment(authority, &assessment), CodeMissingEvidence)
 }
 
@@ -508,6 +514,32 @@ func TestPriorBlockerDeferralRequiresOwnerPolicyAndCurrentEvidence(t *testing.T)
 	assessment.Prior[0] = deferred
 	assessment.Prior[0].EvidenceIDs = []string{}
 	assertCode(t, ValidateAssessment(authority, &assessment), CodeMissingEvidence)
+}
+
+func TestPriorDeferralRequiresTargetEvidenceForEveryDisposition(t *testing.T) {
+	for _, disposition := range []ApprovalDisposition{ApprovalAdvisory, ApprovalHold} {
+		t.Run(string(disposition), func(t *testing.T) {
+			authority := testAuthority()
+			authority.PriorFindings = []PriorFindingAuthority{{ID: "F-17", Disposition: disposition, RuleID: RuleCorrectness}}
+			assessment := testAssessment(t, authority)
+			assessment.Evidence = append(assessment.Evidence, testSpan("stale", strings.Repeat("a", 40), EvidenceEntry, 40))
+			deferred := PriorFinding{
+				ID: "F-17", Transition: PriorDeferred, EvidenceIDs: []string{"stale"},
+				Reason: "The preview remains disabled for this task.", DeferralPolicyID: "bounded-preview-deferral",
+				DeferralPredicate: "The feature remains disabled by default.",
+				Containment:       "Keep the preview path disabled.",
+				DeferralExpiry:    "Recheck when preview support is enabled.",
+				AccountableRole:   "desktop-owner",
+			}
+			assessment.Prior = []PriorFinding{deferred}
+			assertCode(t, ValidateAssessment(authority, &assessment), CodeMissingEvidence)
+
+			assessment.Prior[0].EvidenceIDs = []string{"entry"}
+			if err := ValidateAssessment(authority, &assessment); err != nil {
+				t.Fatalf("target-pinned deferral evidence was rejected: %v", err)
+			}
+		})
+	}
 }
 
 func TestSubmissionV1SingleAndBatchJSONRoundTrip(t *testing.T) {

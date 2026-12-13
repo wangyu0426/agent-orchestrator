@@ -143,9 +143,10 @@ limits, and have a target-head repair span. Patterns use repository-relative
 `path.Match` syntax. A blocking regression claim must include baseline and
 target spans and a paired comparison with the same input, oracle, fixture, and
 environment digests. Trusted observation pairs also bind to a policy-approved
-producer receipt over that exact comparison. A held or unverifiable regression
-may omit the comparison when the baseline is incomparable, but it must record
-`incomparable` evidence strength and an uncertainty reason. Missing or
+producer receipt over that exact comparison. A regression may omit the
+comparison only when it is held with `incomparable` evidence strength and an
+uncertainty reason. Advisory or other held regression claims without paired
+comparison evidence are invalid. Missing or
 incomparable evidence cannot be promoted to a blocker with repair authority by
 a severity label.
 
@@ -218,7 +219,8 @@ unknowns carry a reason. Prior finding IDs are server-issued and every open or
 held prior ID must remain represented. Absence is not resolution. A deferred
 prior finding must carry the server-known rule ID and match an owner-approved
 deferral policy's ID, predicate, containment, expiry, and accountable role; it
-also requires an applicability reason and current evidence.
+also requires an applicability reason and evidence pinned to the current target
+head, regardless of the prior finding's disposition.
 
 Legacy mode permits a legacy result without an assessment. Strict mode is
 selected by the server before launch and requires the versioned assessment; a
