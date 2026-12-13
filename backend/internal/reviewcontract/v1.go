@@ -1224,10 +1224,16 @@ func validateFindings(policy Policy, assessment *Assessment, refs map[string]Evi
 }
 
 func validateObligation(policy Policy, taskAcceptance []AcceptanceClause, finding Finding, p string) error {
+	if finding.RuleID == RuleAcceptanceViolation && finding.Obligation != ObligationAcceptance {
+		return invalid(CodeAuthorityMismatch, p+".obligation", "acceptance violation rules must use the mandatory acceptance obligation")
+	}
 	switch finding.Obligation {
 	case ObligationAcceptance:
 		if finding.RuleID != RuleAcceptanceViolation || finding.AcceptanceClauseID == "" || !policy.hasAcceptance(finding.AcceptanceClauseID) || !hasAcceptanceClause(taskAcceptance, finding.AcceptanceClauseID) {
 			return invalid(CodeAuthorityMismatch, p+".acceptanceClauseId", "mandatory acceptance findings require a clause from the pinned policy")
+		}
+		if finding.Disposition == ApprovalAdvisory {
+			return invalid(CodeInvalidClassification, p+".disposition", "mandatory acceptance findings cannot be advisory")
 		}
 	case ObligationProtected:
 		if finding.PolicyEntryID == "" || !policy.hasEntry(policy.ProtectedInvariants, finding.PolicyEntryID, finding.RuleID) {

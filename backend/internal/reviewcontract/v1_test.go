@@ -110,6 +110,27 @@ func TestAssessmentRejectsUnknownOrMissingRulesAndEvidence(t *testing.T) {
 	})
 }
 
+func TestAcceptanceViolationRequiresAcceptanceObligationAndCannotBeAdvisory(t *testing.T) {
+	t.Run("acceptance rule requires acceptance obligation", func(t *testing.T) {
+		authority := testAuthority()
+		assessment := testAssessment(t, authority)
+		finding := testBlocker()
+		finding.Obligation = ObligationContract
+		finding.AcceptanceClauseID = ""
+		assessment.Findings = []Finding{finding}
+		assertCode(t, ValidateAssessment(authority, &assessment), CodeAuthorityMismatch)
+	})
+
+	t.Run("acceptance finding cannot be advisory", func(t *testing.T) {
+		authority := testAuthority()
+		assessment := testAssessment(t, authority)
+		finding := testBlocker()
+		finding.Disposition = ApprovalAdvisory
+		assessment.Findings = []Finding{finding}
+		assertCode(t, ValidateAssessment(authority, &assessment), CodeInvalidClassification)
+	})
+}
+
 func TestAssessmentRequiresPinnedRunPolicyAndAcceptance(t *testing.T) {
 	tests := []struct {
 		name string
@@ -159,10 +180,8 @@ func TestAdvisoryOnlyAndMixedFindings(t *testing.T) {
 	t.Run("advisory only", func(t *testing.T) {
 		authority := testAuthority()
 		assessment := testAssessment(t, authority)
-		advisory := testBlocker()
+		advisory := testContractAdvisory()
 		advisory.ID = "suggestion-1"
-		advisory.Disposition = ApprovalAdvisory
-		advisory.RepairAuthorization = RepairNone
 		assessment.Findings = []Finding{advisory}
 		if err := ValidateAssessment(authority, &assessment); err != nil {
 			t.Fatal(err)
@@ -172,8 +191,7 @@ func TestAdvisoryOnlyAndMixedFindings(t *testing.T) {
 	t.Run("advisory cannot authorize rework", func(t *testing.T) {
 		authority := testAuthority()
 		assessment := testAssessment(t, authority)
-		advisory := testBlocker()
-		advisory.Disposition = ApprovalAdvisory
+		advisory := testContractAdvisory()
 		advisory.RepairAuthorization = RepairBounded
 		advisory.RepairBoundaryID = "local-correction"
 		assessment.Findings = []Finding{advisory}
@@ -184,10 +202,8 @@ func TestAdvisoryOnlyAndMixedFindings(t *testing.T) {
 		authority := testAuthority()
 		assessment := testAssessment(t, authority)
 		blocker := testBlocker()
-		advisory := testBlocker()
+		advisory := testContractAdvisory()
 		advisory.ID = "suggestion-1"
-		advisory.Disposition = ApprovalAdvisory
-		advisory.RepairAuthorization = RepairNone
 		assessment.Findings = []Finding{blocker, advisory}
 		if err := ValidateAssessment(authority, &assessment); err != nil {
 			t.Fatal(err)
@@ -620,13 +636,22 @@ func TestApprovedSubmissionCannotContainBlockingFinding(t *testing.T) {
 	t.Run("approved permits advisory", func(t *testing.T) {
 		authority := testAuthority()
 		assessment := testAssessment(t, authority)
-		advisory := testBlocker()
-		advisory.Disposition = ApprovalAdvisory
+		advisory := testContractAdvisory()
 		assessment.Findings = []Finding{advisory}
 		submission := Submission{RunID: authority.RunID, Verdict: "approved", Assessment: ptr(assessment)}
 		if err := submission.Validate(map[string]RunAuthority{authority.RunID: authority}); err != nil {
 			t.Fatalf("approved verdict with advisory finding was rejected: %v", err)
 		}
+	})
+
+	t.Run("approved rejects advisory acceptance finding", func(t *testing.T) {
+		authority := testAuthority()
+		assessment := testAssessment(t, authority)
+		finding := testBlocker()
+		finding.Disposition = ApprovalAdvisory
+		assessment.Findings = []Finding{finding}
+		submission := Submission{RunID: authority.RunID, Verdict: "approved", Assessment: ptr(assessment)}
+		assertCode(t, submission.Validate(map[string]RunAuthority{authority.RunID: authority}), CodeInvalidClassification)
 	})
 
 	t.Run("approved rejects hold", func(t *testing.T) {
@@ -657,6 +682,16 @@ func TestApprovedSubmissionCannotContainBlockingFinding(t *testing.T) {
 			t.Fatalf("legacy approved result without assessment was rejected: %v", err)
 		}
 	})
+}
+
+func TestBatchApprovedSubmissionRejectsAdvisoryAcceptanceFinding(t *testing.T) {
+	authority := testAuthority()
+	assessment := testAssessment(t, authority)
+	finding := testBlocker()
+	finding.Disposition = ApprovalAdvisory
+	assessment.Findings = []Finding{finding}
+	submission := Submission{Reviews: []Submission{{RunID: authority.RunID, Verdict: "approved", Assessment: ptr(assessment)}}}
+	assertCode(t, submission.Validate(map[string]RunAuthority{authority.RunID: authority}), CodeInvalidClassification)
 }
 
 func TestApprovedSubmissionCannotRetainOrReopenPriorBlockerOrHold(t *testing.T) {
@@ -937,6 +972,16 @@ func testAssessment(t *testing.T, authority RunAuthority) Assessment {
 		},
 		Evidence: evidence, Prior: []PriorFinding{}, Findings: []Finding{},
 	}
+}
+
+func testContractAdvisory() Finding {
+	finding := testBlocker()
+	finding.RuleID = RuleCorrectness
+	finding.CoverageUnitID = "component:review-contract"
+	finding.AcceptanceClauseID = ""
+	finding.Obligation = ObligationContract
+	finding.Disposition = ApprovalAdvisory
+	return finding
 }
 
 func testBlocker() Finding {
