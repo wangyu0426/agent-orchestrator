@@ -75,6 +75,32 @@ func TestPolicyDigestAndRegistry(t *testing.T) {
 	}
 }
 
+func TestPolicyMandatoryRulesRequireMandatoryProjectMapping(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		ruleIDs []RuleID
+	}{
+		{name: "empty mapping"},
+		{name: "ordinary rule only", ruleIDs: []RuleID{RuleCorrectness}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			policy := testPolicy()
+			policy.MandatoryRules[0].RuleIDs = tt.ruleIDs
+			if got := ErrorCode(policy.Validate()); got != CodeInvalidPolicy {
+				t.Fatalf("invalid mandatory rule mapping code = %q, want %q", got, CodeInvalidPolicy)
+			}
+		})
+	}
+
+	t.Run("mapping may include other supported rules", func(t *testing.T) {
+		policy := testPolicy()
+		policy.MandatoryRules[0].RuleIDs = []RuleID{RuleMandatoryProject, RuleCorrectness}
+		if err := policy.Validate(); err != nil {
+			t.Fatalf("mandatory project mapping with another supported rule was rejected: %v", err)
+		}
+	})
+}
+
 func TestAssessmentRejectsUnknownOrMissingRulesAndEvidence(t *testing.T) {
 	t.Run("unknown rule", func(t *testing.T) {
 		authority := testAuthority()

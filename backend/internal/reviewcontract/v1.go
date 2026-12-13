@@ -657,6 +657,18 @@ func (p Policy) Validate() error {
 	if err := validateEntries("mandatoryRules", p.MandatoryRules, rules, true); err != nil {
 		return err
 	}
+	for i, entry := range p.MandatoryRules {
+		hasMandatoryProjectRule := false
+		for _, id := range entry.RuleIDs {
+			if id == RuleMandatoryProject {
+				hasMandatoryProjectRule = true
+				break
+			}
+		}
+		if !hasMandatoryProjectRule {
+			return invalid(CodeInvalidPolicy, fmt.Sprintf("mandatoryRules[%d].ruleIds", i), "mandatory rule entries must include the mandatory-project rule")
+		}
+	}
 	producers := map[string]struct{}{}
 	for i, producer := range p.EvidenceProducers {
 		if producer.ID == "" || producer.Kind == "" || producer.Description == "" {

@@ -71,6 +71,8 @@ assessment with that authority; it never lets a reviewer choose strictness.
 
 Reviewers cannot add rule IDs. `mandatory_project_rule` findings must use the
 mandatory project rule obligation and name a matching owner policy entry.
+Every `mandatoryRules` entry must include `mandatory_project_rule` in its
+`ruleIds` mapping.
 Acceptance findings must name a clause from the pinned acceptance snapshot.
 This makes the IDs stable categories, while the effective owner policy defines
 which entries apply to a task.
