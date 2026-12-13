@@ -430,10 +430,22 @@ type PriorFindingAuthority struct {
 // accepted field on the live HTTP API.
 // Submission matches the existing single or batch review-submit envelope.
 type Submission struct {
-	RunID      string       `json:"runId"`
-	Verdict    string       `json:"verdict,omitempty"`
-	Assessment *Assessment  `json:"assessment,omitempty"`
-	Reviews    []Submission `json:"reviews,omitempty"`
+	RunID          string              `json:"runId,omitempty"`
+	Verdict        string              `json:"verdict,omitempty"`
+	Event          string              `json:"event,omitempty"`
+	Body           string              `json:"body,omitempty"`
+	GithubReviewID string              `json:"githubReviewId,omitempty"`
+	Comments       []SubmissionComment `json:"comments,omitempty"`
+	Assessment     *Assessment         `json:"assessment,omitempty"`
+	Reviews        []Submission        `json:"reviews,omitempty"`
+}
+
+// SubmissionComment mirrors one existing inline comment in a review-submit item.
+type SubmissionComment struct {
+	Path string `json:"path"`
+	Line int    `json:"line"`
+	Side string `json:"side"`
+	Body string `json:"body"`
 }
 
 // Assessment is a versioned review result pinned to its run and target head.

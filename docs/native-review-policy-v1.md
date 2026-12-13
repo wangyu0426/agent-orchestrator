@@ -14,6 +14,12 @@ that field in OpenAPI or the frontend client: the live endpoint does not yet
 store or validate assessments. The Go contract has JSON round-trip tests for
 both shapes so the wire form is reviewable before activation.
 
+The reference envelope preserves the current optional `event`, `body`,
+`githubReviewId`, and `comments` fields on single submissions and batch items.
+Each inline comment retains its `path`, `line`, `side`, and `body` fields, so
+strict decoding accepts the existing envelope while still rejecting unknown
+keys.
+
 ## Policy ownership and identity
 
 An effective policy is resolved from owner-controlled configuration or a

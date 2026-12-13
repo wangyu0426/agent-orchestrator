@@ -728,12 +728,24 @@ func TestPriorDeferralRequiresTargetEvidenceForEveryDisposition(t *testing.T) {
 
 func TestSubmissionV1SingleAndBatchJSONRoundTrip(t *testing.T) {
 	firstAuthority := testAuthority()
-	first := Submission{RunID: firstAuthority.RunID, Verdict: "changes_requested", Assessment: ptr(testAssessment(t, firstAuthority))}
+	first := Submission{
+		RunID: firstAuthority.RunID, Verdict: "changes_requested", Event: "REQUEST_CHANGES",
+		Body: "Review requires changes.", GithubReviewID: "901",
+		Comments: []SubmissionComment{{
+			Path: "backend/internal/reviewcontract/v1.go", Line: 42, Side: "RIGHT", Body: "Please address this finding.",
+		}},
+		Assessment: ptr(testAssessment(t, firstAuthority)),
+	}
 	secondAuthority := testAuthority()
 	secondAuthority.RunID = "run-2"
 	secondAuthority.TargetSHA = strings.Repeat("d", 40)
 	secondAuthority.PlanDigest = TextDigest("review-plan/run-2")
-	second := Submission{RunID: secondAuthority.RunID, Verdict: "approved", Assessment: ptr(testAssessment(t, secondAuthority))}
+	second := Submission{
+		RunID: secondAuthority.RunID, Verdict: "approved", Event: "APPROVE",
+		Body: "Review approved.", GithubReviewID: "902",
+		Comments:   []SubmissionComment{{Path: "docs/native-review-policy-v1.md", Line: 12, Side: "LEFT", Body: "Historical note."}},
+		Assessment: ptr(testAssessment(t, secondAuthority)),
+	}
 
 	tests := []struct {
 		name        string
