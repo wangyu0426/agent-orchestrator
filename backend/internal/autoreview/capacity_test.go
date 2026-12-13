@@ -108,6 +108,35 @@ func TestAutoReviewReclaimsIdleOtherHarnessReviewerAtCap(t *testing.T) {
 	}
 }
 
+func TestAutoReviewIdleReviewerReplacementChecksMemoryGuard(t *testing.T) {
+	now := time.Date(2026, 8, 5, 12, 0, 0, 0, time.UTC)
+	store := capacityFixture(now)
+	store.reviews = []domain.Review{{ID: "rv-a", Harness: domain.ReviewerClaudeCode, ReviewerHandleID: "h"}}
+	available := uint64(512 << 20)
+	gate := capacity.New(capacity.Limits{Reviewers: 1, MemoryPauseBytes: 1 << 30, MemoryResumeBytes: 2 << 30}, func(context.Context) (capacity.Usage, error) {
+		return capacity.Usage{Reviewers: 1}, nil
+	}, func() (uint64, bool) { return available, true })
+	trigger := &fakeTrigger{}
+	c := New(store, trigger, Config{Clock: func() time.Time { return now }, Capacity: gate})
+
+	res, err := c.EvaluateSession(context.Background(), "s1")
+	if err != nil || res.Triggered || res.Reason != "reviewer_capacity_deferred" || res.Detail == "" || trigger.calls != 0 {
+		t.Fatalf("replacement launch below memory threshold must defer: %+v err=%v calls=%d", res, err, trigger.calls)
+	}
+	if s := gate.Snapshot(context.Background()); s.Pending != 0 || !s.MemoryPaused || len(s.Queue) != 1 || s.Queue[0].Scope != capacity.ScopeMemory {
+		t.Fatalf("replacement memory refusal should not reserve a reviewer slot: %+v", s)
+	}
+
+	available = 2 << 30
+	res, err = c.EvaluateSession(context.Background(), "s1")
+	if err != nil || !res.Triggered || trigger.calls != 1 {
+		t.Fatalf("replacement should proceed once memory recovers: %+v err=%v calls=%d", res, err, trigger.calls)
+	}
+	if s := gate.Snapshot(context.Background()); s.Pending != 0 || s.MemoryPaused || len(s.Queue) != 0 {
+		t.Fatalf("successful replacement should clear its memory deferral: %+v", s)
+	}
+}
+
 func TestAutoReviewDefersWhenOtherHarnessReviewerIsStillRunning(t *testing.T) {
 	now := time.Date(2026, 8, 5, 12, 0, 0, 0, time.UTC)
 	store := capacityFixture(now)

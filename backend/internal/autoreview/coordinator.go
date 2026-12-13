@@ -106,9 +106,11 @@ type Config struct {
 	QuotaFailures   func(context.Context, time.Time) ([]workerquota.Failure, error)
 	RouteReady      func(context.Context, workerquota.Target) bool
 	ProjectDefaults domain.ProjectDefaults
-	// Capacity optionally bounds resident reviewer processes. A review that
-	// needs a new process while the cap is reached is deferred to the next
-	// sweep; reviews for an already-resident reviewer are never refused.
+	// Capacity optionally bounds resident reviewer processes. A launch that
+	// increases resident usage while the cap is reached is deferred to the next
+	// sweep; idle other-harness replacements stay slot-neutral but still pass
+	// memory admission, and re-notifying the selected resident reviewer is not
+	// refused.
 	Capacity *capacity.Gate
 }
 
@@ -345,10 +347,21 @@ func (c *Coordinator) EvaluateSession(ctx context.Context, id domain.SessionID) 
 			Detail:       detail,
 		}, nil
 	}
-	if c.capacity != nil && !c.launchNeedsNoNewSlot(ctx, id, harness, runs) {
-		reservation, capErr := c.capacity.Reserve(ctx, capacity.Request{
-			Role: capacity.RoleReviewer, ProjectID: string(session.ProjectID), Key: string(id), Automatic: true,
-		})
+	if c.capacity != nil {
+		request := capacity.Request{Role: capacity.RoleReviewer, ProjectID: string(session.ProjectID), Key: string(id), Automatic: true}
+		var reservation *capacity.Reservation
+		var capErr error
+		switch c.reviewerAdmissionFor(ctx, id, harness, runs) {
+		case reviewerAdmissionReuseResident:
+			// The selected harness already owns a process or controller.
+		case reviewerAdmissionReplaceIdle:
+			// The engine releases an idle other-harness reviewer before launching
+			// this one. The resident count stays flat, but a new process still
+			// needs to pass the host-memory guard.
+			capErr = c.capacity.CheckMemory(request)
+		default:
+			reservation, capErr = c.capacity.Reserve(ctx, request)
+		}
 		var full *capacity.FullError
 		if errors.As(capErr, &full) {
 			c.logger.Info("auto-review: deferred for reviewer capacity",
@@ -358,7 +371,9 @@ func (c *Coordinator) EvaluateSession(ctx context.Context, id domain.SessionID) 
 		if capErr != nil {
 			return Result{}, fmt.Errorf("reviewer capacity for %s: %w", id, capErr)
 		}
-		defer reservation.Release()
+		if reservation != nil {
+			defer reservation.Release()
+		}
 	}
 	var result reviewcore.TriggerResult
 	if selectedRoute != nil {
@@ -995,35 +1010,44 @@ func (c *Coordinator) Start(ctx context.Context) <-chan struct{} {
 	return done
 }
 
-// launchNeedsNoNewSlot reports whether this review adds no resident reviewer.
-// That holds when the reviewer it would use already holds a process or
-// controller (it is re-notified), or when another harness's reviewer on the
-// same worker is idle: the engine destroys idle other-harness reviewers before
-// starting a different one, so the launch replaces it rather than adding one.
-// Unknown residency is treated as needing a slot, so the cap errs strict.
-func (c *Coordinator) launchNeedsNoNewSlot(ctx context.Context, id domain.SessionID, harness domain.ReviewerHarness, runs []domain.ReviewRun) bool {
+type reviewerAdmission uint8
+
+const (
+	reviewerAdmissionNeedsSlot reviewerAdmission = iota
+	reviewerAdmissionReuseResident
+	reviewerAdmissionReplaceIdle
+)
+
+// reviewerAdmissionFor distinguishes reuse, replacement and a new resident
+// reviewer. Unknown residency is treated as needing a slot, so the cap errs
+// strict.
+func (c *Coordinator) reviewerAdmissionFor(ctx context.Context, id domain.SessionID, harness domain.ReviewerHarness, runs []domain.ReviewRun) reviewerAdmission {
 	lister, ok := c.store.(interface {
 		ListReviewsBySession(context.Context, domain.SessionID) ([]domain.Review, error)
 	})
 	if !ok {
-		return false
+		return reviewerAdmissionNeedsSlot
 	}
 	reviews, err := lister.ListReviewsBySession(ctx, id)
 	if err != nil {
-		return false
+		return reviewerAdmissionNeedsSlot
 	}
+	replaceIdle := false
 	for _, r := range reviews {
 		if r.IsArchived || !reviewerHoldsResources(r) {
 			continue
 		}
 		if r.Harness == harness {
-			return true
+			return reviewerAdmissionReuseResident
 		}
 		if !reviewHasRunningRun(runs, r) {
-			return true // idle other-harness reviewer is reclaimed by the engine
+			replaceIdle = true
 		}
 	}
-	return false
+	if replaceIdle {
+		return reviewerAdmissionReplaceIdle
+	}
+	return reviewerAdmissionNeedsSlot
 }
 
 func reviewerHoldsResources(r domain.Review) bool {

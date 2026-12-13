@@ -239,6 +239,37 @@ func TestMemoryGuardHysteresisAndUnknown(t *testing.T) {
 	}
 }
 
+func TestCheckMemoryChecksOnlyTheMemoryGuard(t *testing.T) {
+	var available atomic.Uint64
+	available.Store(1 << 30)
+	usageReads := 0
+	g := New(Limits{Reviewers: 1, MemoryPauseBytes: 2 << 30, MemoryResumeBytes: 3 << 30}, func(context.Context) (Usage, error) {
+		usageReads++
+		return Usage{Reviewers: 1}, nil
+	}, func() (uint64, bool) { return available.Load(), true })
+	req := Request{Role: RoleReviewer, ProjectID: "p", Key: "s", Automatic: true}
+
+	var full *FullError
+	if err := g.CheckMemory(req); !errors.As(err, &full) || full.Scope != ScopeMemory {
+		t.Fatalf("below memory threshold: %v", err)
+	}
+	if s := g.Snapshot(context.Background()); s.Pending != 0 || !s.MemoryPaused || len(s.Queue) != 1 || s.Queue[0].Scope != ScopeMemory {
+		t.Fatalf("memory refusal must defer without reserving a slot: %+v", s)
+	}
+	usageReads = 0 // Snapshot itself reads usage; the memory check must not.
+
+	available.Store(3 << 30)
+	if err := g.CheckMemory(req); err != nil {
+		t.Fatalf("at memory resume level, ignore the full reviewer slot count: %v", err)
+	}
+	if usageReads != 0 {
+		t.Fatalf("memory-only check read resident usage %d times", usageReads)
+	}
+	if s := g.Snapshot(context.Background()); s.Pending != 0 || s.MemoryPaused || len(s.Queue) != 0 {
+		t.Fatalf("admitted replacement should clear memory deferral without reserving: %+v", s)
+	}
+}
+
 func TestDeferredQueueIsDeterministicAndClears(t *testing.T) {
 	h := &fakeHost{}
 	h.add("p", 1)

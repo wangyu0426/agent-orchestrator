@@ -211,6 +211,27 @@ func (g *Gate) Reserve(ctx context.Context, req Request) (*Reservation, error) {
 	return &Reservation{gate: g, id: id}, nil
 }
 
+// CheckMemory applies the host-memory admission guard without reserving a
+// resident-process slot. Use it only when a launch replaces an existing
+// process and therefore does not increase resident usage.
+func (g *Gate) CheckMemory(req Request) error {
+	if g == nil {
+		return nil
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if req.Override {
+		delete(g.deferred, deferKey(req))
+		return nil
+	}
+	if full := g.memoryCheckLocked(req); full != nil {
+		g.noteDeferredLocked(req, full)
+		return full
+	}
+	delete(g.deferred, deferKey(req))
+	return nil
+}
+
 func (g *Gate) check(ctx context.Context, req Request) error {
 	// Memory guard first: it is the cheapest and applies to every role.
 	if mem := g.memoryCheckLocked(req); mem != nil && !req.Override {
