@@ -52,6 +52,13 @@ func TestReviewCommandBuildsPersistentInteractiveInvocation(t *testing.T) {
 	agent := &captureAgent{}
 	r := &Reviewer{agent: agent}
 	dataDir := t.TempDir()
+	evidenceOne := filepath.Join(dataDir, "review-evidence", "sha256", "evidence-one")
+	evidenceTwo := filepath.Join(dataDir, "review-evidence", "sha256", "evidence-two")
+	for _, path := range []string{evidenceOne, evidenceTwo} {
+		if err := os.MkdirAll(path, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
 
 	got, err := r.ReviewCommand(context.Background(), ports.ReviewInvocation{
 		ReviewerID:       "review-w1",
@@ -63,6 +70,10 @@ func TestReviewCommandBuildsPersistentInteractiveInvocation(t *testing.T) {
 		SystemPromptFile: "/ao/prompts/reviewer/system.md",
 		TaskPromptFile:   "/ao/prompts/reviewer/requests/batch-1/run-1/task.md",
 		TaskPromptRoot:   "/ao/prompts/reviewer",
+		ReviewEvidencePaths: []string{
+			evidenceOne,
+			evidenceTwo,
+		},
 	})
 	if err != nil {
 		t.Fatalf("ReviewCommand: %v", err)
@@ -72,6 +83,8 @@ func TestReviewCommandBuildsPersistentInteractiveInvocation(t *testing.T) {
 	want := []string{
 		"cursor-agent", "--trust",
 		"--add-dir", "/ao/prompts/reviewer",
+		"--add-dir", evidenceOne,
+		"--add-dir", evidenceTwo,
 		"--", wantPrompt,
 	}
 	if !reflect.DeepEqual(got.Argv, want) {
@@ -201,11 +214,14 @@ func TestPreLaunchWritesIsolatedReviewerConfig(t *testing.T) {
 
 	dataDir := t.TempDir()
 	workspace := t.TempDir()
+	evidenceOne := filepath.Join(dataDir, "review-evidence", "sha256", "evidence-one")
+	evidenceTwo := filepath.Join(dataDir, "review-evidence", "sha256", "evidence-two")
 	inv := ports.ReviewInvocation{
-		ReviewerID:     "review-w1",
-		DataDir:        dataDir,
-		WorkspacePath:  workspace,
-		TaskPromptRoot: filepath.Join(dataDir, "prompts", "w1", "reviewer"),
+		ReviewerID:          "review-w1",
+		DataDir:             dataDir,
+		WorkspacePath:       workspace,
+		TaskPromptRoot:      filepath.Join(dataDir, "prompts", "w1", "reviewer"),
+		ReviewEvidencePaths: []string{evidenceOne, evidenceTwo},
 	}
 	if err := New().PreLaunch(context.Background(), inv); err != nil {
 		t.Fatalf("PreLaunch: %v", err)
@@ -255,7 +271,9 @@ func TestPreLaunchWritesIsolatedReviewerConfig(t *testing.T) {
 		t.Fatalf("version = %d, want 1", config.Version)
 	}
 	wantAllow := append(append([]string(nil), reviewerAllowedPermissions...),
-		"Read("+filepath.ToSlash(filepath.Join(inv.TaskPromptRoot, "**"))+")")
+		"Read("+filepath.ToSlash(filepath.Join(inv.TaskPromptRoot, "**"))+")",
+		"Read("+filepath.ToSlash(filepath.Join(evidenceOne, "**"))+")",
+		"Read("+filepath.ToSlash(filepath.Join(evidenceTwo, "**"))+")")
 	if !reflect.DeepEqual(config.Permissions.Allow, wantAllow) {
 		t.Fatalf("allow = %#v, want %#v", config.Permissions.Allow, wantAllow)
 	}

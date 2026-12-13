@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -74,6 +75,14 @@ func (s *Store) TryInsertAutomaticReviewRun(ctx context.Context, run domain.Revi
 	if baseLimit < 1 {
 		baseLimit = domain.DefaultAutoReviewRoundLimit
 	}
+	evidenceJSON := ""
+	if run.EvidencePlan != nil {
+		encoded, err := json.Marshal(run.EvidencePlan)
+		if err != nil {
+			return domain.AutoReviewRoundBudget{}, false, "", fmt.Errorf("encode review evidence plan for run %s: %w", run.ID, err)
+		}
+		evidenceJSON = string(encoded)
+	}
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 	var budget domain.AutoReviewRoundBudget
@@ -133,10 +142,10 @@ func (s *Store) TryInsertAutomaticReviewRun(ctx context.Context, run domain.Revi
 		roundNumber := budget.RoundsUsed + 1
 		_, err := tx.ExecContext(ctx, `INSERT INTO review_run (
 			id, review_id, session_id, batch_id, harness, trigger_source, pr_url, target_sha,
-			status, verdict, body, github_review_id, created_at, auto_inject_review
-		) VALUES (?, ?, ?, ?, ?, 'auto', ?, ?, ?, ?, ?, ?, ?, ?)`,
+			status, verdict, body, github_review_id, created_at, auto_inject_review, review_evidence_json
+		) VALUES (?, ?, ?, ?, ?, 'auto', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			run.ID, run.ReviewID, run.SessionID, run.BatchID, run.Harness, run.PRURL, run.TargetSHA,
-			run.Status, run.Verdict, run.Body, run.GithubReviewID, now, run.AutoInjectReview)
+			run.Status, run.Verdict, run.Body, run.GithubReviewID, now, run.AutoInjectReview, evidenceJSON)
 		if err != nil {
 			if isSQLiteUnique(err) {
 				return fmt.Errorf("insert automatic review run: %w", domain.ErrDuplicateReviewRun)

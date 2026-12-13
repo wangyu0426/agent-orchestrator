@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+	reviewcore "github.com/aoagents/agent-orchestrator/backend/internal/review"
 	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite"
 	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite/sqlitetest"
 )
@@ -62,8 +63,8 @@ func isolatedSubmit(t *testing.T, e env, workerID, runID, body, reviewID string,
 
 // TestE2E_ReviewSubmitDurableAcrossDaemonRestart exercises the real CLI,
 // daemon HTTP controller, review service, and SQLite store without posting
-// to GitHub or touching another AO instance. A deliberately synthetic,
-// otherwise inactive run is inserted before starting the isolated daemon.
+// to GitHub or touching another AO instance. A provider-free run with real
+// local Git evidence is inserted before starting the isolated daemon.
 // This is not a real TUI Reviewer acceptance test.
 func TestE2E_ReviewSubmitDurableAcrossDaemonRestart(t *testing.T) {
 	e := newEnv(t)
@@ -79,6 +80,31 @@ func TestE2E_ReviewSubmitDurableAcrossDaemonRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	workspace := t.TempDir()
+	baseSHA, targetSHA := seedReviewEvidenceRepository(t, workspace)
+	evidence := reviewcore.NewGitReviewEvidenceStore(e.dataDir)
+	evidencePlan, err := evidence.Capture(ctx, reviewcore.EvidenceRequest{
+		RunID: runID, RunPRURL: prURL, PRURL: prURL, WorkspaceRoot: workspace,
+		Provider: "github", Host: "github.com", Repository: "example/isolated-review-test",
+		HeadRepository: "example/isolated-review-test", PRNumber: 1,
+		BaseSHA: baseSHA, TargetSHA: targetSHA,
+		Repositories: []reviewcore.EvidenceRepository{{OriginURL: "https://github.com/example/isolated-review-test.git"}},
+	})
+	if err != nil {
+		t.Fatalf("capture review evidence: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = filepath.WalkDir(e.dataDir, func(name string, entry os.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				return walkErr
+			}
+			if entry.IsDir() {
+				_ = os.Chmod(name, 0o700)
+			} else if info, statErr := os.Lstat(name); statErr == nil && info.Mode()&os.ModeSymlink == 0 {
+				_ = os.Chmod(name, 0o600)
+			}
+			return nil
+		})
+	})
 	if err := store.UpsertProject(ctx, domain.ProjectRecord{
 		ID: "scratch-review", Kind: domain.ProjectKindScratch,
 		Path: workspace, RegisteredAt: now,
@@ -110,8 +136,8 @@ func TestE2E_ReviewSubmitDurableAcrossDaemonRestart(t *testing.T) {
 	if err := store.InsertReviewRun(ctx, domain.ReviewRun{
 		ID: runID, ReviewID: reviewID, SessionID: worker.ID, BatchID: "e2e-batch",
 		Harness: domain.ReviewerCodex, PRURL: prURL,
-		TargetSHA: "e2e-target-sha", Status: domain.ReviewRunRunning,
-		CreatedAt: now,
+		TargetSHA: targetSHA, Status: domain.ReviewRunRunning,
+		EvidencePlan: &evidencePlan, CreatedAt: now,
 	}); err != nil {
 		t.Fatalf("seed review run: %v", err)
 	}
@@ -178,10 +204,45 @@ func TestE2E_ReviewSubmitDurableAcrossDaemonRestart(t *testing.T) {
 		t.Fatalf("persisted review: ok=%v err=%v", ok, err)
 	}
 	if got.SessionID != worker.ID || got.PRURL != prURL ||
-		got.TargetSHA != "e2e-target-sha" ||
+		got.TargetSHA != targetSHA ||
 		got.Status != domain.ReviewRunComplete ||
 		got.Verdict != domain.VerdictChangesRequested ||
 		got.Body != bodyText || got.GithubReviewID != githubReviewID {
 		t.Fatalf("persisted review differs from submitted result: %+v", got)
 	}
+}
+
+func seedReviewEvidenceRepository(t *testing.T, repositoryPath string) (baseSHA, targetSHA string) {
+	t.Helper()
+	git := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", repositoryPath}, args...)...)
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=AO E2E",
+			"GIT_AUTHOR_EMAIL=ao-e2e@example.invalid",
+			"GIT_COMMITTER_NAME=AO E2E",
+			"GIT_COMMITTER_EMAIL=ao-e2e@example.invalid",
+		)
+		output, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, output)
+		}
+		return strings.TrimSpace(string(output))
+	}
+	git("init")
+	git("config", "user.name", "AO E2E")
+	git("config", "user.email", "ao-e2e@example.invalid")
+	git("remote", "add", "origin", "https://github.com/example/isolated-review-test.git")
+	if err := os.WriteFile(filepath.Join(repositoryPath, "reviewed.txt"), []byte("base evidence\n"), 0o600); err != nil {
+		t.Fatalf("write base evidence: %v", err)
+	}
+	git("add", "reviewed.txt")
+	git("commit", "-m", "base evidence")
+	baseSHA = git("rev-parse", "HEAD")
+	if err := os.WriteFile(filepath.Join(repositoryPath, "reviewed.txt"), []byte("target evidence\n"), 0o600); err != nil {
+		t.Fatalf("write target evidence: %v", err)
+	}
+	git("commit", "-am", "target evidence")
+	targetSHA = git("rev-parse", "HEAD")
+	return baseSHA, targetSHA
 }

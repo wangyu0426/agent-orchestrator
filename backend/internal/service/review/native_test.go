@@ -85,6 +85,7 @@ func seedNativeReviewWithSource(t *testing.T, autoInject bool, source domain.Rev
 	require.NoError(t, db.UpsertReview(ctx, reviewer))
 	db.run = domain.ReviewRun{ID: "d48f364b-39fc-4d9e-853c-e88c3aa739c2", ReviewID: reviewer.ID, SessionID: db.worker.ID,
 		Harness: reviewer.Harness, TriggerSource: source, PRURL: handoffFixturePR, TargetSHA: handoffFixtureHead, Status: domain.ReviewRunRunning, CreatedAt: now}
+	db.run.EvidencePlan = reviewEvidenceFixture(db.run)
 	if source == domain.ReviewTriggerAuto {
 		_, admitted, reason, err := db.TryInsertAutomaticReviewRun(ctx, db.run, roundLimit, "project")
 		require.NoError(t, err)
@@ -152,7 +153,7 @@ func TestNativeReviewHandoffSurvivesFailedPublicationAndRestart(t *testing.T) {
 		deliveries++
 		return handoffDelivered, nil
 	}
-	svc := New(nil, db.Store, WithNativeReviewSubmitter(provider), WithNativeReviewHandoff(handoff))
+	svc := newTestService(nil, db.Store, WithNativeReviewSubmitter(provider), WithNativeReviewHandoff(handoff))
 	runs, err := svc.SubmitMany(ctx, db.worker.ID, []SubmittedReview{req})
 	require.NoError(t, err)
 	require.Equal(t, domain.GithubReviewStateDegraded, runs[0].GithubReviewState)
@@ -160,7 +161,7 @@ func TestNativeReviewHandoffSurvivesFailedPublicationAndRestart(t *testing.T) {
 	require.NotNil(t, db.state(t).DeliveredAt)
 
 	db.restart(t)
-	svc = New(nil, db.Store, WithNativeReviewSubmitter(provider), WithNativeReviewHandoff(handoff))
+	svc = newTestService(nil, db.Store, WithNativeReviewSubmitter(provider), WithNativeReviewHandoff(handoff))
 	require.NoError(t, svc.ReconcileNativeReviews(ctx, false))
 	require.NoError(t, svc.ReconcileNativeReviews(ctx, true))
 	require.NoError(t, svc.ReconcileNativeReviews(ctx, true))
@@ -194,7 +195,7 @@ func TestNativeReviewRecoveryChecksTargetAndWorkerPolicy(t *testing.T) {
 			provider := nativeReviewFixture{publish: func(context.Context, githubreview.Request) (githubreview.Result, error) {
 				return githubreview.Result{}, githubreview.ErrReviewLookupUncertain
 			}}
-			svc := New(nil, db.Store, WithNativeReviewSubmitter(provider), WithNativeReviewHandoff(
+			svc := newTestService(nil, db.Store, WithNativeReviewSubmitter(provider), WithNativeReviewHandoff(
 				func(context.Context, domain.ReviewRun, string, func(context.Context, bool) error) (string, error) {
 					if tc.first == "" {
 						return handoffPending, nil
@@ -213,7 +214,7 @@ func TestNativeReviewRecoveryChecksTargetAndWorkerPolicy(t *testing.T) {
 
 			db.restart(t)
 			deliveries := 0
-			svc = New(nil, db.Store, WithNativeReviewSubmitter(nativeReviewFixture{}), WithNativeReviewHandoff(
+			svc = newTestService(nil, db.Store, WithNativeReviewSubmitter(nativeReviewFixture{}), WithNativeReviewHandoff(
 				func(ctx context.Context, run domain.ReviewRun, _ string, admit func(context.Context, bool) error) (string, error) {
 					require.Equal(t, db.worker.ID, run.SessionID)
 					require.NoError(t, admit(ctx, false))
@@ -260,7 +261,7 @@ func TestNativeReviewInvalidResultAndApprovalNeverResumeWorker(t *testing.T) {
 					return githubreview.Target{}, tc.validation
 				}
 			}
-			svc := New(nil, db.Store, WithNativeReviewSubmitter(provider), WithNativeReviewHandoff(
+			svc := newTestService(nil, db.Store, WithNativeReviewSubmitter(provider), WithNativeReviewHandoff(
 				func(context.Context, domain.ReviewRun, string, func(context.Context, bool) error) (string, error) {
 					t.Fatal("invalid result or approval reached worker")
 					return "", nil
@@ -297,12 +298,12 @@ func TestNativeTerminalReviewReservationSurvivesAmbiguousWrite(t *testing.T) {
 		writes++
 		return "", errors.New("terminal write acknowledgement lost")
 	}
-	svc := New(nil, db.Store, WithNativeReviewSubmitter(nativeReviewFixture{}), WithNativeReviewHandoff(handoff))
+	svc := newTestService(nil, db.Store, WithNativeReviewSubmitter(nativeReviewFixture{}), WithNativeReviewHandoff(handoff))
 	_, err := svc.SubmitMany(ctx, db.worker.ID, []SubmittedReview{db.changes()})
 	require.NoError(t, err)
 	require.Equal(t, handoffUnconfirmed, db.state(t).WorkerHandoff)
 	db.restart(t)
-	svc = New(nil, db.Store, WithNativeReviewSubmitter(nativeReviewFixture{}), WithNativeReviewHandoff(handoff))
+	svc = newTestService(nil, db.Store, WithNativeReviewSubmitter(nativeReviewFixture{}), WithNativeReviewHandoff(handoff))
 	require.NoError(t, svc.ReconcileNativeReviews(ctx, false))
 	require.Equal(t, 1, writes)
 }
@@ -314,7 +315,7 @@ func TestNativeReviewRecoversLegacyDegradedVerdictWithoutInventingPayload(t *tes
 		db.changes().Body, "", domain.GithubReviewStateDegraded, "", "", `github review: provider response did not match the requested review: stored PR author "yu-ao-worker" no longer matches provider author "yu-ao-worker[bot]"`, "legacy-fingerprint", true)
 	require.NoError(t, err)
 	require.True(t, updated)
-	svc := New(nil, db.Store, WithNativeReviewSubmitter(nativeReviewFixture{publish: func(context.Context, githubreview.Request) (githubreview.Result, error) {
+	svc := newTestService(nil, db.Store, WithNativeReviewSubmitter(nativeReviewFixture{publish: func(context.Context, githubreview.Request) (githubreview.Result, error) {
 		t.Fatal("legacy inline payload was never saved")
 		return githubreview.Result{}, nil
 	}}), WithNativeReviewHandoff(func(ctx context.Context, _ domain.ReviewRun, message string, admit func(context.Context, bool) error) (string, error) {
@@ -343,7 +344,7 @@ func TestNativeReviewCancellationWinsBeforeVerdictCommit(t *testing.T) {
 			return githubreview.Result{}, nil
 		},
 	}
-	svc := New(nil, db.Store, WithNativeReviewSubmitter(provider))
+	svc := newTestService(nil, db.Store, WithNativeReviewSubmitter(provider))
 	_, err := svc.SubmitMany(ctx, db.worker.ID, []SubmittedReview{db.changes()})
 	require.ErrorIs(t, err, ErrInvalid)
 	require.Equal(t, domain.ReviewRunCancelled, db.state(t).Status)
@@ -367,7 +368,7 @@ func TestNativeReviewReplaysPendingSideEffectsAfterCrash(t *testing.T) {
 	require.True(t, committed)
 	db.restart(t)
 
-	svc := New(nil, db.Store, WithNativeReviewSubmitter(nativeReviewFixture{}), WithNativeReviewHandoff(
+	svc := newTestService(nil, db.Store, WithNativeReviewSubmitter(nativeReviewFixture{}), WithNativeReviewHandoff(
 		func(ctx context.Context, run domain.ReviewRun, message string, admit func(context.Context, bool) error) (string, error) {
 			require.Equal(t, db.worker.ID, run.SessionID)
 			require.Contains(t, message, "Pause this animation.")
@@ -383,7 +384,7 @@ func TestNativeReviewReplaysPendingSideEffectsAfterCrash(t *testing.T) {
 func TestAuthorizePRReviewRoundsRequiresTrackedPRAndRecordsOwnerReason(t *testing.T) {
 	ctx := context.Background()
 	db := seedNativeReview(t, true)
-	service := New(nil, db.Store, WithProjectDefaults(domain.ProjectDefaults{AutoReviewRoundLimit: 3}))
+	service := newTestService(nil, db.Store, WithProjectDefaults(domain.ProjectDefaults{AutoReviewRoundLimit: 3}))
 	limit := 5
 	reason := "Owner approved two additional review rounds for unresolved findings"
 	budget, err := service.AuthorizePRReviewRounds(ctx, db.worker.ID, handoffFixturePR, &limit, reason)
@@ -403,7 +404,7 @@ func TestExhaustedAutomaticVerdictKeepsNativeReviewButSkipsWorkerHandoff(t *test
 	ctx := context.Background()
 	db := seedNativeReviewWithSource(t, true, domain.ReviewTriggerAuto, 1)
 	deliveries := 0
-	svc := New(nil, db.Store, WithNativeReviewSubmitter(nativeReviewFixture{}), WithNativeReviewHandoff(
+	svc := newTestService(nil, db.Store, WithNativeReviewSubmitter(nativeReviewFixture{}), WithNativeReviewHandoff(
 		func(context.Context, domain.ReviewRun, string, func(context.Context, bool) error) (string, error) {
 			deliveries++
 			return handoffDelivered, nil

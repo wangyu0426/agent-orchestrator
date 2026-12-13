@@ -40,6 +40,7 @@ type fakeStore struct {
 	recoverableReviews     []domain.Review
 	recoverableReviewsErr  error
 	recoveryErrors         map[string]string
+	omitEvidence           bool
 	settledReviewIDs       []string
 }
 
@@ -286,6 +287,9 @@ func (f *fakeStore) CancelRunningReviewRunsBySessionAndHarness(_ context.Context
 func (f *fakeStore) GetReviewRun(_ context.Context, id string) (domain.ReviewRun, bool, error) {
 	for _, r := range f.runs {
 		if r.ID == id {
+			if r.EvidencePlan == nil && !f.omitEvidence {
+				r.EvidencePlan = reviewEvidencePlanFixture(r)
+			}
 			return r, true, nil
 		}
 	}
@@ -309,7 +313,20 @@ func (f *fakeStore) GetReviewRunBySessionPRSHAAndHarness(_ context.Context, sess
 }
 func (f *fakeStore) ListReviewRunsBySession(_ context.Context, _ domain.SessionID) ([]domain.ReviewRun, error) {
 	f.listAllReviewRunHits++
-	return f.runs, nil
+	return f.runsWithEvidence(), nil
+}
+
+func (f *fakeStore) runsWithEvidence() []domain.ReviewRun {
+	runs := append([]domain.ReviewRun(nil), f.runs...)
+	if f.omitEvidence {
+		return runs
+	}
+	for i := range runs {
+		if runs[i].EvidencePlan == nil {
+			runs[i].EvidencePlan = reviewEvidencePlanFixture(runs[i])
+		}
+	}
+	return runs
 }
 
 func (f *fakeStore) GetAutoReviewRoundBudget(_ context.Context, prURL, currentHead string, baseLimit int, source string) (domain.AutoReviewRoundBudget, error) {
@@ -372,10 +389,33 @@ func (f *fakeStore) ListRunningReviewRunsBySession(_ context.Context, sessionID 
 	out := make([]domain.ReviewRun, 0)
 	for _, run := range f.runs {
 		if run.SessionID == sessionID && run.Status == domain.ReviewRunRunning && run.Verdict == domain.VerdictNone {
+			if run.EvidencePlan == nil && !f.omitEvidence {
+				run.EvidencePlan = reviewEvidencePlanFixture(run)
+			}
 			out = append(out, run)
 		}
 	}
 	return out, nil
+}
+
+func reviewEvidencePlanFixture(run domain.ReviewRun) *domain.ReviewEvidencePlan {
+	ref, err := domain.ParseChangeRequestURL(run.PRURL)
+	if err != nil {
+		return &domain.ReviewEvidencePlan{
+			Version: 1, RunID: run.ID, RunPRURL: run.PRURL, PRURL: run.PRURL, Provider: "github", Host: "github.com",
+			Repository: "test/repo", PRNumber: 1, BaseSHA: "base-sha", MergeBaseSHA: "base-sha",
+			HeadRepository: "test/repo", WorkspaceRepositoryPath: ".",
+			TargetSHA: run.TargetSHA, TargetTreeSHA: "tree-sha", ArchiveSHA256: "archive-sha",
+			SnapshotSHA256: "snapshot-sha", PatchSHA256: "patch-sha", EvidenceID: "evidence-" + run.ID,
+		}
+	}
+	return &domain.ReviewEvidencePlan{
+		Version: 1, RunID: run.ID, RunPRURL: run.PRURL, PRURL: ref.URL, Provider: ref.Provider, Host: ref.Host,
+		Repository: ref.Repository, PRNumber: ref.Number, BaseSHA: "base-sha", MergeBaseSHA: "base-sha",
+		HeadRepository: ref.Repository, WorkspaceRepositoryPath: ".",
+		TargetSHA: run.TargetSHA, TargetTreeSHA: "tree-sha", ArchiveSHA256: "archive-sha",
+		SnapshotSHA256: "snapshot-sha", PatchSHA256: "patch-sha", EvidenceID: "evidence-" + run.ID,
+	}
 }
 
 func (f *fakeStore) ListRecoverableChatReviews(context.Context) ([]domain.Review, error) {
@@ -402,13 +442,125 @@ func (f fakeSessions) GetSession(_ context.Context, _ domain.SessionID) (domain.
 type fakePRs struct{ prs []domain.PullRequest }
 
 func (f fakePRs) ListPRsBySession(_ context.Context, _ domain.SessionID) ([]domain.PullRequest, error) {
-	return f.prs, nil
+	prs := append([]domain.PullRequest(nil), f.prs...)
+	for i := range prs {
+		if prs[i].HeadRepo != "" {
+			continue
+		}
+		for _, candidate := range []string{prs[i].HTMLURL, prs[i].URL} {
+			if ref, err := domain.ParseChangeRequestURL(candidate); err == nil {
+				prs[i].HeadRepo = ref.Repository
+				break
+			}
+		}
+	}
+	return prs, nil
 }
 
 type fakeProjects struct{ cfg domain.ProjectConfig }
 
 func (f fakeProjects) GetProject(_ context.Context, id string) (domain.ProjectRecord, bool, error) {
 	return domain.ProjectRecord{ID: id, Config: f.cfg}, true, nil
+}
+
+type fakeReviewEvidence struct {
+	captureErr error
+	resolveErr error
+	captures   []EvidenceRequest
+}
+
+func TestTriggerFailsClosedWhenEvidenceCaptureIsUnavailable(t *testing.T) {
+	store := &fakeStore{}
+	launcher := &fakeLauncher{}
+	evidence := &fakeReviewEvidence{captureErr: errors.New("pinned target object is unavailable")}
+	engine := New(Deps{
+		Store: store, Sessions: fakeSessions{rec: liveWorker(), ok: true}, PRs: prAt("sha1"),
+		Projects: fakeProjects{}, Evidence: evidence, Launcher: launcher,
+	})
+	_, err := engine.TriggerWithOptions(context.Background(), "mer-1", TriggerOptions{Source: domain.ReviewTriggerManual})
+	if err == nil || !strings.Contains(err.Error(), "pinned target object is unavailable") {
+		t.Fatalf("TriggerWithOptions() = %v, want evidence capture error", err)
+	}
+	if len(store.runs) != 0 || launcher.spawnCount != 0 || launcher.notified {
+		t.Fatalf("unverifiable review was launched: runs=%+v launcher=%+v", store.runs, launcher)
+	}
+}
+
+func TestCaptureReviewEvidencePersistsExactRunPRURL(t *testing.T) {
+	ctx := context.Background()
+	evidence := &fakeReviewEvidence{}
+	engine := New(Deps{Projects: fakeProjects{}, Evidence: evidence})
+	pr := domain.PullRequest{
+		URL: "https://github.com/o/r/pull/1", URLAlias: "https://www.github.com/o/r/pull/1",
+		Provider: "github", Host: "github.com", Repo: "o/r", HeadRepo: "o/r", Number: 1, BaseSHA: "base-sha", HeadSHA: "head-sha",
+	}
+	plan, err := engine.captureReviewEvidence(ctx, liveWorker(), pr, "run-alias", pr.URLAlias)
+	if err != nil {
+		t.Fatalf("captureReviewEvidence: %v", err)
+	}
+	if len(evidence.captures) != 1 || evidence.captures[0].RunPRURL != pr.URLAlias || plan.RunPRURL != pr.URLAlias {
+		t.Fatalf("capture run URL request=%+v plan=%+v; want exact persisted URL %q", evidence.captures, plan, pr.URLAlias)
+	}
+}
+
+func TestReviewQueueRestoresPersistedEvidenceAndFailsClosed(t *testing.T) {
+	run := domain.ReviewRun{ID: "run-queue", PRURL: "https://github.com/o/r/pull/1", TargetSHA: "head-1"}
+	run.EvidencePlan = reviewEvidencePlanFixture(run)
+	evidence := &fakeReviewEvidence{}
+	engine := New(Deps{Evidence: evidence})
+	queue, err := engine.reviewQueue(context.Background(), []domain.ReviewRun{run})
+	if err != nil {
+		t.Fatalf("reviewQueue: %v", err)
+	}
+	if len(queue) != 1 || queue[0].Evidence != *run.EvidencePlan || queue[0].SnapshotPath != "/ao/review-evidence/evidence-run-queue/snapshot" {
+		t.Fatalf("restored queue = %+v; want the persisted plan and content-addressed path", queue)
+	}
+	evidence.resolveErr = errors.New("retained snapshot is missing")
+	if _, err := engine.reviewQueue(context.Background(), []domain.ReviewRun{run}); err == nil || !strings.Contains(err.Error(), "retained snapshot is missing") {
+		t.Fatalf("reviewQueue missing evidence = %v, want fail-closed evidence error", err)
+	}
+	changed := run
+	changed.TargetSHA = "new-head"
+	if _, err := engine.reviewQueue(context.Background(), []domain.ReviewRun{changed}); err == nil || !strings.Contains(err.Error(), "does not match its persisted evidence plan") {
+		t.Fatalf("reviewQueue changed target = %v, want run identity mismatch", err)
+	}
+	wrongPR := run
+	wrongPR.PRURL = "https://github.com/o/r/pull/2"
+	if _, err := engine.reviewQueue(context.Background(), []domain.ReviewRun{wrongPR}); err == nil || !strings.Contains(err.Error(), "does not match its persisted evidence plan") {
+		t.Fatalf("reviewQueue changed PR identity = %v, want run identity mismatch", err)
+	}
+}
+
+func (f *fakeReviewEvidence) Capture(_ context.Context, request EvidenceRequest) (domain.ReviewEvidencePlan, error) {
+	f.captures = append(f.captures, request)
+	if f.captureErr != nil {
+		return domain.ReviewEvidencePlan{}, f.captureErr
+	}
+	ref, err := domain.ParseChangeRequestURL(request.PRURL)
+	if err != nil {
+		return domain.ReviewEvidencePlan{}, err
+	}
+	base := request.BaseSHA
+	if base == "" {
+		base = "base-sha"
+	}
+	return domain.ReviewEvidencePlan{
+		Version: 1, RunID: request.RunID, RunPRURL: request.RunPRURL, PRURL: ref.URL, Provider: ref.Provider, Host: ref.Host,
+		Repository: ref.Repository, PRNumber: ref.Number, BaseSHA: base, MergeBaseSHA: base,
+		HeadRepository: request.HeadRepository, WorkspaceRepositoryPath: ".",
+		TargetSHA: request.TargetSHA, TargetTreeSHA: "tree-sha", ArchiveSHA256: "archive-sha",
+		SnapshotSHA256: "snapshot-sha", PatchSHA256: "patch-sha", EvidenceID: "evidence-" + request.RunID,
+	}, nil
+}
+
+func (f *fakeReviewEvidence) Resolve(_ context.Context, plan domain.ReviewEvidencePlan) (EvidenceView, error) {
+	if f.resolveErr != nil {
+		return EvidenceView{}, f.resolveErr
+	}
+	return EvidenceView{
+		WorkspacePath: "/ao/review-evidence/" + plan.EvidenceID + "/snapshot",
+		PatchPath:     "/ao/review-evidence/" + plan.EvidenceID + "/patch.diff",
+	}, nil
 }
 
 type chatReviewAdapter struct{}
@@ -601,8 +753,9 @@ func newEngineForTest(store Store, sessions Sessions, prs PRs, projects Projects
 	ids := 0
 	return New(Deps{
 		Store: store, Sessions: sessions, PRs: prs, Projects: projects, Launcher: launcher,
-		Clock: func() time.Time { return time.Unix(0, 0).UTC() },
-		NewID: func() string { ids++; return "id-" + string(rune('0'+ids)) },
+		Evidence: &fakeReviewEvidence{},
+		Clock:    func() time.Time { return time.Unix(0, 0).UTC() },
+		NewID:    func() string { ids++; return "id-" + string(rune('0'+ids)) },
 	})
 }
 
@@ -653,7 +806,7 @@ func TestReviewerOperationsWaitForStartupRecovery(t *testing.T) {
 			launcher := &fakeLauncher{interfaceMode: domain.ReviewerInterfaceChat, handle: review.ReviewerHandleID}
 			recovered := make(chan struct{})
 			eng := New(Deps{Store: store, Sessions: fakeSessions{rec: liveWorker(), ok: true}, PRs: prAt("sha1"),
-				Projects: fakeProjects{}, Launcher: launcher, ChatRecoveryDone: recovered,
+				Projects: fakeProjects{}, Evidence: &fakeReviewEvidence{}, Launcher: launcher, ChatRecoveryDone: recovered,
 				Clock: func() time.Time { return time.Unix(0, 0).UTC() }})
 			call := func(ctx context.Context) error {
 				if operation == "list" {
@@ -1076,7 +1229,7 @@ func TestRestoreReviewerRestoresDeadReviewerFromHistory(t *testing.T) {
 func TestRestoreReviewerFallsBackFromUnavailableChat(t *testing.T) {
 	old := domain.Review{ID: "rev-1", SessionID: "mer-1", Harness: domain.ReviewerCodex,
 		InterfaceMode: domain.ReviewerInterfaceChat, ProviderConversationID: "conv-1", AgentSessionID: "conv-1"}
-	store := &fakeStore{review: &old, reviews: map[domain.ReviewerHarness]domain.Review{domain.ReviewerCodex: old}, runs: []domain.ReviewRun{{ID: "run-1", ReviewID: old.ID, SessionID: old.SessionID, Harness: old.Harness, Status: domain.ReviewRunRunning}}}
+	store := &fakeStore{review: &old, reviews: map[domain.ReviewerHarness]domain.Review{domain.ReviewerCodex: old}, runs: []domain.ReviewRun{{ID: "run-1", ReviewID: old.ID, SessionID: old.SessionID, Harness: old.Harness, PRURL: "https://github.com/o/r/pull/1", TargetSHA: "sha1", Status: domain.ReviewRunRunning}}}
 	launcher := &fakeLauncher{handle: "terminal-pane"}
 	worker := liveWorker()
 	worker.ReviewerHarness = domain.ReviewerCodex
@@ -1123,6 +1276,33 @@ func TestRestoreReviewerFailsRunningRunWhenNativeConversationIsUnavailable(t *te
 	}
 	if store.review.ReviewerHandleID != "review-mer-1" {
 		t.Fatalf("fresh idle reviewer handle = %q", store.review.ReviewerHandleID)
+	}
+	if got := launcher.gotSpec.WorkspacePath; got != "/ao/review-evidence/evidence-run-1/snapshot" {
+		t.Fatalf("restored running review workspace = %q, want the saved evidence snapshot", got)
+	}
+}
+
+func TestRestoreReviewerFailsClosedWhenRetainedEvidenceIsUnavailable(t *testing.T) {
+	store := &fakeStore{
+		review: &domain.Review{ID: "rev-1", SessionID: "mer-1", Harness: domain.ReviewerClaudeCode, ReviewerHandleID: "review-mer-1"},
+		runs: []domain.ReviewRun{{
+			ID: "run-evidence", ReviewID: "rev-1", SessionID: "mer-1", Harness: domain.ReviewerClaudeCode,
+			PRURL: "https://github.com/o/r/pull/1", TargetSHA: "sha1", Status: domain.ReviewRunRunning,
+		}},
+	}
+	launcher := &fakeLauncher{alive: false, handle: "review-mer-1"}
+	engine := New(Deps{
+		Store: store, Sessions: fakeSessions{rec: liveWorker(), ok: true}, PRs: prAt("sha1"),
+		Projects: fakeProjects{}, Evidence: &fakeReviewEvidence{resolveErr: errors.New("snapshot was removed")}, Launcher: launcher,
+	})
+	if _, err := engine.RestoreReviewer(context.Background(), "mer-1"); err == nil || !strings.Contains(err.Error(), "snapshot was removed") {
+		t.Fatalf("RestoreReviewer() = %v, want evidence failure", err)
+	}
+	if got := store.runs[0]; got.Status != domain.ReviewRunFailed || !strings.Contains(got.Body, "snapshot was removed") {
+		t.Fatalf("run after failed recovery = %+v, want failed with explicit evidence error", got)
+	}
+	if !launcher.destroyed {
+		t.Fatal("reviewer with unverifiable active evidence was left running")
 	}
 }
 
@@ -1225,6 +1405,7 @@ func TestRestoreReviewerFailsRunningRunWhenTerminalRestoreErrors(t *testing.T) {
 		},
 		runs: []domain.ReviewRun{{
 			ID: "run-1", ReviewID: "rev-1", SessionID: "mer-1", Harness: domain.ReviewerClaudeCode,
+			PRURL: "https://github.com/o/r/pull/1", TargetSHA: "sha1",
 			Status: domain.ReviewRunRunning,
 		}},
 	}

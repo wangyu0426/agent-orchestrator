@@ -70,6 +70,29 @@ func TestAutomaticReviewRoundsCapThirdApprovalAndPersistAcrossRestart(t *testing
 	}
 }
 
+func TestAutomaticReviewRunPersistsImmutableEvidencePlan(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	workerID := seedRoundBudgetPR(t, s, "evidence-worker", "evidence-head")
+	plan := &domain.ReviewEvidencePlan{
+		Version: 1, RunID: "evidence-run", RunPRURL: roundBudgetPR, PRURL: roundBudgetPR,
+		Provider: "github", Host: "github.com", Repository: "acme/repo", PRNumber: 41,
+		HeadRepository: "acme/repo", WorkspaceRepositoryPath: ".",
+		BaseSHA: "base-commit", MergeBaseSHA: "merge-base-commit", TargetSHA: "evidence-head",
+		TargetTreeSHA: "target-tree", ArchiveSHA256: "archive-hash", SnapshotSHA256: "snapshot-hash",
+		PatchSHA256: "patch-hash", EvidenceID: "content-addressed-evidence",
+	}
+	run := automaticReviewRun(plan.RunID, workerID, "evidence-head")
+	run.EvidencePlan = plan
+	if _, admitted, reason, err := s.TryInsertAutomaticReviewRun(ctx, run, 3, "global"); err != nil || !admitted {
+		t.Fatalf("admit automatic run: admitted=%v reason=%q err=%v", admitted, reason, err)
+	}
+	stored, ok, err := s.GetReviewRun(ctx, run.ID)
+	if err != nil || !ok || stored.EvidencePlan == nil || *stored.EvidencePlan != *plan {
+		t.Fatalf("stored evidence plan = %+v found=%v err=%v; want %+v", stored.EvidencePlan, ok, err, plan)
+	}
+}
+
 func TestAutomaticReviewThirdChangesRequestsPausesWithoutFourthDispatch(t *testing.T) {
 	s := newTestStore(t)
 	ctx := context.Background()

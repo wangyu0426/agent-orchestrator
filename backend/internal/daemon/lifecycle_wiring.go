@@ -458,6 +458,7 @@ func startSession(ctx context.Context, cfg config.Config, ghAuth githubAuthWirin
 	if cfg.ReviewerQuota != nil && cfg.ReviewerQuota.Primary != nil {
 		reviewerQuotaPrimary = domain.ReviewerHarness(cfg.ReviewerQuota.Primary.Harness)
 	}
+	reviewEvidence := reviewcore.NewGitReviewEvidenceStore(cfg.DataDir)
 	reviewEngine := reviewcore.New(reviewcore.Deps{
 		// The manager's installer gate is bound after the installer is built.
 		HarnessUse:              mgr,
@@ -465,6 +466,8 @@ func startSession(ctx context.Context, cfg config.Config, ghAuth githubAuthWirin
 		Sessions:                store,
 		PRs:                     store,
 		Projects:                store,
+		WorkspaceRepos:          store,
+		Evidence:                reviewEvidence,
 		NativeReviewSubmissions: ghAuth.nativeReviewer != nil,
 		Launcher: reviewcore.NewLauncher(reviewers, runtime, cfg.DataDir,
 			reviewcore.WithRunFilePath(cfg.RunFilePath),
@@ -476,6 +479,7 @@ func startSession(ctx context.Context, cfg config.Config, ghAuth githubAuthWirin
 		ReviewerQuotaPrimary: reviewerQuotaPrimary,
 	})
 	reviewOpts := []reviewsvc.Option{
+		reviewsvc.WithReviewEvidenceStore(reviewEvidence),
 		reviewsvc.WithTelemetry(telemetry),
 		reviewsvc.WithNotificationSink(notifications),
 		reviewsvc.WithCodexAccountOperationGate(codexOperationGate),

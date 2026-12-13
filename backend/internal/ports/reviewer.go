@@ -21,7 +21,7 @@ var ErrReviewerStartupUnconfirmed = errors.New("reviewer startup readiness uncon
 // returns its own argv with no prompt at all.
 type Reviewer interface {
 	// ReviewCommand builds the command (and any extra env) AO should run to
-	// spawn a fresh reviewer over the worker's checkout for a PR.
+	// spawn a fresh reviewer over the immutable evidence snapshot for a PR.
 	ReviewCommand(ctx context.Context, inv ReviewInvocation) (ReviewCommandSpec, error)
 	// ReviewMessage builds the text AO injects into an already-running reviewer
 	// pane to ask it to review a new commit. It must be self-contained (carry
@@ -133,7 +133,9 @@ type ReviewInvocation struct {
 	ReviewIndex int
 	// Config carries the reviewer's resolved agent configuration override.
 	Config domain.AgentConfig
-	// WorkspacePath is the worker's checkout the reviewer reads.
+	// WorkspacePath is the reviewer process working directory. Pinned terminal
+	// reviews use a writable AO-owned setup directory; ReviewQueue retains
+	// the canonical immutable snapshot and diff paths used as evidence.
 	WorkspacePath string
 	// DataDir is AO's owned state root. Reviewer prelaunch hooks may use it for
 	// profile installation but must not write outside AO/workspace boundaries.
@@ -162,6 +164,11 @@ type ReviewInvocation struct {
 	// files for this reviewer. Adapters use it when a long-lived reviewer needs
 	// permission to read request-scoped task files created after launch.
 	TaskPromptRoot string
+	// ReviewEvidencePaths are validated AO-owned content-addressed directories
+	// containing the pinned snapshots and diffs for this launch. Sandbox adapters
+	// may grant read access to these exact paths without opening the worker tree
+	// or the rest of AO's data directory.
+	ReviewEvidencePaths []string
 }
 
 // ReviewTask is one PR/run in a multi-PR review trigger queue.
@@ -169,6 +176,12 @@ type ReviewTask struct {
 	RunID     string
 	PRURL     string
 	TargetSHA string
+	// Evidence carries the immutable source snapshot selected for this run.
+	Evidence domain.ReviewEvidencePlan
+	// SnapshotPath and PatchPath point into the AO-owned content-addressed
+	// evidence store. They are resolved from EvidenceID before each launch.
+	SnapshotPath string
+	PatchPath    string
 }
 
 // ReviewCommandSpec is how to launch a reviewer: the argv, any extra env, and
@@ -184,9 +197,8 @@ type ReviewCommandSpec struct {
 	// InitialMessage is injected after the process starts. Interactive-only
 	// reviewers use this instead of placing a task on the command line.
 	InitialMessage string
-	// WorkingDirectory overrides the worker checkout as the process working
-	// directory. Secure interactive reviewers use an AO-owned neutral directory;
-	// this routing field is not itself a process sandbox.
+	// WorkingDirectory overrides the launch workspace as the process working
+	// directory. This routing field is not itself a process sandbox.
 	WorkingDirectory string
 }
 

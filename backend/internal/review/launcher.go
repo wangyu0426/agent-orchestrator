@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"time"
 
@@ -32,7 +33,7 @@ const EnvRunFile = "AO_RUN_FILE"
 // posted and later reconciled, but this makes the degraded path diagnosable.
 const EnvAOCommandWarning = "AO_REVIEW_AO_COMMAND_WARNING"
 
-// Launcher spawns, re-notifies, and probes a reviewer over a worker's worktree.
+// Launcher spawns, re-notifies, and probes a reviewer over pinned review evidence.
 // It is the side of the engine that talks to the reviewer registry and runtime;
 // the engine owns the orchestration and persistence.
 type Launcher interface {
@@ -158,8 +159,8 @@ type reviewerRuntime interface {
 }
 
 // agentLauncher resolves a reviewer adapter from the registry and drives the
-// runtime. The reviewer reuses the worker's worktree (a fresh session worktree
-// would branch off the default branch and so would not contain the PR changes).
+// runtime. Reviewers receive a pinned AO-owned evidence snapshot instead of the
+// worker worktree, which can change while a review is running.
 type agentLauncher struct {
 	reviewers  ports.ReviewerResolver
 	runtime    reviewerRuntime
@@ -397,6 +398,27 @@ func (l *agentLauncher) prepareInvocation(ctx context.Context, spec LaunchSpec) 
 func (l *agentLauncher) prepareIdleInvocation(spec LaunchSpec) (ports.ReviewInvocation, error) {
 	promptRoot := filepath.Join(l.dataDir, "prompts", string(spec.WorkerID), "reviewer")
 	systemPath := filepath.Join(promptRoot, "system.md")
+	workspacePath := strings.TrimSpace(spec.WorkspacePath)
+	hasRunningRun := false
+	for _, run := range spec.PreviousRuns {
+		if run.Status == domain.ReviewRunRunning {
+			hasRunningRun = true
+			break
+		}
+	}
+	if hasRunningRun && workspacePath == "" {
+		return ports.ReviewInvocation{}, errors.New("pinned evidence workspace is required to restore a running review")
+	}
+	if !hasRunningRun {
+		workspacePath = ""
+	}
+	if workspacePath == "" {
+		setupWorkspace, err := l.reviewerSetupWorkspace(spec.WorkerID)
+		if err != nil {
+			return ports.ReviewInvocation{}, err
+		}
+		workspacePath = setupWorkspace
+	}
 	systemPromptBase := reviewSystemPrompt()
 	if spec.NativeReviewSubmission {
 		systemPromptBase = nativeReviewSystemPrompt()
@@ -415,7 +437,7 @@ func (l *agentLauncher) prepareIdleInvocation(spec LaunchSpec) (ports.ReviewInvo
 		WorkerSessionID:  spec.WorkerID,
 		AgentSessionID:   spec.AgentSessionID,
 		Config:           spec.AgentConfig,
-		WorkspacePath:    spec.WorkspacePath,
+		WorkspacePath:    workspacePath,
 		DataDir:          l.dataDir,
 		RunFilePath:      l.runFile,
 		Prompt:           prompt,
@@ -508,7 +530,7 @@ func (l *agentLauncher) startReviewerChat(ctx context.Context, spec LaunchSpec, 
 	if spec.DeferInitialMessage {
 		prompt = ""
 	}
-	start := ReviewerChatStart{BatchID: spec.BatchID, ReviewID: spec.ReviewSessionID, WorkerID: spec.WorkerID, ProjectID: spec.ProjectID, Harness: profile.ReviewChatHarness(), Model: spec.AgentConfig.Model, Effort: spec.AgentConfig.Effort, DataDir: l.dataDir, WorkspacePath: spec.WorkspacePath, Env: l.runtimeEnv(ctx, spec, nil, nil), Prompt: prompt, SystemPrompt: string(systemPrompt), ProviderConversationID: providerID}
+	start := ReviewerChatStart{BatchID: spec.BatchID, ReviewID: spec.ReviewSessionID, WorkerID: spec.WorkerID, ProjectID: spec.ProjectID, Harness: profile.ReviewChatHarness(), Model: spec.AgentConfig.Model, Effort: spec.AgentConfig.Effort, DataDir: l.dataDir, WorkspacePath: inv.WorkspacePath, Env: l.runtimeEnv(ctx, spec, nil, nil), Prompt: prompt, SystemPrompt: string(systemPrompt), ProviderConversationID: providerID}
 	if restore {
 		providerID, err = l.chat.RestoreReviewChat(ctx, start)
 	} else {
@@ -524,6 +546,26 @@ func (l *agentLauncher) launchReviewerTerminalWithMode(ctx context.Context, spec
 	reviewer, ok := l.reviewers.Reviewer(spec.Harness)
 	if !ok {
 		return LaunchResult{}, fmt.Errorf("no reviewer adapter for harness %q", spec.Harness)
+	}
+	_, _, pinned, err := l.terminalReviewEvidence(ctx, spec, restoring)
+	if err != nil {
+		return LaunchResult{}, err
+	}
+	if pinned {
+		evidencePaths, err := l.terminalReviewEvidencePaths(ctx, spec, restoring)
+		if err != nil {
+			return LaunchResult{}, err
+		}
+		workspacePath, err := l.reviewerSetupWorkspace(spec.WorkerID)
+		if err != nil {
+			return LaunchResult{}, err
+		}
+		// Adapter prelaunch hooks and the reviewer process need a writable
+		// setup directory. The task prompt still points at the immutable
+		// snapshot and pinned diff carried by ReviewQueue.
+		spec.WorkspacePath = workspacePath
+		inv.WorkspacePath = workspacePath
+		inv.ReviewEvidencePaths = evidencePaths
 	}
 	// Some adapters deliver the task in argv rather than InitialMessage.
 	// A replacement must start idle regardless of the delivery strategy.
@@ -622,6 +664,171 @@ func (l *agentLauncher) launchReviewerTerminalWithMode(ctx context.Context, spec
 		agentSessionID = strings.TrimSpace(spec.AgentSessionID)
 	}
 	return LaunchResult{HandleID: handle.ID, LaunchID: strings.TrimSpace(spec.LaunchID), AgentSessionID: agentSessionID, NativeResumed: nativeResumed}, nil
+}
+
+func (l *agentLauncher) terminalReviewEvidence(ctx context.Context, spec LaunchSpec, restoring bool) (domain.ReviewEvidencePlan, string, bool, error) {
+	store := NewGitReviewEvidenceStore(l.dataDir)
+	if !restoring {
+		if len(spec.ReviewQueue) == 0 {
+			return domain.ReviewEvidencePlan{}, "", false, nil
+		}
+		if spec.ReviewIndex < 0 || spec.ReviewIndex >= len(spec.ReviewQueue) {
+			return domain.ReviewEvidencePlan{}, "", false, errors.New("review evidence: terminal launch queue index is invalid")
+		}
+		task := spec.ReviewQueue[spec.ReviewIndex]
+		if task.RunID != spec.RunID || task.TargetSHA != spec.TargetSHA || task.PRURL != spec.PRURL ||
+			!task.Evidence.MatchesRun(domain.ReviewRun{ID: task.RunID, PRURL: task.PRURL, TargetSHA: task.TargetSHA}) {
+			return domain.ReviewEvidencePlan{}, "", false, errors.New("review evidence: terminal launch does not match its queued run")
+		}
+		view, err := store.Resolve(ctx, task.Evidence)
+		if err != nil {
+			return domain.ReviewEvidencePlan{}, "", false, fmt.Errorf("resolve terminal review evidence for run %s: %w", task.RunID, err)
+		}
+		if filepath.Clean(view.WorkspacePath) != filepath.Clean(task.SnapshotPath) {
+			return domain.ReviewEvidencePlan{}, "", false, errors.New("review evidence: queued snapshot path does not match its content-addressed plan")
+		}
+		return task.Evidence, view.WorkspacePath, true, nil
+	}
+
+	var running []domain.ReviewRun
+	for _, run := range spec.PreviousRuns {
+		if run.Status == domain.ReviewRunRunning {
+			running = append(running, run)
+		}
+	}
+	if len(running) == 0 {
+		return domain.ReviewEvidencePlan{}, "", false, nil
+	}
+	if strings.TrimSpace(spec.WorkspacePath) == "" {
+		return domain.ReviewEvidencePlan{}, "", false, errors.New("review evidence: pinned snapshot path is required to restore a running review")
+	}
+	var matchedPlan domain.ReviewEvidencePlan
+	var matchedPath string
+	matches := 0
+	for _, run := range running {
+		if run.EvidencePlan == nil || !run.EvidencePlan.MatchesRun(run) {
+			return domain.ReviewEvidencePlan{}, "", false, fmt.Errorf("review evidence: running review %s has no matching persisted evidence plan", run.ID)
+		}
+		view, err := store.Resolve(ctx, *run.EvidencePlan)
+		if err != nil {
+			return domain.ReviewEvidencePlan{}, "", false, fmt.Errorf("resolve restored review evidence for run %s: %w", run.ID, err)
+		}
+		if filepath.Clean(view.WorkspacePath) == filepath.Clean(spec.WorkspacePath) {
+			matchedPlan = *run.EvidencePlan
+			matchedPath = view.WorkspacePath
+			matches++
+		}
+	}
+	if matches != 1 {
+		return domain.ReviewEvidencePlan{}, "", false, errors.New("review evidence: restored workspace does not identify exactly one running review plan")
+	}
+	return matchedPlan, matchedPath, true, nil
+}
+
+// terminalReviewEvidencePaths returns only content-addressed evidence roots
+// whose persisted plans and materialized files still verify. Sandbox adapters
+// use these paths to expose pinned evidence without granting access to the
+// worker checkout or the broader AO data directory.
+func (l *agentLauncher) terminalReviewEvidencePaths(ctx context.Context, spec LaunchSpec, restoring bool) ([]string, error) {
+	store := NewGitReviewEvidenceStore(l.dataDir)
+	type evidencePlanRef struct {
+		plan         domain.ReviewEvidencePlan
+		run          domain.ReviewRun
+		snapshotPath string
+		patchPath    string
+	}
+	var plans []evidencePlanRef
+	if restoring {
+		for _, run := range spec.PreviousRuns {
+			if run.Status != domain.ReviewRunRunning {
+				continue
+			}
+			if run.EvidencePlan == nil || !run.EvidencePlan.MatchesRun(run) {
+				return nil, fmt.Errorf("review evidence: running review %s has no matching persisted evidence plan", run.ID)
+			}
+			plans = append(plans, evidencePlanRef{plan: *run.EvidencePlan, run: run})
+		}
+	} else {
+		for _, task := range spec.ReviewQueue {
+			run := domain.ReviewRun{ID: task.RunID, PRURL: task.PRURL, TargetSHA: task.TargetSHA}
+			if !task.Evidence.MatchesRun(run) {
+				return nil, fmt.Errorf("review evidence: queued task %s has no matching persisted evidence plan", task.RunID)
+			}
+			plans = append(plans, evidencePlanRef{plan: task.Evidence, run: run, snapshotPath: task.SnapshotPath, patchPath: task.PatchPath})
+		}
+	}
+	if len(plans) == 0 {
+		return nil, errors.New("review evidence: pinned terminal launch has no evidence paths")
+	}
+
+	paths := make([]string, 0, len(plans))
+	seen := make(map[string]struct{}, len(plans))
+	for _, item := range plans {
+		if !item.plan.MatchesRun(item.run) {
+			return nil, fmt.Errorf("review evidence: task %s does not match its persisted evidence plan", item.run.ID)
+		}
+		view, err := store.Resolve(ctx, item.plan)
+		if err != nil {
+			return nil, fmt.Errorf("resolve reviewer sandbox evidence for run %s: %w", item.run.ID, err)
+		}
+		root := store.evidenceDir(item.plan.EvidenceID)
+		if !filepath.IsAbs(root) || filepath.Clean(view.WorkspacePath) != filepath.Join(filepath.Clean(root), "snapshot") || filepath.Clean(view.PatchPath) != filepath.Join(filepath.Clean(root), "patch.diff") {
+			return nil, fmt.Errorf("review evidence: run %s resolved outside its content-addressed evidence root", item.run.ID)
+		}
+		if !restoring && (filepath.Clean(item.snapshotPath) != filepath.Clean(view.WorkspacePath) || filepath.Clean(item.patchPath) != filepath.Clean(view.PatchPath)) {
+			return nil, fmt.Errorf("review evidence: queued paths for run %s do not match its content-addressed plan", item.run.ID)
+		}
+		clean := filepath.Clean(root)
+		if _, exists := seen[clean]; exists {
+			continue
+		}
+		seen[clean] = struct{}{}
+		paths = append(paths, clean)
+	}
+	sort.Strings(paths)
+	return paths, nil
+}
+
+func (l *agentLauncher) reviewerSetupWorkspace(workerID domain.SessionID) (string, error) {
+	if strings.TrimSpace(l.dataDir) == "" || strings.TrimSpace(string(workerID)) == "" {
+		return "", errors.New("reviewer setup workspace requires an AO data directory and worker id")
+	}
+	parent := filepath.Join(l.dataDir, "review-workspaces", "setup")
+	if err := os.MkdirAll(parent, 0o700); err != nil {
+		return "", fmt.Errorf("create reviewer setup workspace root: %w", err)
+	}
+	workspacePath := filepath.Join(parent, digestHex([]byte(string(workerID))))
+	info, err := os.Lstat(workspacePath)
+	if err == nil {
+		if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+			return "", errors.New("reviewer setup workspace is not a regular directory")
+		}
+		return workspacePath, nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return "", fmt.Errorf("inspect reviewer setup workspace: %w", err)
+	}
+	if err := os.Mkdir(workspacePath, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
+		return "", fmt.Errorf("create reviewer setup workspace: %w", err)
+	}
+	info, err = os.Lstat(workspacePath)
+	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		return "", errors.New("reviewer setup workspace could not be verified")
+	}
+	return workspacePath, nil
+}
+
+func (l *agentLauncher) reviewerSetupWorkspacePath(workerID domain.SessionID) string {
+	return filepath.Join(l.dataDir, "review-workspaces", "setup", digestHex([]byte(string(workerID))))
+}
+
+func reviewerWorkerIDFromHandle(handleID string) (domain.SessionID, bool) {
+	handleID = strings.TrimPrefix(handleID, "ptyhost-v1:")
+	workerID, ok := strings.CutPrefix(handleID, "review-")
+	if !ok || strings.TrimSpace(workerID) == "" {
+		return "", false
+	}
+	return domain.SessionID(workerID), true
 }
 
 func (l *agentLauncher) waitForPromptReadiness(ctx context.Context, reviewer ports.Reviewer, handle ports.RuntimeHandle) error {
@@ -997,7 +1204,15 @@ func (l *agentLauncher) Destroy(ctx context.Context, handleID string) error {
 	if reviewID, ok := reviewerChatID(handleID); ok && l.chat != nil {
 		return l.chat.StopReviewChat(ctx, reviewID)
 	}
-	return l.runtime.Destroy(ctx, ports.RuntimeHandle{ID: handleID})
+	if err := l.runtime.Destroy(ctx, ports.RuntimeHandle{ID: handleID}); err != nil {
+		return err
+	}
+	if workerID, ok := reviewerWorkerIDFromHandle(handleID); ok && strings.TrimSpace(l.dataDir) != "" {
+		if err := os.RemoveAll(l.reviewerSetupWorkspacePath(workerID)); err != nil {
+			return fmt.Errorf("remove reviewer setup workspace for %s: %w", workerID, err)
+		}
+	}
+	return nil
 }
 
 func reviewerChatID(handleID string) (string, bool) {

@@ -238,21 +238,30 @@ func (s *Store) InsertReviewRun(ctx context.Context, r domain.ReviewRun) error {
 	if r.TriggerSource == "" {
 		r.TriggerSource = domain.ReviewTriggerManual
 	}
+	evidenceJSON := ""
+	if r.EvidencePlan != nil {
+		encoded, err := json.Marshal(r.EvidencePlan)
+		if err != nil {
+			return fmt.Errorf("encode review evidence plan for run %s: %w", r.ID, err)
+		}
+		evidenceJSON = string(encoded)
+	}
 	err := s.qw.InsertReviewRun(ctx, gen.InsertReviewRunParams{
-		ID:               r.ID,
-		ReviewID:         r.ReviewID,
-		SessionID:        r.SessionID,
-		BatchID:          r.BatchID,
-		Harness:          r.Harness,
-		TriggerSource:    r.TriggerSource,
-		PRURL:            r.PRURL,
-		TargetSha:        r.TargetSHA,
-		Status:           r.Status,
-		Verdict:          r.Verdict,
-		Body:             r.Body,
-		GithubReviewID:   r.GithubReviewID,
-		CreatedAt:        r.CreatedAt,
-		AutoInjectReview: r.AutoInjectReview,
+		ID:                 r.ID,
+		ReviewID:           r.ReviewID,
+		SessionID:          r.SessionID,
+		BatchID:            r.BatchID,
+		Harness:            r.Harness,
+		TriggerSource:      r.TriggerSource,
+		PRURL:              r.PRURL,
+		TargetSha:          r.TargetSHA,
+		Status:             r.Status,
+		Verdict:            r.Verdict,
+		Body:               r.Body,
+		GithubReviewID:     r.GithubReviewID,
+		CreatedAt:          r.CreatedAt,
+		AutoInjectReview:   r.AutoInjectReview,
+		ReviewEvidenceJson: evidenceJSON,
 	})
 	if isSQLiteUnique(err) {
 		return fmt.Errorf("insert review run for session %s pr %s sha %s: %w", r.SessionID, r.PRURL, r.TargetSHA, domain.ErrDuplicateReviewRun)
@@ -588,7 +597,7 @@ func reviewRunFromRow(r gen.ReviewRun) domain.ReviewRun {
 		t := r.DeliveredAt.Time
 		deliveredAt = &t
 	}
-	return domain.ReviewRun{
+	run := domain.ReviewRun{
 		ID:                             r.ID,
 		ReviewID:                       r.ReviewID,
 		SessionID:                      r.SessionID,
@@ -616,6 +625,13 @@ func reviewRunFromRow(r gen.ReviewRun) domain.ReviewRun {
 		DeliveredAt:                    deliveredAt,
 		AutoInjectReview:               r.AutoInjectReview,
 	}
+	if r.ReviewEvidenceJson != "" {
+		var plan domain.ReviewEvidencePlan
+		if json.Unmarshal([]byte(r.ReviewEvidenceJson), &plan) == nil {
+			run.EvidencePlan = &plan
+		}
+	}
+	return run
 }
 
 // ListCurrentHeadReviewRunsForSession returns AO's review passes against the
