@@ -264,6 +264,35 @@ func TestRegressionRequiresComparablePairedEvidence(t *testing.T) {
 	assertCode(t, ValidateAssessment(authority, &assessment), CodeInvalidReference)
 }
 
+func TestStaticRegressionPairUsesPinnedComparableTreeSpans(t *testing.T) {
+	authority := testAuthority()
+	baselineSHA := strings.Repeat("a", 40)
+	assessment := testAssessment(t, authority)
+	assessment.Evidence = append(assessment.Evidence, testSpan("baseline-entry", baselineSHA, EvidenceEntry, 10))
+	finding := testBlocker()
+	finding.RuleID = RuleRegression
+	finding.Obligation = ObligationContract
+	finding.AcceptanceClauseID = ""
+	finding.EvidenceStrength = EvidencePairedRegression
+	finding.EvidenceIDs = append(finding.EvidenceIDs, "baseline-entry")
+	finding.Comparison = &ComparisonEvidence{
+		Kind: ComparisonStaticPair, BaselineSHA: baselineSHA, TargetSHA: authority.TargetSHA,
+		InputSHA256: TextDigest("input"), OracleSHA256: TextDigest("oracle"),
+		FixtureSHA256: TextDigest("fixture"), EnvironmentSHA256: TextDigest("environment"),
+	}
+	assessment.Findings = []Finding{finding}
+	if err := ValidateAssessment(authority, &assessment); err != nil {
+		t.Fatalf("paired static regression was rejected: %v", err)
+	}
+
+	assessment.Findings[0].EvidenceIDs = []string{"entry", "branch", "output"}
+	assertCode(t, ValidateAssessment(authority, &assessment), CodeMissingEvidence)
+
+	assessment.Findings[0] = finding
+	assessment.Findings[0].Comparison.ProducerID = "go-tests"
+	assertCode(t, ValidateAssessment(authority, &assessment), CodeInvalidSchema)
+}
+
 func TestHeldIncomparableRegressionDoesNotRequireComparison(t *testing.T) {
 	authority := testAuthority()
 	assessment := testAssessment(t, authority)
@@ -333,13 +362,32 @@ func TestOwnerConfiguredDeferralAndRepairBoundaries(t *testing.T) {
 		finding.AcceptanceClauseID = ""
 		finding.Deferrability = DeferralAllowed
 		finding.DeferralPolicyID = "bounded-preview-deferral"
-		finding.Claim.Containment = "Keep the optional preview path disabled."
-		finding.Claim.DeferralExpiry = "Recheck when preview support is enabled."
-		finding.Claim.AccountableRole = "desktop-owner"
+		finding.DeferralPredicate = "The feature remains disabled by default."
+		finding.Containment = "Keep the preview path disabled."
+		finding.DeferralExpiry = "Recheck when preview support is enabled."
+		finding.AccountableRole = "desktop-owner"
+		finding.Claim.DeferralApplicability = "The preview path remains disabled for this task."
 		assessment.Findings = []Finding{finding}
 		if err := ValidateAssessment(authority, &assessment); err != nil {
 			t.Fatal(err)
 		}
+
+		for name, mutate := range map[string]func(*Finding){
+			"predicate":   func(f *Finding) { f.DeferralPredicate = "Reviewer-chosen predicate." },
+			"containment": func(f *Finding) { f.Containment = "No containment is needed." },
+			"expiry":      func(f *Finding) { f.DeferralExpiry = "Never recheck." },
+			"role":        func(f *Finding) { f.AccountableRole = "reviewer" },
+		} {
+			t.Run("substituted "+name, func(t *testing.T) {
+				assessment.Findings[0] = finding
+				mutate(&assessment.Findings[0])
+				assertCode(t, ValidateAssessment(authority, &assessment), CodeAuthorityMismatch)
+			})
+		}
+
+		assessment.Findings[0] = finding
+		assessment.Findings[0].Claim.DeferralApplicability = ""
+		assertCode(t, ValidateAssessment(authority, &assessment), CodeMissingEvidence)
 	})
 
 	t.Run("unapproved repair boundary", func(t *testing.T) {
@@ -388,6 +436,10 @@ func TestOwnerConfiguredDeferralAndRepairBoundaries(t *testing.T) {
 		assessment.Findings = []Finding{finding}
 		assertCode(t, ValidateAssessment(authority, &assessment), CodeAuthorityMismatch)
 
+		zero := 0
+		authority.Policy.PerPRAllowances.LateRepairFindingIDs = &zero
+		assertCode(t, ValidateAssessment(authority, &assessment), CodeAuthorityMismatch)
+
 		one, three := 1, 3
 		authority.Policy.PerPRAllowances.LateRepairPackets = &one
 		assessment = testAssessment(t, authority)
@@ -404,6 +456,24 @@ func TestOwnerConfiguredDeferralAndRepairBoundaries(t *testing.T) {
 			t.Fatal(err)
 		}
 
+		firstPassLate := finding
+		firstPassLate.Origin = OriginFirstPass
+		assessment = testAssessment(t, authority)
+		assessment.Evidence = append(assessment.Evidence, testSpan("repair", authority.TargetSHA, EvidenceRepair, 40))
+		assessment.Findings = []Finding{firstPassLate}
+		assertCode(t, ValidateAssessment(authority, &assessment), CodeAuthorityMismatch)
+
+		for _, origin := range []FindingOrigin{OriginDemonstratedRepeat, OriginUnknown} {
+			assessment = testAssessment(t, authority)
+			assessment.Evidence = append(assessment.Evidence, testSpan("repair", authority.TargetSHA, EvidenceRepair, 40))
+			late := finding
+			late.Origin = origin
+			assessment.Findings = []Finding{late}
+			if err := ValidateAssessment(authority, &assessment); err != nil {
+				t.Fatalf("late repair with %s origin was rejected: %v", origin, err)
+			}
+		}
+
 		onlyOne := 1
 		authority.Policy.PerPRAllowances.LateRepairFindingIDs = &onlyOne
 		assessment = testAssessment(t, authority)
@@ -412,6 +482,37 @@ func TestOwnerConfiguredDeferralAndRepairBoundaries(t *testing.T) {
 		second.ID = "candidate-2"
 		assessment.Findings = []Finding{finding, second}
 		assertCode(t, ValidateAssessment(authority, &assessment), CodeAuthorityMismatch)
+	})
+
+	t.Run("late and unknown origins cannot use ordinary bounded repair", func(t *testing.T) {
+		zero := 0
+		tests := []struct {
+			name      string
+			origin    FindingOrigin
+			allowance *int
+		}{
+			{name: "late discovery without allowance", origin: OriginLateDiscovery},
+			{name: "late discovery with zero allowance", origin: OriginLateDiscovery, allowance: &zero},
+			{name: "demonstrated repeat", origin: OriginDemonstratedRepeat},
+			{name: "unknown origin", origin: OriginUnknown},
+		}
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				authority := testAuthority()
+				authority.Policy.PerPRAllowances.LateRepairFindingIDs = tt.allowance
+				assessment := testAssessment(t, authority)
+				assessment.Evidence = append(assessment.Evidence, testSpan("repair", authority.TargetSHA, EvidenceRepair, 40))
+				finding := testBlocker()
+				finding.Origin = tt.origin
+				finding.RepairAuthorization = RepairBounded
+				finding.RepairBoundaryID = "local-correction"
+				finding.RepairScope = &RepairScope{Files: []string{"backend/internal/reviewcontract/v1.go"}, ChangedLines: 12}
+				finding.EvidenceIDs = append(finding.EvidenceIDs, "repair")
+				finding.Claim.RepairBoundary = "Only backend/internal/reviewcontract/ is in scope."
+				assessment.Findings = []Finding{finding}
+				assertCode(t, ValidateAssessment(authority, &assessment), CodeAuthorityMismatch)
+			})
+		}
 	})
 }
 
@@ -495,6 +596,32 @@ func TestPriorBlockerCannotDisappearOrBecomeAdvisory(t *testing.T) {
 	assessment.Findings = []Finding{}
 	if err := ValidateAssessment(authority, &assessment); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestPriorHoldCannotBecomeAdvisoryAndNeedsCurrentEvidenceToResolveOrReopen(t *testing.T) {
+	authority := testAuthority()
+	authority.PriorFindings = []PriorFindingAuthority{{ID: "F-18", Disposition: ApprovalHold, RuleID: RuleCorrectness}}
+	assessment := testAssessment(t, authority)
+	assessment.Prior = []PriorFinding{{ID: "F-18", Transition: PriorAdvisory, Reason: "Reviewer withdrew the uncertainty."}}
+	assertCode(t, ValidateAssessment(authority, &assessment), CodeAuthorityMismatch)
+
+	assessment.Evidence = append(assessment.Evidence, testSpan("stale", strings.Repeat("a", 40), EvidenceEntry, 40))
+	for _, transition := range []PriorTransition{PriorResolved, PriorReopened} {
+		t.Run(string(transition)+" requires target evidence", func(t *testing.T) {
+			assessment.Prior = []PriorFinding{{ID: "F-18", Transition: transition, EvidenceIDs: []string{"stale"}}}
+			assertCode(t, ValidateAssessment(authority, &assessment), CodeMissingEvidence)
+
+			assessment.Prior[0].EvidenceIDs = []string{"entry"}
+			if err := ValidateAssessment(authority, &assessment); err != nil {
+				t.Fatalf("current-target %s transition was rejected: %v", transition, err)
+			}
+		})
+	}
+
+	assessment.Prior = []PriorFinding{{ID: "F-18", Transition: PriorHeld, Reason: "The evidence remains incomparable."}}
+	if err := ValidateAssessment(authority, &assessment); err != nil {
+		t.Fatalf("preserving the prior hold was rejected: %v", err)
 	}
 }
 

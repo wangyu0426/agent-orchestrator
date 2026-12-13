@@ -212,8 +212,11 @@ const (
 // ComparisonKind identifies a supported regression comparison protocol.
 type ComparisonKind string
 
-// ComparisonTrustedPair identifies a producer-attested baseline/target pair.
+// ComparisonStaticPair and ComparisonTrustedPair identify the v1 paired
+// regression witnesses. Static pairs use pinned tree spans and comparison
+// digests; trusted pairs additionally require a producer receipt.
 const (
+	ComparisonStaticPair  ComparisonKind = "paired_static"
 	ComparisonTrustedPair ComparisonKind = "trusted_observation_pair"
 )
 
@@ -494,6 +497,10 @@ type Finding struct {
 	Urgency             Urgency             `json:"urgency"`
 	Deferrability       Deferrability       `json:"deferrability"`
 	DeferralPolicyID    string              `json:"deferralPolicyId,omitempty"`
+	DeferralPredicate   string              `json:"deferralPredicate,omitempty"`
+	Containment         string              `json:"containment,omitempty"`
+	DeferralExpiry      string              `json:"deferralExpiry,omitempty"`
+	AccountableRole     string              `json:"accountableRole,omitempty"`
 	Claim               SemanticClaim       `json:"claim"`
 	EvidenceIDs         []string            `json:"evidenceIds"`
 	Comparison          *ComparisonEvidence `json:"comparison,omitempty"`
@@ -504,23 +511,21 @@ type Finding struct {
 // semantic claim by itself.
 // SemanticClaim contains reviewer judgments that cannot be established by hashes alone.
 type SemanticClaim struct {
-	Title             string `json:"title"`
-	Trigger           string `json:"trigger,omitempty"`
-	Preconditions     string `json:"preconditions,omitempty"`
-	Expected          string `json:"expected,omitempty"`
-	Oracle            string `json:"oracle,omitempty"`
-	Actual            string `json:"actual,omitempty"`
-	Impact            string `json:"impact,omitempty"`
-	Affected          string `json:"affected,omitempty"`
-	ConsideredGuards  string `json:"consideredGuards,omitempty"`
-	WhyDeferralFails  string `json:"whyDeferralFails,omitempty"`
-	ProposedRepair    string `json:"proposedRepair,omitempty"`
-	RepairBoundary    string `json:"repairBoundary,omitempty"`
-	Verification      string `json:"verification,omitempty"`
-	UncertaintyReason string `json:"uncertaintyReason,omitempty"`
-	Containment       string `json:"containment,omitempty"`
-	DeferralExpiry    string `json:"deferralExpiry,omitempty"`
-	AccountableRole   string `json:"accountableRole,omitempty"`
+	Title                 string `json:"title"`
+	Trigger               string `json:"trigger,omitempty"`
+	Preconditions         string `json:"preconditions,omitempty"`
+	Expected              string `json:"expected,omitempty"`
+	Oracle                string `json:"oracle,omitempty"`
+	Actual                string `json:"actual,omitempty"`
+	Impact                string `json:"impact,omitempty"`
+	Affected              string `json:"affected,omitempty"`
+	ConsideredGuards      string `json:"consideredGuards,omitempty"`
+	WhyDeferralFails      string `json:"whyDeferralFails,omitempty"`
+	ProposedRepair        string `json:"proposedRepair,omitempty"`
+	RepairBoundary        string `json:"repairBoundary,omitempty"`
+	Verification          string `json:"verification,omitempty"`
+	UncertaintyReason     string `json:"uncertaintyReason,omitempty"`
+	DeferralApplicability string `json:"deferralApplicability,omitempty"`
 }
 
 // EvidenceReference points to exact source coordinates or a trusted producer receipt.
@@ -882,10 +887,6 @@ func validateRepairScope(boundary *RepairBoundary, scope *RepairScope, evidenceI
 	return nil
 }
 
-func (p Policy) deferral(id string, rule RuleID) bool {
-	return p.findDeferral(id, rule) != nil
-}
-
 func (p Policy) findDeferral(id string, rule RuleID) *DeferralPolicy {
 	for i := range p.Deferrals {
 		deferral := &p.Deferrals[i]
@@ -1007,8 +1008,8 @@ func validatePrior(policy Policy, authority []PriorFindingAuthority, submitted [
 		if !validPriorTransition(prior.Transition) {
 			return invalid(CodeInvalidSchema, p+".transition", "unknown prior finding transition")
 		}
-		if previous.Disposition == ApprovalBlocking && prior.Transition == PriorAdvisory {
-			return invalid(CodeAuthorityMismatch, p+".transition", "a prior blocker cannot become advisory through reviewer reclassification")
+		if (previous.Disposition == ApprovalBlocking || previous.Disposition == ApprovalHold) && prior.Transition == PriorAdvisory {
+			return invalid(CodeAuthorityMismatch, p+".transition", "a prior blocker or hold cannot become advisory through reviewer reclassification")
 		}
 		if (prior.Transition == PriorResolved || prior.Transition == PriorReopened) && len(prior.EvidenceIDs) == 0 {
 			return invalid(CodeMissingEvidence, p+".evidenceIds", "resolution and reopening require current evidence")
@@ -1051,8 +1052,9 @@ func validatePriorEvidence(authority []PriorFindingAuthority, submitted []PriorF
 			return err
 		}
 		previousFinding := previous[prior.ID]
+		priorRequiresEvidence := previousFinding.Disposition == ApprovalBlocking || previousFinding.Disposition == ApprovalHold
 		requiresTargetEvidence := prior.Transition == PriorDeferred ||
-			(previousFinding.Disposition == ApprovalBlocking && (prior.Transition == PriorResolved || prior.Transition == PriorReopened))
+			(priorRequiresEvidence && (prior.Transition == PriorResolved || prior.Transition == PriorReopened))
 		if !requiresTargetEvidence {
 			continue
 		}
@@ -1064,7 +1066,7 @@ func validatePriorEvidence(authority []PriorFindingAuthority, submitted []PriorF
 			}
 		}
 		if !current {
-			message := "prior blocker resolution or reopening requires current target evidence"
+			message := "prior blocker or hold resolution or reopening requires current target evidence"
 			if prior.Transition == PriorDeferred {
 				message = "prior deferral requires evidence pinned to the current target head"
 			}
@@ -1310,7 +1312,7 @@ func validateFindingEvidence(policy Policy, targetSHA string, finding Finding, r
 
 func validateComparison(policy Policy, targetSHA string, finding Finding, refs map[string]EvidenceReference, p string) error {
 	c := finding.Comparison
-	if c == nil || c.Kind != ComparisonTrustedPair || !validObjectID(c.BaselineSHA) || c.TargetSHA != targetSHA || !validObjectID(c.TargetSHA) || !validDigest(c.InputSHA256) || !validDigest(c.OracleSHA256) || !validDigest(c.FixtureSHA256) || !validDigest(c.EnvironmentSHA256) {
+	if c == nil || (c.Kind != ComparisonStaticPair && c.Kind != ComparisonTrustedPair) || !validObjectID(c.BaselineSHA) || c.TargetSHA != targetSHA || !validObjectID(c.TargetSHA) || !validDigest(c.InputSHA256) || !validDigest(c.OracleSHA256) || !validDigest(c.FixtureSHA256) || !validDigest(c.EnvironmentSHA256) {
 		return invalid(CodeInvalidReference, p+".comparison", "comparison requires pinned distinct trees and comparable input, oracle, fixture, and environment digests")
 	}
 	if c.BaselineSHA == c.TargetSHA {
@@ -1329,7 +1331,12 @@ func validateComparison(policy Policy, targetSHA string, finding Finding, refs m
 	if !baselineSpan || !targetSpan {
 		return invalid(CodeMissingEvidence, p+".evidenceIds", "paired regression evidence needs pinned spans from baseline and target")
 	}
-	if c.Kind == ComparisonTrustedPair {
+	switch c.Kind {
+	case ComparisonStaticPair:
+		if c.ProducerID != "" || c.ReceiptSHA256 != "" {
+			return invalid(CodeInvalidSchema, p+".comparison", "a static pair cannot claim a trusted producer or receipt")
+		}
+	case ComparisonTrustedPair:
 		if !knownProducer(policy, c.ProducerID) || !validDigest(c.ReceiptSHA256) {
 			return invalid(CodeInvalidReference, p+".comparison", "trusted comparison must identify a policy-approved producer and receipt digest")
 		}
@@ -1364,16 +1371,25 @@ func validateDisposition(policy Policy, targetSHA string, finding Finding, refs 
 		if finding.RepairAuthorization == RepairLateBounded && (policy.PerPRAllowances.LateRepairFindingIDs == nil || *policy.PerPRAllowances.LateRepairFindingIDs <= 0) {
 			return invalid(CodeAuthorityMismatch, p+".repairAuthorization", "late repair is unavailable without a positive owner-configured finding-ID allowance")
 		}
-		if finding.RepairAuthorization == RepairLateBounded && finding.Origin != OriginLateDiscovery && finding.Origin != OriginUnknown {
-			return invalid(CodeAuthorityMismatch, p+".repairAuthorization", "late repair applies only to late or unknown-origin findings")
+		if finding.RepairAuthorization == RepairBounded && finding.Origin != OriginFirstPass {
+			return invalid(CodeAuthorityMismatch, p+".repairAuthorization", "ordinary bounded repair applies only to first-pass findings")
+		}
+		if finding.RepairAuthorization == RepairLateBounded && finding.Origin != OriginLateDiscovery && finding.Origin != OriginDemonstratedRepeat && finding.Origin != OriginUnknown {
+			return invalid(CodeAuthorityMismatch, p+".repairAuthorization", "late repair applies only to late, repeated, or unknown-origin findings")
 		}
 	} else if finding.RepairBoundaryID != "" || finding.RepairScope != nil {
 		return invalid(CodeInvalidClassification, p+".repairScope", "repair scope requires a repair authorization")
 	}
 	if finding.Deferrability == DeferralAllowed {
-		if finding.DeferralPolicyID == "" || !policy.deferral(finding.DeferralPolicyID, finding.RuleID) || finding.Claim.Containment == "" || finding.Claim.DeferralExpiry == "" || finding.Claim.AccountableRole == "" {
-			return invalid(CodeAuthorityMismatch, p+".deferralPolicyId", "allowed deferral must match owner policy and name containment, expiry, and accountable role")
+		deferral := policy.findDeferral(finding.DeferralPolicyID, finding.RuleID)
+		if deferral == nil || finding.DeferralPredicate != deferral.Predicate || finding.Containment != deferral.Containment || finding.DeferralExpiry != deferral.ExpiryEvent || finding.AccountableRole != deferral.AccountableRole {
+			return invalid(CodeAuthorityMismatch, p+".deferralPolicyId", "allowed deferral must match the owner policy predicate, containment, expiry, and accountable role")
 		}
+		if finding.Claim.DeferralApplicability == "" {
+			return invalid(CodeMissingEvidence, p+".claim.deferralApplicability", "allowed deferral requires a reviewer explanation of why the policy predicate applies")
+		}
+	} else if finding.DeferralPolicyID != "" || finding.DeferralPredicate != "" || finding.Containment != "" || finding.DeferralExpiry != "" || finding.AccountableRole != "" || finding.Claim.DeferralApplicability != "" {
+		return invalid(CodeInvalidSchema, p+".deferrability", "deferral policy terms and applicability claim are valid only when deferrability is allowed")
 	}
 	if finding.OwnerAttention == AttentionNone {
 		if finding.AttentionRuleID != "" {

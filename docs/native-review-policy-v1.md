@@ -121,9 +121,10 @@ uncertainty. The expected contract is:
 Placeholders above are explanatory. A submitted blocker needs a complete finding
 and evidence set. The validator checks full Git object IDs, SHA-256 formats,
 repository-relative paths, line ranges, declared references, policy-approved
-producer IDs, and equality to the pinned run context. Resolving a prior blocker
-requires current target evidence. Reclassifying a prior blocker as advisory is
-rejected.
+producer IDs, and equality to the pinned run context. Resolving or reopening a
+prior blocker or hold requires current target evidence. Reclassifying either a
+prior blocker or hold as advisory is rejected; an unresolved hold must remain
+represented until evidence supports a current-target transition.
 
 Semantic claims and mechanical references are separate types. The reviewer
 judges applicability, reach, impact, expected behavior, actual behavior,
@@ -142,8 +143,13 @@ allow pattern, avoid forbidden patterns, fit the configured file and line
 limits, and have a target-head repair span. Patterns use repository-relative
 `path.Match` syntax. A blocking regression claim must include baseline and
 target spans and a paired comparison with the same input, oracle, fixture, and
-environment digests. Trusted observation pairs also bind to a policy-approved
-producer receipt over that exact comparison. A regression may omit the
+environment digests. A `paired_static` comparison uses those pinned spans and
+digests without a producer receipt. A `trusted_observation_pair` also binds to
+a policy-approved producer receipt over that exact comparison. `bounded_local`
+repair is only valid for `first_pass` findings; `late_bounded_local` requires a
+late-discovery, demonstrated-repeat, or unknown origin and the configured
+finding-ID allowance. Origin truth remains server-owned and is not inferred by
+this validator. A regression may omit the
 comparison only when it is held with `incomparable` evidence strength and an
 uncertainty reason. Advisory or other held regression claims without paired
 comparison evidence are invalid. Missing or
@@ -178,10 +184,14 @@ guards, why deferral fails, an actionable repair boundary, and a verification
 condition. These are semantic judgments supplied by the reviewer. The
 structural validator checks presence and references only.
 
-Deferrals must cite an owner policy ID and record the predicate, containment,
-expiry event, and accountable role. Owner-attention proposals must cite an
-owner-attention policy entry with required evidence and accountable role. A
-consequence label alone cannot create an attention rule.
+An allowed new-finding deferral must provide `deferralPolicyId`,
+`deferralPredicate`, `containment`, `deferralExpiry`, and `accountableRole`,
+matching the owner policy terms exactly. It also requires
+`claim.deferralApplicability`, a reviewer judgment explaining why the finding
+meets that predicate. The validator compares the policy terms exactly but does
+not decide whether the applicability claim is true. Owner-attention proposals
+must cite an owner-attention policy entry with required evidence and
+accountable role. A consequence label alone cannot create an attention rule.
 
 The v1 reference validator counts `late_bounded_local` finding IDs within one
 assessment against `LateRepairFindingIDs`; it rejects an assessment over that
@@ -262,6 +272,8 @@ invalid classification, stale policy/acceptance/plan/run identities,
 malicious PR policy source, advisory-only and mixed findings, incomplete and
 unverifiable assessments, independent consequence/attention labels, small
 mandatory breaches, reachability and deferral uncertainty, unsupported and
-incomparable evidence, prior ID preservation and owner-authorized deferrals,
-late-repair finding-ID limits, strict-mode downgrade attempts, and single/batch
-JSON round trips.
+incomparable and paired static/trusted regression evidence, repair-origin and
+repair-class combinations, exact owner deferral terms and reviewer applicability,
+prior blocker/hold transitions with target-head evidence, owner-authorized prior
+deferrals, late-repair finding-ID limits, strict-mode downgrade attempts, and
+single/batch JSON round trips.
