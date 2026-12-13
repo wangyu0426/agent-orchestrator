@@ -1,0 +1,648 @@
+package reviewcontract
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"strings"
+	"testing"
+)
+
+func TestPolicyDigestAndRegistry(t *testing.T) {
+	policy := testPolicy()
+	pin, err := policy.Pin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(pin.Digest, "sha256:") {
+		t.Fatalf("digest = %q", pin.Digest)
+	}
+
+	changed := testPolicy()
+	changed.Acceptance[0].Text = "The owner-approved acceptance clause was edited."
+	changed.Acceptance[0].TextSHA256 = TextDigest(changed.Acceptance[0].Text)
+	changedPin, err := changed.Pin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pin.Digest == changedPin.Digest {
+		t.Fatal("policy digest did not change when accepted text changed")
+	}
+
+	policy.Rules = append(policy.Rules, RuleDefinition{ID: "reviewer_invented", Description: "Unapproved rule"})
+	if got := ErrorCode(policy.Validate()); got != CodeUnknownRule {
+		t.Fatalf("unknown policy rule code = %q", got)
+	}
+
+	policy = testPolicy()
+	policy.Rules = nil
+	if got := ErrorCode(policy.Validate()); got != CodeMissingRule {
+		t.Fatalf("missing policy rule code = %q", got)
+	}
+
+	policy = testPolicy()
+	for i, rule := range policy.Rules {
+		if rule.ID == RuleAcceptanceViolation {
+			policy.Rules = append(policy.Rules[:i], policy.Rules[i+1:]...)
+			break
+		}
+	}
+	if got := ErrorCode(policy.Validate()); got != CodeMissingRule {
+		t.Fatalf("missing acceptance rule code = %q", got)
+	}
+
+	policy = testPolicy()
+	policy.SourceKind = PolicySourceKind("pull_request")
+	if got := ErrorCode(policy.Validate()); got != CodeInvalidPolicy {
+		t.Fatalf("mutable PR policy source code = %q", got)
+	}
+}
+
+func TestAssessmentRejectsUnknownOrMissingRulesAndEvidence(t *testing.T) {
+	t.Run("unknown rule", func(t *testing.T) {
+		authority := testAuthority()
+		assessment := testAssessment(t, authority)
+		assessment.Findings = []Finding{testBlocker()}
+		assessment.Findings[0].RuleID = "reviewer_created_rule"
+		assertCode(t, ValidateAssessment(authority, &assessment), CodeUnknownRule)
+	})
+
+	t.Run("missing rule", func(t *testing.T) {
+		authority := testAuthority()
+		assessment := testAssessment(t, authority)
+		assessment.Findings = []Finding{testBlocker()}
+		assessment.Findings[0].RuleID = ""
+		assertCode(t, ValidateAssessment(authority, &assessment), CodeMissingRule)
+	})
+
+	t.Run("missing evidence", func(t *testing.T) {
+		authority := testAuthority()
+		assessment := testAssessment(t, authority)
+		assessment.Findings = []Finding{testBlocker()}
+		assessment.Findings[0].EvidenceIDs = nil
+		assertCode(t, ValidateAssessment(authority, &assessment), CodeMissingEvidence)
+	})
+
+	t.Run("receipt cannot replace a pinned location", func(t *testing.T) {
+		authority := testAuthority()
+		assessment := testAssessment(t, authority)
+		assessment.Evidence[0] = testReceipt("entry", authority.TargetSHA, "go-tests", TextDigest("entry receipt"), TextDigest("entry subject"))
+		assessment.Evidence[0].Role = EvidenceEntry
+		assessment.Findings = []Finding{testBlocker()}
+		assertCode(t, ValidateAssessment(authority, &assessment), CodeMissingEvidence)
+	})
+}
+
+func TestAssessmentRequiresPinnedRunPolicyAndAcceptance(t *testing.T) {
+	tests := []struct {
+		name string
+		edit func(*RunAuthority, *Assessment)
+	}{
+		{name: "policy hash", edit: func(_ *RunAuthority, assessment *Assessment) {
+			assessment.Policy.Digest = TextDigest("edited PR rules")
+		}},
+		{name: "policy revision", edit: func(_ *RunAuthority, assessment *Assessment) { assessment.Policy.Revision = "mutable-pr-revision" }},
+		{name: "run id", edit: func(_ *RunAuthority, assessment *Assessment) { assessment.RunID = "forged-run" }},
+		{name: "target head", edit: func(_ *RunAuthority, assessment *Assessment) { assessment.TargetSHA = strings.Repeat("d", 40) }},
+		{name: "plan digest", edit: func(_ *RunAuthority, assessment *Assessment) { assessment.PlanDigest = TextDigest("forged-plan") }},
+		{name: "acceptance text", edit: func(_ *RunAuthority, assessment *Assessment) { assessment.Acceptance[0].Text = "rewritten by PR" }},
+		{name: "acceptance digest", edit: func(_ *RunAuthority, assessment *Assessment) {
+			assessment.AcceptanceDigest = TextDigest("rewritten by PR")
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			authority := testAuthority()
+			assessment := testAssessment(t, authority)
+			tt.edit(&authority, &assessment)
+			assertCode(t, ValidateAssessment(authority, &assessment), CodeAuthorityMismatch)
+		})
+	}
+}
+
+func TestMandatorySmallBreachAndConsequenceLabelsDoNotGrantAuthority(t *testing.T) {
+	for _, consequence := range []Consequence{ConsequenceS0, ConsequenceS1, ConsequenceS2, ConsequenceS3, ConsequenceS4} {
+		t.Run(string(consequence), func(t *testing.T) {
+			authority := testAuthority()
+			assessment := testAssessment(t, authority)
+			finding := testBlocker()
+			finding.Consequence = consequence
+			assessment.Findings = []Finding{finding}
+			if err := ValidateAssessment(authority, &assessment); err != nil {
+				t.Fatalf("mandatory finding %s: %v", consequence, err)
+			}
+			if assessment.Findings[0].Disposition != ApprovalBlocking || assessment.Findings[0].RepairAuthorization != RepairNone || assessment.Findings[0].OwnerAttention != AttentionNone {
+				t.Fatalf("consequence changed an authority axis: %+v", assessment.Findings[0])
+			}
+		})
+	}
+}
+
+func TestAdvisoryOnlyAndMixedFindings(t *testing.T) {
+	t.Run("advisory only", func(t *testing.T) {
+		authority := testAuthority()
+		assessment := testAssessment(t, authority)
+		advisory := testBlocker()
+		advisory.ID = "suggestion-1"
+		advisory.Disposition = ApprovalAdvisory
+		advisory.RepairAuthorization = RepairNone
+		assessment.Findings = []Finding{advisory}
+		if err := ValidateAssessment(authority, &assessment); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	t.Run("advisory cannot authorize rework", func(t *testing.T) {
+		authority := testAuthority()
+		assessment := testAssessment(t, authority)
+		advisory := testBlocker()
+		advisory.Disposition = ApprovalAdvisory
+		advisory.RepairAuthorization = RepairBounded
+		advisory.RepairBoundaryID = "local-correction"
+		assessment.Findings = []Finding{advisory}
+		assertCode(t, ValidateAssessment(authority, &assessment), CodeInvalidClassification)
+	})
+
+	t.Run("mixed blocker and advisory", func(t *testing.T) {
+		authority := testAuthority()
+		assessment := testAssessment(t, authority)
+		blocker := testBlocker()
+		advisory := testBlocker()
+		advisory.ID = "suggestion-1"
+		advisory.Disposition = ApprovalAdvisory
+		advisory.RepairAuthorization = RepairNone
+		assessment.Findings = []Finding{blocker, advisory}
+		if err := ValidateAssessment(authority, &assessment); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	t.Run("unknown classification", func(t *testing.T) {
+		authority := testAuthority()
+		assessment := testAssessment(t, authority)
+		finding := testBlocker()
+		finding.Disposition = "approved"
+		assessment.Findings = []Finding{finding}
+		assertCode(t, ValidateAssessment(authority, &assessment), CodeInvalidClassification)
+	})
+}
+
+func TestEvidenceUncertaintyAndReachabilityRemainExplicit(t *testing.T) {
+	authority := testAuthority()
+	assessment := testAssessment(t, authority)
+	assessment.Consistency = ConsistencyUncertain
+	assessment.Findings = []Finding{{
+		ID: "uncertain-1", RuleID: RuleCorrectness, CoverageUnitID: "component:review-contract",
+		Origin:      OriginUnknown,
+		Disposition: ApprovalHold, RepairAuthorization: RepairNone, OwnerAttention: AttentionNone,
+		Obligation: ObligationDisputed, Consequence: ConsequenceS4, Reachability: ReachUnknown,
+		EvidenceStrength: EvidenceIncomparable, Urgency: UrgencyNone, Deferrability: DeferralUnresolved,
+		Claim:       SemanticClaim{Title: "Impact could not be compared", UncertaintyReason: "Baseline input and current input differ."},
+		EvidenceIDs: []string{},
+	}}
+	if err := ValidateAssessment(authority, &assessment); err != nil {
+		t.Fatal(err)
+	}
+
+	assessment.Findings[0].Disposition = ApprovalBlocking
+	assessment.Findings[0].EvidenceIDs = []string{"entry", "branch", "output"}
+	assertCode(t, ValidateAssessment(authority, &assessment), CodeMissingEvidence)
+}
+
+func TestRegressionRequiresComparablePairedEvidence(t *testing.T) {
+	authority := testAuthority()
+	assessment := testAssessment(t, authority)
+	assessment.Evidence = append(assessment.Evidence,
+		testSpan("baseline-entry", strings.Repeat("a", 40), EvidenceEntry, 10),
+		testReceipt("test-pair", authority.TargetSHA, "go-tests", TextDigest("comparison receipt"), comparisonDigest(t, ComparisonEvidence{
+			Kind: ComparisonTrustedPair, BaselineSHA: strings.Repeat("a", 40), TargetSHA: authority.TargetSHA,
+			InputSHA256: TextDigest("input"), OracleSHA256: TextDigest("oracle"), FixtureSHA256: TextDigest("fixture"), EnvironmentSHA256: TextDigest("environment"),
+			ProducerID: "go-tests", ReceiptSHA256: TextDigest("comparison receipt"),
+		})),
+	)
+	finding := testBlocker()
+	finding.RuleID = RuleRegression
+	finding.Obligation = ObligationContract
+	finding.AcceptanceClauseID = ""
+	finding.EvidenceStrength = EvidencePairedRegression
+	finding.EvidenceIDs = []string{"entry", "branch", "output", "baseline-entry", "test-pair"}
+	finding.Comparison = &ComparisonEvidence{
+		Kind: ComparisonTrustedPair, BaselineSHA: strings.Repeat("a", 40), TargetSHA: authority.TargetSHA,
+		InputSHA256: TextDigest("input"), OracleSHA256: TextDigest("oracle"), FixtureSHA256: TextDigest("fixture"), EnvironmentSHA256: TextDigest("environment"),
+		ProducerID: "go-tests", ReceiptSHA256: TextDigest("comparison receipt"),
+	}
+	assessment.Findings = []Finding{finding}
+	refs := map[string]EvidenceReference{}
+	for _, ref := range assessment.Evidence {
+		refs[ref.ID] = ref
+	}
+	if !hasComparisonReceipt(finding.EvidenceIDs, refs, finding.Comparison) {
+		t.Fatalf("comparison receipt does not match: comparison=%+v receipt=%+v subject=%s", finding.Comparison, refs["test-pair"], comparisonDigest(t, *finding.Comparison))
+	}
+	if err := ValidateAssessment(authority, &assessment); err != nil {
+		t.Fatal(err)
+	}
+
+	assessment.Findings[0].Comparison.InputSHA256 = TextDigest("different input")
+	assertCode(t, ValidateAssessment(authority, &assessment), CodeInvalidReference)
+}
+
+func TestOwnerAttentionIsIndependentOfConsequence(t *testing.T) {
+	for _, consequence := range []Consequence{ConsequenceS0, ConsequenceS4} {
+		for _, attention := range []Attention{AttentionNone, AttentionGrouped, AttentionUrgent} {
+			t.Run(string(consequence)+"/"+string(attention), func(t *testing.T) {
+				authority := testAuthority()
+				assessment := testAssessment(t, authority)
+				finding := testSecurityBlocker()
+				finding.Consequence = consequence
+				finding.OwnerAttention = attention
+				switch attention {
+				case AttentionGrouped:
+					finding.AttentionRuleID = "grouped-integrity"
+				case AttentionUrgent:
+					finding.AttentionRuleID = "active-integrity"
+					assessment.Evidence = append(assessment.Evidence, testReceipt("active-exposure", authority.TargetSHA, "go-tests", TextDigest("active receipt"), TextDigest("active exposure subject")))
+					finding.EvidenceIDs = append(finding.EvidenceIDs, "active-exposure")
+				}
+				assessment.Findings = []Finding{finding}
+				if err := ValidateAssessment(authority, &assessment); err != nil {
+					t.Fatal(err)
+				}
+				got := assessment.Findings[0]
+				if got.Consequence != consequence || got.OwnerAttention != attention || got.RepairAuthorization != RepairNone || got.Disposition != ApprovalBlocking {
+					t.Fatalf("decision axes became coupled: %+v", got)
+				}
+			})
+		}
+	}
+}
+
+func TestOwnerConfiguredDeferralAndRepairBoundaries(t *testing.T) {
+	t.Run("allowed deferral names containment and expiry", func(t *testing.T) {
+		authority := testAuthority()
+		assessment := testAssessment(t, authority)
+		finding := testBlocker()
+		finding.RuleID = RuleCorrectness
+		finding.Disposition = ApprovalAdvisory
+		finding.Obligation = ObligationOptionalGoal
+		finding.AcceptanceClauseID = ""
+		finding.Deferrability = DeferralAllowed
+		finding.DeferralPolicyID = "bounded-preview-deferral"
+		finding.Claim.Containment = "Keep the optional preview path disabled."
+		finding.Claim.DeferralExpiry = "Recheck when preview support is enabled."
+		finding.Claim.AccountableRole = "desktop-owner"
+		assessment.Findings = []Finding{finding}
+		if err := ValidateAssessment(authority, &assessment); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	t.Run("unapproved repair boundary", func(t *testing.T) {
+		authority := testAuthority()
+		assessment := testAssessment(t, authority)
+		finding := testBlocker()
+		finding.RepairAuthorization = RepairBounded
+		finding.RepairBoundaryID = "reviewer-invented"
+		assessment.Findings = []Finding{finding}
+		assertCode(t, ValidateAssessment(authority, &assessment), CodeAuthorityMismatch)
+	})
+
+	t.Run("owner-enumerated bounded repair", func(t *testing.T) {
+		authority := testAuthority()
+		assessment := testAssessment(t, authority)
+		assessment.Evidence = append(assessment.Evidence, testSpan("repair", authority.TargetSHA, EvidenceRepair, 40))
+		finding := testBlocker()
+		finding.RepairAuthorization = RepairBounded
+		finding.RepairBoundaryID = "local-correction"
+		finding.RepairScope = &RepairScope{Files: []string{"backend/internal/reviewcontract/v1.go"}, ChangedLines: 12}
+		finding.EvidenceIDs = append(finding.EvidenceIDs, "repair")
+		finding.Claim.RepairBoundary = "Only backend/internal/reviewcontract/ is in scope."
+		assessment.Findings = []Finding{finding}
+		if err := ValidateAssessment(authority, &assessment); err != nil {
+			t.Fatal(err)
+		}
+
+		assessment.Findings[0].RepairScope.Files[0] = "backend/internal/httpd/router.go"
+		assertCode(t, ValidateAssessment(authority, &assessment), CodeAuthorityMismatch)
+
+		assessment.Findings[0].RepairScope.Files[0] = "backend/internal/reviewcontract/v1.go"
+		assessment.Findings[0].RepairScope.ChangedLines = 33
+		assertCode(t, ValidateAssessment(authority, &assessment), CodeAuthorityMismatch)
+	})
+
+	t.Run("late repair requires an explicit owner allowance", func(t *testing.T) {
+		authority := testAuthority()
+		assessment := testAssessment(t, authority)
+		assessment.Evidence = append(assessment.Evidence, testSpan("repair", authority.TargetSHA, EvidenceRepair, 40))
+		finding := testBlocker()
+		finding.RepairAuthorization = RepairLateBounded
+		finding.RepairBoundaryID = "local-correction"
+		finding.RepairScope = &RepairScope{Files: []string{"backend/internal/reviewcontract/v1.go"}, ChangedLines: 12}
+		finding.EvidenceIDs = append(finding.EvidenceIDs, "repair")
+		finding.Origin = OriginLateDiscovery
+		assessment.Findings = []Finding{finding}
+		assertCode(t, ValidateAssessment(authority, &assessment), CodeAuthorityMismatch)
+
+		one, three := 1, 3
+		authority.Policy.PerPRAllowances.LateRepairPackets = &one
+		authority.Policy.PerPRAllowances.LateRepairFindingIDs = &three
+		assessment = testAssessment(t, authority)
+		assessment.Evidence = append(assessment.Evidence, testSpan("repair", authority.TargetSHA, EvidenceRepair, 40))
+		assessment.Findings = []Finding{finding}
+		if err := ValidateAssessment(authority, &assessment); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+func TestIncompleteFailedAndUnverifiableReviewsAreTypedSeparately(t *testing.T) {
+	for _, completion := range []Completion{CompletionIncomplete, CompletionFailed, CompletionUnverifiable} {
+		t.Run(string(completion), func(t *testing.T) {
+			authority := testAuthority()
+			assessment := testAssessment(t, authority)
+			assessment.Completion = completion
+			assessment.Consistency = ConsistencyUncertain
+			assessment.Coverage[0] = CoverageUnit{ID: "acceptance:AC-1", Status: CoverageUnknown, Reason: "Evidence was unavailable.", EvidenceIDs: []string{}}
+			assessment.Findings = []Finding{}
+			if err := ValidateAssessment(authority, &assessment); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+
+	authority := testAuthority()
+	assessment := testAssessment(t, authority)
+	assessment.Coverage[0].Status = CoverageGap
+	assessment.Coverage[0].Reason = "Caller review did not complete."
+	assessment.Coverage[0].EvidenceIDs = []string{}
+	assertCode(t, ValidateAssessment(authority, &assessment), CodeIncomplete)
+}
+
+func TestStrictModeCannotBeDowngradedByAnOldClient(t *testing.T) {
+	authority := testAuthority()
+	authority.Mode = RunModeStrict
+	assertCode(t, ValidateAssessment(authority, nil), CodeIncomplete)
+
+	legacy := authority
+	legacy.Mode = RunModeLegacy
+	if err := ValidateAssessment(legacy, nil); err != nil {
+		t.Fatalf("legacy run without assessment: %v", err)
+	}
+
+	if _, err := DecodeSubmission(strings.NewReader(`{"runId":"run-1","verdict":"approved","strictMode":false}`)); err == nil {
+		t.Fatal("client-controlled strictMode was accepted")
+	}
+}
+
+func TestSubmissionAndFindingMustMatchThePinnedRun(t *testing.T) {
+	t.Run("outer run id", func(t *testing.T) {
+		authority := testAuthority()
+		assessment := testAssessment(t, authority)
+		submission := Submission{RunID: "lookup-alias", Verdict: "approved", Assessment: ptr(assessment)}
+		assertCode(t, submission.Validate(map[string]RunAuthority{"lookup-alias": authority}), CodeAuthorityMismatch)
+	})
+
+	t.Run("source span head", func(t *testing.T) {
+		authority := testAuthority()
+		assessment := testAssessment(t, authority)
+		assessment.Findings = []Finding{testBlocker()}
+		assessment.Evidence[1].HeadSHA = strings.Repeat("d", 40)
+		assertCode(t, ValidateAssessment(authority, &assessment), CodeAuthorityMismatch)
+	})
+
+	t.Run("task acceptance clause", func(t *testing.T) {
+		authority := testAuthority()
+		authority.Acceptance = []AcceptanceClause{{
+			ID: "AC-2", Text: "A different acceptance clause applies to this run.",
+			TextSHA256: TextDigest("A different acceptance clause applies to this run."),
+		}}
+		assessment := testAssessment(t, authority)
+		assessment.Findings = []Finding{testBlocker()}
+		assertCode(t, ValidateAssessment(authority, &assessment), CodeAuthorityMismatch)
+	})
+}
+
+func TestPriorBlockerCannotDisappearOrBecomeAdvisory(t *testing.T) {
+	authority := testAuthority()
+	authority.PriorFindings = []PriorFindingAuthority{{ID: "F-17", Disposition: ApprovalBlocking}}
+	assessment := testAssessment(t, authority)
+	assertCode(t, ValidateAssessment(authority, &assessment), CodeIncomplete)
+
+	assessment.Prior = []PriorFinding{{ID: "F-17", Transition: PriorAdvisory, EvidenceIDs: []string{}, Reason: "Reviewer changed its mind."}}
+	assertCode(t, ValidateAssessment(authority, &assessment), CodeAuthorityMismatch)
+
+	assessment.Prior = []PriorFinding{{ID: "F-17", Transition: PriorResolved, EvidenceIDs: []string{"entry"}, Reason: "Rechecked current target."}}
+	assessment.Findings = []Finding{}
+	if err := ValidateAssessment(authority, &assessment); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSubmissionV1SingleAndBatchJSONRoundTrip(t *testing.T) {
+	firstAuthority := testAuthority()
+	first := Submission{RunID: firstAuthority.RunID, Verdict: "changes_requested", Assessment: ptr(testAssessment(t, firstAuthority))}
+	secondAuthority := testAuthority()
+	secondAuthority.RunID = "run-2"
+	secondAuthority.TargetSHA = strings.Repeat("d", 40)
+	secondAuthority.PlanDigest = TextDigest("review-plan/run-2")
+	second := Submission{RunID: secondAuthority.RunID, Verdict: "approved", Assessment: ptr(testAssessment(t, secondAuthority))}
+
+	tests := []struct {
+		name        string
+		submission  Submission
+		authorities map[string]RunAuthority
+	}{
+		{name: "single", submission: first, authorities: map[string]RunAuthority{first.RunID: firstAuthority}},
+		{name: "batch", submission: Submission{Reviews: []Submission{first, second}}, authorities: map[string]RunAuthority{first.RunID: firstAuthority, second.RunID: secondAuthority}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			encoded, err := json.Marshal(tt.submission)
+			if err != nil {
+				t.Fatal(err)
+			}
+			decoded, err := DecodeSubmission(bytes.NewReader(encoded))
+			if err != nil {
+				t.Fatal(err)
+			}
+			reencoded, err := json.Marshal(decoded)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(encoded, reencoded) {
+				t.Fatalf("round trip changed payload:\n%s\n%s", encoded, reencoded)
+			}
+			if err := decoded.Validate(tt.authorities); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestUnsupportedEvidenceCannotBePresentedAsBlocker(t *testing.T) {
+	authority := testAuthority()
+	assessment := testAssessment(t, authority)
+	finding := testBlocker()
+	finding.EvidenceStrength = EvidenceUnsupported
+	assessment.Findings = []Finding{finding}
+	assertCode(t, ValidateAssessment(authority, &assessment), CodeInvalidClassification)
+}
+
+func TestSubmissionDecoderRejectsUnknownSchemaFields(t *testing.T) {
+	_, err := DecodeSubmission(strings.NewReader(`{"runId":"run-1","verdict":"approved","assessment":{"version":1,"priority":"P0"}}`))
+	if err == nil {
+		t.Fatal("unknown schema field was accepted")
+	}
+	var validationErr *ValidationError
+	if errors.As(err, &validationErr) {
+		t.Fatalf("decode error unexpectedly became a semantic validation result: %v", err)
+	}
+}
+
+func testPolicy() Policy {
+	acceptance := AcceptanceClause{ID: "AC-1", Text: "A mandatory check rejects an invalid state.", TextSHA256: TextDigest("A mandatory check rejects an invalid state.")}
+	ruleIDs := []RuleID{
+		RuleAcceptanceViolation, RuleCorrectness, RuleRegression, RuleSecurityIntegrity,
+		RuleAPIArchitecture, RuleEssentialTests, RuleMandatoryProject,
+	}
+	rules := make([]RuleDefinition, 0, len(ruleIDs))
+	for _, id := range ruleIDs {
+		rules = append(rules, RuleDefinition{ID: id, Description: "Owner-approved category " + string(id)})
+	}
+	return Policy{
+		Version: Version, OwnerID: "project-owner", Revision: "review-v1.2", SourceKind: PolicySourceOwnerConfig,
+		SourceID: "project-settings/review-policy", TaskClass: "backend-feature", Rules: rules,
+		Acceptance:      []AcceptanceClause{acceptance},
+		SupportedInputs: []PolicyEntry{{ID: "supported-go-backend", Text: "Go backend under backend/"}},
+		ExcludedInputs:  []PolicyEntry{{ID: "generated-code", Text: "Generated code is checked against its source generator."}},
+		ProtectedInvariants: []PolicyEntry{{
+			ID: "integrity", Text: "Do not weaken durable integrity or authorization invariants.",
+			TextSHA256: TextDigest("Do not weaken durable integrity or authorization invariants."), RuleIDs: []RuleID{RuleSecurityIntegrity},
+		}},
+		MandatoryRules: []PolicyEntry{{
+			ID: "no-route-bypass", Text: "The CLI must keep using the daemon HTTP boundary.",
+			TextSHA256: TextDigest("The CLI must keep using the daemon HTTP boundary."), RuleIDs: []RuleID{RuleMandatoryProject},
+		}},
+		EvidenceProducers: []EvidenceProducer{{ID: "go-tests", Kind: "go-test", Description: "Owner-approved Go test runner receipt."}},
+		RepairBoundaries: []RepairBoundary{{
+			ID: "local-correction", RuleIDs: []RuleID{RuleAcceptanceViolation, RuleCorrectness},
+			PathPatterns: []string{"backend/internal/*/*"}, MaxFiles: 2, MaxChangedLines: 32,
+			Verification: "go test ./internal/reviewcontract", ForbiddenScopes: []string{"backend/internal/httpd/*", "backend/internal/storage/*", "backend/internal/cli/*"},
+		}},
+		Deferrals: []DeferralPolicy{{
+			ID: "bounded-preview-deferral", RuleIDs: []RuleID{RuleCorrectness},
+			Predicate: "The feature remains disabled by default.", Containment: "Keep the preview path disabled.",
+			ExpiryEvent: "Recheck when preview support is enabled.", AccountableRole: "desktop-owner",
+		}},
+		AttentionRules: []AttentionRule{
+			{ID: "grouped-integrity", RuleIDs: []RuleID{RuleSecurityIntegrity}, Trigger: "Several unresolved integrity reports share one cause.", RequiredEvidence: []string{"pinned_source_span"}, AccountableRole: "security-owner", Level: AttentionGrouped},
+			{ID: "active-integrity", RuleIDs: []RuleID{RuleSecurityIntegrity}, Trigger: "Credible active exposure has no verified containment.", RequiredEvidence: []string{"trusted_producer_receipt"}, AccountableRole: "security-owner", Level: AttentionUrgent},
+		},
+		// Nil allowances intentionally have no defaults.
+	}
+}
+
+func testAuthority() RunAuthority {
+	policy := testPolicy()
+	return RunAuthority{
+		Mode: RunModeStrict, RunID: "run-1", TargetSHA: strings.Repeat("b", 40), Policy: policy,
+		Acceptance: append([]AcceptanceClause(nil), policy.Acceptance...), PlanDigest: TextDigest("review-plan/run-1"),
+		RequiredCoverage: []string{"acceptance:AC-1", "component:review-contract"},
+	}
+}
+
+func testAssessment(t *testing.T, authority RunAuthority) Assessment {
+	t.Helper()
+	pin, err := authority.Policy.Pin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	acceptanceDigest, err := SnapshotDigest(authority.Acceptance)
+	if err != nil {
+		t.Fatal(err)
+	}
+	evidence := []EvidenceReference{
+		testSpan("entry", authority.TargetSHA, EvidenceEntry, 10),
+		testSpan("branch", authority.TargetSHA, EvidenceBranch, 20),
+		testSpan("output", authority.TargetSHA, EvidenceOutput, 30),
+	}
+	return Assessment{
+		Version: Version, RunID: authority.RunID, TargetSHA: authority.TargetSHA, Policy: pin,
+		Acceptance: append([]AcceptanceClause{}, authority.Acceptance...), AcceptanceDigest: acceptanceDigest,
+		PlanDigest: authority.PlanDigest, Completion: CompletionComplete, Consistency: ConsistencyChecked,
+		Coverage: []CoverageUnit{
+			{ID: "acceptance:AC-1", Status: CoverageChecked, EvidenceIDs: []string{"entry"}},
+			{ID: "component:review-contract", Status: CoverageChecked, EvidenceIDs: []string{"output"}},
+		},
+		Evidence: evidence, Prior: []PriorFinding{}, Findings: []Finding{},
+	}
+}
+
+func testBlocker() Finding {
+	return Finding{
+		ID: "candidate-1", RuleID: RuleAcceptanceViolation, CoverageUnitID: "acceptance:AC-1",
+		AcceptanceClauseID: "AC-1", Origin: OriginFirstPass, Disposition: ApprovalBlocking,
+		RepairAuthorization: RepairNone, OwnerAttention: AttentionNone, Obligation: ObligationAcceptance,
+		Consequence: ConsequenceS4, Reachability: ReachSupported, EvidenceStrength: EvidenceCurrentStatic,
+		Urgency: UrgencyBeforeAcceptance, Deferrability: DeferralForbidden,
+		Claim: SemanticClaim{
+			Title: "The required guard accepts the invalid state.", Trigger: "Input value is empty.",
+			Preconditions: "A supported caller reaches the validation function.",
+			Expected:      "The invalid state is rejected.", Oracle: "The acceptance clause requires an error.",
+			Actual: "The function returns success.", Impact: "Invalid data can be committed.",
+			Affected: "All callers that pass an empty value.", ConsideredGuards: "No caller-side guard exists.",
+			WhyDeferralFails: "The task has a mandatory acceptance clause and no containment.",
+			ProposedRepair:   "Reject the empty value at the shared boundary.",
+			RepairBoundary:   "No automatic repair requested.", Verification: "Add a focused rejecting case.",
+		},
+		EvidenceIDs: []string{"entry", "branch", "output"},
+	}
+}
+
+func testSecurityBlocker() Finding {
+	finding := testBlocker()
+	finding.RuleID = RuleSecurityIntegrity
+	finding.Obligation = ObligationProtected
+	finding.PolicyEntryID = "integrity"
+	finding.AcceptanceClauseID = ""
+	finding.Claim.Title = "The integrity invariant can be bypassed."
+	return finding
+}
+
+func testSpan(id, treeSHA string, role EvidenceRole, line int) EvidenceReference {
+	return EvidenceReference{
+		ID: id, Kind: EvidenceSourceSpan, Role: role, HeadSHA: treeSHA,
+		Path: "backend/internal/reviewcontract/v1.go", BlobSHA: strings.Repeat("c", 40),
+		StartLine: line, EndLine: line + 1, ContentSHA256: TextDigest("pinned source " + id),
+	}
+}
+
+func testReceipt(id, headSHA, producer, receiptDigest, subjectDigest string) EvidenceReference {
+	return EvidenceReference{
+		ID: id, Kind: EvidenceReceipt, Role: EvidenceOther, HeadSHA: headSHA, ProducerID: producer,
+		ReceiptSHA256: receiptDigest, SubjectSHA256: subjectDigest,
+	}
+}
+
+func comparisonDigest(t *testing.T, comparison ComparisonEvidence) string {
+	t.Helper()
+	encoded, err := json.Marshal(comparison)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return TextDigest(string(encoded))
+}
+
+func assertCode(t *testing.T, err error, want ValidationCode) {
+	t.Helper()
+	if err == nil {
+		t.Fatalf("expected validation code %q", want)
+	}
+	if got := ErrorCode(err); got != want {
+		t.Fatalf("error code = %q, want %q (error: %v)", got, want, err)
+	}
+}
+
+func ptr[T any](value T) *T {
+	return &value
+}
