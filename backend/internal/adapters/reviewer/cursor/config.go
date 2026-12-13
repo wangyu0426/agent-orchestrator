@@ -87,7 +87,7 @@ func installReviewerConfig(ctx context.Context, inv ports.ReviewInvocation) erro
 		Version:  1,
 		AuthInfo: authInfo,
 		Permissions: reviewerPermissions{
-			Allow: reviewerAllowList(inv.TaskPromptRoot),
+			Allow: reviewerAllowList(inv.TaskPromptRoot, inv.ReviewEvidencePaths),
 			Deny:  append([]string(nil), reviewerDeniedPermissions...),
 		},
 	}
@@ -162,10 +162,20 @@ func cursorAuthInfoHasIdentity(info map[string]any) bool {
 	return false
 }
 
-func reviewerAllowList(taskPromptRoot string) []string {
+func reviewerAllowList(taskPromptRoot string, evidencePaths []string) []string {
 	allow := append([]string(nil), reviewerAllowedPermissions...)
-	if root := strings.TrimSpace(taskPromptRoot); root != "" {
-		allow = append(allow, "Read("+filepath.ToSlash(filepath.Join(root, "**"))+")")
+	seen := make(map[string]struct{}, len(evidencePaths)+1)
+	for _, candidate := range append([]string{taskPromptRoot}, evidencePaths...) {
+		root := strings.TrimSpace(candidate)
+		if root == "" || !filepath.IsAbs(root) {
+			continue
+		}
+		rule := "Read(" + filepath.ToSlash(filepath.Join(filepath.Clean(root), "**")) + ")"
+		if _, ok := seen[rule]; ok {
+			continue
+		}
+		seen[rule] = struct{}{}
+		allow = append(allow, rule)
 	}
 	return allow
 }

@@ -4,6 +4,9 @@ package copilot
 
 import (
 	"context"
+	"fmt"
+	"path/filepath"
+	"strings"
 
 	workeragent "github.com/aoagents/agent-orchestrator/backend/internal/adapters/agent/copilot"
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
@@ -104,6 +107,16 @@ func (r *Reviewer) ReviewCommand(ctx context.Context, inv ports.ReviewInvocation
 	}
 	if inv.TaskPromptRoot != "" {
 		policy = append(policy, "--add-dir", inv.TaskPromptRoot)
+	}
+	// These are AO-generated evidence roots (snapshot, diff, archive, and
+	// manifest), not repository roots. Keep them separate from WorkspacePath so
+	// the CLI can read pinned evidence while its tool policy denies writes.
+	for _, path := range inv.ReviewEvidencePaths {
+		path = strings.TrimSpace(path)
+		if path == "" || !filepath.IsAbs(path) {
+			return ports.ReviewCommandSpec{}, fmt.Errorf("copilot reviewer: pinned evidence path %q must be absolute", path)
+		}
+		policy = append(policy, "--add-dir", path)
 	}
 	policy = append(policy,
 		"--allow-url", "github.com",

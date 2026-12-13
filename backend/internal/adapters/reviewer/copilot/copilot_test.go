@@ -90,6 +90,13 @@ func TestReviewCommandUsesRestrictedPersistentPolicy(t *testing.T) {
 	agent := &captureAgent{}
 	r := &Reviewer{agent: agent}
 	promptRoot := filepath.Join("/ao", "prompts", "w1", "reviewer")
+	evidenceRootOne := filepath.Join(t.TempDir(), "review-evidence", "sha256", "evidence-one")
+	evidenceRootTwo := filepath.Join(t.TempDir(), "review-evidence", "sha256", "evidence-two")
+	for _, root := range []string{evidenceRootOne, evidenceRootTwo} {
+		if err := os.MkdirAll(filepath.Join(root, "snapshot"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
 	spec, err := r.ReviewCommand(context.Background(), ports.ReviewInvocation{
 		DataDir:          "/ao",
 		ReviewerID:       "review-w1",
@@ -98,6 +105,10 @@ func TestReviewCommandUsesRestrictedPersistentPolicy(t *testing.T) {
 		Config:           ports.AgentConfig{Model: "gpt-5"},
 		SystemPromptFile: filepath.Join(promptRoot, "system.md"),
 		TaskPromptRoot:   promptRoot,
+		ReviewEvidencePaths: []string{
+			evidenceRootOne,
+			evidenceRootTwo,
+		},
 	})
 	if err != nil {
 		t.Fatalf("ReviewCommand: %v", err)
@@ -129,8 +140,9 @@ func TestReviewCommandUsesRestrictedPersistentPolicy(t *testing.T) {
 	if got := policy.single("--available-tools"); got != availableTools {
 		t.Fatalf("available tools = %q, want %q", got, availableTools)
 	}
-	if got := policy.values["--add-dir"]; !slices.Equal(got, []string{promptRoot}) {
-		t.Fatalf("prompt root access = %#v, want exactly %#v", got, []string{promptRoot})
+	wantReadRoots := []string{promptRoot, evidenceRootOne, evidenceRootTwo}
+	if got := policy.values["--add-dir"]; !slices.Equal(got, wantReadRoots) {
+		t.Fatalf("read-only prompt/evidence roots = %#v, want exactly %#v", got, wantReadRoots)
 	}
 	if got := policy.values["--allow-tool"]; !slices.Equal(got, allowedTools) {
 		t.Fatalf("allowed tools = %#v, want %#v", got, allowedTools)

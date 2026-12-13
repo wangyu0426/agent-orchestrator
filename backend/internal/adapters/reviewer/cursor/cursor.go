@@ -82,6 +82,13 @@ func (r *Reviewer) ReviewCommand(ctx context.Context, inv ports.ReviewInvocation
 	if strings.TrimSpace(inv.TaskPromptRoot) != "" {
 		flags = append(flags, "--add-dir", inv.TaskPromptRoot)
 	}
+	for _, path := range inv.ReviewEvidencePaths {
+		path = strings.TrimSpace(path)
+		if path == "" || !filepath.IsAbs(path) {
+			return ports.ReviewCommandSpec{}, fmt.Errorf("cursor reviewer: pinned evidence path %q must be absolute", path)
+		}
+		flags = append(flags, "--add-dir", path)
+	}
 	return ports.ReviewCommandSpec{
 		Argv: insertBeforePrompt(argv, flags...),
 		Env:  reviewerEnv(inv),
