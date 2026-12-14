@@ -60,8 +60,8 @@ jobs:
   # process-tree verification on their native OS so escaped descendants and
   # normal shutdown release use Darwin's process table and signal behavior.
   chat-provider-darwin:
-    # These tests exercise Darwin behavior on the Intel runner pool.
-    runs-on: macos-15-intel
+    # These tests exercise Darwin behavior on the pinned Apple silicon runner.
+    runs-on: macos-15
     timeout-minutes: 30
     defaults:
       run:
