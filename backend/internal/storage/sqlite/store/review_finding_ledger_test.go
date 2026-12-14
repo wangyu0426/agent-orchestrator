@@ -381,25 +381,28 @@ func TestHistoricalFindingsDoNotLockOutAssessmentOrOwnerDecision(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	insert, err := tx.PrepareContext(ctx, `INSERT INTO pr_review_finding (
-		id, provider, host, repository, pr_number, origin, origin_run_id, origin_head_sha,
-		origin_policy_owner_id, origin_policy_revision, origin_policy_digest, rule_id, state, disposition,
-		finding_json, evidence_json, resolution_evidence_json, previous_finding_id, recurrence_count,
-		latest_run_id, latest_head_sha, latest_policy_revision, latest_policy_digest, updated_at
-	) VALUES (?, ?, ?, ?, ?, 'first_pass', ?, ?, ?, ?, ?, ?, 'resolved', 'blocking', '{}', '[]', '[]', '', 0, ?, ?, ?, ?, ?)`)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for i := 0; i < 501; i++ {
-		id := fmt.Sprintf("history-%04d", i)
-		if _, err := insert.ExecContext(ctx, id, ledger.Key.Provider, ledger.Key.Host, ledger.Key.Repository, ledger.Key.Number,
-			fixture.run.ID, fixture.run.TargetSHA, ledger.PolicyOwnerID, ledger.PolicyRevision, ledger.PolicyDigest,
-			string(reviewcontract.RuleAcceptanceViolation), fixture.run.ID, fixture.run.TargetSHA,
-			ledger.PolicyRevision, ledger.PolicyDigest, "2000-01-01 00:00:00"); err != nil {
-			t.Fatalf("insert historical finding %s: %v", id, err)
+	if err := func() error {
+		insert, err := tx.PrepareContext(ctx, `INSERT INTO pr_review_finding (
+			id, provider, host, repository, pr_number, origin, origin_run_id, origin_head_sha,
+			origin_policy_owner_id, origin_policy_revision, origin_policy_digest, rule_id, state, disposition,
+			finding_json, evidence_json, resolution_evidence_json, previous_finding_id, recurrence_count,
+			latest_run_id, latest_head_sha, latest_policy_revision, latest_policy_digest, updated_at
+		) VALUES (?, ?, ?, ?, ?, 'first_pass', ?, ?, ?, ?, ?, ?, 'resolved', 'blocking', '{}', '[]', '[]', '', 0, ?, ?, ?, ?, ?)`)
+		if err != nil {
+			return err
 		}
-	}
-	if err := insert.Close(); err != nil {
+		defer insert.Close()
+		for i := 0; i < 501; i++ {
+			id := fmt.Sprintf("history-%04d", i)
+			if _, err := insert.ExecContext(ctx, id, ledger.Key.Provider, ledger.Key.Host, ledger.Key.Repository, ledger.Key.Number,
+				fixture.run.ID, fixture.run.TargetSHA, ledger.PolicyOwnerID, ledger.PolicyRevision, ledger.PolicyDigest,
+				string(reviewcontract.RuleAcceptanceViolation), fixture.run.ID, fixture.run.TargetSHA,
+				ledger.PolicyRevision, ledger.PolicyDigest, "2000-01-01 00:00:00"); err != nil {
+				return fmt.Errorf("insert historical finding %s: %w", id, err)
+			}
+		}
+		return nil
+	}(); err != nil {
 		t.Fatal(err)
 	}
 	if err := tx.Commit(); err != nil {
