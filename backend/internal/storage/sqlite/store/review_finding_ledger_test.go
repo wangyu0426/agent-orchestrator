@@ -824,10 +824,21 @@ func storageTestSpan(id, head string, role reviewcontract.EvidenceRole, line int
 }
 
 func TestFullAdmissionCommitsNativeEffectsOnce(t *testing.T) {
-	for _, limit := range []int{1, 2, 3} {
-		t.Run(fmt.Sprint(limit), func(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		limit   int
+		handoff string
+	}{
+		{"last round", 1, "round_limit_exhausted"},
+		{"disputed", 2, ""},
+		{"rework", 3, "pending"},
+		{"approval", 3, "not_required"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			limit := tc.limit
 			ctx := context.Background()
-			s := sqlitetest.MustOpenAt(t, t.TempDir())
+			dir := t.TempDir()
+			s := sqlitetest.MustOpenAt(t, dir)
 			fixture := seedLedgerRun(t, s, "full", "https://github.com/acme/ledger-repo/pull/41", strings.Repeat("a", 40), false)
 			run := &fixture.run
 			run.ID = "strict"
@@ -853,8 +864,14 @@ func TestFullAdmissionCommitsNativeEffectsOnce(t *testing.T) {
 			advisory.Claim = reviewcontract.SemanticClaim{Title: "Optional polish"}
 			in.Assessment.Findings = []reviewcontract.Finding{f, advisory}
 			in.Assessment.Evidence = append(in.Assessment.Evidence, repair)
+			if tc.handoff == "not_required" {
+				in.Assessment.Findings = []reviewcontract.Finding{advisory}
+			}
 			raw, _ := json.Marshal(in.Assessment)
 			in.Full = &reviewledger.FullRecord{Scope: "full", VerifiedAssessment: reviewcontract.TextDigest(string(raw)), Witnesses: []reviewledger.Witness{{Key: "one", Material: true}, {Key: "two"}}, At: time.Now().UTC(), Reviewer: "reviewer[bot]", Author: "worker[bot]"}
+			if tc.handoff == "not_required" {
+				in.Full.Witnesses = in.Full.Witnesses[1:]
+			}
 			if limit == 2 {
 				in.Full.Witnesses[0].Disputed = true
 			}
@@ -894,6 +911,17 @@ func TestFullAdmissionCommitsNativeEffectsOnce(t *testing.T) {
 				}
 				return
 			}
+			if !saved.AutoInjectReview || saved.WorkerHandoff != tc.handoff {
+				t.Errorf("auto-inject=%v handoff=%q, want true and %q", saved.AutoInjectReview, saved.WorkerHandoff, tc.handoff)
+			}
+			db := openRawDB(t, dir)
+			if tc.handoff == "not_required" {
+				if saved.GithubReviewEvent != "APPROVE" || countRows(t, db, "SELECT count(*) FROM pr_review_finding_admission WHERE run_id=?", run.ID) != 0 {
+					t.Fatal("expected approval without reservations")
+				}
+				return
+			}
+			checkRepairReservations(t, db, run.ID, "initial")
 			if saved.GithubReviewEvent != "REQUEST_CHANGES" || strings.Contains(saved.Body, "raw summary") {
 				t.Fatalf("unexpected result %+v %v", saved, err)
 			}
@@ -935,7 +963,7 @@ func TestFullAdmissionCommitsNativeEffectsOnce(t *testing.T) {
 				t.Fatalf("budget %+v %v", budget, err)
 			}
 			if limit == 3 {
-				checkLateFallback(t, s, in)
+				checkLateFallback(t, s, in, db)
 			}
 		})
 	}
@@ -968,7 +996,16 @@ func (p *fullProvider) Submit(ctx context.Context, r githubreview.Request) (gith
 	return githubreview.Result{ID: "42", State: domain.GithubReviewStateChangesRequested, CommitSHA: r.ExpectedHeadSHA, Author: r.ExpectedReviewer}, nil
 }
 
-func checkLateFallback(t *testing.T, s *sqlite.Store, in reviewledger.CommitInput) {
+func checkRepairReservations(t *testing.T, db *sql.DB, runID, group string) {
+	t.Helper()
+	for _, allowance := range []string{group + "-packet", group + "-id"} {
+		if n := countRows(t, db, "SELECT count(*) FROM pr_review_finding_admission WHERE run_id=? AND allowance_id=?", runID, allowance); n != 1 {
+			t.Errorf("%s reservations after replay = %d, want 1", allowance, n)
+		}
+	}
+}
+
+func checkLateFallback(t *testing.T, s *sqlite.Store, in reviewledger.CommitInput, db *sql.DB) {
 	t.Helper()
 	ctx := context.Background()
 	one := 1
@@ -980,6 +1017,8 @@ func checkLateFallback(t *testing.T, s *sqlite.Store, in reviewledger.CommitInpu
 	in.Assessment.Policy, in.CurrentPolicyDigest = pin, pin.Digest
 	in.Assessment.Findings[0].RepairAuthorization = reviewcontract.RepairLateBounded
 	for i, next := range []string{"c", "d"} {
+		// A published repair spends the allowance even with worker injection off.
+		in.AutoInjectReview = i != 0
 		l, _, err := s.GetReviewFindingLedger(ctx, in.Run.PRURL)
 		if err != nil {
 			t.Fatal(err)
@@ -1018,7 +1057,10 @@ func checkLateFallback(t *testing.T, s *sqlite.Store, in reviewledger.CommitInpu
 			}
 		}
 		got, _, err := s.GetReviewRun(ctx, id)
-		if err != nil || i == 0 && got.WorkerHandoff != "pending" || i == 1 && got.Verdict != "" {
+		if i == 0 {
+			checkRepairReservations(t, db, id, "late")
+		}
+		if err != nil || i == 0 && (got.WorkerHandoff != "disabled" || got.AutoInjectReview) || i == 1 && got.Verdict != "" {
 			t.Fatalf("round %d %v %s %s", i, err, got.WorkerHandoff, got.Verdict)
 		}
 		budget, err := s.GetStoredAutoReviewRoundBudget(ctx, in.Run.PRURL, head)

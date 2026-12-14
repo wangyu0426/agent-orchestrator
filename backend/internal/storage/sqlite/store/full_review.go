@@ -49,7 +49,7 @@ func commitFull(ctx context.Context, tx *sql.Tx, q *gen.Queries, run domain.Revi
 		}
 	}
 	fingerprint := reviewledger.FullFingerprint(run, d.Feedback)
-	n, err := q.CommitNativeReviewVerdict(ctx, gen.CommitNativeReviewVerdictParams{ID: run.ID, Verdict: run.Verdict, Body: run.Body, Fingerprint: fingerprint, GithubReviewEvent: run.GithubReviewEvent, GithubReviewComments: "[]", GithubReviewExpectedActor: in.Full.Reviewer, GithubReviewPRAuthor: in.Full.Author, AutoInjectReview: d.Feedback != "", WorkerHandoff: run.WorkerHandoff})
+	n, err := q.CommitNativeReviewVerdict(ctx, gen.CommitNativeReviewVerdictParams{ID: run.ID, Verdict: run.Verdict, Body: run.Body, Fingerprint: fingerprint, GithubReviewEvent: run.GithubReviewEvent, GithubReviewComments: "[]", GithubReviewExpectedActor: in.Full.Reviewer, GithubReviewPRAuthor: in.Full.Author, AutoInjectReview: in.AutoInjectReview, WorkerHandoff: run.WorkerHandoff})
 	if err != nil {
 		return err
 	}
@@ -59,9 +59,7 @@ func commitFull(ctx context.Context, tx *sql.Tx, q *gen.Queries, run domain.Revi
 	if err := recordAutomaticReviewVerdictTx(ctx, tx, run, domain.ReviewRunComplete, run.Verdict); err != nil {
 		return err
 	}
-	if d.Feedback == "" {
-		return nil
-	}
+	// Admitted repairs spend allowances even when worker delivery is disabled or exhausted.
 	limits := in.Authority.Policy.PerPRAllowances
 	for _, group := range []struct {
 		name                 string
