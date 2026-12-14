@@ -1,9 +1,9 @@
 # Typed review assessments
 
 The existing review submission route accepts a version 1 typed assessment for
-server-selected strict runs. This adds a schema and run-binding boundary to the
-current reviewer path; it does not add a scheduler, select strict mode, qualify
-evidence, or authorize a verdict or external effect.
+server-selected strict runs. The daemon can mechanically qualify a persisted
+candidate for the full-review reducer. This does not add a scheduler, select
+strict mode, write a verdict, or authorize a provider or worker effect.
 
 ## Transport
 
@@ -39,8 +39,8 @@ The server determines strict mode from the persisted run and its authority. It
 checks the assessment's closed schema, run ID, exact target SHA, immutable plan
 digest, owner policy pin, acceptance snapshot and digest, required coverage,
 evidence reference shape, and prior finding IDs. Submitted semantic claims and
-declared evidence references remain reviewer assertions and coordinates; they
-are not verified source observations or a qualified decision.
+declared evidence references remain reviewer-authored assertions and
+coordinates until the separate qualification step verifies evidence for them.
 
 For strict submissions, the submitted verdict, body, provider event, review ID,
 and comments do not update the authoritative run result. The run remains pending;
@@ -49,14 +49,31 @@ approval or merge. Verdict-only legacy clients cannot downgrade a strict run.
 Legacy runs without server-selected strict authority preserve their existing
 behavior.
 
-The production-callable downstream interface is
-`service/review.Service.LoadValidatedAssessmentIngress(ctx, workerID, runID)`.
-It loads the stored candidate and revalidates it against the run's persisted
-authority before returning the run, authority, and typed assessment to a later
-qualifier. `ValidateAssessmentIngress` provides the same checks for a newly
-received packet without persisting it. Neither method qualifies reviewer claims
-or commits a verdict. A separately scoped integration must add those steps
-before a strict candidate can authorize any effect.
+`service/review.Service.LoadValidatedAssessmentIngress(ctx, workerID, runID)`
+loads the stored candidate and revalidates it against the run's persisted
+authority. `QualifyFullAssessment(ctx, workerID, runID)` then revalidates the
+current owner policy pin, current provider PR identity, authoritative prior
+ledger obligations, retained evidence and producer receipts before constructing
+a bounded `reviewledger.FullRecord`. `ValidateAssessmentIngress` provides the
+ingress checks for a newly received packet without persisting it. These methods
+do not write a verdict, schedule another review, post to a provider, notify a
+worker or authorize repair.
+
+The qualifier checks source-span bytes, Git blob IDs, repository paths and line
+ranges against the immutable target snapshot. This proves the referenced bytes
+and coordinates only. Files larger than 8 MiB remain unqualified. Assessment
+packets are capped at 1 MiB, with bounded reference, finding, coverage and
+witness-evidence counts. Reviewer claims about semantics, reachability, impact or
+coverage stay explicit; a valid span or reviewer assertion cannot qualify those
+claims. Coverage requires a daemon-resolved trusted receipt bound to the run,
+PR, head, plan, policy, producer, subject digest and exact coverage unit. A
+missing receipt provider, unresolved receipt, unverifiable comparison or other
+uncertainty produces a sealed hold record. No production trusted-receipt source
+is wired yet, so receipt-backed coverage remains unqualified until a separate
+producer integration supplies that authenticated source. Historical source
+spans outside the retained target tree also remain unqualified unless a trusted
+comparison receipt supports the relevant witness. The record seal supports
+deterministic replay; it is not evidence of correctness by itself.
 
 ## Contract source
 

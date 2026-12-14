@@ -51,7 +51,18 @@ func pinFull(t *testing.T, in *CommitInput) {
 	digest := FullPlanDigest(*in)
 	in.Run.StrictPlanDigest, in.Authority.PlanDigest, in.Assessment.PlanDigest = digest, digest, digest
 	in.Full.VerifiedAssessment = c.TextDigest(marshalString(in.Assessment))
+	in.Full.QualificationVersion = 1
+	in.Full.EvidencePlanID = in.Run.EvidencePlan.EvidenceID
+	in.Full.PolicyDigest = in.Assessment.Policy.Digest
+	in.Full.VerifiedEvidence = make([]EvidenceQualification, 0, len(in.Assessment.Evidence))
+	for _, ref := range in.Assessment.Evidence {
+		in.Full.VerifiedEvidence = append(in.Full.VerifiedEvidence, EvidenceQualification{ID: ref.ID, Digest: c.TextDigest(marshalString(ref))})
+	}
+	in.Full.VerifiedCoverage = append([]string(nil), in.Authority.RequiredCoverage...)
+	in.Full = ptrFullRecord(SealFullRecord(*in.Full))
 }
+
+func ptrFullRecord(record FullRecord) *FullRecord { return &record }
 
 func TestFullAdmission(t *testing.T) {
 	for _, level := range []c.Consequence{"S0", "S1", "S2", "S3", "S4"} {
@@ -181,12 +192,32 @@ func TestFullAttentionRequiresVerifiedExposure(t *testing.T) {
 	pinFull(t, &in)
 	for _, want := range []c.Attention{c.AttentionGrouped, c.AttentionUrgent} {
 		in.Full.Witnesses[0].ActiveUncontained = want == c.AttentionUrgent
+		in.Full = ptrFullRecord(SealFullRecord(*in.Full))
 		p, err := EvaluateFull(Ledger{}, in, Usage{RoundsLeft: 2})
 		require.NoError(t, err)
 		require.Equal(t, want, p.Decision.Attention)
 		require.Empty(t, p.Decision.Feedback)
 		require.Empty(t, p.Verdict)
 	}
+}
+
+func TestFullUrgentAttentionSurvivesOtherQualificationHolds(t *testing.T) {
+	in := fullFixture(t, false)
+	f := &in.Assessment.Findings[0]
+	f.OwnerAttention, f.Urgency, f.AttentionRuleID = c.AttentionUrgent, c.UrgencyActiveExposure, "active"
+	in.Authority.Policy.AttentionRules = []c.AttentionRule{{ID: "active", Level: c.AttentionUrgent, Trigger: "active harm", AccountableRole: "owner", RuleIDs: []c.RuleID{f.RuleID}, RequiredEvidence: []string{c.AttentionEvidenceSourceSpan}}}
+	pinFull(t, &in)
+	in.Full.HoldReasons = []string{"another_evidence_item_is_uncertain"}
+	in.Full.Witnesses[0].ActiveUncontained = true
+	in.Full = ptrFullRecord(SealFullRecord(*in.Full))
+
+	p, err := EvaluateFull(Ledger{}, in, Usage{RoundsLeft: 2})
+	require.NoError(t, err)
+	require.True(t, p.HoldActive)
+	require.Empty(t, p.Verdict)
+	require.Equal(t, c.AttentionUrgent, p.Decision.Attention)
+	require.Equal(t, "verified active exposure", p.Decision.Reason)
+	require.Empty(t, p.Decision.Feedback)
 }
 
 func TestFullRegressionRequiresCoveredBaseline(t *testing.T) {

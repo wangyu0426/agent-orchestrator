@@ -868,13 +868,21 @@ func TestFullAdmissionCommitsNativeEffectsOnce(t *testing.T) {
 				in.Assessment.Findings = []reviewcontract.Finding{advisory}
 			}
 			raw, _ := json.Marshal(in.Assessment)
-			in.Full = &reviewledger.FullRecord{Scope: "full", VerifiedAssessment: reviewcontract.TextDigest(string(raw)), Witnesses: []reviewledger.Witness{{Key: "one", Material: true}, {Key: "two"}}, At: time.Now().UTC(), Reviewer: "reviewer[bot]", Author: "worker[bot]"}
+			in.Full = &reviewledger.FullRecord{Scope: "full", VerifiedAssessment: reviewcontract.TextDigest(string(raw)),
+				QualificationVersion: 1, EvidencePlanID: in.Run.EvidencePlan.EvidenceID, PolicyDigest: in.Assessment.Policy.Digest,
+				VerifiedCoverage: append([]string(nil), in.Authority.RequiredCoverage...),
+				Witnesses:        []reviewledger.Witness{{Key: "one", Material: true}, {Key: "two"}}, At: time.Now().UTC(), Reviewer: "reviewer[bot]", Author: "worker[bot]"}
+			for _, ref := range in.Assessment.Evidence {
+				encoded, _ := json.Marshal(ref)
+				in.Full.VerifiedEvidence = append(in.Full.VerifiedEvidence, reviewledger.EvidenceQualification{ID: ref.ID, Digest: reviewcontract.TextDigest(string(encoded))})
+			}
 			if tc.handoff == "not_required" {
 				in.Full.Witnesses = in.Full.Witnesses[1:]
 			}
 			if limit == 2 {
 				in.Full.Witnesses[0].Disputed = true
 			}
+			in.Full = func() *reviewledger.FullRecord { sealed := reviewledger.SealFullRecord(*in.Full); return &sealed }()
 			if _, ok, reason, err := s.TryInsertAutomaticReviewRun(ctx, in.Run, limit, "project"); err != nil || !ok {
 				t.Fatalf("reserve %s %v", reason, err)
 			}
@@ -1045,6 +1053,14 @@ func checkLateFallback(t *testing.T, s *sqlite.Store, in reviewledger.CommitInpu
 		in.Authority.PlanDigest, in.Assessment.PlanDigest = in.Run.StrictPlanDigest, in.Run.StrictPlanDigest
 		data, _ := json.Marshal(in.Assessment)
 		in.Full.VerifiedAssessment = reviewcontract.TextDigest(string(data))
+		in.Full.PolicyDigest = in.Assessment.Policy.Digest
+		in.Full.VerifiedEvidence = nil
+		for _, ref := range in.Assessment.Evidence {
+			encoded, _ := json.Marshal(ref)
+			in.Full.VerifiedEvidence = append(in.Full.VerifiedEvidence, reviewledger.EvidenceQualification{ID: ref.ID, Digest: reviewcontract.TextDigest(string(encoded))})
+		}
+		sealed := reviewledger.SealFullRecord(*in.Full)
+		in.Full = &sealed
 		if err := s.WriteSCMObservation(ctx, domain.PullRequest{URL: in.Run.PRURL, SessionID: in.Run.SessionID, Number: 41, HeadSHA: head}, nil, nil, nil, nil, ports.ReviewWritePreserve); err != nil {
 			t.Fatal(err)
 		}

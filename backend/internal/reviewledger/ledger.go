@@ -613,7 +613,9 @@ func prepare(current Ledger, in CommitInput, usage Usage) (Prepared, error) {
 	return prepared, nil
 }
 
-func matchPriorAuthority(current Ledger, prior []reviewcontract.PriorFindingAuthority) error {
+// ValidatePriorAuthority checks that a run's prior obligations are complete
+// and still match the authoritative per-PR ledger.
+func ValidatePriorAuthority(current Ledger, prior []reviewcontract.PriorFindingAuthority) error {
 	active := map[string]reviewcontract.PriorFindingAuthority{}
 	for _, finding := range current.Findings {
 		switch finding.State {
@@ -648,6 +650,10 @@ func matchPriorAuthority(current Ledger, prior []reviewcontract.PriorFindingAuth
 		}
 	}
 	return nil
+}
+
+func matchPriorAuthority(current Ledger, prior []reviewcontract.PriorFindingAuthority) error {
+	return ValidatePriorAuthority(current, prior)
 }
 
 func assessmentPolicyDigest(a *reviewcontract.Assessment) string {
