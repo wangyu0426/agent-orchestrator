@@ -90,6 +90,22 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
 -- name: UpdateReviewRunResult :execrows
 UPDATE review_run SET status = ?, verdict = ?, body = ?, github_review_id = ?, auto_inject_review = ?, completed_at = CURRENT_TIMESTAMP WHERE id = ? AND status = 'running' AND github_review_request_fingerprint = '';
 
+-- name: RecordReviewRunAssessment :execrows
+INSERT INTO review_run_assessment (run_id, assessment_json)
+SELECT ?, ?
+WHERE EXISTS (
+    SELECT 1 FROM review_run
+    WHERE id = ? AND status = 'running' AND verdict = ''
+      AND github_review_request_fingerprint = ''
+      AND json_valid(review_evidence_json)
+      AND json_extract(review_evidence_json, '$.strictPlanDigest') != ''
+)
+ON CONFLICT (run_id) DO UPDATE SET assessment_json = excluded.assessment_json
+WHERE review_run_assessment.assessment_json = excluded.assessment_json;
+
+-- name: GetReviewRunAssessment :one
+SELECT assessment_json FROM review_run_assessment WHERE run_id = ?;
+
 -- name: ClaimReviewRunForNativeSubmission :execrows
 UPDATE review_run SET github_review_request_fingerprint = ?
 WHERE id = ? AND status = 'running'

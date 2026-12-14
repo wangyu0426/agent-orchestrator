@@ -1056,6 +1056,12 @@ type ReviewRun struct {
 	ReviewEvidenceJson             string
 }
 
+type ReviewRunAssessment struct {
+	RunID          string
+	AssessmentJson string
+	CreatedAt      string
+}
+
 type ReviewerQuotaDeferral struct {
 	SessionID string
 	PRURL     string

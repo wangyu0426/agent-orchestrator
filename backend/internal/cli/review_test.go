@@ -94,6 +94,77 @@ func TestReviewSubmitReadsBodyFile(t *testing.T) {
 	}
 }
 
+func TestReviewSubmitSingleAssessmentUsesTypedRequestAndPendingResponse(t *testing.T) {
+	cfg := setReviewEnv(t)
+	srv, capture := reviewServer(t, http.StatusOK, `{"review":{"id":"run-1","status":"running"},"assessmentAccepted":true}`)
+	writeRunFileFor(t, cfg, srv)
+	assessment := filepath.Join(t.TempDir(), "assessment.json")
+	if err := os.WriteFile(assessment, []byte(cliAssessmentJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out, errOut, err := executeCLI(t, aliveDeps(), "review", "submit", "mer-1", "--run", "run-1", "--verdict", "approved", "--assessment", assessment)
+	if err != nil {
+		t.Fatalf("strict assessment submit: %v\nstderr=%s", err, errOut)
+	}
+	var req submitReviewRequest
+	if err := json.Unmarshal([]byte(capture.body), &req); err != nil {
+		t.Fatalf("decode request: %v", err)
+	}
+	if req.RunID != "run-1" || req.Assessment == nil || req.Assessment.RunID != "run-1" {
+		t.Fatalf("request = %+v", req)
+	}
+	if strings.Contains(out, "approved") || !strings.Contains(out, "strict verdict and effects remain pending") {
+		t.Fatalf("output presented reviewer proposal as a verdict: %q", out)
+	}
+}
+
+func TestReviewSubmitBatchRoundTripsTypedAssessment(t *testing.T) {
+	cfg := setReviewEnv(t)
+	srv, capture := reviewServer(t, http.StatusOK, `{"review":{"id":"run-1","status":"running"},"reviews":[{"id":"run-1","status":"running"}],"assessmentAccepted":true}`)
+	writeRunFileFor(t, cfg, srv)
+	deps := aliveDeps()
+	deps.In = strings.NewReader(`{"reviews":[{"runId":"run-1","verdict":"approved","assessment":` + cliAssessmentJSON + `}]}`)
+	out, errOut, err := executeCLI(t, deps, "review", "submit", "mer-1", "--reviews", "-")
+	if err != nil {
+		t.Fatalf("batch assessment submit: %v\nstderr=%s", err, errOut)
+	}
+	var req submitReviewRequest
+	if err := json.Unmarshal([]byte(capture.body), &req); err != nil {
+		t.Fatalf("decode request: %v", err)
+	}
+	if len(req.Reviews) != 1 || req.Reviews[0].Assessment == nil || req.Reviews[0].Assessment.RunID != "run-1" {
+		t.Fatalf("request = %+v", req)
+	}
+	if !strings.Contains(out, "validated 1 assessment(s)") || strings.Contains(out, "approved") {
+		t.Fatalf("output = %q", out)
+	}
+}
+
+func TestReviewSubmitMixedBatchReportsPendingAssessmentsSeparately(t *testing.T) {
+	cfg := setReviewEnv(t)
+	srv, capture := reviewServer(t, http.StatusOK, `{"review":{"id":"strict-run","status":"running"},"reviews":[{"id":"strict-run","status":"running"},{"id":"legacy-run","status":"complete","verdict":"approved"}],"assessmentAccepted":true}`)
+	writeRunFileFor(t, cfg, srv)
+	deps := aliveDeps()
+	assessment := strings.Replace(cliAssessmentJSON, `"runId":"run-1"`, `"runId":"strict-run"`, 1)
+	deps.In = strings.NewReader(`{"reviews":[{"runId":"strict-run","verdict":"changes_requested","assessment":` + assessment + `},{"runId":"legacy-run","verdict":"approved","githubReviewId":"gh-1"}]}`)
+	out, errOut, err := executeCLI(t, deps, "review", "submit", "mer-1", "--reviews", "-")
+	if err != nil {
+		t.Fatalf("mixed assessment submit: %v\nstderr=%s", err, errOut)
+	}
+	var req submitReviewRequest
+	if err := json.Unmarshal([]byte(capture.body), &req); err != nil {
+		t.Fatalf("decode request: %v", err)
+	}
+	if len(req.Reviews) != 2 || req.Reviews[0].Assessment == nil || req.Reviews[0].Assessment.RunID != "strict-run" || req.Reviews[1].Assessment != nil || req.Reviews[1].GithubReviewID != "gh-1" {
+		t.Fatalf("request = %+v", req)
+	}
+	if !strings.Contains(out, "recorded 2 review(s)") || !strings.Contains(out, "validated 1 assessment(s)") || strings.Contains(out, "approved") {
+		t.Fatalf("output = %q", out)
+	}
+}
+
+const cliAssessmentJSON = `{"version":1,"runId":"run-1","targetSha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","policy":{"ownerId":"owner","revision":"r1","sourceKind":"owner_config","sourceId":"settings","digest":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},"acceptance":[],"acceptanceDigest":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","planDigest":"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","completion":"complete","consistency":"checked","coverage":[],"evidence":[],"prior":[],"findings":[]}`
+
 func TestReviewSubmitNativeEventReportsVerifiedProviderState(t *testing.T) {
 	cfg := setReviewEnv(t)
 	const sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"

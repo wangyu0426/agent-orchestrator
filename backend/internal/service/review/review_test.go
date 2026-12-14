@@ -2,6 +2,7 @@ package review
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -13,6 +14,8 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 	reviewcore "github.com/aoagents/agent-orchestrator/backend/internal/review"
+	"github.com/aoagents/agent-orchestrator/backend/internal/reviewcontract"
+	"github.com/aoagents/agent-orchestrator/backend/internal/service/githubreview"
 )
 
 type fakeStore struct {
@@ -29,6 +32,8 @@ type fakeStore struct {
 	autoInjectSets          []bool
 
 	updateCalls       int
+	assessmentCalls   int
+	assessmentJSON    map[string][]byte
 	activityUpdates   int
 	resolvedThreadIDs []string
 }
@@ -89,6 +94,43 @@ func (f *fakeStore) GetReviewRun(_ context.Context, id string) (domain.ReviewRun
 		return run, true, nil
 	}
 	return domain.ReviewRun{}, false, nil
+}
+
+func (f *fakeStore) RecordReviewRunAssessment(_ context.Context, id string, raw []byte) (bool, error) {
+	if !json.Valid(raw) {
+		return false, errors.New("invalid assessment JSON")
+	}
+	var run *domain.ReviewRun
+	if f.run.ID == id {
+		run = &f.run
+	} else {
+		for i := range f.batchRuns {
+			if f.batchRuns[i].ID == id {
+				run = &f.batchRuns[i]
+				break
+			}
+		}
+	}
+	if run == nil || run.Status != domain.ReviewRunRunning || run.Verdict != domain.VerdictNone || run.StrictPlanDigest == "" {
+		return false, nil
+	}
+	if f.assessmentJSON == nil {
+		f.assessmentJSON = map[string][]byte{}
+	}
+	if old := f.assessmentJSON[id]; len(old) > 0 && string(old) != string(raw) {
+		return false, nil
+	}
+	f.assessmentJSON[id] = append([]byte(nil), raw...)
+	f.assessmentCalls++
+	return true, nil
+}
+
+func (f *fakeStore) GetReviewRunAssessment(_ context.Context, id string) ([]byte, bool, error) {
+	raw := f.assessmentJSON[id]
+	if len(raw) == 0 {
+		return nil, false, nil
+	}
+	return append([]byte(nil), raw...), true, nil
 }
 
 func reviewEvidenceFixture(run domain.ReviewRun) *domain.ReviewEvidencePlan {
@@ -445,6 +487,222 @@ func TestSubmitRejectsMissingOrChangedRetainedEvidenceOnLegacyAndNativePaths(t *
 			}
 		})
 	}
+}
+
+func TestStrictAssessmentIngressRejectsMismatchedRunAuthority(t *testing.T) {
+	authority := strictAssessmentAuthority("strict-run")
+	for _, tt := range []struct {
+		name   string
+		mutate func(*reviewcontract.Assessment)
+	}{
+		{name: "run", mutate: func(a *reviewcontract.Assessment) { a.RunID = "other-run" }},
+		{name: "head", mutate: func(a *reviewcontract.Assessment) { a.TargetSHA = strings.Repeat("b", 40) }},
+		{name: "plan", mutate: func(a *reviewcontract.Assessment) { a.PlanDigest = reviewcontract.TextDigest("other-plan") }},
+		{name: "policy", mutate: func(a *reviewcontract.Assessment) { a.Policy.OwnerID = "untrusted-owner" }},
+		{name: "missing required coverage", mutate: func(a *reviewcontract.Assessment) { a.Coverage = nil }},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			run := strictAssessmentRun(authority)
+			store := &fakeStore{ok: true, run: run}
+			service := newTestService(nil, store)
+			assessment := strictAssessmentFixture(t, authority, true)
+			tt.mutate(&assessment)
+			if _, err := service.ValidateAssessmentIngress(context.Background(), run.SessionID, run.ID, &assessment); !errors.Is(err, ErrInvalid) {
+				t.Fatalf("ValidateAssessmentIngress() = %v, want ErrInvalid", err)
+			}
+			if store.assessmentCalls != 0 || store.updateCalls != 0 {
+				t.Fatalf("mismatched authority wrote state: assessments=%d updates=%d", store.assessmentCalls, store.updateCalls)
+			}
+		})
+	}
+}
+
+func TestStrictAssessmentSubmissionStaysPendingWithoutAuthoritativeEffects(t *testing.T) {
+	authority := strictAssessmentAuthority("strict-pending")
+	run := strictAssessmentRun(authority)
+	store := &fakeStore{ok: true, run: run}
+	notifications := &fakeNotificationSink{}
+	providerCalls := 0
+	service := newTestService(nil, store,
+		WithNativeReviewSubmitter(nativeReviewFixture{publish: func(context.Context, githubreview.Request) (githubreview.Result, error) {
+			providerCalls++
+			return githubreview.Result{ID: "provider-review"}, nil
+		}}),
+		WithNotificationSink(notifications),
+	)
+	assessment := strictAssessmentFixture(t, authority, true)
+	result, err := service.SubmitMany(context.Background(), run.SessionID, []SubmittedReview{{
+		RunID: run.ID, Verdict: domain.VerdictChangesRequested, Event: "REQUEST_CHANGES",
+		Body: "untrusted reviewer summary", Assessment: &assessment,
+	}})
+	if err != nil {
+		t.Fatalf("SubmitMany() = %v", err)
+	}
+	if len(result) != 1 || result[0].Status != domain.ReviewRunRunning || result[0].Verdict != domain.VerdictNone || result[0].Body != "" || result[0].GithubReviewID != "" || result[0].Assessment == nil {
+		t.Fatalf("strict submission result = %+v; want pending assessment without reviewer-selected outcome fields", result)
+	}
+	if store.assessmentCalls != 1 || store.updateCalls != 0 || providerCalls != 0 || len(notifications.intents) != 0 {
+		t.Fatalf("strict submission effects: assessment writes=%d verdict writes=%d provider calls=%d notifications=%d", store.assessmentCalls, store.updateCalls, providerCalls, len(notifications.intents))
+	}
+	if store.run.Status != domain.ReviewRunRunning || store.run.Verdict != domain.VerdictNone || store.run.Body != "" || store.run.GithubReviewID != "" {
+		t.Fatalf("stored strict run acquired authoritative state: %+v", store.run)
+	}
+}
+
+func TestStrictAssessmentAcceptsProposedProviderFieldsWithoutPublishing(t *testing.T) {
+	authority := strictAssessmentAuthority("strict-proposal")
+	run := strictAssessmentRun(authority)
+	store := &fakeStore{ok: true, run: run}
+	service := newTestService(nil, store)
+	assessment := strictAssessmentFixture(t, authority, false)
+	result, err := service.SubmitMany(context.Background(), run.SessionID, []SubmittedReview{{
+		RunID: run.ID, Verdict: domain.VerdictChangesRequested, Event: "REQUEST_CHANGES",
+		Body: "reviewer-proposed summary", Comments: []githubreview.Comment{{Path: "backend/review.go", Line: 1, Side: "RIGHT", Body: "reviewer-proposed comment"}},
+		Assessment: &assessment,
+	}})
+	if err != nil {
+		t.Fatalf("SubmitMany() = %v", err)
+	}
+	if len(result) != 1 || result[0].Status != domain.ReviewRunRunning || result[0].Verdict != domain.VerdictNone || store.updateCalls != 0 {
+		t.Fatalf("strict provider proposal result = %+v updates=%d; want pending with no verdict write", result, store.updateCalls)
+	}
+}
+
+func TestLoadValidatedAssessmentIngressRechecksStoredCandidate(t *testing.T) {
+	authority := strictAssessmentAuthority("strict-reload")
+	run := strictAssessmentRun(authority)
+	store := &fakeStore{ok: true, run: run}
+	assessment := strictAssessmentFixture(t, authority, false)
+	encoded, err := json.Marshal(assessment)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store.assessmentJSON = map[string][]byte{run.ID: encoded}
+	service := newTestService(nil, store)
+	ingress, err := service.LoadValidatedAssessmentIngress(context.Background(), run.SessionID, run.ID)
+	if err != nil || ingress.Run.ID != run.ID || ingress.Authority.RunID != run.ID || ingress.Assessment.RunID != run.ID {
+		t.Fatalf("LoadValidatedAssessmentIngress() = %+v, %v", ingress, err)
+	}
+
+	var corrupted reviewcontract.Assessment
+	if err := json.Unmarshal(encoded, &corrupted); err != nil {
+		t.Fatal(err)
+	}
+	corrupted.PlanDigest = reviewcontract.TextDigest("changed-after-storage")
+	store.assessmentJSON[run.ID], err = json.Marshal(corrupted)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.LoadValidatedAssessmentIngress(context.Background(), run.SessionID, run.ID); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("changed stored candidate error = %v, want ErrInvalid", err)
+	}
+}
+
+func TestStrictAssessmentRejectsLegacyVerdictOnlySubmission(t *testing.T) {
+	authority := strictAssessmentAuthority("strict-downgrade")
+	run := strictAssessmentRun(authority)
+	store := &fakeStore{ok: true, run: run}
+	providerCalls := 0
+	service := newTestService(nil, store, WithNativeReviewSubmitter(nativeReviewFixture{publish: func(context.Context, githubreview.Request) (githubreview.Result, error) {
+		providerCalls++
+		return githubreview.Result{}, nil
+	}}))
+	_, err := service.SubmitMany(context.Background(), run.SessionID, []SubmittedReview{{
+		RunID: run.ID, Verdict: domain.VerdictApproved,
+	}})
+	if !errors.Is(err, ErrInvalid) || !strings.Contains(err.Error(), "legacy verdict-only submission is not allowed") {
+		t.Fatalf("SubmitMany() = %v, want strict assessment rejection", err)
+	}
+	if store.assessmentCalls != 0 || store.updateCalls != 0 || providerCalls != 0 {
+		t.Fatalf("legacy downgrade caused effects: assessments=%d updates=%d provider=%d", store.assessmentCalls, store.updateCalls, providerCalls)
+	}
+}
+
+func strictAssessmentAuthority(runID string) reviewcontract.RunAuthority {
+	acceptance := reviewcontract.AcceptanceClause{
+		ID: "AC-1", Text: "The required behavior is enforced.",
+		TextSHA256: reviewcontract.TextDigest("The required behavior is enforced."),
+	}
+	ruleIDs := []reviewcontract.RuleID{
+		reviewcontract.RuleAcceptanceViolation, reviewcontract.RuleCorrectness, reviewcontract.RuleRegression,
+		reviewcontract.RuleSecurityIntegrity, reviewcontract.RuleAPIArchitecture, reviewcontract.RuleEssentialTests,
+		reviewcontract.RuleMandatoryProject,
+	}
+	rules := make([]reviewcontract.RuleDefinition, 0, len(ruleIDs))
+	for _, id := range ruleIDs {
+		rules = append(rules, reviewcontract.RuleDefinition{ID: id, Description: "Owner-selected " + string(id)})
+	}
+	policy := reviewcontract.Policy{
+		Version: reviewcontract.Version, OwnerID: "project-owner", Revision: "review-v1",
+		SourceKind: reviewcontract.PolicySourceOwnerConfig, SourceID: "project-settings/review",
+		TaskClass: "backend-feature", Rules: rules, Acceptance: []reviewcontract.AcceptanceClause{acceptance},
+	}
+	return reviewcontract.RunAuthority{
+		Mode: reviewcontract.RunModeStrict, RunID: runID, TargetSHA: strings.Repeat("a", 40),
+		Policy: policy, Acceptance: []reviewcontract.AcceptanceClause{acceptance},
+		PlanDigest:       reviewcontract.TextDigest("plan/" + runID),
+		RequiredCoverage: []string{"acceptance:AC-1", "component:implementation"},
+	}
+}
+
+func strictAssessmentRun(authority reviewcontract.RunAuthority) domain.ReviewRun {
+	return domain.ReviewRun{
+		ID: authority.RunID, SessionID: "mer-1", PRURL: "https://github.com/test/repo/pull/1",
+		TargetSHA: authority.TargetSHA, Status: domain.ReviewRunRunning, Verdict: domain.VerdictNone,
+		StrictPlanDigest: authority.PlanDigest, AssessmentAuthority: &authority,
+	}
+}
+
+func strictAssessmentFixture(t *testing.T, authority reviewcontract.RunAuthority, blocker bool) reviewcontract.Assessment {
+	t.Helper()
+	pin, err := authority.Policy.Pin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	acceptanceDigest, err := reviewcontract.SnapshotDigest(authority.Acceptance)
+	if err != nil {
+		t.Fatal(err)
+	}
+	refs := []reviewcontract.EvidenceReference{
+		{ID: "entry", Kind: reviewcontract.EvidenceSourceSpan, Role: reviewcontract.EvidenceEntry, HeadSHA: authority.TargetSHA, Path: "backend/review.go", BlobSHA: strings.Repeat("c", 40), StartLine: 1, EndLine: 2, ContentSHA256: reviewcontract.TextDigest("entry")},
+		{ID: "branch", Kind: reviewcontract.EvidenceSourceSpan, Role: reviewcontract.EvidenceBranch, HeadSHA: authority.TargetSHA, Path: "backend/review.go", BlobSHA: strings.Repeat("d", 40), StartLine: 3, EndLine: 4, ContentSHA256: reviewcontract.TextDigest("branch")},
+		{ID: "output", Kind: reviewcontract.EvidenceSourceSpan, Role: reviewcontract.EvidenceOutput, HeadSHA: authority.TargetSHA, Path: "backend/review.go", BlobSHA: strings.Repeat("e", 40), StartLine: 5, EndLine: 6, ContentSHA256: reviewcontract.TextDigest("output")},
+	}
+	assessment := reviewcontract.Assessment{
+		Version: reviewcontract.Version, RunID: authority.RunID, TargetSHA: authority.TargetSHA,
+		Policy: pin, Acceptance: append([]reviewcontract.AcceptanceClause{}, authority.Acceptance...),
+		AcceptanceDigest: acceptanceDigest, PlanDigest: authority.PlanDigest,
+		Completion: reviewcontract.CompletionComplete, Consistency: reviewcontract.ConsistencyChecked,
+		Coverage: []reviewcontract.CoverageUnit{
+			{ID: "acceptance:AC-1", Status: reviewcontract.CoverageChecked, EvidenceIDs: []string{"entry"}},
+			{ID: "component:implementation", Status: reviewcontract.CoverageChecked, EvidenceIDs: []string{"output"}},
+		},
+		Evidence: refs, Prior: []reviewcontract.PriorFinding{}, Findings: []reviewcontract.Finding{},
+	}
+	if blocker {
+		assessment.Findings = []reviewcontract.Finding{{
+			ID: "candidate-blocker", RuleID: reviewcontract.RuleAcceptanceViolation,
+			CoverageUnitID: "acceptance:AC-1", AcceptanceClauseID: "AC-1",
+			Origin: reviewcontract.OriginFirstPass, Disposition: reviewcontract.ApprovalBlocking,
+			RepairAuthorization: reviewcontract.RepairNone, OwnerAttention: reviewcontract.AttentionNone,
+			Obligation: reviewcontract.ObligationAcceptance, Consequence: reviewcontract.ConsequenceS4,
+			Reachability: reviewcontract.ReachSupported, EvidenceStrength: reviewcontract.EvidenceCurrentStatic,
+			Urgency: reviewcontract.UrgencyBeforeAcceptance, Deferrability: reviewcontract.DeferralForbidden,
+			Claim: reviewcontract.SemanticClaim{
+				Title: "The reviewer asserts a blocking acceptance failure.", Trigger: "A supported caller sends an empty value.",
+				Preconditions: "The caller reaches the reviewed function.", Expected: "The input is rejected.",
+				Oracle: "The pinned acceptance clause requires rejection.", Actual: "The reviewer claims the input is accepted.",
+				Impact: "Invalid input could be stored.", Affected: "Callers of the reviewed function.",
+				ConsideredGuards: "The reviewer claims no guard exists.", WhyDeferralFails: "The pinned clause is mandatory.",
+				ProposedRepair: "Add validation.", RepairBoundary: "No repair authorization requested.", Verification: "Add a regression case.",
+			},
+			EvidenceIDs: []string{"entry", "branch", "output"},
+		}}
+	}
+	if err := reviewcontract.ValidateAssessment(authority, &assessment); err != nil {
+		t.Fatalf("invalid strict test assessment: %v", err)
+	}
+	return assessment
 }
 
 func TestApplyReviewActivitySignalPersistsNativeReviewerSessionID(t *testing.T) {

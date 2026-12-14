@@ -7,6 +7,7 @@ import (
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
+	"github.com/aoagents/agent-orchestrator/backend/internal/reviewcontract"
 )
 
 func TestReviewTextsIncludesMultiPRQueue(t *testing.T) {
@@ -106,5 +107,38 @@ func TestNativeReviewPromptRoutesOnlyStructuredAOResult(t *testing.T) {
 	}
 	if !strings.Contains(system, "Never post a provider review or comment yourself") || strings.Contains(system, "Post your review as a comment on the pull request") {
 		t.Fatalf("native reviewer system prompt retains provider-post instruction:\n%s", system)
+	}
+}
+
+func TestStrictAssessmentContextUsesStructuredTransportAndIsIncludedInPrompt(t *testing.T) {
+	task := reviewTaskFixture("strict-run", "https://github.com/o/r/pull/1", "sha1", 1)
+	task.AssessmentContext = &reviewcontract.AssessmentContext{
+		Version: 1, RunID: "strict-run", TargetSHA: "sha1", PlanDigest: "sha256:plan",
+		RequiredCoverage: []string{"acceptance:AC-1"},
+	}
+	legacyTask := reviewTaskFixture("legacy-run", "https://github.com/o/r/pull/2", "sha2", 2)
+	spec := reviewLaunchSpec(domain.SessionRecord{ID: "mer-1"}, domain.ReviewerCodex, domain.AgentConfig{}, domain.ReviewRun{
+		ID: task.RunID, SessionID: "mer-1", PRURL: task.PRURL, TargetSHA: task.TargetSHA,
+	}, []ports.ReviewTask{task, legacyTask}, "", "", false)
+	if spec.NativeReviewSubmission {
+		t.Fatal("strict context must not change the legacy provider-submission setting")
+	}
+	prompt, _ := reviewTexts(spec)
+	for _, want := range []string{
+		"Strict assessment context (AO-issued; echo identity values exactly)",
+		`"runId":"strict-run"`, `"targetSha":"sha1"`, `"planDigest":"sha256:plan"`,
+		"Semantic claims and evidence references are reviewer assertions and coordinates for later server verification, not proof",
+		"stored only as a pending candidate",
+		"For every task without strict assessment context, post a separate review",
+		"For each task with a strict assessment context, do not call gh or post a provider review",
+		"https://github.com/o/r/pull/2",
+	} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("strict prompt missing %q:\n%s", want, prompt)
+		}
+	}
+	_, system := reviewTexts(spec)
+	if !strings.Contains(system, "for tasks without strict assessment context") || !strings.Contains(system, "For strict tasks, never post a provider review") {
+		t.Fatalf("mixed queue system policy does not preserve per-task submission mode:\n%s", system)
 	}
 }

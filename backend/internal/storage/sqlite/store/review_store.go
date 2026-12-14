@@ -238,15 +238,11 @@ func (s *Store) InsertReviewRun(ctx context.Context, r domain.ReviewRun) error {
 	if r.TriggerSource == "" {
 		r.TriggerSource = domain.ReviewTriggerManual
 	}
-	evidenceJSON := ""
-	if r.EvidencePlan != nil {
-		encoded, err := json.Marshal(r.EvidencePlan)
-		if err != nil {
-			return fmt.Errorf("encode review evidence plan for run %s: %w", r.ID, err)
-		}
-		evidenceJSON = string(encoded)
+	evidenceJSON, err := reviewEvidenceJSON(r)
+	if err != nil {
+		return err
 	}
-	err := s.qw.InsertReviewRun(ctx, gen.InsertReviewRunParams{
+	err = s.qw.InsertReviewRun(ctx, gen.InsertReviewRunParams{
 		ID:                 r.ID,
 		ReviewID:           r.ReviewID,
 		SessionID:          r.SessionID,
@@ -267,6 +263,46 @@ func (s *Store) InsertReviewRun(ctx context.Context, r domain.ReviewRun) error {
 		return fmt.Errorf("insert review run for session %s pr %s sha %s: %w", r.SessionID, r.PRURL, r.TargetSHA, domain.ErrDuplicateReviewRun)
 	}
 	return err
+}
+
+// RecordReviewRunAssessment stores one structurally validated strict reviewer
+// packet while the run remains pending. Repeating identical JSON is
+// idempotent; a different packet or a terminal/native-claimed run is rejected.
+func (s *Store) RecordReviewRunAssessment(ctx context.Context, id string, assessmentJSON []byte) (bool, error) {
+	if id == "" || !json.Valid(assessmentJSON) {
+		return false, errors.New("review assessment requires a run id and valid JSON")
+	}
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	n, err := s.qw.RecordReviewRunAssessment(ctx, gen.RecordReviewRunAssessmentParams{
+		RunID:          id,
+		AssessmentJson: string(assessmentJSON),
+		ID:             id,
+	})
+	if err != nil {
+		return false, err
+	}
+	return n > 0, nil
+}
+
+// GetReviewRunAssessment returns the stored reviewer packet without treating
+// it as a verdict or qualified evidence. Callers must revalidate it against
+// current server authority before downstream use.
+func (s *Store) GetReviewRunAssessment(ctx context.Context, id string) ([]byte, bool, error) {
+	if id == "" {
+		return nil, false, errors.New("review run id is required")
+	}
+	raw, err := s.qr.GetReviewRunAssessment(ctx, id)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	if raw == "" {
+		return nil, false, nil
+	}
+	return []byte(raw), true, nil
 }
 
 // UpdateReviewRunResult sets the status/verdict/body and the GitHub review id of
@@ -637,6 +673,7 @@ func reviewRunFromRow(r gen.ReviewRun) domain.ReviewRun {
 		if json.Unmarshal(raw, &envelope) == nil {
 			if envelope.StrictPlanDigest != "" {
 				run.StrictPlanDigest, run.EvidencePlan = envelope.StrictPlanDigest, envelope.Plan
+				run.AssessmentAuthority = envelope.Authority
 			} else {
 				var plan domain.ReviewEvidencePlan
 				if json.Unmarshal(raw, &plan) == nil {

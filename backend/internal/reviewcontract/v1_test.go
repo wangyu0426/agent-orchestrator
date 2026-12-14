@@ -75,6 +75,46 @@ func TestPolicyDigestAndRegistry(t *testing.T) {
 	}
 }
 
+func TestReviewerContextContainsRunPinsButNoModeSelection(t *testing.T) {
+	authority := testAuthority()
+	context, err := authority.ReviewerContext()
+	if err != nil {
+		t.Fatalf("ReviewerContext(): %v", err)
+	}
+	if context.RunID != authority.RunID || context.TargetSHA != authority.TargetSHA || context.PlanDigest != authority.PlanDigest ||
+		context.Policy.Digest == "" || context.AcceptanceDigest == "" || len(context.RequiredCoverage) != len(authority.RequiredCoverage) {
+		t.Fatalf("reviewer context omitted run authority: %+v", context)
+	}
+	if len(context.PolicyDefinition.Rules) != len(authority.Policy.Rules) {
+		t.Fatalf("reviewer context omitted the pinned policy definition: %+v", context.PolicyDefinition)
+	}
+	raw, err := json.Marshal(context)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), `"mode"`) || strings.Contains(string(raw), `"assessmentAuthority"`) {
+		t.Fatalf("reviewer-visible context leaked authority selector: %s", raw)
+	}
+}
+
+func TestValidateAssessmentRequiresCoherentStrictAuthority(t *testing.T) {
+	assessment := testAssessment(t, testAuthority())
+	authority := testAuthority()
+	legacy := authority
+	legacy.Mode = RunModeLegacy
+	assertCode(t, ValidateAssessment(legacy, &assessment), CodeAuthorityMismatch)
+
+	changedAcceptance := authority
+	changedAcceptance.Acceptance = append([]AcceptanceClause(nil), authority.Acceptance...)
+	changedAcceptance.Acceptance[0].Text = "Different server acceptance snapshot."
+	changedAcceptance.Acceptance[0].TextSHA256 = TextDigest(changedAcceptance.Acceptance[0].Text)
+	assertCode(t, ValidateAssessment(changedAcceptance, &assessment), CodeAuthorityMismatch)
+
+	missingCoverage := authority
+	missingCoverage.RequiredCoverage = nil
+	assertCode(t, ValidateAssessment(missingCoverage, &assessment), CodeAuthorityMismatch)
+}
+
 func TestPolicyMandatoryRulesRequireMandatoryProjectMapping(t *testing.T) {
 	for _, tt := range []struct {
 		name    string
@@ -619,6 +659,35 @@ func TestStrictModeCannotBeDowngradedByAnOldClient(t *testing.T) {
 
 	if _, err := DecodeSubmission(strings.NewReader(`{"runId":"run-1","verdict":"approved","strictMode":false}`)); err == nil {
 		t.Fatal("client-controlled strictMode was accepted")
+	}
+}
+
+func TestSubmissionValidatesProposedNativeFields(t *testing.T) {
+	authority := testAuthority()
+	assessment := testAssessment(t, authority)
+	base := Submission{
+		RunID: authority.RunID, Verdict: "changes_requested", Event: "request_changes", Body: "reviewer proposal",
+		Comments:   []SubmissionComment{{Path: "backend/internal/review.go", Line: 10, Side: "right", Body: "reviewer comment"}},
+		Assessment: ptr(assessment),
+	}
+	if err := base.Validate(map[string]RunAuthority{authority.RunID: authority}); err != nil {
+		t.Fatalf("valid proposal fields rejected: %v", err)
+	}
+
+	for _, tc := range []struct {
+		name   string
+		mutate func(*Submission)
+	}{
+		{name: "event/verdict mismatch", mutate: func(s *Submission) { s.Event = "APPROVE" }},
+		{name: "unknown event", mutate: func(s *Submission) { s.Event = "PUBLISH" }},
+		{name: "invalid inline comment", mutate: func(s *Submission) { s.Comments[0].Line = 0 }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			submission := base
+			submission.Comments = append([]SubmissionComment(nil), base.Comments...)
+			tc.mutate(&submission)
+			assertCode(t, submission.Validate(map[string]RunAuthority{authority.RunID: authority}), CodeInvalidSchema)
+		})
 	}
 }
 

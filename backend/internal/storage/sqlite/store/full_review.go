@@ -9,15 +9,47 @@ import (
 	"strings"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+	"github.com/aoagents/agent-orchestrator/backend/internal/reviewcontract"
 	"github.com/aoagents/agent-orchestrator/backend/internal/reviewledger"
 	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite/gen"
 )
 
 // Older readers see no valid top-level evidence plan and refuse submission.
 type strictEvidence struct {
-	StrictPlanDigest         string                     `json:"strictPlanDigest"`
-	StrictAuthorityPinDigest string                     `json:"strictAuthorityPinDigest,omitempty"`
-	Plan                     *domain.ReviewEvidencePlan `json:"fullEvidence"`
+	StrictPlanDigest         string                       `json:"strictPlanDigest"`
+	StrictAuthorityPinDigest string                       `json:"strictAuthorityPinDigest,omitempty"`
+	Plan                     *domain.ReviewEvidencePlan   `json:"fullEvidence"`
+	Authority                *reviewcontract.RunAuthority `json:"assessmentAuthority,omitempty"`
+}
+
+func reviewEvidenceJSON(run domain.ReviewRun) (string, error) {
+	if run.EvidencePlan == nil {
+		if run.StrictPlanDigest != "" || run.AssessmentAuthority != nil {
+			return "", fmt.Errorf("strict review run %s has no immutable evidence plan", run.ID)
+		}
+		return "", nil
+	}
+	var value any = run.EvidencePlan
+	if authority := run.AssessmentAuthority; authority != nil {
+		if run.StrictPlanDigest == "" || authority.Mode != reviewcontract.RunModeStrict || authority.RunID != run.ID ||
+			authority.TargetSHA != run.TargetSHA || authority.PlanDigest != run.StrictPlanDigest {
+			return "", fmt.Errorf("strict review run %s has mismatched assessment authority", run.ID)
+		}
+		if !run.EvidencePlan.MatchesRun(run) {
+			return "", fmt.Errorf("strict review run %s has a mismatched immutable evidence plan", run.ID)
+		}
+		value = strictEvidence{StrictPlanDigest: run.StrictPlanDigest, Plan: run.EvidencePlan, Authority: authority}
+	} else if run.StrictPlanDigest != "" {
+		// Keep the pre-assessment strict evidence envelope readable for
+		// existing qualifier flows. New typed ingress requires persisted
+		// AssessmentAuthority and fails closed when it is absent.
+		value = strictEvidence{StrictPlanDigest: run.StrictPlanDigest, Plan: run.EvidencePlan}
+	}
+	encoded, err := json.Marshal(value)
+	if err != nil {
+		return "", fmt.Errorf("encode review evidence for run %s: %w", run.ID, err)
+	}
+	return string(encoded), nil
 }
 
 func fullUsage(ctx context.Context, tx *sql.Tx, run domain.ReviewRun, k reviewledger.Key) (reviewledger.Usage, error) {

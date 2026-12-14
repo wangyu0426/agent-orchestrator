@@ -20,6 +20,7 @@ import (
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
+	"github.com/aoagents/agent-orchestrator/backend/internal/reviewcontract"
 )
 
 // ErrInvalid and ErrNotFound let the transport layer map failures to 422/404.
@@ -801,7 +802,7 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 		if err != nil {
 			return TriggerResult{}, rollbackReplacement(err)
 		}
-		launchSpec := reviewLaunchSpec(worker, harness, config, launchRun, queue, 0, launchAgentSessionID, launchID, e.nativeReviewSubmission)
+		launchSpec := reviewLaunchSpec(worker, harness, config, launchRun, queue, launchAgentSessionID, launchID, e.nativeReviewSubmission)
 		// Preserve the exact prior terminal backend identity across a new
 		// launch. A hybrid native PTY handle is not interchangeable with the
 		// bare legacy tmux name for runtime teardown.
@@ -826,7 +827,7 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 			persistedAgentSessionID = launch.AgentSessionID
 		}
 	} else {
-		launchSpec := reviewLaunchSpec(worker, harness, config, launchRun, queue, 0, reviewRow.AgentSessionID, reviewRow.ReviewerLaunchID, e.nativeReviewSubmission)
+		launchSpec := reviewLaunchSpec(worker, harness, config, launchRun, queue, reviewRow.AgentSessionID, reviewRow.ReviewerLaunchID, e.nativeReviewSubmission)
 		launchSpec.InterfaceMode = selectedMode
 		if err := e.launcher.Notify(ctx, handleID, launchSpec); err != nil {
 			return TriggerResult{}, failRuns(0, fmt.Errorf("notify reviewer: %w", err))
@@ -881,7 +882,7 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 		}
 		previousStopped = true
 		if deferInitialMessage {
-			launchSpec := reviewLaunchSpec(worker, harness, config, launchRun, queue, 0, persistedAgentSessionID, reviewRow.ReviewerLaunchID, e.nativeReviewSubmission)
+			launchSpec := reviewLaunchSpec(worker, harness, config, launchRun, queue, persistedAgentSessionID, reviewRow.ReviewerLaunchID, e.nativeReviewSubmission)
 			launchSpec.InterfaceMode = selectedMode
 			if err := e.launcher.Notify(ctx, handleID, launchSpec); err != nil {
 				return TriggerResult{}, rollbackReplacement(fmt.Errorf("notify replacement reviewer: %w", err))
@@ -1657,9 +1658,22 @@ func (e *Engine) reviewQueue(ctx stdctx.Context, runs []domain.ReviewRun) ([]por
 		if err != nil {
 			return nil, fmt.Errorf("resolve immutable evidence for run %s: %w", run.ID, err)
 		}
+		var assessmentContext *reviewcontract.AssessmentContext
+		if run.StrictPlanDigest != "" || run.AssessmentAuthority != nil {
+			if run.AssessmentAuthority == nil || run.AssessmentAuthority.RunID != run.ID ||
+				run.AssessmentAuthority.TargetSHA != run.TargetSHA || run.AssessmentAuthority.PlanDigest != run.StrictPlanDigest {
+				return nil, fmt.Errorf("review assessment: strict run %s has no matching server authority", run.ID)
+			}
+			context, err := run.AssessmentAuthority.ReviewerContext()
+			if err != nil {
+				return nil, fmt.Errorf("review assessment: build reviewer context for run %s: %w", run.ID, err)
+			}
+			assessmentContext = &context
+		}
 		queue = append(queue, ports.ReviewTask{
 			RunID: run.ID, PRURL: run.PRURL, TargetSHA: run.TargetSHA,
-			Evidence: plan, SnapshotPath: view.WorkspacePath, PatchPath: view.PatchPath,
+			Evidence: plan, AssessmentContext: assessmentContext,
+			SnapshotPath: view.WorkspacePath, PatchPath: view.PatchPath,
 		})
 	}
 	return queue, nil
@@ -1704,14 +1718,13 @@ func reviewLaunchSpec(
 	config domain.AgentConfig,
 	run domain.ReviewRun,
 	queue []ports.ReviewTask,
-	index int,
 	agentSessionID string,
 	launchID string,
 	nativeReviewSubmission bool,
 ) LaunchSpec {
 	workspacePath := ""
-	if index >= 0 && index < len(queue) {
-		workspacePath = queue[index].SnapshotPath
+	if len(queue) > 0 {
+		workspacePath = queue[0].SnapshotPath
 	}
 	return LaunchSpec{
 		RunID:                  run.ID,
@@ -1728,7 +1741,7 @@ func reviewLaunchSpec(
 		PRURL:                  run.PRURL,
 		TargetSHA:              run.TargetSHA,
 		ReviewQueue:            queue,
-		ReviewIndex:            index,
+		ReviewIndex:            0,
 		NativeReviewSubmission: nativeReviewSubmission,
 	}
 }

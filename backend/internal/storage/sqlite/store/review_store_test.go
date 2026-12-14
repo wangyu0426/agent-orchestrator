@@ -3,10 +3,12 @@ package store_test
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+	"github.com/aoagents/agent-orchestrator/backend/internal/reviewcontract"
 )
 
 func TestCreateReviewConversationClaimsChatMode(t *testing.T) {
@@ -86,6 +88,53 @@ func TestManualReviewRunPersistsImmutableEvidencePlan(t *testing.T) {
 	stored, ok, err := s.GetReviewRun(ctx, run.ID)
 	if err != nil || !ok || stored.EvidencePlan == nil || *stored.EvidencePlan != *plan {
 		t.Fatalf("stored evidence plan = %+v found=%v err=%v; want %+v", stored.EvidencePlan, ok, err, plan)
+	}
+}
+
+func TestStrictReviewAssessmentIsRunBoundAndIdempotent(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	workerID := seedRoundBudgetPR(t, s, "strict-assessment-worker", "strict-assessment-head")
+	now := time.Now().UTC().Truncate(time.Second)
+	targetSHA := strings.Repeat("a", 40)
+	planDigest := reviewcontract.TextDigest("strict-assessment-plan")
+	run := domain.ReviewRun{
+		ID: "strict-assessment-run", ReviewID: "review-" + string(workerID), SessionID: workerID,
+		Harness: domain.ReviewerCodex, TriggerSource: domain.ReviewTriggerManual,
+		PRURL: roundBudgetPR, TargetSHA: targetSHA, Status: domain.ReviewRunRunning,
+		Verdict: domain.VerdictNone, CreatedAt: now, StrictPlanDigest: planDigest,
+		EvidencePlan: &domain.ReviewEvidencePlan{
+			Version: 1, RunID: "strict-assessment-run", RunPRURL: roundBudgetPR, PRURL: roundBudgetPR,
+			Provider: "github", Host: "github.com", Repository: "acme/repo", PRNumber: 41,
+			HeadRepository: "contributor/repo", WorkspaceRepositoryPath: "modules/repo",
+			BaseSHA: "base-commit", MergeBaseSHA: "merge-base-commit", TargetSHA: targetSHA,
+			TargetTreeSHA: "target-tree", ArchiveSHA256: "archive-hash", SnapshotSHA256: "snapshot-hash",
+			PatchSHA256: "patch-hash", EvidenceID: "strict-assessment-evidence",
+		},
+	}
+	run.AssessmentAuthority = &reviewcontract.RunAuthority{
+		Mode: reviewcontract.RunModeStrict, RunID: run.ID, TargetSHA: targetSHA, PlanDigest: planDigest,
+	}
+	if err := s.InsertReviewRun(ctx, run); err != nil {
+		t.Fatalf("insert strict review run: %v", err)
+	}
+	candidate := []byte(`{"version":1,"runId":"strict-assessment-run"}`)
+	if stored, err := s.RecordReviewRunAssessment(ctx, run.ID, candidate); err != nil || !stored {
+		t.Fatalf("record assessment: stored=%v err=%v", stored, err)
+	}
+	if stored, err := s.RecordReviewRunAssessment(ctx, run.ID, candidate); err != nil || !stored {
+		t.Fatalf("repeat identical assessment: stored=%v err=%v", stored, err)
+	}
+	if stored, err := s.RecordReviewRunAssessment(ctx, run.ID, []byte(`{"version":1,"runId":"replacement"}`)); err != nil || stored {
+		t.Fatalf("replace accepted assessment: stored=%v err=%v; want conflict", stored, err)
+	}
+	got, found, err := s.GetReviewRunAssessment(ctx, run.ID)
+	if err != nil || !found || string(got) != string(candidate) {
+		t.Fatalf("get assessment: found=%v value=%s err=%v", found, got, err)
+	}
+	storedRun, found, err := s.GetReviewRun(ctx, run.ID)
+	if err != nil || !found || storedRun.Status != domain.ReviewRunRunning || storedRun.Verdict != domain.VerdictNone || storedRun.AssessmentAuthority == nil {
+		t.Fatalf("assessment changed authoritative run state: found=%v run=%+v err=%v", found, storedRun, err)
 	}
 }
 

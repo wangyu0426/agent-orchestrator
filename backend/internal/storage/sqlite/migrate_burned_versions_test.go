@@ -298,6 +298,7 @@ var shippedMigrations = map[int64]string{
 	20261213120145831: "20261213120145831_review_pr_head_repo.sql",
 	20261213235232373: "20261213235232373_review_finding_ledger.sql",
 	20261214123408368: "20261214123408368_owner_review_authority.sql",
+	20261214123455948: "20261214123455948_review_assessment_ingress.sql",
 }
 
 // burnedVersion reports version numbers that must never be (re)used: they

@@ -25415,6 +25415,301 @@ components:
         turnId:
           type: string
       type: object
+    ReviewAssessment:
+      properties:
+        acceptance:
+          items:
+            $ref: '#/components/schemas/ReviewPolicyAcceptanceClause'
+          type: array
+        acceptanceDigest:
+          type: string
+        completion:
+          enum:
+          - complete
+          - incomplete
+          - failed
+          - unverifiable
+          type: string
+        consistency:
+          enum:
+          - checked
+          - uncertain
+          - mismatch
+          type: string
+        coverage:
+          items:
+            $ref: '#/components/schemas/ReviewCoverageUnit'
+          type: array
+        evidence:
+          items:
+            $ref: '#/components/schemas/ReviewEvidenceReference'
+          type: array
+        findings:
+          items:
+            $ref: '#/components/schemas/ReviewFinding'
+          type: array
+        planDigest:
+          type: string
+        policy:
+          $ref: '#/components/schemas/ReviewPolicyPin'
+        prior:
+          items:
+            $ref: '#/components/schemas/ReviewPriorFinding'
+          type: array
+        runId:
+          type: string
+        targetSha:
+          type: string
+        uncertainty:
+          items:
+            type: string
+          type: array
+        version:
+          type: integer
+      required:
+      - version
+      - runId
+      - targetSha
+      - policy
+      - acceptance
+      - acceptanceDigest
+      - planDigest
+      - completion
+      - consistency
+      - coverage
+      - evidence
+      - prior
+      - findings
+      type: object
+    ReviewComparisonEvidence:
+      properties:
+        baselineSha:
+          type: string
+        environmentSha256:
+          type: string
+        fixtureSha256:
+          type: string
+        inputSha256:
+          type: string
+        kind:
+          enum:
+          - paired_static
+          - trusted_observation_pair
+          type: string
+        oracleSha256:
+          type: string
+        producerId:
+          type: string
+        receiptSha256:
+          type: string
+        targetSha:
+          type: string
+      required:
+      - kind
+      - baselineSha
+      - targetSha
+      - inputSha256
+      - oracleSha256
+      - fixtureSha256
+      - environmentSha256
+      type: object
+    ReviewCoverageUnit:
+      properties:
+        evidenceIds:
+          items:
+            type: string
+          type: array
+        id:
+          type: string
+        reason:
+          type: string
+        status:
+          enum:
+          - checked
+          - gap
+          - unknown
+          type: string
+      required:
+      - id
+      - status
+      type: object
+    ReviewEvidenceReference:
+      properties:
+        blobSha:
+          type: string
+        contentSha256:
+          type: string
+        endLine:
+          type: integer
+        headSha:
+          type: string
+        id:
+          type: string
+        kind:
+          enum:
+          - pinned_source_span
+          - trusted_producer_receipt
+          type: string
+        path:
+          type: string
+        producerId:
+          type: string
+        receiptSha256:
+          type: string
+        role:
+          enum:
+          - entry
+          - branch
+          - output
+          - fixture
+          - guard
+          - impact
+          - repair
+          - other
+          type: string
+        startLine:
+          type: integer
+        subjectSha256:
+          type: string
+      required:
+      - id
+      - kind
+      - role
+      type: object
+    ReviewFinding:
+      properties:
+        acceptanceClauseId:
+          type: string
+        accountableRole:
+          type: string
+        attentionRuleId:
+          type: string
+        claim:
+          $ref: '#/components/schemas/ReviewSemanticClaim'
+        comparison:
+          $ref: '#/components/schemas/ReviewComparisonEvidence'
+        consequence:
+          enum:
+          - S0
+          - S1
+          - S2
+          - S3
+          - S4
+          type: string
+        containment:
+          type: string
+        coverageUnitId:
+          type: string
+        deferrability:
+          enum:
+          - forbidden
+          - allowed_by_policy
+          - unresolved
+          type: string
+        deferralExpiry:
+          type: string
+        deferralPolicyId:
+          type: string
+        deferralPredicate:
+          type: string
+        disposition:
+          enum:
+          - blocking
+          - advisory
+          - hold
+          type: string
+        evidenceIds:
+          items:
+            type: string
+          type: array
+        evidenceStrength:
+          enum:
+          - unsupported_assertion
+          - anchored_incomplete
+          - current_tree_static_witness
+          - paired_static_trusted
+          - trusted_observation
+          - incomparable
+          type: string
+        id:
+          type: string
+        obligation:
+          enum:
+          - mandatory_acceptance
+          - protected_invariant
+          - mandatory_project_rule
+          - ordinary_contract
+          - optional_goal
+          - disputed
+          type: string
+        origin:
+          enum:
+          - first_pass
+          - late_discovery
+          - demonstrated_recurrence
+          - unknown_origin
+          type: string
+        ownerAttention:
+          enum:
+          - none
+          - grouped
+          - urgent
+          type: string
+        policyEntryId:
+          type: string
+        priorId:
+          type: string
+        reachability:
+          enum:
+          - supported
+          - validation_boundary
+          - excluded_proven
+          - unknown
+          type: string
+        repairAuthorization:
+          enum:
+          - none
+          - bounded_local
+          - late_bounded_local
+          type: string
+        repairBoundaryId:
+          type: string
+        repairScope:
+          $ref: '#/components/schemas/ReviewRepairScope'
+        ruleId:
+          enum:
+          - acceptance_violation
+          - correctness
+          - regression
+          - security_data_integrity
+          - api_architecture_contract
+          - essential_test_coverage
+          - mandatory_project_rule
+          type: string
+        urgency:
+          enum:
+          - none
+          - before_acceptance
+          - before_named_event
+          - active_exposure
+          type: string
+      required:
+      - id
+      - ruleId
+      - coverageUnitId
+      - origin
+      - disposition
+      - repairAuthorization
+      - ownerAttention
+      - obligation
+      - consequence
+      - reachability
+      - evidenceStrength
+      - urgency
+      - deferrability
+      - claim
+      - evidenceIds
+      type: object
     ReviewPolicyAcceptanceClause:
       properties:
         id:
@@ -25563,6 +25858,9 @@ components:
         sourceId:
           type: string
         sourceKind:
+          enum:
+          - owner_config
+          - protected_owner_ref
           type: string
       required:
       - ownerId
@@ -25611,6 +25909,51 @@ components:
       required:
       - id
       - description
+      type: object
+    ReviewPriorFinding:
+      properties:
+        accountableRole:
+          type: string
+        containment:
+          type: string
+        deferralExpiry:
+          type: string
+        deferralPolicyId:
+          type: string
+        deferralPredicate:
+          type: string
+        evidenceIds:
+          items:
+            type: string
+          type: array
+        id:
+          type: string
+        reason:
+          type: string
+        transition:
+          enum:
+          - retained
+          - resolved
+          - reopened
+          - held
+          - advisory
+          - deferred
+          type: string
+      required:
+      - id
+      - transition
+      type: object
+    ReviewRepairScope:
+      properties:
+        changedLines:
+          type: integer
+        files:
+          items:
+            type: string
+          type: array
+      required:
+      - files
+      - changedLines
       type: object
     ReviewRun:
       properties:
@@ -25685,6 +26028,10 @@ components:
       type: object
     ReviewRunResponse:
       properties:
+        assessmentAccepted:
+          description: True when one or more strict assessment packets were accepted
+            as pending candidates without authorizing a verdict or effects.
+          type: boolean
         review:
           $ref: '#/components/schemas/ReviewRun'
         reviewerHandleId:
@@ -25697,6 +26044,41 @@ components:
       - review
       - reviews
       - reviewerHandleId
+      type: object
+    ReviewSemanticClaim:
+      properties:
+        actual:
+          type: string
+        affected:
+          type: string
+        consideredGuards:
+          type: string
+        deferralApplicability:
+          type: string
+        expected:
+          type: string
+        impact:
+          type: string
+        oracle:
+          type: string
+        preconditions:
+          type: string
+        proposedRepair:
+          type: string
+        repairBoundary:
+          type: string
+        title:
+          type: string
+        trigger:
+          type: string
+        uncertaintyReason:
+          type: string
+        verification:
+          type: string
+        whyDeferralFails:
+          type: string
+      required:
+      - title
       type: object
     RevokeOwnerReviewPolicyRequest:
       properties:
@@ -28774,6 +29156,10 @@ components:
       type: object
     SubmitReviewInput:
       properties:
+        assessment:
+          $ref: '#/components/schemas/ReviewAssessment'
+          description: Optional v1 full assessment bound to this server-issued review
+            run.
         body:
           description: Review body recorded by AO. Required for changes_requested.
           type: string
@@ -28803,6 +29189,10 @@ components:
       type: object
     SubmitReviewItem:
       properties:
+        assessment:
+          $ref: '#/components/schemas/ReviewAssessment'
+          description: Optional v1 full assessment bound to this server-issued review
+            run.
         body:
           description: Review body recorded by AO. Required for changes_requested.
           type: string

@@ -6,6 +6,7 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 
@@ -19,6 +20,7 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/requestscope"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 	reviewcore "github.com/aoagents/agent-orchestrator/backend/internal/review"
+	"github.com/aoagents/agent-orchestrator/backend/internal/reviewcontract"
 	"github.com/aoagents/agent-orchestrator/backend/internal/service/githubreview"
 	reviewsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/review"
 )
@@ -48,6 +50,9 @@ type ReviewRunResponse struct {
 	Review           domain.ReviewRun   `json:"review"`
 	Reviews          []domain.ReviewRun `json:"reviews"`
 	ReviewerHandleID string             `json:"reviewerHandleId"`
+	// AssessmentAccepted means a typed packet passed run binding and schema
+	// checks. Strict runs remain pending; this does not report a verdict.
+	AssessmentAccepted bool `json:"assessmentAccepted,omitempty" description:"True when one or more strict assessment packets were accepted as pending candidates without authorizing a verdict or effects."`
 }
 
 // TriggerReviewResponse is the body of trigger (200/201). reviews carries the
@@ -90,12 +95,13 @@ type KillReviewResponse struct {
 
 // SubmitReviewItem is one review result in a batched submit request.
 type SubmitReviewItem struct {
-	RunID          string                `json:"runId" description:"Review run id being completed."`
-	Verdict        string                `json:"verdict" description:"AO review verdict: approved or changes_requested."`
-	Event          string                `json:"event,omitempty" description:"Optional native GitHub review event: APPROVE, REQUEST_CHANGES, or COMMENT."`
-	Body           string                `json:"body,omitempty" description:"Review body recorded by AO. Required for changes_requested."`
-	GithubReviewID string                `json:"githubReviewId,omitempty" description:"Id of the GitHub PR review the reviewer posted, if any."`
-	Comments       []SubmitReviewComment `json:"comments,omitempty" description:"Inline comments submitted through AO's scoped provider path."`
+	RunID          string                     `json:"runId" description:"Review run id being completed."`
+	Verdict        string                     `json:"verdict" description:"AO review verdict: approved or changes_requested."`
+	Event          string                     `json:"event,omitempty" description:"Optional native GitHub review event: APPROVE, REQUEST_CHANGES, or COMMENT."`
+	Body           string                     `json:"body,omitempty" description:"Review body recorded by AO. Required for changes_requested."`
+	GithubReviewID string                     `json:"githubReviewId,omitempty" description:"Id of the GitHub PR review the reviewer posted, if any."`
+	Comments       []SubmitReviewComment      `json:"comments,omitempty" description:"Inline comments submitted through AO's scoped provider path."`
+	Assessment     *reviewcontract.Assessment `json:"assessment,omitempty" description:"Optional v1 full assessment bound to this server-issued review run."`
 }
 
 // SubmitReviewComment is one file/line comment included in a native provider review.
@@ -108,13 +114,14 @@ type SubmitReviewComment struct {
 
 // SubmitReviewInput is the body of POST /api/v1/sessions/{sessionId}/reviews/submit.
 type SubmitReviewInput struct {
-	RunID          string                `json:"runId,omitempty" description:"Review run id being completed."`
-	Verdict        string                `json:"verdict,omitempty" description:"Review verdict: approved or changes_requested."`
-	Event          string                `json:"event,omitempty" description:"Optional native GitHub review event: APPROVE, REQUEST_CHANGES, or COMMENT."`
-	Body           string                `json:"body,omitempty" description:"Review body recorded by AO. Required for changes_requested."`
-	GithubReviewID string                `json:"githubReviewId,omitempty" description:"Id of the GitHub PR review the reviewer posted, if any."`
-	Comments       []SubmitReviewComment `json:"comments,omitempty" description:"Inline comments submitted through AO's scoped provider path."`
-	Reviews        []SubmitReviewItem    `json:"reviews,omitempty" description:"Batched review results recorded by one reviewer CLI command."`
+	RunID          string                     `json:"runId,omitempty" description:"Review run id being completed."`
+	Verdict        string                     `json:"verdict,omitempty" description:"Review verdict: approved or changes_requested."`
+	Event          string                     `json:"event,omitempty" description:"Optional native GitHub review event: APPROVE, REQUEST_CHANGES, or COMMENT."`
+	Body           string                     `json:"body,omitempty" description:"Review body recorded by AO. Required for changes_requested."`
+	GithubReviewID string                     `json:"githubReviewId,omitempty" description:"Id of the GitHub PR review the reviewer posted, if any."`
+	Comments       []SubmitReviewComment      `json:"comments,omitempty" description:"Inline comments submitted through AO's scoped provider path."`
+	Assessment     *reviewcontract.Assessment `json:"assessment,omitempty" description:"Optional v1 full assessment bound to this server-issued review run."`
+	Reviews        []SubmitReviewItem         `json:"reviews,omitempty" description:"Batched review results recorded by one reviewer CLI command."`
 }
 
 // ReviewsController owns the session-scoped /reviews routes. A nil Svc returns 501.
@@ -460,6 +467,10 @@ func (c *ReviewsController) submit(w http.ResponseWriter, r *http.Request) {
 		envelope.WriteAPIError(w, r, http.StatusBadRequest, "bad_request", "INVALID_BODY", "Invalid request body", nil)
 		return
 	}
+	if len(in.Reviews) > 0 && (in.RunID != "" || in.Verdict != "" || in.Event != "" || in.Body != "" || in.GithubReviewID != "" || len(in.Comments) > 0 || in.Assessment != nil) {
+		writeReviewError(w, r, fmt.Errorf("%w: batch cannot also contain single-submission fields", reviewsvc.ErrInvalid))
+		return
+	}
 	reviews := make([]reviewsvc.SubmittedReview, 0, len(in.Reviews))
 	if len(in.Reviews) > 0 {
 		for _, item := range in.Reviews {
@@ -474,6 +485,7 @@ func (c *ReviewsController) submit(w http.ResponseWriter, r *http.Request) {
 				Body:           item.Body,
 				GithubReviewID: item.GithubReviewID,
 				Comments:       comments,
+				Assessment:     item.Assessment,
 			})
 		}
 	} else {
@@ -488,6 +500,7 @@ func (c *ReviewsController) submit(w http.ResponseWriter, r *http.Request) {
 			Body:           in.Body,
 			GithubReviewID: in.GithubReviewID,
 			Comments:       comments,
+			Assessment:     in.Assessment,
 		})
 	}
 	runs, err := c.Svc.SubmitMany(r.Context(), sessionID(r), reviews)
@@ -499,7 +512,14 @@ func (c *ReviewsController) submit(w http.ResponseWriter, r *http.Request) {
 	if len(runs) > 0 {
 		first = runs[0]
 	}
-	envelope.WriteJSON(w, http.StatusOK, ReviewRunResponse{Review: first, Reviews: runs})
+	assessmentAccepted := false
+	for _, run := range runs {
+		if run.Assessment != nil {
+			assessmentAccepted = true
+			break
+		}
+	}
+	envelope.WriteJSON(w, http.StatusOK, ReviewRunResponse{Review: first, Reviews: runs, AssessmentAccepted: assessmentAccepted})
 }
 
 func writeReviewError(w http.ResponseWriter, r *http.Request, err error) {

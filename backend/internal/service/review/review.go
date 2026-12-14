@@ -21,6 +21,7 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 	"github.com/aoagents/agent-orchestrator/backend/internal/reqid"
 	reviewcore "github.com/aoagents/agent-orchestrator/backend/internal/review"
+	"github.com/aoagents/agent-orchestrator/backend/internal/reviewcontract"
 	"github.com/aoagents/agent-orchestrator/backend/internal/service/githubreview"
 	"github.com/aoagents/agent-orchestrator/backend/internal/telemetrymeta"
 )
@@ -927,6 +928,95 @@ type SubmittedReview struct {
 	Body           string
 	GithubReviewID string
 	Comments       []githubreview.Comment
+	Assessment     *reviewcontract.Assessment
+}
+
+// ValidatedAssessmentIngress is a run-bound packet ready for a later evidence
+// qualifier. Its assessment contains reviewer claims and references only; this
+// type does not establish evidence truth or authorize any verdict/effect.
+type ValidatedAssessmentIngress struct {
+	Run        domain.ReviewRun
+	Authority  reviewcontract.RunAuthority
+	Assessment reviewcontract.Assessment
+}
+
+type assessmentIngressStore interface {
+	RecordReviewRunAssessment(context.Context, string, []byte) (bool, error)
+	GetReviewRunAssessment(context.Context, string) ([]byte, bool, error)
+}
+
+// ValidateAssessmentIngress validates one submitted assessment against the
+// authority and immutable evidence stored for its run. It is the production
+// ingress for a later qualifier/commit integration and has no write or effect
+// dependencies of its own.
+func (s *Service) ValidateAssessmentIngress(ctx context.Context, workerID domain.SessionID, runID string, assessment *reviewcontract.Assessment) (ValidatedAssessmentIngress, error) {
+	if workerID == "" || runID == "" || assessment == nil {
+		return ValidatedAssessmentIngress{}, fmt.Errorf("%w: worker session, run id, and assessment are required", ErrInvalid)
+	}
+	if s.store == nil {
+		return ValidatedAssessmentIngress{}, errors.New("review service store is not configured")
+	}
+	run, ok, err := s.store.GetReviewRun(ctx, runID)
+	if err != nil {
+		return ValidatedAssessmentIngress{}, err
+	}
+	if !ok {
+		return ValidatedAssessmentIngress{}, fmt.Errorf("%w: review run %q", ErrNotFound, runID)
+	}
+	if run.SessionID != workerID {
+		return ValidatedAssessmentIngress{}, fmt.Errorf("%w: review run %q does not belong to worker %q", ErrInvalid, runID, workerID)
+	}
+	if run.StrictPlanDigest == "" {
+		return ValidatedAssessmentIngress{}, fmt.Errorf("%w: only a server-selected strict run accepts a full assessment", ErrInvalid)
+	}
+	if run.Status != domain.ReviewRunRunning || run.Verdict != domain.VerdictNone {
+		return ValidatedAssessmentIngress{}, fmt.Errorf("%w: strict review run %q is no longer pending", ErrConflict, runID)
+	}
+	if run.AssessmentAuthority == nil {
+		return ValidatedAssessmentIngress{}, fmt.Errorf("%w: strict review run %q has no persisted server authority", ErrInvalid, runID)
+	}
+	authority := *run.AssessmentAuthority
+	if authority.Mode != reviewcontract.RunModeStrict || authority.RunID != run.ID || authority.TargetSHA != run.TargetSHA || authority.PlanDigest != run.StrictPlanDigest {
+		return ValidatedAssessmentIngress{}, fmt.Errorf("%w: strict review run %q authority does not match its stored identity", ErrInvalid, runID)
+	}
+	if err := s.verifyReviewEvidence(ctx, run); err != nil {
+		return ValidatedAssessmentIngress{}, fmt.Errorf("%w: %w", ErrInvalid, err)
+	}
+	if err := reviewcontract.ValidateAssessment(authority, assessment); err != nil {
+		return ValidatedAssessmentIngress{}, fmt.Errorf("%w: %w", ErrInvalid, err)
+	}
+	encoded, err := json.Marshal(assessment)
+	if err != nil {
+		return ValidatedAssessmentIngress{}, fmt.Errorf("encode review assessment: %w", err)
+	}
+	var assessmentCopy reviewcontract.Assessment
+	if err := json.Unmarshal(encoded, &assessmentCopy); err != nil {
+		return ValidatedAssessmentIngress{}, fmt.Errorf("copy validated review assessment: %w", err)
+	}
+	return ValidatedAssessmentIngress{Run: run, Authority: authority, Assessment: assessmentCopy}, nil
+}
+
+// LoadValidatedAssessmentIngress reloads a previously accepted packet and
+// revalidates it against the run's stored server authority before downstream
+// qualification. The durable reviewer JSON is never trusted merely because it
+// was validated when first submitted.
+func (s *Service) LoadValidatedAssessmentIngress(ctx context.Context, workerID domain.SessionID, runID string) (ValidatedAssessmentIngress, error) {
+	store, ok := s.store.(assessmentIngressStore)
+	if !ok {
+		return ValidatedAssessmentIngress{}, errors.New("review assessment ingress storage is not configured")
+	}
+	raw, found, err := store.GetReviewRunAssessment(ctx, runID)
+	if err != nil {
+		return ValidatedAssessmentIngress{}, err
+	}
+	if !found {
+		return ValidatedAssessmentIngress{}, fmt.Errorf("%w: review assessment for run %q", ErrNotFound, runID)
+	}
+	var assessment reviewcontract.Assessment
+	if err := json.Unmarshal(raw, &assessment); err != nil {
+		return ValidatedAssessmentIngress{}, fmt.Errorf("%w: stored review assessment is malformed: %w", ErrInvalid, err)
+	}
+	return s.ValidateAssessmentIngress(ctx, workerID, runID, &assessment)
 }
 
 func nativeReviewRequestFingerprint(run domain.ReviewRun, verdict domain.ReviewVerdict, event, body string, comments []githubreview.Comment) string {
@@ -1014,7 +1104,7 @@ func (s *Service) submitOne(ctx context.Context, workerID domain.SessionID, revi
 		return domain.ReviewRun{}, fmt.Errorf("%w: verdict must be %q or %q", ErrInvalid, domain.VerdictApproved, domain.VerdictChangesRequested)
 	}
 	providerEvent := strings.ToUpper(strings.TrimSpace(review.Event))
-	if providerEvent != "" && s.nativeReviewer == nil {
+	if providerEvent != "" && s.nativeReviewer == nil && review.Assessment == nil {
 		return domain.ReviewRun{}, fmt.Errorf("%w: provider event is supported only when daemon native GitHub reviews are configured", ErrInvalid)
 	}
 	if s.nativeReviewer != nil {
@@ -1060,8 +1150,48 @@ func (s *Service) submitOne(ctx context.Context, workerID domain.SessionID, revi
 	if run.SessionID != workerID {
 		return domain.ReviewRun{}, fmt.Errorf("%w: review run %q does not belong to worker %q", ErrInvalid, runID, workerID)
 	}
-	if run.StrictPlanDigest != "" {
-		return domain.ReviewRun{}, fmt.Errorf("%w: strict review requires a verified full assessment", ErrInvalid)
+	if run.StrictPlanDigest != "" || run.AssessmentAuthority != nil {
+		if review.Assessment == nil {
+			return domain.ReviewRun{}, fmt.Errorf("%w: strict review requires a version 1 assessment; legacy verdict-only submission is not allowed", ErrInvalid)
+		}
+		ingress, err := s.ValidateAssessmentIngress(ctx, workerID, runID, review.Assessment)
+		if err != nil {
+			return domain.ReviewRun{}, err
+		}
+		comments := make([]reviewcontract.SubmissionComment, 0, len(review.Comments))
+		for _, comment := range review.Comments {
+			comments = append(comments, reviewcontract.SubmissionComment{Path: comment.Path, Line: comment.Line, Side: comment.Side, Body: comment.Body})
+		}
+		submission := reviewcontract.Submission{
+			RunID: run.ID, Verdict: string(verdict), Event: providerEvent, Body: body,
+			GithubReviewID: githubReviewID, Comments: comments, Assessment: review.Assessment,
+		}
+		if err := submission.Validate(map[string]reviewcontract.RunAuthority{run.ID: ingress.Authority}); err != nil {
+			return domain.ReviewRun{}, fmt.Errorf("%w: %w", ErrInvalid, err)
+		}
+		store, ok := s.store.(assessmentIngressStore)
+		if !ok {
+			return domain.ReviewRun{}, fmt.Errorf("review assessment ingress storage is not configured")
+		}
+		encoded, err := json.Marshal(ingress.Assessment)
+		if err != nil {
+			return domain.ReviewRun{}, fmt.Errorf("encode validated review assessment: %w", err)
+		}
+		recorded, err := store.RecordReviewRunAssessment(ctx, run.ID, encoded)
+		if err != nil {
+			return domain.ReviewRun{}, err
+		}
+		if !recorded {
+			return domain.ReviewRun{}, fmt.Errorf("%w: strict review run %q already has a different assessment or is no longer pending", ErrConflict, run.ID)
+		}
+		run.Assessment = &ingress.Assessment
+		// Strict ingress stores only the validated reviewer packet. The submitted
+		// verdict, body, provider event and comments are not committed or emitted;
+		// a later server qualifier and verdict commit must decide any effects.
+		return run, nil
+	}
+	if review.Assessment != nil {
+		return domain.ReviewRun{}, fmt.Errorf("%w: assessment is accepted only when the server selected strict mode for this run", ErrInvalid)
 	}
 	if err := s.verifyReviewEvidence(ctx, run); err != nil {
 		return domain.ReviewRun{}, fmt.Errorf("%w: %w", ErrInvalid, err)
