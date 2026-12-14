@@ -547,6 +547,57 @@ type Notification struct {
 	SourceKey   string
 }
 
+type OwnerReviewPolicyCurrent struct {
+	ProjectID    string
+	SourceID     string
+	Sequence     int64
+	PolicyDigest string
+	Status       string
+	UpdatedAt    time.Time
+}
+
+type OwnerReviewPolicyEvent struct {
+	ProjectID              string
+	SourceID               string
+	Sequence               int64
+	EventType              string
+	PolicyDigest           string
+	ExpectedPreviousDigest string
+	AuthorizationJson      string
+	CreatedAt              time.Time
+}
+
+type OwnerReviewPolicyRevision struct {
+	ProjectID            string
+	SourceID             string
+	Sequence             int64
+	OwnerID              string
+	PolicyRevision       string
+	PolicyDigest         string
+	AcceptanceDigest     string
+	PreviousPolicyDigest string
+	LineageDigest        string
+	PolicyJson           string
+	AcceptanceJson       string
+	AuthorizationJson    string
+	CreatedAt            time.Time
+}
+
+type OwnerReviewRunAuthorityPin struct {
+	RunID            string
+	PRURL            string
+	TargetSha        string
+	ProjectID        string
+	SourceID         string
+	Sequence         int64
+	PolicyDigest     string
+	AcceptanceDigest string
+	LineageDigest    string
+	PinDigest        string
+	SnapshotJson     string
+	PinnedAt         time.Time
+}
+
 type PR struct {
 	URL                      string
 	SessionID                domain.SessionID

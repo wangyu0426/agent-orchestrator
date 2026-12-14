@@ -15,18 +15,21 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/apispec"
 	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/envelope"
+	"github.com/aoagents/agent-orchestrator/backend/internal/reviewauthority"
 	projectsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/project"
 )
 
 // ProjectsController owns the /projects routes. The controller depends only on
 // projectsvc.Manager; nil keeps routes registered but returns OpenAPI-backed 501s.
 type ProjectsController struct {
-	Mgr                  projectsvc.Manager
-	DependencyGraphs     DependencyGraphService
-	DependencyGraphPlans DependencyGraphPlannerService
-	Roadmap              RoadmapService
-	ScheduledIntakes     ScheduledIntakeService
-	IntakeOwnerDigest    [32]byte
+	Mgr                     projectsvc.Manager
+	DependencyGraphs        DependencyGraphService
+	DependencyGraphPlans    DependencyGraphPlannerService
+	Roadmap                 RoadmapService
+	ScheduledIntakes        ScheduledIntakeService
+	IntakeOwnerDigest       [32]byte
+	ReviewPolicies          *reviewauthority.Provider
+	ReviewPolicyOwnerDigest [32]byte
 }
 
 // Register mounts the project routes on the supplied router.
@@ -45,6 +48,9 @@ func (c *ProjectsController) Register(r chi.Router) {
 	r.Post("/projects/{id}/dependency-graph/apply", c.applyDependencyGraph)
 	r.Post("/projects/{id}/dependency-graph/manifest-approval/preview", c.previewManifestApproval)
 	r.Post("/projects/{id}/dependency-graph/manifest-approval", c.approveManifest)
+	r.Get("/projects/{id}/review-authority/{sourceID}", c.inspectReviewAuthority)
+	r.Put("/projects/{id}/review-authority/{sourceID}", c.registerReviewAuthority)
+	r.Post("/projects/{id}/review-authority/{sourceID}/revoke", c.revokeReviewAuthority)
 	r.Get("/projects/{id}/dependency-graph/operations/by-key/{idempotencyKey}", c.dependencyGraphOperationByKey)
 	r.Get("/projects/{id}/dependency-graph/operations/{operationID}", c.dependencyGraphOperation)
 	r.Post("/projects/{id}/dependency-graph/operations/{operationID}/recover", c.recoverDependencyGraphOperation)

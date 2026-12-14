@@ -2251,6 +2251,41 @@ export interface paths {
         patch: operations["setProjectPermissions"];
         trace?: never;
     };
+    "/api/v1/projects/{id}/review-authority/{sourceID}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Read one owner-registered review policy and its authorization lineage */
+        get: operations["inspectOwnerReviewPolicy"];
+        /** Register a new owner-authorized review policy and task acceptance revision */
+        put: operations["registerOwnerReviewPolicy"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/projects/{id}/review-authority/{sourceID}/revoke": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Revoke the active owner review policy source */
+        post: operations["revokeOwnerReviewPolicy"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/projects/{id}/roadmap": {
         parameters: {
             query?: never;
@@ -8321,6 +8356,43 @@ export interface components {
             projectId: string;
             projectName?: string;
         };
+        OwnerReviewPolicy: {
+            acceptance: components["schemas"]["ReviewPolicyAcceptanceClause"][];
+            attentionRules: components["schemas"]["ReviewPolicyAttentionRule"][];
+            deferrals: components["schemas"]["ReviewPolicyDeferralPolicy"][];
+            evidenceProducers: components["schemas"]["ReviewPolicyEvidenceProducer"][];
+            excludedInputs: components["schemas"]["ReviewPolicyEntry"][];
+            mandatoryRules: components["schemas"]["ReviewPolicyEntry"][];
+            ownerId: string;
+            perPrAllowances: components["schemas"]["ReviewPolicyAllowances"];
+            protectedInvariants: components["schemas"]["ReviewPolicyEntry"][];
+            repairBoundaries: components["schemas"]["ReviewPolicyRepairBoundary"][];
+            revision: string;
+            rules: components["schemas"]["ReviewPolicyRuleDefinition"][];
+            sourceId: string;
+            sourceKind: string;
+            supportedInputs: components["schemas"]["ReviewPolicyEntry"][];
+            taskClass: string;
+            version: number;
+        };
+        OwnerReviewPolicyResponse: {
+            revision: components["schemas"]["OwnerReviewPolicyRevision"];
+        };
+        OwnerReviewPolicyRevision: {
+            acceptanceDigest: string;
+            active: boolean;
+            authorization: components["schemas"]["ReviewPolicyAuthorization"];
+            /** Format: date-time */
+            createdAt: string;
+            lineageDigest: string;
+            policy: components["schemas"]["OwnerReviewPolicy"];
+            policyPin: components["schemas"]["ReviewPolicyPin"];
+            previousDigest?: string;
+            projectId: string;
+            /** Format: int64 */
+            sequence: number;
+            sourceId: string;
+        };
         PRAttachmentAccessResponse: {
             allowed: boolean;
             location?: string;
@@ -8576,6 +8648,12 @@ export interface components {
             /** @description The requested paths, relative to the artifact directory. */
             registered: string[];
         };
+        RegisterOwnerReviewPolicyRequest: {
+            authorizationReason: string;
+            /** @description Current policy digest for compare-and-set updates; omit only for the first revision. */
+            expectedPreviousDigest?: string;
+            policy: components["schemas"]["OwnerReviewPolicy"];
+        };
         RegisterPushDeviceRequest: {
             /** @description Human-friendly device label. */
             deviceName?: string;
@@ -8738,6 +8816,73 @@ export interface components {
             state?: "queued" | "running" | "completed" | "recovered" | "interrupted" | "failed";
             turnId?: string;
         };
+        ReviewPolicyAcceptanceClause: {
+            id: string;
+            text: string;
+            textSha256: string;
+        };
+        ReviewPolicyAllowances: {
+            initialFindings?: null | number;
+            initialPackets?: null | number;
+            lateRepairFindingIds?: null | number;
+            lateRepairPackets?: null | number;
+            packetObligations?: null | number;
+            packetSize?: null | number;
+        };
+        ReviewPolicyAttentionRule: {
+            accountableRole: string;
+            id: string;
+            level: string;
+            requiredEvidence: string[];
+            ruleIds: string[];
+            trigger: string;
+        };
+        ReviewPolicyAuthorization: {
+            actor: string;
+            /** Format: date-time */
+            authorizedAt: string;
+            method: string;
+            reason: string;
+        };
+        ReviewPolicyDeferralPolicy: {
+            accountableRole: string;
+            containment: string;
+            expiryEvent: string;
+            id: string;
+            predicate: string;
+            ruleIds: string[];
+        };
+        ReviewPolicyEntry: {
+            id: string;
+            ruleIds?: string[];
+            text: string;
+            textSha256: string;
+        };
+        ReviewPolicyEvidenceProducer: {
+            description: string;
+            id: string;
+            kind: string;
+        };
+        ReviewPolicyPin: {
+            digest: string;
+            ownerId: string;
+            revision: string;
+            sourceId: string;
+            sourceKind: string;
+        };
+        ReviewPolicyRepairBoundary: {
+            forbiddenScopes: string[];
+            id: string;
+            maxChangedLines: number;
+            maxFiles: number;
+            pathPatterns: string[];
+            ruleIds: string[];
+            verification: string;
+        };
+        ReviewPolicyRuleDefinition: {
+            description: string;
+            id: string;
+        };
         ReviewRun: {
             autoInjectReview: boolean;
             batchId: string;
@@ -8769,6 +8914,9 @@ export interface components {
             review: components["schemas"]["ReviewRun"];
             reviewerHandleId: string;
             reviews: components["schemas"]["ReviewRun"][];
+        };
+        RevokeOwnerReviewPolicyRequest: {
+            authorizationReason: string;
         };
         RoadmapAttempt: {
             activityState?: string;
@@ -18612,6 +18760,233 @@ export interface operations {
             };
             /** @description Internal Server Error */
             500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+        };
+    };
+    inspectOwnerReviewPolicy: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Bearer token configured by the daemon owner. */
+                Authorization: string;
+            };
+            path: {
+                /** @description Project identifier (registry key). */
+                id: string;
+                /** @description Owner-selected stable task or policy source identifier. */
+                sourceID: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OwnerReviewPolicyResponse"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Not Implemented */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+        };
+    };
+    registerOwnerReviewPolicy: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Bearer token configured by the daemon owner. */
+                Authorization: string;
+            };
+            path: {
+                /** @description Project identifier (registry key). */
+                id: string;
+                /** @description Owner-selected stable task or policy source identifier. */
+                sourceID: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RegisterOwnerReviewPolicyRequest"];
+            };
+        };
+        responses: {
+            /** @description Created */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OwnerReviewPolicyResponse"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Not Implemented */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+        };
+    };
+    revokeOwnerReviewPolicy: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Bearer token configured by the daemon owner. */
+                Authorization: string;
+            };
+            path: {
+                /** @description Project identifier (registry key). */
+                id: string;
+                /** @description Owner-selected stable task or policy source identifier. */
+                sourceID: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RevokeOwnerReviewPolicyRequest"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OwnerReviewPolicyResponse"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Not Implemented */
+            501: {
                 headers: {
                     [name: string]: unknown;
                 };

@@ -11,6 +11,8 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/envelope"
 	"github.com/aoagents/agent-orchestrator/backend/internal/legacyimport"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
+	"github.com/aoagents/agent-orchestrator/backend/internal/reviewauthority"
+	"github.com/aoagents/agent-orchestrator/backend/internal/reviewcontract"
 	agentsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/agent"
 	"github.com/aoagents/agent-orchestrator/backend/internal/service/agentaccounts"
 	"github.com/aoagents/agent-orchestrator/backend/internal/service/agentauth"
@@ -118,6 +120,35 @@ type ListReportsQuery struct {
 // as the path parameter.
 type ProjectIDParam struct {
 	ID string `path:"id" description:"Project identifier (registry key)."`
+}
+
+// ReviewAuthoritySourceIDParam identifies one owner-registered task/policy source.
+type ReviewAuthoritySourceIDParam struct {
+	SourceID string `path:"sourceID" description:"Owner-selected stable task or policy source identifier."`
+}
+
+// ReviewPolicyOwnerHeader authenticates owner-only policy configuration routes.
+type ReviewPolicyOwnerHeader struct {
+	Authorization string `header:"Authorization" required:"true" description:"Bearer token configured by the daemon owner."`
+}
+
+// RegisterOwnerReviewPolicyRequest registers an explicit v1 owner policy and
+// task acceptance snapshot. It does not enable strict review behavior.
+type RegisterOwnerReviewPolicyRequest struct {
+	Policy                 reviewcontract.Policy `json:"policy" required:"true"`
+	ExpectedPreviousDigest string                `json:"expectedPreviousDigest,omitempty" description:"Current policy digest for compare-and-set updates; omit only for the first revision."`
+	AuthorizationReason    string                `json:"authorizationReason" required:"true"`
+}
+
+// RevokeOwnerReviewPolicyRequest records the reason for revoking a source.
+type RevokeOwnerReviewPolicyRequest struct {
+	AuthorizationReason string `json:"authorizationReason" required:"true"`
+}
+
+// OwnerReviewPolicyResponse returns the current configuration and its
+// authorization and lineage metadata for owner read-back.
+type OwnerReviewPolicyResponse struct {
+	Revision reviewauthority.Revision `json:"revision"`
 }
 
 // DependencyGraphOperationIDParam identifies one durable graph publication.

@@ -24,3 +24,21 @@ func TestAutoReviewRoundOwnerTokenReadsAndValidatesEnvironment(t *testing.T) {
 		}
 	}
 }
+
+func TestReviewPolicyOwnerTokenReadsAndValidatesEnvironment(t *testing.T) {
+	t.Setenv(ReviewPolicyOwnerTokenEnv, "")
+	if token, err := ReviewPolicyOwnerToken(); err != nil || token != "" {
+		t.Fatalf("unset token = %q, err=%v", token, err)
+	}
+	valid := strings.Repeat("p", 32)
+	t.Setenv(ReviewPolicyOwnerTokenEnv, valid)
+	if token, err := ReviewPolicyOwnerToken(); err != nil || token != valid {
+		t.Fatalf("valid token = %q, err=%v", token, err)
+	}
+	for _, invalid := range []string{"short", strings.Repeat("x", 4097), strings.Repeat("x", 31) + "\n"} {
+		t.Setenv(ReviewPolicyOwnerTokenEnv, invalid)
+		if _, err := ReviewPolicyOwnerToken(); err == nil {
+			t.Errorf("token %q should be rejected", invalid)
+		}
+	}
+}

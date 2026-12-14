@@ -79,7 +79,7 @@ func (s *Store) TryInsertAutomaticReviewRun(ctx context.Context, run domain.Revi
 	if run.EvidencePlan != nil {
 		var plan any = run.EvidencePlan
 		if run.StrictPlanDigest != "" {
-			plan = strictEvidence{run.StrictPlanDigest, run.EvidencePlan}
+			plan = strictEvidence{StrictPlanDigest: run.StrictPlanDigest, Plan: run.EvidencePlan}
 		}
 		encoded, err := json.Marshal(plan)
 		if err != nil {
