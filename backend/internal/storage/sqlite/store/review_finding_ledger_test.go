@@ -19,6 +19,8 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 	"github.com/aoagents/agent-orchestrator/backend/internal/reviewcontract"
 	"github.com/aoagents/agent-orchestrator/backend/internal/reviewledger"
+	"github.com/aoagents/agent-orchestrator/backend/internal/service/githubreview"
+	reviewsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/review"
 	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite"
 	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite/sqlitetest"
 )
@@ -819,4 +821,251 @@ func storageTestSpan(id, head string, role reviewcontract.EvidenceRole, line int
 	return reviewcontract.EvidenceReference{ID: id, Kind: reviewcontract.EvidenceSourceSpan, Role: role, HeadSHA: head,
 		Path: "backend/internal/storage/sqlite/store/review_finding_ledger.go", BlobSHA: strings.Repeat("7", 40),
 		StartLine: line, EndLine: line + 2, ContentSHA256: "sha256:" + strings.Repeat("8", 64)}
+}
+
+func TestFullAdmissionCommitsNativeEffectsOnce(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		limit   int
+		handoff string
+	}{
+		{"last round", 1, "round_limit_exhausted"},
+		{"disputed", 2, ""},
+		{"rework", 3, "pending"},
+		{"approval", 3, "not_required"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			limit := tc.limit
+			ctx := context.Background()
+			dir := t.TempDir()
+			s := sqlitetest.MustOpenAt(t, dir)
+			fixture := seedLedgerRun(t, s, "full", "https://github.com/acme/ledger-repo/pull/41", strings.Repeat("a", 40), false)
+			run := &fixture.run
+			run.ID = "strict"
+			run.TriggerSource = domain.ReviewTriggerAuto
+			run.TargetSHA = strings.Repeat("b", 40)
+			run.EvidencePlan.RunID, run.EvidencePlan.TargetSHA = run.ID, run.TargetSHA
+			fixture.authority.RunID, fixture.authority.TargetSHA = run.ID, run.TargetSHA
+			repair := storageTestSpan("repair", run.TargetSHA, reviewcontract.EvidenceRepair, 40)
+			fixture.authority.Policy.RepairBoundaries = []reviewcontract.RepairBoundary{{ID: "local", RuleIDs: []reviewcontract.RuleID{reviewcontract.RuleAcceptanceViolation}, PathPatterns: []string{repair.Path}, MaxFiles: 1, MaxChangedLines: 3, Verification: "verify"}}
+			if err := s.WriteSCMObservation(ctx, domain.PullRequest{URL: run.PRURL, SessionID: run.SessionID, Number: 41, HeadSHA: run.TargetSHA}, nil, nil, nil, nil, ports.ReviewWritePreserve); err != nil {
+				t.Fatal(err)
+			}
+			in := ledgerCommitInput(t, fixture, "", true)
+			in.Body = "raw summary"
+			in.Run.StrictPlanDigest = reviewledger.FullPlanDigest(in)
+			in.Authority.PlanDigest, in.Assessment.PlanDigest = in.Run.StrictPlanDigest, in.Run.StrictPlanDigest
+			f := storageTestFinding()
+			f.RepairAuthorization, f.RepairBoundaryID = reviewcontract.RepairBounded, "local"
+			f.RepairScope = &reviewcontract.RepairScope{Files: []string{repair.Path}, ChangedLines: 1}
+			f.EvidenceIDs = append(f.EvidenceIDs, "repair")
+			advisory := storageTestFinding()
+			advisory.RuleID, advisory.Obligation, advisory.AcceptanceClauseID, advisory.Disposition = reviewcontract.RuleCorrectness, reviewcontract.ObligationOptionalGoal, "", reviewcontract.ApprovalAdvisory
+			advisory.Claim = reviewcontract.SemanticClaim{Title: "Optional polish"}
+			in.Assessment.Findings = []reviewcontract.Finding{f, advisory}
+			in.Assessment.Evidence = append(in.Assessment.Evidence, repair)
+			if tc.handoff == "not_required" {
+				in.Assessment.Findings = []reviewcontract.Finding{advisory}
+			}
+			raw, _ := json.Marshal(in.Assessment)
+			in.Full = &reviewledger.FullRecord{Scope: "full", VerifiedAssessment: reviewcontract.TextDigest(string(raw)), Witnesses: []reviewledger.Witness{{Key: "one", Material: true}, {Key: "two"}}, At: time.Now().UTC(), Reviewer: "reviewer[bot]", Author: "worker[bot]"}
+			if tc.handoff == "not_required" {
+				in.Full.Witnesses = in.Full.Witnesses[1:]
+			}
+			if limit == 2 {
+				in.Full.Witnesses[0].Disputed = true
+			}
+			if _, ok, reason, err := s.TryInsertAutomaticReviewRun(ctx, in.Run, limit, "project"); err != nil || !ok {
+				t.Fatalf("reserve %s %v", reason, err)
+			}
+			if _, err := s.CommitNativeReviewVerdict(ctx, in.Run); err == nil {
+				t.Fatal("legacy bypass")
+			}
+			receipt, replay, err := s.CommitReviewFindingAssessment(ctx, in)
+			if err != nil || replay {
+				t.Fatalf("commit %v replay %v", err, replay)
+			}
+			in.Verdict = "approved"
+			in.Body = "ignored on retry"
+			if again, replay, err := s.CommitReviewFindingAssessment(ctx, in); err != nil || !replay || again != receipt {
+				t.Fatalf("replay %v %v", replay, err)
+			}
+			saved, _, err := s.GetReviewRun(ctx, run.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			legacy := in.Run
+			legacy.StrictPlanDigest = ""
+			legacy.ID = "legacy"
+			if _, ok, _, err := s.TryInsertAutomaticReviewRun(ctx, legacy, 3, "project"); ok || !errors.Is(err, reviewledger.ErrConflict) {
+				t.Fatalf("unsafe rollback %v", err)
+			}
+			if limit == 2 {
+				ledger, _, err := s.GetReviewFindingLedger(ctx, run.PRURL)
+				if err != nil || !ledger.HoldActive || ledger.OwnerRequestRevision != 1 || ledger.CoverageRevision != 0 || saved.Verdict != "" || saved.GithubReviewEvent != "" {
+					t.Fatalf("hold %v %d %d %v", ledger.HoldActive, ledger.OwnerRequestRevision, ledger.CoverageRevision, err)
+				}
+				budget, err := s.GetStoredAutoReviewRoundBudget(ctx, run.PRURL, run.TargetSHA)
+				if err != nil || budget.RoundsUsed != 0 {
+					t.Fatalf("held debit %+v %v", budget, err)
+				}
+				return
+			}
+			if !saved.AutoInjectReview || saved.WorkerHandoff != tc.handoff {
+				t.Errorf("auto-inject=%v handoff=%q, want true and %q", saved.AutoInjectReview, saved.WorkerHandoff, tc.handoff)
+			}
+			db := openRawDB(t, dir)
+			if tc.handoff == "not_required" {
+				if saved.GithubReviewEvent != "APPROVE" || countRows(t, db, "SELECT count(*) FROM pr_review_finding_admission WHERE run_id=?", run.ID) != 0 {
+					t.Fatal("expected approval without reservations")
+				}
+				return
+			}
+			checkRepairReservations(t, db, run.ID, "initial")
+			if saved.GithubReviewEvent != "REQUEST_CHANGES" || strings.Contains(saved.Body, "raw summary") {
+				t.Fatalf("unexpected result %+v %v", saved, err)
+			}
+			feedback, err := s.FullReviewFeedback(ctx, saved)
+			if err != nil || (feedback != "") != (limit > 1) || strings.Contains(feedback, "raw summary") {
+				t.Fatalf("feedback %q %v", feedback, err)
+			}
+			provider := &fullProvider{t: t}
+			deliveries := 0
+			if limit > 1 {
+				withoutController := reviewsvc.New(nil, s, reviewsvc.WithNativeReviewSubmitter(provider))
+				if err := withoutController.ReconcileNativeReviews(ctx, true); err != nil || provider.calls != 0 {
+					t.Fatalf("published before handoff attempt: calls=%d err=%v", provider.calls, err)
+				}
+			}
+			for range 2 {
+				svc := reviewsvc.New(nil, s, reviewsvc.WithNativeReviewSubmitter(provider), reviewsvc.WithNativeReviewHandoff(func(ctx context.Context, r domain.ReviewRun, msg string, admit func(context.Context, bool) error) (string, error) {
+					if err := admit(ctx, false); err != nil {
+						return "", err
+					}
+					if provider.calls != 0 || strings.Contains(msg, "Optional polish") || !strings.Contains(msg, "finding-") || !strings.Contains(msg, "acceptance_violation") {
+						t.Fatalf("unexpected worker feedback %q", msg)
+					}
+					deliveries++
+					return "delivered", nil
+				}))
+				if err := svc.ReconcileNativeReviews(ctx, true); err != nil {
+					t.Fatal(err)
+				}
+				if err := svc.ReconcileNativeReviews(ctx, false); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if provider.calls != 2 || limit == 1 && deliveries != 0 || limit > 1 && deliveries != 1 {
+				t.Fatalf("publication attempts %d deliveries %d", provider.calls, deliveries)
+			}
+			budget, err := s.GetStoredAutoReviewRoundBudget(ctx, run.PRURL, run.TargetSHA)
+			if err != nil || budget.RoundsUsed != 1 || budget.NeedsHuman != (limit == 1) {
+				t.Fatalf("budget %+v %v", budget, err)
+			}
+			if limit == 3 {
+				checkLateFallback(t, s, in, db)
+			}
+		})
+	}
+}
+
+type fullProvider struct {
+	t     *testing.T
+	calls int
+	body  string
+}
+
+func (p *fullProvider) Validate(context.Context, githubreview.Request) (githubreview.Target, error) {
+	return githubreview.Target{Author: "worker[bot]", Reviewer: "reviewer[bot]"}, nil
+}
+func (p *fullProvider) Submit(ctx context.Context, r githubreview.Request) (githubreview.Result, error) {
+	if err := r.BeforePost(ctx); err != nil {
+		return githubreview.Result{}, err
+	}
+	p.calls++
+	if len(r.Comments) != 0 || !strings.Contains(r.Body, "Optional polish") || r.Event != githubreview.EventRequestChanges {
+		p.t.Fatal("wrong provider projection")
+	}
+	if p.calls == 1 {
+		p.body = r.Body
+		return githubreview.Result{}, githubreview.ErrReviewLookupUncertain
+	}
+	if r.Body != p.body {
+		p.t.Fatal("provider payload changed on retry")
+	}
+	return githubreview.Result{ID: "42", State: domain.GithubReviewStateChangesRequested, CommitSHA: r.ExpectedHeadSHA, Author: r.ExpectedReviewer}, nil
+}
+
+func checkRepairReservations(t *testing.T, db *sql.DB, runID, group string) {
+	t.Helper()
+	for _, allowance := range []string{group + "-packet", group + "-id"} {
+		if n := countRows(t, db, "SELECT count(*) FROM pr_review_finding_admission WHERE run_id=? AND allowance_id=?", runID, allowance); n != 1 {
+			t.Errorf("%s reservations after replay = %d, want 1", allowance, n)
+		}
+	}
+}
+
+func checkLateFallback(t *testing.T, s *sqlite.Store, in reviewledger.CommitInput, db *sql.DB) {
+	t.Helper()
+	ctx := context.Background()
+	one := 1
+	in.Authority.Policy.PerPRAllowances = reviewcontract.Allowances{LateRepairPackets: &one, LateRepairFindingIDs: &one}
+	pin, err := in.Authority.Policy.Pin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	in.Assessment.Policy, in.CurrentPolicyDigest = pin, pin.Digest
+	in.Assessment.Findings[0].RepairAuthorization = reviewcontract.RepairLateBounded
+	for i, next := range []string{"c", "d"} {
+		// A published repair spends the allowance even with worker injection off.
+		in.AutoInjectReview = i != 0
+		l, _, err := s.GetReviewFindingLedger(ctx, in.Run.PRURL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, f := range l.Findings {
+			if f.State == reviewledger.StateOpen {
+				in.Authority.PriorFindings = []reviewcontract.PriorFindingAuthority{{ID: f.ID, Disposition: f.Disposition, RuleID: f.RuleID}}
+				in.Assessment.Prior = []reviewcontract.PriorFinding{{ID: f.ID, Transition: reviewcontract.PriorResolved, Reason: "verified previous repair", EvidenceIDs: []string{"output"}}}
+			}
+		}
+		id, head := "later-"+next, strings.Repeat(next, 40)
+		in.Run.ID, in.Run.TargetSHA = id, head
+		in.Run.EvidencePlan.RunID, in.Run.EvidencePlan.TargetSHA = id, head
+		in.Authority.RunID, in.Authority.TargetSHA = id, head
+		in.Assessment.RunID, in.Assessment.TargetSHA = id, head
+		for j := range in.Assessment.Evidence {
+			in.Assessment.Evidence[j].HeadSHA = head
+			in.Assessment.Evidence[j].StartLine += 5
+			in.Assessment.Evidence[j].EndLine += 5
+		}
+		in.Full.Witnesses[0].Key = next
+		in.ExpectedRevision, in.CoverageRevision = l.Revision, l.CoverageRevision+1
+		in.Run.StrictPlanDigest = reviewledger.FullPlanDigest(in)
+		in.Authority.PlanDigest, in.Assessment.PlanDigest = in.Run.StrictPlanDigest, in.Run.StrictPlanDigest
+		data, _ := json.Marshal(in.Assessment)
+		in.Full.VerifiedAssessment = reviewcontract.TextDigest(string(data))
+		if err := s.WriteSCMObservation(ctx, domain.PullRequest{URL: in.Run.PRURL, SessionID: in.Run.SessionID, Number: 41, HeadSHA: head}, nil, nil, nil, nil, ports.ReviewWritePreserve); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok, reason, err := s.TryInsertAutomaticReviewRun(ctx, in.Run, 3, "project"); err != nil || !ok {
+			t.Fatalf("admission %v %v", reason, err)
+		}
+		for attempt := range 2 {
+			if _, replayed, err := s.CommitReviewFindingAssessment(ctx, in); err != nil || replayed != (attempt == 1) {
+				t.Fatalf("commit %v replay %v", err, replayed)
+			}
+		}
+		got, _, err := s.GetReviewRun(ctx, id)
+		if i == 0 {
+			checkRepairReservations(t, db, id, "late")
+		}
+		if err != nil || i == 0 && (got.WorkerHandoff != "disabled" || got.AutoInjectReview) || i == 1 && got.Verdict != "" {
+			t.Fatalf("round %d %v %s %s", i, err, got.WorkerHandoff, got.Verdict)
+		}
+		budget, err := s.GetStoredAutoReviewRoundBudget(ctx, in.Run.PRURL, head)
+		if err != nil || budget.RoundsUsed != 2 {
+			t.Fatalf("round %d budget %+v %v", i, budget, err)
+		}
+	}
 }

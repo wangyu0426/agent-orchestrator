@@ -163,10 +163,24 @@ func nativeTargetInvalid(err error) bool {
 		errors.Is(err, githubreview.ErrStaleHead) || errors.Is(err, githubreview.ErrClosedPR)
 }
 
-func (s *Service) publicationRequest(run domain.ReviewRun, pr domain.PullRequest) (githubreview.Request, error) {
+func (s *Service) strictFeedback(ctx context.Context, run domain.ReviewRun) (string, error) {
+	reader, ok := s.store.(interface {
+		FullReviewFeedback(context.Context, domain.ReviewRun) (string, error)
+	})
+	if !ok {
+		return "", ErrInvalid
+	}
+	return reader.FullReviewFeedback(ctx, run)
+}
+
+func (s *Service) publicationRequest(ctx context.Context, run domain.ReviewRun, pr domain.PullRequest) (githubreview.Request, error) {
 	req := githubreview.Request{RunID: run.ID, PRURL: run.PRURL, ExpectedHeadSHA: run.TargetSHA, PRAuthor: pr.Author,
 		ExpectedReviewer: run.GithubReviewExpectedActor, ExpectedAuthor: run.GithubReviewPRAuthor,
 		Event: run.GithubReviewEvent, Body: run.Body}
+	if run.StrictPlanDigest != "" {
+		_, err := s.strictFeedback(ctx, run)
+		return req, err
+	}
 	if run.GithubReviewEvent == "" {
 		// Pre-upgrade degraded runs have their summary but no exact publication
 		// payload. Revalidate before delivering the saved findings.
@@ -196,9 +210,14 @@ func (s *Service) reconcilePublication(ctx context.Context, store nativeReviewSt
 	var result githubreview.Result
 	if err == nil {
 		var req githubreview.Request
-		req, err = s.publicationRequest(*run, pr)
+		req, err = s.publicationRequest(ctx, *run, pr)
 		if err == nil {
 			req.BeforePost = func(ctx context.Context) error {
+				if run.StrictPlanDigest != "" {
+					if _, err := s.strictFeedback(ctx, *run); err != nil {
+						return err
+					}
+				}
 				_, err := s.nativeTarget(ctx, *run)
 				return err
 			}
@@ -284,7 +303,7 @@ func (s *Service) reconcileHandoff(ctx context.Context, store nativeReviewStore,
 	if err != nil {
 		return err
 	}
-	req, err := s.publicationRequest(*run, pr)
+	req, err := s.publicationRequest(ctx, *run, pr)
 	if err == nil {
 		_, err = s.nativeReviewer.Validate(ctx, req)
 	}
@@ -296,14 +315,26 @@ func (s *Service) reconcileHandoff(ctx context.Context, store nativeReviewStore,
 		_, err = setState(ctx, state, false)
 		return err
 	}
+	feedback := run.Body
+	if run.StrictPlanDigest != "" {
+		feedback, err = s.strictFeedback(ctx, *run)
+		if err != nil || feedback == "" {
+			return ErrInvalid
+		}
+	}
 	var message strings.Builder
 	fmt.Fprintf(&message, "[AO review] Changes requested for %s at %s. Verify the PR is still open at this head before applying the required changes. Push the fix for re-review. The final merge decision is human-owned.\n\n%s",
-		run.PRURL, run.TargetSHA, domain.SanitizeControlChars(run.Body))
+		run.PRURL, run.TargetSHA, domain.SanitizeControlChars(feedback))
 	for _, comment := range req.Comments {
 		fmt.Fprintf(&message, "\n\n%s:%d (%s)\n%s", domain.SanitizeControlChars(comment.Path),
 			comment.Line, comment.Side, domain.SanitizeControlChars(comment.Body))
 	}
 	state, err := s.handoff(ctx, *run, message.String(), func(ctx context.Context, terminal bool) error {
+		if run.StrictPlanDigest != "" {
+			if _, err := s.strictFeedback(ctx, *run); err != nil {
+				return err
+			}
+		}
 		next := run.WorkerHandoff
 		if terminal {
 			next = handoffUnconfirmed
@@ -350,7 +381,14 @@ func (s *Service) ReconcileNativeReviews(ctx context.Context, publication bool) 
 		current, found, err := s.store.GetReviewRun(ctx, run.ID)
 		if err == nil && found {
 			attemptCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-			err = reconcile(attemptCtx, store, &current)
+			strictPublication := publication && current.StrictPlanDigest != ""
+			if strictPublication && current.WorkerHandoff == handoffPending {
+				err = s.reconcileHandoff(attemptCtx, store, &current)
+			}
+			// Pending means no attempt or durable deferral was recorded.
+			if err == nil && (!strictPublication || current.WorkerHandoff != handoffPending) {
+				err = reconcile(attemptCtx, store, &current)
+			}
 			cancel()
 		}
 		unlock()

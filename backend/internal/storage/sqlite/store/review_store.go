@@ -283,6 +283,9 @@ func (s *Store) UpdateReviewRunResult(ctx context.Context, id string, status dom
 		} else if !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
+		if run.StrictPlanDigest != "" && verdict != "" {
+			return fmt.Errorf("strict assessment required")
+		}
 		n, err := q.UpdateReviewRunResult(ctx, gen.UpdateReviewRunResultParams{
 			Status: status, Verdict: verdict, Body: body, GithubReviewID: githubReviewID,
 			AutoInjectReview: autoInjectReview, ID: id,
@@ -342,6 +345,9 @@ func (s *Store) UpdateReviewRunOutcome(ctx context.Context, id string, status do
 			run = reviewRunFromRow(row)
 		} else if !errors.Is(err, sql.ErrNoRows) {
 			return err
+		}
+		if run.StrictPlanDigest != "" && verdict != "" {
+			return fmt.Errorf("strict assessment required")
 		}
 		n, err := q.UpdateReviewRunOutcome(ctx, gen.UpdateReviewRunOutcomeParams{
 			Status: status, Verdict: verdict, Body: body, GithubReviewID: githubReviewID,
@@ -626,9 +632,17 @@ func reviewRunFromRow(r gen.ReviewRun) domain.ReviewRun {
 		AutoInjectReview:               r.AutoInjectReview,
 	}
 	if r.ReviewEvidenceJson != "" {
-		var plan domain.ReviewEvidencePlan
-		if json.Unmarshal([]byte(r.ReviewEvidenceJson), &plan) == nil {
-			run.EvidencePlan = &plan
+		var envelope strictEvidence
+		raw := []byte(r.ReviewEvidenceJson)
+		if json.Unmarshal(raw, &envelope) == nil {
+			if envelope.StrictPlanDigest != "" {
+				run.StrictPlanDigest, run.EvidencePlan = envelope.StrictPlanDigest, envelope.Plan
+			} else {
+				var plan domain.ReviewEvidencePlan
+				if json.Unmarshal(raw, &plan) == nil {
+					run.EvidencePlan = &plan
+				}
+			}
 		}
 	}
 	return run
@@ -726,6 +740,9 @@ func (s *Store) CommitNativeReviewVerdict(ctx context.Context, run domain.Review
 			return err
 		}
 		stored := reviewRunFromRow(row)
+		if stored.StrictPlanDigest != "" {
+			return fmt.Errorf("strict assessment required")
+		}
 		n, err := q.CommitNativeReviewVerdict(ctx, gen.CommitNativeReviewVerdictParams{
 			ID: run.ID, Verdict: run.Verdict, Body: run.Body, Fingerprint: run.GithubReviewRequestFingerprint,
 			GithubReviewEvent: run.GithubReviewEvent, GithubReviewComments: run.GithubReviewComments,

@@ -86,6 +86,8 @@ type ReviewRun struct {
 	PRURL         string              `json:"prUrl"`
 	// TargetSHA is the PR head commit this pass reviewed.
 	TargetSHA string `json:"targetSha"`
+	// StrictPlanDigest pins full assessment authority for an automatic native run.
+	StrictPlanDigest string `json:"-"`
 	// EvidencePlan pins the immutable source snapshot used by this run. It is
 	// persisted with the run but is not exposed through review APIs.
 	EvidencePlan *ReviewEvidencePlan `json:"-"`

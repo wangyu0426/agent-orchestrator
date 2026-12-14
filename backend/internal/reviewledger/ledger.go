@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/reviewcontract"
@@ -181,6 +182,7 @@ type Transition struct {
 
 // CommitInput joins a strict review result with the server-authoritative run context.
 type CommitInput struct {
+	Full                     *FullRecord
 	Run                      domain.ReviewRun
 	Authority                reviewcontract.RunAuthority
 	Assessment               *reviewcontract.Assessment
@@ -204,6 +206,7 @@ type CommitInput struct {
 
 // Prepared contains the validated ledger/result rows to write in one transaction.
 type Prepared struct {
+	Decision             FullDecision
 	Key                  Key
 	RunID                string
 	Actor                string
@@ -237,6 +240,19 @@ type Prepared struct {
 // those are checked for a new commit, while a replay of an accepted packet
 // must return its original receipt after later repository changes.
 func SubmissionDigest(in CommitInput) (string, error) {
+	if in.Full != nil {
+		// Only recorded authority and assessment inputs participate in strict replay.
+		raw, err := json.Marshal(struct {
+			Plan       string
+			Assessment *reviewcontract.Assessment
+			Record     *FullRecord
+			Inject     bool
+		}{FullPlanDigest(in), in.Assessment, in.Full, in.AutoInjectReview})
+		if err != nil {
+			return "", fmt.Errorf("encode full review identity: %w", err)
+		}
+		return DigestPayload(raw), nil
+	}
 	identity := struct {
 		RunID             string
 		ReviewID          string
@@ -281,6 +297,27 @@ func SubmissionDigest(in CommitInput) (string, error) {
 // never by the reviewer. The returned payload can be committed atomically with
 // the existing review-run result.
 func Prepare(current Ledger, in CommitInput) (Prepared, error) {
+	if in.Full != nil || in.Run.StrictPlanDigest != "" {
+		return Prepared{}, ErrInvalid
+	}
+	return prepare(current, in, Usage{})
+}
+
+// EvaluateFull is also the offline shadow entry point. It has no effect dependencies.
+func EvaluateFull(current Ledger, in CommitInput, usage Usage) (Prepared, error) {
+	if err := checkRecord(current, in, usage); err != nil {
+		return Prepared{}, err
+	}
+	in.Verdict = ""
+	var err error
+	in.RequestDigest, err = SubmissionDigest(in)
+	if err != nil {
+		return Prepared{}, err
+	}
+	return prepare(current, in, usage)
+}
+
+func prepare(current Ledger, in CommitInput, usage Usage) (Prepared, error) {
 	if in.Run.ID == "" || in.Run.TargetSHA == "" || !validDigest(in.RequestDigest) || in.CoverageRevision < 1 {
 		return Prepared{}, fmt.Errorf("%w: run, target, request digest and coverage revision are required", ErrInvalid)
 	}
@@ -358,7 +395,12 @@ func Prepare(current Ledger, in CommitInput) (Prepared, error) {
 			}
 			return Prepared{}, fmt.Errorf("%w: reviewer supplied an ID that was not issued by the daemon", ErrInvalid)
 		}
-		id, err := newFindingID()
+		var id string
+		if in.Full != nil {
+			id = "finding-" + DigestPayload([]byte(fmt.Sprintf("%s/%d", in.Run.ID, i)))[:32]
+		} else {
+			id, err = newFindingID()
+		}
 		if err != nil {
 			return Prepared{}, fmt.Errorf("issue finding id: %w", err)
 		}
@@ -372,10 +414,14 @@ func Prepare(current Ledger, in CommitInput) (Prepared, error) {
 		}
 		assigned[i] = id
 	}
-	if err := reviewcontract.ValidateAssessment(in.Authority, assessment); err != nil {
+	validate := reviewcontract.ValidateAssessment
+	if in.Full != nil {
+		validate = reviewcontract.ValidateFullAssessment
+	}
+	if err := validate(in.Authority, assessment); err != nil {
 		return Prepared{}, fmt.Errorf("%w: %w", ErrInvalid, err)
 	}
-	if !hasHold(assessment) {
+	if in.Full == nil && !hasHold(assessment) {
 		sub := reviewcontract.Submission{RunID: in.Run.ID, Verdict: in.Verdict, Assessment: assessment}
 		if err := sub.Validate(map[string]reviewcontract.RunAuthority{in.Run.ID: in.Authority}); err != nil {
 			return Prepared{}, fmt.Errorf("%w: %w", ErrInvalid, err)
@@ -419,6 +465,11 @@ func Prepare(current Ledger, in CommitInput) (Prepared, error) {
 		evidenceJSON, _ := evidenceJSON(assessment.Evidence, f.EvidenceIDs)
 		if f.PriorID == "" {
 			state := stateForDisposition(f.Disposition)
+			var expiry string
+			if in.Full != nil && f.Disposition == reviewcontract.ApprovalAdvisory && f.Deferrability == reviewcontract.DeferralAllowed {
+				state = StateDeferred
+				expiry = in.Full.Witnesses[i].ExpiresAt.UTC().Format(time.RFC3339Nano)
+			}
 			findings[f.ID] = Finding{
 				ID: f.ID, RuleID: f.RuleID, Origin: f.Origin, State: state, Disposition: f.Disposition,
 				FindingJSON: string(findingJSON), EvidenceJSON: evidenceJSON, PreviousFindingID: "",
@@ -428,7 +479,7 @@ func Prepare(current Ledger, in CommitInput) (Prepared, error) {
 				LatestPolicyRevision: in.Authority.Policy.Revision, LatestPolicyDigest: assessment.Policy.Digest,
 				DeferralPolicyID: f.DeferralPolicyID, DeferralPredicate: f.DeferralPredicate,
 				DeferralContainment: f.Containment, DeferralExpiry: f.DeferralExpiry,
-				DeferralAccountableRole: f.AccountableRole,
+				DeferralAccountableRole: f.AccountableRole, DeferralExpiresAt: expiry,
 			}
 			prepared.Transitions = append(prepared.Transitions, Transition{Kind: "new", FindingID: f.ID, ToState: state, EvidenceJSON: evidenceJSON, PayloadJSON: string(findingJSON)})
 			continue
@@ -516,10 +567,29 @@ func Prepare(current Ledger, in CommitInput) (Prepared, error) {
 			prepared.HoldActive, prepared.HoldReason = true, current.HoldReason
 		}
 	}
+	if in.Full != nil {
+		d := decide(current, in, assessment, prepared, usage)
+		prepared.Decision = d
+		prepared.DecisionBasisJSON = marshalString(struct {
+			Authority  reviewcontract.RunAuthority
+			Submitted  *reviewcontract.Assessment
+			AutoInject bool
+			Record     *FullRecord
+			Decision   FullDecision
+			Usage      Usage
+		}{in.Authority, in.Assessment, in.AutoInjectReview, in.Full, d, usage})
+		prepared.Verdict = string(d.Verdict)
+		prepared.HoldActive = d.Verdict == ""
+		prepared.HoldReason = d.Reason
+	}
 	if prepared.HoldActive {
 		prepared.Status, prepared.Verdict = "held", ""
 	}
 	for i := range prepared.Transitions {
+		if in.Full != nil {
+			prepared.Transitions[i].ID = fmt.Sprintf("full-%s-%d", in.Run.ID, i)
+			continue
+		}
 		prepared.Transitions[i].ID, err = newTransitionID()
 		if err != nil {
 			return Prepared{}, fmt.Errorf("issue finding transition id: %w", err)
