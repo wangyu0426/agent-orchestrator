@@ -279,10 +279,16 @@ policy membership. It does not decide whether a rule semantically applies,
 whether a guard is sufficient, whether harm is material, whether a repair is
 correct, or what the AO verdict should be. Those remain reviewer judgments.
 
-The package has no runtime callers in this slice. The live submit route,
-generated OpenAPI schema, frontend client, persistence, verdict selection,
-automatic dispatch, routing, and external human feedback behavior are
-unchanged. A follow-up activation must add the optional assessment to both
+The new `reviewledger` reducer and SQLite store methods provide dormant durable
+per-PR findings, append-only transitions, compare-and-swap revisions, non-verdict
+holds, grouped owner decisions, and unique allowance reservations. Legacy
+review history remains explicitly unknown unless it can be established from
+stored review facts. These methods use synthetic plans in tests and are not
+called by the live review path.
+
+The live submit route, generated OpenAPI schema, frontend client, verdict
+selection, automatic dispatch, routing, and external human feedback behavior
+are unchanged. A follow-up activation must add the optional assessment to both
 single and batch items at the current submit API, validate it against the
 server-issued run authority, persist the effective mode and pins on the run,
 and regenerate `backend/internal/httpd/apispec/openapi.yaml` and
