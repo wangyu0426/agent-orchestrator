@@ -212,6 +212,19 @@ func TestCueCommandPreservesNativeEvalEOFAndOptionBehavior(t *testing.T) {
 					if _, err := svc.RunCueCommand(ctx, RunCueCommandInput{ProjectID: "project", Command: tc.command}); err != nil {
 						t.Fatal(err)
 					}
+					if shell == "fish" && tc.name == "EOF backslash" {
+						got, err := os.ReadFile(filepath.Join(home, "output"))
+						if err != nil || string(got) != want {
+							t.Fatalf("native %s output before cancelling continuation = %q, error = %v, want %q", shell, got, err, want)
+						}
+						// A trailing backslash intentionally leaves Fish in its native
+						// interactive continuation state. Cancel it before probing that
+						// the shell remains usable; otherwise the probe becomes part of
+						// the unfinished command and is never executed independently.
+						if _, err := io.WriteString(rt.terminal, "\x03"); err != nil {
+							t.Fatal(err)
+						}
+					}
 					if _, err := io.WriteString(rt.terminal, "printf checked > checked\r"); err != nil {
 						t.Fatal(err)
 					}
