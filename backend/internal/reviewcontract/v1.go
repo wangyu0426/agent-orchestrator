@@ -950,6 +950,17 @@ func containsRule(ids []RuleID, target RuleID) bool {
 
 // ValidateAssessment checks an assessment against server-issued run authority.
 func ValidateAssessment(authority RunAuthority, assessment *Assessment) error {
+	return validateAssessment(authority, assessment, false)
+}
+
+// ValidateFullAssessment validates proposals for the full ledger reducer only.
+// The reducer must still verify prior obligations and covered regression baselines
+// before granting ordinary repair authority outside the first pass.
+func ValidateFullAssessment(authority RunAuthority, assessment *Assessment) error {
+	return validateAssessment(authority, assessment, true)
+}
+
+func validateAssessment(authority RunAuthority, assessment *Assessment, full bool) error {
 	if authority.Mode != RunModeLegacy && authority.Mode != RunModeStrict {
 		return invalid(CodeAuthorityMismatch, "run.mode", "mode must be selected by the server before launch")
 	}
@@ -1007,7 +1018,7 @@ func ValidateAssessment(authority RunAuthority, assessment *Assessment) error {
 	if err := validateCoverage(authority.RequiredCoverage, assessment.TargetSHA, assessment, refs); err != nil {
 		return err
 	}
-	if err := validateFindings(authority.Policy, assessment, refs); err != nil {
+	if err := validateFindings(authority.Policy, assessment, refs, full); err != nil {
 		return err
 	}
 	if assessment.Completion == CompletionComplete && assessment.Consistency != ConsistencyChecked && !hasHold(assessment.Findings) {
@@ -1217,7 +1228,7 @@ func validateCoverage(required []string, targetSHA string, assessment *Assessmen
 	return nil
 }
 
-func validateFindings(policy Policy, assessment *Assessment, refs map[string]EvidenceReference) error {
+func validateFindings(policy Policy, assessment *Assessment, refs map[string]EvidenceReference, full bool) error {
 	selected := policy.selectedRules()
 	seen := map[string]struct{}{}
 	lateRepairFindingIDs := 0
@@ -1262,6 +1273,10 @@ func validateFindings(policy Policy, assessment *Assessment, refs map[string]Evi
 		}
 		if err := validateDisposition(policy, assessment.TargetSHA, finding, refs, p); err != nil {
 			return err
+		}
+		ledgerCheck := full && (finding.PriorID != "" || finding.RuleID == RuleRegression)
+		if finding.RepairAuthorization == RepairBounded && finding.Origin != OriginFirstPass && !ledgerCheck {
+			return invalid(CodeAuthorityMismatch, p+".repairAuthorization", "ordinary bounded repair requires a first-pass finding or full ledger evaluation")
 		}
 	}
 	if lateRepairFindingIDs > 0 && (policy.PerPRAllowances.LateRepairFindingIDs == nil || lateRepairFindingIDs > *policy.PerPRAllowances.LateRepairFindingIDs) {
@@ -1451,9 +1466,6 @@ func validateDisposition(policy Policy, targetSHA string, finding Finding, refs 
 		}
 		if finding.RepairAuthorization == RepairLateBounded && (policy.PerPRAllowances.LateRepairFindingIDs == nil || *policy.PerPRAllowances.LateRepairFindingIDs <= 0) {
 			return invalid(CodeAuthorityMismatch, p+".repairAuthorization", "late repair is unavailable without a positive owner-configured finding-ID allowance")
-		}
-		if finding.RepairAuthorization == RepairBounded && finding.Origin != OriginFirstPass && finding.PriorID == "" && finding.RuleID != RuleRegression {
-			return invalid(CodeAuthorityMismatch, p+".repairAuthorization", "ordinary bounded repair requires a first pass, prior ID or paired regression")
 		}
 		if finding.RepairAuthorization == RepairLateBounded && finding.Origin != OriginLateDiscovery && finding.Origin != OriginDemonstratedRepeat && finding.Origin != OriginUnknown {
 			return invalid(CodeAuthorityMismatch, p+".repairAuthorization", "late repair applies only to late, repeated, or unknown-origin findings")

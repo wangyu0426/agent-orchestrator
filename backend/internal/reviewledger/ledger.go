@@ -414,7 +414,11 @@ func prepare(current Ledger, in CommitInput, usage Usage) (Prepared, error) {
 		}
 		assigned[i] = id
 	}
-	if err := reviewcontract.ValidateAssessment(in.Authority, assessment); err != nil {
+	validate := reviewcontract.ValidateAssessment
+	if in.Full != nil {
+		validate = reviewcontract.ValidateFullAssessment
+	}
+	if err := validate(in.Authority, assessment); err != nil {
 		return Prepared{}, fmt.Errorf("%w: %w", ErrInvalid, err)
 	}
 	if in.Full == nil && !hasHold(assessment) {

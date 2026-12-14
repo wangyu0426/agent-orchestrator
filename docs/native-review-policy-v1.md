@@ -157,7 +157,9 @@ target spans and a paired comparison with the same input, oracle, fixture, and
 environment digests. A `paired_static` comparison uses those pinned spans and
 digests without a producer receipt. A `trusted_observation_pair` also binds to
 a policy-approved producer receipt over that exact comparison. `bounded_local`
-repair applies to first-pass findings, retained IDs and supported regressions; `late_bounded_local` requires a
+repair applies to first-pass findings in ordinary submissions. Only full
+evaluation can extend it to verified prior obligations or paired regressions
+against a covered ledger baseline. `late_bounded_local` requires a
 late-discovery, demonstrated-repeat, or unknown origin and the configured
 finding-ID allowance. Origin truth remains server-owned and is not inferred by
 this validator. A regression may omit the

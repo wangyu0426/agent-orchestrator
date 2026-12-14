@@ -201,6 +201,13 @@ func TestFullRegressionRequiresCoveredBaseline(t *testing.T) {
 	f.EvidenceIDs = append(f.EvidenceIDs, "before")
 	in.Assessment.Evidence = append(in.Assessment.Evidence, ledgerTestSpan("before", baseline, c.EvidenceBranch, 20))
 	pinFull(t, &in)
+	// Paired evidence alone cannot authorize an ordinary late repair.
+	ordinary := in
+	ordinary.Full, ordinary.Run.StrictPlanDigest, ordinary.Verdict = nil, "", "changes_requested"
+	_, err := Prepare(Ledger{Revision: 1}, ordinary)
+	require.ErrorIs(t, err, ErrInvalid)
+	require.Equal(t, c.CodeAuthorityMismatch, c.ErrorCode(err))
+
 	l := Ledger{Revision: 1, CoverageRevision: 1, TargetSHA: baseline}
 	p, err := EvaluateFull(l, in, Usage{RoundsLeft: 2})
 	require.NoError(t, err)
