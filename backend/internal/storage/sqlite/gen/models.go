@@ -721,6 +721,7 @@ type PRReviewFindingAdmission struct {
 	PolicyDigest    string
 	PacketDigest    string
 	State           string
+	LedgerRevision  int64
 	CreatedAt       time.Time
 }
 
@@ -730,6 +731,7 @@ type PRReviewFindingDecisionRequest struct {
 	Repository        string
 	PRNumber          int64
 	RequestRevision   int64
+	ExpectedRevision  int64
 	LedgerRevision    int64
 	TargetSha         string
 	PolicyOwnerID     string

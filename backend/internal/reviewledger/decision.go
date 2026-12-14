@@ -27,6 +27,7 @@ type DecisionRequestInput struct {
 // DecisionRequest is the persisted identity and membership of a grouped request.
 type DecisionRequest struct {
 	Revision          int64
+	ExpectedRevision  int64
 	LedgerRevision    int64
 	FindingIDs        []string
 	TargetSHA         string
@@ -44,9 +45,6 @@ type DecisionRequest struct {
 func PrepareDecisionRequest(current Ledger, in DecisionRequestInput) (DecisionRequest, error) {
 	if err := currentLineage(current, in.ExpectedRevision, in.TargetSHA, in.PolicyOwnerID, in.PolicyRevision, in.PolicyDigest, in.CoverageRevision, in.PlanDigest); err != nil {
 		return DecisionRequest{}, err
-	}
-	if current.FindingsTruncated {
-		return DecisionRequest{}, fmt.Errorf("%w: stored ledger exceeds the bounded owner-decision context", ErrInvalid)
 	}
 	if len(in.Payload) == 0 || len(in.Payload) > 256*1024 {
 		return DecisionRequest{}, fmt.Errorf("%w: grouped owner request payload is empty or exceeds 256 KiB", ErrInvalid)
@@ -66,7 +64,8 @@ func PrepareDecisionRequest(current Ledger, in DecisionRequestInput) (DecisionRe
 		return DecisionRequest{}, fmt.Errorf("%w: decision basis: %w", ErrInvalid, err)
 	}
 	return DecisionRequest{
-		Revision: current.OwnerRequestRevision + 1, LedgerRevision: current.Revision + 1, FindingIDs: findingIDs,
+		Revision: current.OwnerRequestRevision + 1, ExpectedRevision: current.Revision,
+		LedgerRevision: current.Revision + 1, FindingIDs: findingIDs,
 		TargetSHA: in.TargetSHA, PolicyOwnerID: in.PolicyOwnerID, PolicyRevision: in.PolicyRevision,
 		PolicyDigest: in.PolicyDigest, CoverageRevision: in.CoverageRevision, PlanDigest: in.PlanDigest,
 		PayloadDigest: payloadDigest(in.Payload), PayloadJSON: string(in.Payload), DecisionBasisJSON: basis,
@@ -359,6 +358,10 @@ func payloadDigest(payload []byte) string {
 
 // DigestPayload returns the lowercase SHA-256 digest used for grouped owner request identity.
 func DigestPayload(payload []byte) string { return payloadDigest(payload) }
+
+// NormalizeDecisionBasisJSON canonicalizes a grouped owner request's decision
+// basis for exact replay comparison.
+func NormalizeDecisionBasisJSON(raw string) (string, error) { return normalizeObjectJSON(raw) }
 
 // NewID creates an opaque daemon-side identifier for a ledger record.
 func NewID(prefix string) (string, error) { return randomID(prefix) }

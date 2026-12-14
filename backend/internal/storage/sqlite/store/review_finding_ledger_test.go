@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -181,6 +182,7 @@ func TestDecisionHistoryAndAllowanceReservationUseLedgerCAS(t *testing.T) {
 	}
 	second := reservation
 	second.ReservationID, second.Ordinal, second.ExpectedRevision = "packet-reservation-2", 2, ledger.Revision
+	second.PacketDigest = strings.Repeat("f", 64)
 	if _, _, err := s.ReserveReviewFindingAdmission(ctx, fixture.run.PRURL, second); err != nil {
 		t.Fatalf("second configured use: %v", err)
 	}
@@ -193,11 +195,280 @@ func TestDecisionHistoryAndAllowanceReservationUseLedgerCAS(t *testing.T) {
 	independentAllowance.AllowanceID = "other-allowance"
 	independentAllowance.Ordinal = 1
 	independentAllowance.ConfiguredLimit = 1
-	independentAllowance.PacketDigest = strings.Repeat("e", 64)
+	independentAllowance.PacketDigest = reservation.PacketDigest
 	independentAllowance.ExpectedRevision = ledger.Revision
 	if got, replay, err := s.ReserveReviewFindingAdmission(ctx, fixture.run.PRURL, independentAllowance); err != nil || replay ||
 		got.AllowanceID != independentAllowance.AllowanceID || got.Ordinal != 1 {
 		t.Fatalf("independent allowance ordinal: %+v replay=%v err=%v", got, replay, err)
+	}
+}
+
+func TestReviewFindingAdmissionIdentityAndReplaySurviveRestart(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	s, err := sqlitetest.Open(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+	fixture := seedLedgerRun(t, s, "admission-replay", "https://github.com/acme/ledger-repo/pull/41", strings.Repeat("a", 40), false)
+	commit := ledgerCommitInput(t, fixture, "changes_requested", false)
+	commit.Assessment.Findings = []reviewcontract.Finding{storageTestFinding()}
+	if _, _, err := s.CommitReviewFindingAssessment(ctx, commit); err != nil {
+		t.Fatal(err)
+	}
+	ledger, _, err := s.GetReviewFindingLedger(ctx, fixture.run.PRURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reservation := reviewledger.AdmissionInput{ReservationID: "packet-reservation-a", AllowanceID: "late-packet",
+		Ordinal: 1, ConfiguredLimit: 4, RunID: fixture.run.ID, TargetSHA: ledger.TargetSHA, CurrentHeadSHA: ledger.TargetSHA,
+		PolicyOwnerID: ledger.PolicyOwnerID, PolicyRevision: ledger.PolicyRevision, PolicyDigest: ledger.PolicyDigest,
+		CoverageRevision: ledger.CoverageRevision, PlanDigest: ledger.PlanDigest,
+		PacketDigest: strings.Repeat("d", 64), ExpectedRevision: ledger.Revision}
+	var wg sync.WaitGroup
+	admissions := make([]reviewledger.Admission, 2)
+	replays := make([]bool, 2)
+	errs := make([]error, 2)
+	for i := range admissions {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			admissions[i], replays[i], errs[i] = s.ReserveReviewFindingAdmission(ctx, fixture.run.PRURL, reservation)
+		}(i)
+	}
+	wg.Wait()
+	created, replayed := 0, 0
+	for i := range admissions {
+		if errs[i] != nil {
+			t.Fatalf("concurrent reservation %d: %v", i, errs[i])
+		}
+		if admissions[i].Revision != ledger.Revision+1 || admissions[i].ReservationID != reservation.ReservationID {
+			t.Fatalf("concurrent reservation %d lost its original receipt: %+v", i, admissions[i])
+		}
+		if replays[i] {
+			replayed++
+		} else {
+			created++
+		}
+	}
+	if created != 1 || replayed != 1 {
+		t.Fatalf("concurrent exact retry outcomes: created=%d replayed=%d", created, replayed)
+	}
+	first := admissions[0]
+	alias := reservation
+	alias.ReservationID, alias.Ordinal, alias.ExpectedRevision = "packet-reservation-b", 2, first.Revision
+	if _, _, err := s.ReserveReviewFindingAdmission(ctx, fixture.run.PRURL, alias); !errors.Is(err, reviewledger.ErrConflict) {
+		t.Fatalf("same packet with another reservation ID error = %v", err)
+	}
+	conflicting := reservation
+	conflicting.PacketDigest = strings.Repeat("e", 64)
+	if _, _, err := s.ReserveReviewFindingAdmission(ctx, fixture.run.PRURL, conflicting); !errors.Is(err, reviewledger.ErrConflict) {
+		t.Fatalf("reservation ID with different packet error = %v", err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s, err = sqlite.OpenPreMigrated(dataDir)
+	if err != nil {
+		t.Fatalf("reopen store: %v", err)
+	}
+	replayedAdmission, replay, err := s.ReserveReviewFindingAdmission(ctx, fixture.run.PRURL, reservation)
+	if err != nil || !replay || replayedAdmission.ReservationID != first.ReservationID || replayedAdmission.Revision != first.Revision {
+		t.Fatalf("replay after restart: %+v replay=%v err=%v; original=%+v", replayedAdmission, replay, err, first)
+	}
+}
+
+func TestGroupedOwnerRequestReplayAndRenewalAtCurrentRevision(t *testing.T) {
+	ctx := context.Background()
+	s := sqlitetest.MustOpen(t)
+	fixture := seedLedgerRun(t, s, "request-renewal", "https://github.com/acme/ledger-repo/pull/41", strings.Repeat("b", 40), false)
+	commit := ledgerCommitInput(t, fixture, "changes_requested", false)
+	commit.Assessment.Findings = []reviewcontract.Finding{storageTestFinding()}
+	if _, _, err := s.CommitReviewFindingAssessment(ctx, commit); err != nil {
+		t.Fatal(err)
+	}
+	ledger, _, err := s.GetReviewFindingLedger(ctx, fixture.run.PRURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var findingID string
+	for findingID = range ledger.Findings {
+		break
+	}
+	requestInput := reviewledger.DecisionRequestInput{ExpectedRevision: ledger.Revision, TargetSHA: ledger.TargetSHA,
+		PolicyOwnerID: ledger.PolicyOwnerID, PolicyRevision: ledger.PolicyRevision, PolicyDigest: ledger.PolicyDigest,
+		CoverageRevision: ledger.CoverageRevision, PlanDigest: ledger.PlanDigest,
+		Payload:           []byte(`{"findingIds":["` + findingID + `"],"decision":"resolve"}`),
+		DecisionBasisJSON: `{"basis":"reviewed current evidence"}`}
+	first, replay, err := s.RecordReviewFindingDecisionRequest(ctx, fixture.run.PRURL, requestInput)
+	if err != nil || replay || first.ExpectedRevision != ledger.Revision {
+		t.Fatalf("first grouped request: %+v replay=%v err=%v", first, replay, err)
+	}
+	if got, replay, err := s.RecordReviewFindingDecisionRequest(ctx, fixture.run.PRURL, requestInput); err != nil || !replay || got.Revision != first.Revision {
+		t.Fatalf("exact grouped request replay: %+v replay=%v err=%v", got, replay, err)
+	}
+	conflictingBasis := requestInput
+	conflictingBasis.DecisionBasisJSON = `{"basis":"a different decision"}`
+	if _, _, err := s.RecordReviewFindingDecisionRequest(ctx, fixture.run.PRURL, conflictingBasis); !errors.Is(err, reviewledger.ErrConflict) {
+		t.Fatalf("same CAS revision with different basis error = %v", err)
+	}
+
+	intervening := seedLedgerRun(t, s, "request-renewal-next", fixture.run.PRURL, fixture.run.TargetSHA, false)
+	intervening.authority.PlanDigest = ledger.PlanDigest
+	intervening.authority.PriorFindings = []reviewcontract.PriorFindingAuthority{{ID: findingID,
+		RuleID: reviewcontract.RuleAcceptanceViolation, Disposition: reviewcontract.ApprovalBlocking}}
+	assessment := ledgerCommitInput(t, intervening, "changes_requested", false)
+	assessment.ExpectedRevision = ledger.Revision + 1
+	assessment.Assessment.Prior = []reviewcontract.PriorFinding{{ID: findingID, Transition: reviewcontract.PriorRetained,
+		Reason: "The obligation remains outstanding."}}
+	updatedFinding := storageTestFinding()
+	updatedFinding.ID, updatedFinding.PriorID = findingID, findingID
+	assessment.Assessment.Findings = []reviewcontract.Finding{updatedFinding}
+	if _, _, err := s.CommitReviewFindingAssessment(ctx, assessment); err != nil {
+		t.Fatalf("intervening same-lineage assessment: %v", err)
+	}
+	if got, replay, err := s.RecordReviewFindingDecisionRequest(ctx, fixture.run.PRURL, requestInput); err != nil || !replay || got.Revision != first.Revision {
+		t.Fatalf("old exact request retry after assessment: %+v replay=%v err=%v", got, replay, err)
+	}
+	ledger, _, err = s.GetReviewFindingLedger(ctx, fixture.run.PRURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	renewedInput := requestInput
+	renewedInput.ExpectedRevision = ledger.Revision
+	renewed, replay, err := s.RecordReviewFindingDecisionRequest(ctx, fixture.run.PRURL, renewedInput)
+	if err != nil || replay || renewed.Revision != first.Revision+1 || renewed.ExpectedRevision != ledger.Revision {
+		t.Fatalf("renew grouped request after assessment: %+v replay=%v err=%v", renewed, replay, err)
+	}
+	if got, replay, err := s.RecordReviewFindingDecisionRequest(ctx, fixture.run.PRURL, requestInput); err != nil || !replay || got.Revision != first.Revision {
+		t.Fatalf("old request replay after renewal: %+v replay=%v err=%v", got, replay, err)
+	}
+	if got, replay, err := s.RecordReviewFindingDecisionRequest(ctx, fixture.run.PRURL, renewedInput); err != nil || !replay || got.Revision != renewed.Revision {
+		t.Fatalf("renewed request exact replay: %+v replay=%v err=%v", got, replay, err)
+	}
+}
+
+func TestHistoricalFindingsDoNotLockOutAssessmentOrOwnerDecision(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	s, err := sqlitetest.Open(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+	prURL := "https://github.com/acme/ledger-repo/pull/41"
+	fixture := seedLedgerRun(t, s, "historical-bound", prURL, strings.Repeat("c", 40), false)
+	commit := ledgerCommitInput(t, fixture, "changes_requested", false)
+	commit.Assessment.Findings = []reviewcontract.Finding{storageTestFinding()}
+	if _, _, err := s.CommitReviewFindingAssessment(ctx, commit); err != nil {
+		t.Fatal(err)
+	}
+	ledger, _, err := s.GetReviewFindingLedger(ctx, prURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var outstandingID string
+	for outstandingID = range ledger.Findings {
+		break
+	}
+	raw, err := sql.Open("sqlite", "file:"+filepath.Join(dataDir, "ao.db")+failureStorePragmas)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	tx, err := raw.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	insert, err := tx.PrepareContext(ctx, `INSERT INTO pr_review_finding (
+		id, provider, host, repository, pr_number, origin, origin_run_id, origin_head_sha,
+		origin_policy_owner_id, origin_policy_revision, origin_policy_digest, rule_id, state, disposition,
+		finding_json, evidence_json, resolution_evidence_json, previous_finding_id, recurrence_count,
+		latest_run_id, latest_head_sha, latest_policy_revision, latest_policy_digest, updated_at
+	) VALUES (?, ?, ?, ?, ?, 'first_pass', ?, ?, ?, ?, ?, ?, 'resolved', 'blocking', '{}', '[]', '[]', '', 0, ?, ?, ?, ?, ?)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 501; i++ {
+		id := fmt.Sprintf("history-%04d", i)
+		if _, err := insert.ExecContext(ctx, id, ledger.Key.Provider, ledger.Key.Host, ledger.Key.Repository, ledger.Key.Number,
+			fixture.run.ID, fixture.run.TargetSHA, ledger.PolicyOwnerID, ledger.PolicyRevision, ledger.PolicyDigest,
+			string(reviewcontract.RuleAcceptanceViolation), fixture.run.ID, fixture.run.TargetSHA,
+			ledger.PolicyRevision, ledger.PolicyDigest, "2000-01-01 00:00:00"); err != nil {
+			t.Fatalf("insert historical finding %s: %v", id, err)
+		}
+	}
+	if err := insert.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	ledger, found, err := s.GetReviewFindingLedger(ctx, prURL)
+	if err != nil || !found || ledger.FindingCount != 502 || !ledger.FindingsTruncated || len(ledger.Findings) != reviewledger.MaxFindingsInPlanContext {
+		t.Fatalf("bounded ledger view = count:%d truncated:%v findings:%d found:%v err:%v",
+			ledger.FindingCount, ledger.FindingsTruncated, len(ledger.Findings), found, err)
+	}
+	if _, ok := ledger.Findings[outstandingID]; !ok {
+		t.Fatalf("outstanding finding %q was omitted from bounded context", outstandingID)
+	}
+	if _, ok := ledger.Findings["history-0500"]; ok {
+		t.Fatal("oldest historical finding unexpectedly occupied bounded context")
+	}
+	historical, found, err := s.GetReviewFindingByID(ctx, prURL, "history-0500")
+	if err != nil || !found || historical.State != reviewledger.StateResolved {
+		t.Fatalf("explicit historical lookup = %+v found=%v err=%v", historical, found, err)
+	}
+
+	intervening := seedLedgerRun(t, s, "historical-next", prURL, fixture.run.TargetSHA, false)
+	intervening.authority.PriorFindings = []reviewcontract.PriorFindingAuthority{{ID: outstandingID,
+		RuleID: reviewcontract.RuleAcceptanceViolation, Disposition: reviewcontract.ApprovalBlocking}}
+	assessment := ledgerCommitInput(t, intervening, "changes_requested", false)
+	assessment.ExpectedRevision = ledger.Revision
+	assessment.Assessment.Prior = []reviewcontract.PriorFinding{{ID: outstandingID, Transition: reviewcontract.PriorRetained,
+		Reason: "The obligation remains outstanding."}}
+	updatedFinding := storageTestFinding()
+	updatedFinding.ID, updatedFinding.PriorID = outstandingID, outstandingID
+	assessment.Assessment.Findings = []reviewcontract.Finding{updatedFinding}
+	if _, _, err := s.CommitReviewFindingAssessment(ctx, assessment); err != nil {
+		t.Fatalf("assessment with bounded historical context: %v", err)
+	}
+	ledger, _, err = s.GetReviewFindingLedger(ctx, prURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	requestInput := reviewledger.DecisionRequestInput{ExpectedRevision: ledger.Revision, TargetSHA: ledger.TargetSHA,
+		PolicyOwnerID: ledger.PolicyOwnerID, PolicyRevision: ledger.PolicyRevision, PolicyDigest: ledger.PolicyDigest,
+		CoverageRevision: ledger.CoverageRevision, PlanDigest: ledger.PlanDigest,
+		Payload:           []byte(`{"findingIds":["` + outstandingID + `"],"decision":"resolve"}`),
+		DecisionBasisJSON: `{"basis":"verified the remaining finding"}`}
+	request, replay, err := s.RecordReviewFindingDecisionRequest(ctx, prURL, requestInput)
+	if err != nil || replay {
+		t.Fatalf("owner request with bounded history: %+v replay=%v err=%v", request, replay, err)
+	}
+	ledger, _, err = s.GetReviewFindingLedger(ctx, prURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ownerInput := reviewledger.OwnerDispositionInput{DispositionID: "resolve-after-history-bound", FindingID: outstandingID,
+		RequestRevision: request.Revision, RequestDigest: request.PayloadDigest, ExpectedRevision: ledger.Revision,
+		TargetSHA: ledger.TargetSHA, CurrentHeadSHA: ledger.TargetSHA, PolicyOwnerID: ledger.PolicyOwnerID,
+		PolicyRevision: ledger.PolicyRevision, PolicyDigest: ledger.PolicyDigest, CoverageRevision: ledger.CoverageRevision,
+		PlanDigest: ledger.PlanDigest, Disposition: "resolved", Evidence: []reviewcontract.EvidenceReference{
+			storageTestSpan("history-owner-evidence", ledger.TargetSHA, reviewcontract.EvidenceOutput, 60)},
+		DecisionBasisJSON: `{"basis":"verified the remaining finding"}`, Reason: "The remaining blocker is repaired.",
+		Actor: "project-owner", Now: time.Date(2026, 12, 14, 0, 0, 0, 0, time.UTC)}
+	if _, replay, err := s.ApplyReviewFindingOwnerDisposition(ctx, prURL, ownerInput); err != nil || replay {
+		t.Fatalf("owner disposition with bounded history: replay=%v err=%v", replay, err)
+	}
+	resolved, found, err := s.GetReviewFindingByID(ctx, prURL, outstandingID)
+	if err != nil || !found || resolved.State != reviewledger.StateResolved {
+		t.Fatalf("remaining finding after owner decision = %+v found=%v err=%v", resolved, found, err)
+	}
+	retainedHistory, found, err := s.GetReviewFindingByID(ctx, prURL, "history-0500")
+	if err != nil || !found || retainedHistory.State != reviewledger.StateResolved {
+		t.Fatalf("historical finding after assessment/decision = %+v found=%v err=%v", retainedHistory, found, err)
 	}
 }
 
@@ -345,7 +616,7 @@ func TestConcurrentGroupedOwnerRequestsHaveOneCASWinner(t *testing.T) {
 		switch {
 		case err == nil:
 			winners++
-		case errors.Is(err, reviewledger.ErrStale):
+		case errors.Is(err, reviewledger.ErrStale), errors.Is(err, reviewledger.ErrConflict):
 			stale++
 		default:
 			t.Fatalf("unexpected concurrent request error: %v", err)

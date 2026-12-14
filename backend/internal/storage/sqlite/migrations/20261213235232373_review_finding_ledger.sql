@@ -173,6 +173,7 @@ CREATE TABLE pr_review_finding_decision_request (
     repository                 TEXT NOT NULL,
     pr_number                  INTEGER NOT NULL,
     request_revision           INTEGER NOT NULL CHECK (request_revision > 0),
+    expected_revision          INTEGER NOT NULL CHECK (expected_revision >= 0),
     ledger_revision            INTEGER NOT NULL CHECK (ledger_revision >= 0),
     target_sha                 TEXT NOT NULL,
     policy_owner_id            TEXT NOT NULL,
@@ -185,6 +186,7 @@ CREATE TABLE pr_review_finding_decision_request (
     decision_basis_json        TEXT NOT NULL,
     created_at                 TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
     PRIMARY KEY (provider, host, repository, pr_number, request_revision),
+    UNIQUE (provider, host, repository, pr_number, expected_revision),
     FOREIGN KEY (provider, host, repository, pr_number)
         REFERENCES pr_review_finding_ledger (provider, host, repository, pr_number)
 );
@@ -242,8 +244,10 @@ CREATE TABLE pr_review_finding_admission (
     policy_digest              TEXT NOT NULL,
     packet_digest              TEXT NOT NULL,
     state                      TEXT NOT NULL CHECK (state IN ('reserved', 'committed')),
+    ledger_revision            INTEGER NOT NULL CHECK (ledger_revision > 0),
     created_at                 TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
     UNIQUE (provider, host, repository, pr_number, allowance_id, ordinal),
+    UNIQUE (provider, host, repository, pr_number, allowance_id, packet_digest),
     FOREIGN KEY (provider, host, repository, pr_number)
         REFERENCES pr_review_finding_ledger (provider, host, repository, pr_number)
 );

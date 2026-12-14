@@ -92,7 +92,9 @@ type Finding struct {
 	DeferralExpiresAt       string
 }
 
-// Ledger is the bounded current view of one PR's finding history.
+// Ledger is the bounded operational view of one PR's finding history. All
+// outstanding findings are retained; inactive history outside the view can be
+// loaded explicitly by ID without changing durable storage.
 type Ledger struct {
 	Key                       Key
 	Revision                  int64
@@ -110,11 +112,13 @@ type Ledger struct {
 	OwnerRequestPayloadDigest string
 	LegacyHistoryUnknown      bool
 	FindingCount              int
-	FindingsTruncated         bool
+	// FindingsTruncated reports inactive history outside the bounded operational view.
+	// Every outstanding finding remains available for reducer validation.
+	FindingsTruncated bool
 	Findings                  map[string]Finding
 }
 
-// MaxFindingsInPlanContext bounds the finding set loaded for a reducer operation.
+// MaxFindingsInPlanContext bounds inactive history loaded alongside outstanding findings.
 const MaxFindingsInPlanContext = 500
 
 // MaxTransitionPageSize bounds one read-only transition page.
@@ -308,9 +312,6 @@ func Prepare(current Ledger, in CommitInput) (Prepared, error) {
 	}
 	if current.Findings == nil {
 		current.Findings = map[string]Finding{}
-	}
-	if current.FindingsTruncated {
-		return Prepared{}, fmt.Errorf("%w: stored ledger exceeds the bounded finding context", ErrInvalid)
 	}
 	if err := matchPriorAuthority(current, in.Authority.PriorFindings); err != nil {
 		return Prepared{}, err

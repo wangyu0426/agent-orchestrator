@@ -32,17 +32,23 @@ func (s *Store) RecordReviewFindingDecisionRequest(ctx context.Context, prURL st
 		if !found {
 			return fmt.Errorf("%w: no structured finding ledger exists", reviewledger.ErrInvalid)
 		}
-		if current.OwnerRequestRevision > 0 && current.OwnerRequestPayloadDigest == reviewledger.DigestPayload(input.Payload) {
-			request, err = loadDecisionRequest(ctx, tx, key, current.OwnerRequestRevision)
-			if err != nil {
-				return err
+		storedRequest, requestFound, err := loadDecisionRequestByExpectedRevision(ctx, tx, key, input.ExpectedRevision)
+		if err != nil {
+			return err
+		}
+		if requestFound {
+			basis, basisErr := reviewledger.NormalizeDecisionBasisJSON(input.DecisionBasisJSON)
+			if basisErr != nil || storedRequest.LedgerRevision != input.ExpectedRevision+1 ||
+				storedRequest.PayloadDigest != reviewledger.DigestPayload(input.Payload) || storedRequest.PayloadJSON != string(input.Payload) ||
+				storedRequest.TargetSHA != input.TargetSHA || storedRequest.PolicyOwnerID != input.PolicyOwnerID ||
+				storedRequest.PolicyRevision != input.PolicyRevision || storedRequest.PolicyDigest != input.PolicyDigest ||
+				storedRequest.CoverageRevision != input.CoverageRevision || storedRequest.PlanDigest != input.PlanDigest ||
+				storedRequest.DecisionBasisJSON != basis {
+				return fmt.Errorf("%w: grouped request CAS revision was reused with conflicting identity or decision basis", reviewledger.ErrConflict)
 			}
-			if request.TargetSHA == input.TargetSHA && request.PolicyOwnerID == input.PolicyOwnerID &&
-				request.PolicyRevision == input.PolicyRevision && request.PolicyDigest == input.PolicyDigest &&
-				request.CoverageRevision == input.CoverageRevision && request.PlanDigest == input.PlanDigest {
-				replay = true
-				return nil
-			}
+			request = storedRequest
+			replay = true
+			return nil
 		}
 		if err := currentPRHead(ctx, tx, prURL, input.TargetSHA); err != nil {
 			return err
@@ -80,11 +86,11 @@ func (s *Store) RecordReviewFindingDecisionRequest(ctx context.Context, prURL st
 			return fmt.Errorf("%w: grouped request lost ledger compare-and-swap", reviewledger.ErrStale)
 		}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO pr_review_finding_decision_request (
-			provider, host, repository, pr_number, request_revision, ledger_revision, target_sha,
+			provider, host, repository, pr_number, request_revision, expected_revision, ledger_revision, target_sha,
 			policy_owner_id, policy_revision, policy_digest, coverage_revision, plan_digest,
 			payload_digest, payload_json, decision_basis_json
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			key.Provider, key.Host, key.Repository, key.Number, request.Revision, request.LedgerRevision,
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			key.Provider, key.Host, key.Repository, key.Number, request.Revision, request.ExpectedRevision, request.LedgerRevision,
 			request.TargetSHA, request.PolicyOwnerID, request.PolicyRevision, request.PolicyDigest,
 			request.CoverageRevision, request.PlanDigest, request.PayloadDigest, request.PayloadJSON, request.DecisionBasisJSON); err != nil {
 			return fmt.Errorf("persist grouped owner request: %w", err)
@@ -281,6 +287,16 @@ func (s *Store) ReserveReviewFindingAdmission(ctx context.Context, prURL string,
 			replay = true
 			return nil
 		}
+		var packetReservationID string
+		err = tx.QueryRowContext(ctx, `SELECT reservation_id FROM pr_review_finding_admission
+			WHERE provider = ? AND host = ? AND repository = ? AND pr_number = ? AND allowance_id = ? AND packet_digest = ?`,
+			key.Provider, key.Host, key.Repository, key.Number, input.AllowanceID, input.PacketDigest).Scan(&packetReservationID)
+		if err == nil {
+			return fmt.Errorf("%w: packet is already reserved as %q for this allowance", reviewledger.ErrConflict, packetReservationID)
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("read packet admission identity: %w", err)
+		}
 		current, found, err := loadReviewFindingLedger(ctx, tx, key)
 		if err != nil {
 			return err
@@ -323,11 +339,11 @@ func (s *Store) ReserveReviewFindingAdmission(ctx context.Context, prURL string,
 		}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO pr_review_finding_admission (
 			reservation_id, provider, host, repository, pr_number, allowance_id, ordinal, configured_limit,
-			run_id, target_sha, policy_owner_id, policy_revision, policy_digest, packet_digest, state
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'reserved')`,
+			run_id, target_sha, policy_owner_id, policy_revision, policy_digest, packet_digest, state, ledger_revision
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'reserved', ?)`,
 			admission.ReservationID, key.Provider, key.Host, key.Repository, key.Number, admission.AllowanceID,
 			admission.Ordinal, admission.ConfiguredLimit, admission.RunID, admission.TargetSHA, admission.PolicyOwnerID,
-			admission.PolicyRevision, admission.PolicyDigest, admission.PacketDigest); err != nil {
+			admission.PolicyRevision, admission.PolicyDigest, admission.PacketDigest, admission.Revision); err != nil {
 			return fmt.Errorf("persist admission reservation: %w", err)
 		}
 		transitionID, err := reviewledger.NewID("transition-")
@@ -380,10 +396,10 @@ func loadDecisionRequest(ctx context.Context, q interface {
 	QueryRowContext(context.Context, string, ...any) *sql.Row
 }, key reviewledger.Key, revision int64) (reviewledger.DecisionRequest, error) {
 	var out reviewledger.DecisionRequest
-	err := q.QueryRowContext(ctx, `SELECT request_revision, ledger_revision, target_sha, policy_owner_id, policy_revision,
+	err := q.QueryRowContext(ctx, `SELECT request_revision, expected_revision, ledger_revision, target_sha, policy_owner_id, policy_revision,
 		policy_digest, coverage_revision, plan_digest, payload_digest, payload_json, decision_basis_json
 		FROM pr_review_finding_decision_request WHERE provider = ? AND host = ? AND repository = ? AND pr_number = ? AND request_revision = ?`,
-		key.Provider, key.Host, key.Repository, key.Number, revision).Scan(&out.Revision, &out.LedgerRevision,
+		key.Provider, key.Host, key.Repository, key.Number, revision).Scan(&out.Revision, &out.ExpectedRevision, &out.LedgerRevision,
 		&out.TargetSHA, &out.PolicyOwnerID, &out.PolicyRevision, &out.PolicyDigest, &out.CoverageRevision,
 		&out.PlanDigest, &out.PayloadDigest, &out.PayloadJSON, &out.DecisionBasisJSON)
 	if err != nil {
@@ -394,6 +410,26 @@ func loadDecisionRequest(ctx context.Context, q interface {
 		return reviewledger.DecisionRequest{}, fmt.Errorf("decode grouped owner request membership: %w", err)
 	}
 	return out, nil
+}
+
+func loadDecisionRequestByExpectedRevision(ctx context.Context, q interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}, key reviewledger.Key, expectedRevision int64) (reviewledger.DecisionRequest, bool, error) {
+	var revision int64
+	err := q.QueryRowContext(ctx, `SELECT request_revision FROM pr_review_finding_decision_request
+		WHERE provider = ? AND host = ? AND repository = ? AND pr_number = ? AND expected_revision = ?`,
+		key.Provider, key.Host, key.Repository, key.Number, expectedRevision).Scan(&revision)
+	if errors.Is(err, sql.ErrNoRows) {
+		return reviewledger.DecisionRequest{}, false, nil
+	}
+	if err != nil {
+		return reviewledger.DecisionRequest{}, false, fmt.Errorf("find grouped owner request by CAS revision: %w", err)
+	}
+	request, err := loadDecisionRequest(ctx, q, key, revision)
+	if err != nil {
+		return reviewledger.DecisionRequest{}, false, err
+	}
+	return request, true, nil
 }
 
 func loadOwnerDisposition(ctx context.Context, q interface {
@@ -427,10 +463,10 @@ func loadReviewFindingAdmission(ctx context.Context, q interface {
 	var out reviewledger.Admission
 	err := q.QueryRowContext(ctx, `SELECT provider, host, repository, pr_number, reservation_id, allowance_id,
 		ordinal, configured_limit, run_id, target_sha, policy_owner_id, policy_revision, policy_digest,
-		packet_digest, state FROM pr_review_finding_admission WHERE reservation_id = ?`, id).Scan(
+		packet_digest, state, ledger_revision FROM pr_review_finding_admission WHERE reservation_id = ?`, id).Scan(
 		&out.Key.Provider, &out.Key.Host, &out.Key.Repository, &out.Key.Number, &out.ReservationID,
 		&out.AllowanceID, &out.Ordinal, &out.ConfiguredLimit, &out.RunID, &out.TargetSHA, &out.PolicyOwnerID,
-		&out.PolicyRevision, &out.PolicyDigest, &out.PacketDigest, &out.State)
+		&out.PolicyRevision, &out.PolicyDigest, &out.PacketDigest, &out.State, &out.Revision)
 	if errors.Is(err, sql.ErrNoRows) {
 		return reviewledger.Admission{}, false, nil
 	}

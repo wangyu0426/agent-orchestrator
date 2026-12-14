@@ -69,7 +69,7 @@ func (s *Store) CommitReviewFindingAssessment(ctx context.Context, in reviewledg
 		if err != nil {
 			return err
 		}
-		current, found, err := loadReviewFindingLedger(ctx, tx, key)
+		current, found, err := loadReviewFindingLedger(ctx, tx, key, assessmentFindingReferenceIDs(in)...)
 		if err != nil {
 			return err
 		}
@@ -127,6 +127,19 @@ func (s *Store) GetReviewFindingLedger(ctx context.Context, prURL string) (revie
 		}
 	}
 	return ledger, found, nil
+}
+
+// GetReviewFindingByID reads one finding, including inactive history outside
+// the bounded operational ledger view, under its canonical PR identity.
+func (s *Store) GetReviewFindingByID(ctx context.Context, prURL, findingID string) (reviewledger.Finding, bool, error) {
+	key, err := reviewledger.CanonicalPR(prURL)
+	if err != nil {
+		return reviewledger.Finding{}, false, err
+	}
+	if findingID == "" {
+		return reviewledger.Finding{}, false, fmt.Errorf("%w: finding ID is required", reviewledger.ErrInvalid)
+	}
+	return loadReviewFindingByID(ctx, s.readDB, key, findingID)
 }
 
 // ListReviewFindingTransitions returns a bounded, newest-first read-only page
@@ -189,7 +202,7 @@ func (s *Store) ListReviewFindingTransitions(ctx context.Context, prURL string, 
 func loadReviewFindingLedger(ctx context.Context, q interface {
 	QueryRowContext(context.Context, string, ...any) *sql.Row
 	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
-}, key reviewledger.Key) (reviewledger.Ledger, bool, error) {
+}, key reviewledger.Key, includeIDs ...string) (reviewledger.Ledger, bool, error) {
 	var ledger reviewledger.Ledger
 	var holdActive, historyUnknown int
 	err := q.QueryRowContext(ctx, `SELECT revision, base_sha, target_sha, policy_owner_id, policy_revision,
@@ -211,28 +224,38 @@ func loadReviewFindingLedger(ctx context.Context, q interface {
 		key.Provider, key.Host, key.Repository, key.Number).Scan(&ledger.FindingCount); err != nil {
 		return reviewledger.Ledger{}, false, fmt.Errorf("count PR findings: %w", err)
 	}
-	ledger.FindingsTruncated = ledger.FindingCount > reviewledger.MaxFindingsInPlanContext
+	var outstandingCount int
+	if err := q.QueryRowContext(ctx, `SELECT COUNT(*) FROM pr_review_finding WHERE provider = ? AND host = ? AND repository = ? AND pr_number = ? AND state IN ('open', 'held', 'confirmed', 'deferred')`,
+		key.Provider, key.Host, key.Repository, key.Number).Scan(&outstandingCount); err != nil {
+		return reviewledger.Ledger{}, false, fmt.Errorf("count outstanding PR findings: %w", err)
+	}
+	historyLimit := reviewledger.MaxFindingsInPlanContext - outstandingCount
+	if historyLimit < 0 {
+		historyLimit = 0
+	}
 	ledger.Findings = make(map[string]reviewledger.Finding)
 	rows, err := q.QueryContext(ctx, `SELECT id, rule_id, origin, state, disposition, finding_json, evidence_json,
 		resolution_evidence_json, previous_finding_id, recurrence_count, origin_run_id, origin_head_sha,
 		origin_policy_owner_id, origin_policy_revision, origin_policy_digest, latest_run_id, latest_head_sha,
 		latest_policy_revision, latest_policy_digest, deferral_policy_id, deferral_predicate,
 		deferral_containment, deferral_expiry, deferral_accountable_role, COALESCE(deferral_expires_at, '')
-		FROM pr_review_finding WHERE provider = ? AND host = ? AND repository = ? AND pr_number = ?
-		ORDER BY updated_at DESC, id LIMIT ?`,
-		key.Provider, key.Host, key.Repository, key.Number, reviewledger.MaxFindingsInPlanContext)
+		FROM pr_review_finding WHERE provider = ? AND host = ? AND repository = ? AND pr_number = ? AND (
+			state IN ('open', 'held', 'confirmed', 'deferred') OR id IN (
+				SELECT id FROM pr_review_finding WHERE provider = ? AND host = ? AND repository = ? AND pr_number = ?
+					AND state NOT IN ('open', 'held', 'confirmed', 'deferred')
+					ORDER BY updated_at DESC, id LIMIT ?
+			)
+		)
+		ORDER BY updated_at DESC, id`,
+		key.Provider, key.Host, key.Repository, key.Number,
+		key.Provider, key.Host, key.Repository, key.Number, historyLimit)
 	if err != nil {
 		return reviewledger.Ledger{}, false, fmt.Errorf("list PR findings: %w", err)
 	}
 	defer func() { _ = rows.Close() }()
 	for rows.Next() {
-		var f reviewledger.Finding
-		if err := rows.Scan(&f.ID, &f.RuleID, &f.Origin, &f.State, &f.Disposition, &f.FindingJSON,
-			&f.EvidenceJSON, &f.ResolutionEvidenceJSON, &f.PreviousFindingID, &f.RecurrenceCount,
-			&f.OriginRunID, &f.OriginHeadSHA, &f.OriginPolicyOwnerID, &f.OriginPolicyRevision,
-			&f.OriginPolicyDigest, &f.LatestRunID, &f.LatestHeadSHA, &f.LatestPolicyRevision,
-			&f.LatestPolicyDigest, &f.DeferralPolicyID, &f.DeferralPredicate, &f.DeferralContainment,
-			&f.DeferralExpiry, &f.DeferralAccountableRole, &f.DeferralExpiresAt); err != nil {
+		f, err := scanReviewFinding(rows)
+		if err != nil {
 			return reviewledger.Ledger{}, false, fmt.Errorf("scan PR finding: %w", err)
 		}
 		ledger.Findings[f.ID] = f
@@ -240,7 +263,85 @@ func loadReviewFindingLedger(ctx context.Context, q interface {
 	if err := rows.Err(); err != nil {
 		return reviewledger.Ledger{}, false, fmt.Errorf("iterate PR findings: %w", err)
 	}
+	for _, id := range includeIDs {
+		if id == "" {
+			continue
+		}
+		if _, exists := ledger.Findings[id]; exists {
+			continue
+		}
+		finding, found, err := loadReviewFindingByID(ctx, q, key, id)
+		if err != nil {
+			return reviewledger.Ledger{}, false, err
+		}
+		if found {
+			ledger.Findings[id] = finding
+		}
+	}
+	ledger.FindingsTruncated = ledger.FindingCount > len(ledger.Findings)
 	return ledger, true, nil
+}
+
+type reviewFindingScanner interface {
+	Scan(...any) error
+}
+
+func scanReviewFinding(scanner reviewFindingScanner) (reviewledger.Finding, error) {
+	var f reviewledger.Finding
+	err := scanner.Scan(&f.ID, &f.RuleID, &f.Origin, &f.State, &f.Disposition, &f.FindingJSON,
+		&f.EvidenceJSON, &f.ResolutionEvidenceJSON, &f.PreviousFindingID, &f.RecurrenceCount,
+		&f.OriginRunID, &f.OriginHeadSHA, &f.OriginPolicyOwnerID, &f.OriginPolicyRevision,
+		&f.OriginPolicyDigest, &f.LatestRunID, &f.LatestHeadSHA, &f.LatestPolicyRevision,
+		&f.LatestPolicyDigest, &f.DeferralPolicyID, &f.DeferralPredicate, &f.DeferralContainment,
+		&f.DeferralExpiry, &f.DeferralAccountableRole, &f.DeferralExpiresAt)
+	return f, err
+}
+
+func loadReviewFindingByID(ctx context.Context, q interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}, key reviewledger.Key, findingID string) (reviewledger.Finding, bool, error) {
+	row := q.QueryRowContext(ctx, `SELECT id, rule_id, origin, state, disposition, finding_json, evidence_json,
+		resolution_evidence_json, previous_finding_id, recurrence_count, origin_run_id, origin_head_sha,
+		origin_policy_owner_id, origin_policy_revision, origin_policy_digest, latest_run_id, latest_head_sha,
+		latest_policy_revision, latest_policy_digest, deferral_policy_id, deferral_predicate,
+		deferral_containment, deferral_expiry, deferral_accountable_role, COALESCE(deferral_expires_at, '')
+		FROM pr_review_finding WHERE provider = ? AND host = ? AND repository = ? AND pr_number = ? AND id = ?`,
+		key.Provider, key.Host, key.Repository, key.Number, findingID)
+	finding, err := scanReviewFinding(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return reviewledger.Finding{}, false, nil
+	}
+	if err != nil {
+		return reviewledger.Finding{}, false, fmt.Errorf("read PR finding %q: %w", findingID, err)
+	}
+	return finding, true, nil
+}
+
+func assessmentFindingReferenceIDs(in reviewledger.CommitInput) []string {
+	ids := make([]string, 0)
+	seen := make(map[string]struct{})
+	add := func(id string) {
+		if id == "" {
+			return
+		}
+		if _, exists := seen[id]; exists {
+			return
+		}
+		seen[id] = struct{}{}
+		ids = append(ids, id)
+	}
+	for _, prior := range in.Authority.PriorFindings {
+		add(prior.ID)
+	}
+	if in.Assessment != nil {
+		for _, prior := range in.Assessment.Prior {
+			add(prior.ID)
+		}
+		for _, finding := range in.Assessment.Findings {
+			add(finding.PriorID)
+		}
+	}
+	return ids
 }
 
 func hasLegacyReviewHistory(ctx context.Context, q interface {
