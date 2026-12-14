@@ -77,7 +77,11 @@ func (s *Store) TryInsertAutomaticReviewRun(ctx context.Context, run domain.Revi
 	}
 	evidenceJSON := ""
 	if run.EvidencePlan != nil {
-		encoded, err := json.Marshal(run.EvidencePlan)
+		var plan any = run.EvidencePlan
+		if run.StrictPlanDigest != "" {
+			plan = strictEvidence{run.StrictPlanDigest, run.EvidencePlan}
+		}
+		encoded, err := json.Marshal(plan)
 		if err != nil {
 			return domain.AutoReviewRoundBudget{}, false, "", fmt.Errorf("encode review evidence plan for run %s: %w", run.ID, err)
 		}
@@ -89,6 +93,9 @@ func (s *Store) TryInsertAutomaticReviewRun(ctx context.Context, run domain.Revi
 	admitted := false
 	reason := ""
 	err := s.reviewBudgetTx(ctx, "admit automatic review round", func(tx *sql.Tx, _ *gen.Queries) error {
+		if err := checkStrictContinuity(ctx, tx, run); err != nil {
+			return err
+		}
 		now := run.CreatedAt
 		if now.IsZero() {
 			now = time.Now().UTC()

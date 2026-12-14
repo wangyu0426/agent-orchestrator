@@ -52,3 +52,11 @@ func TestNativeReviewFeedbackDoesNotTriggerAnSCMResume(t *testing.T) {
 	require.Equal(t, reviews[1:], gotReviews)
 	require.Equal(t, comments[1:], gotComments)
 }
+
+func TestStrictPartialObservationKeepsIndependentHuman(t *testing.T) {
+	store := nativeFeedbackStore{fakeStore: newFakeStore(), runs: []domain.ReviewRun{{StrictPlanDigest: "full", GithubReviewExpectedActor: "reviewer[bot]"}}}
+	comments := []ports.PRCommentObservation{{Author: "reviewer[bot]", ReviewID: "42"}, {Author: "reviewer", ReviewID: "43"}}
+	_, got, err := New(store, &fakeMessenger{}).withoutNativeReviewFeedback(context.Background(), "pr", nil, comments)
+	require.NoError(t, err)
+	require.Equal(t, comments[1:], got)
+}

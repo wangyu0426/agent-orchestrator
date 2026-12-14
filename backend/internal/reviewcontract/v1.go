@@ -346,6 +346,7 @@ const (
 // fields are reserved until the submission boundary supplies the required PR
 // identity, durable counters, or raw request bytes.
 type Allowances struct {
+	PacketObligations    *int `json:"packetObligations,omitempty"`
 	InitialPackets       *int `json:"initialPackets,omitempty"`       // Reserved until server-owned PR packet accounting is available.
 	InitialFindings      *int `json:"initialFindings,omitempty"`      // Reserved until server-owned PR finding accounting is available.
 	LateRepairPackets    *int `json:"lateRepairPackets,omitempty"`    // Reserved until server-owned PR packet accounting is available.
@@ -691,7 +692,7 @@ func (p Policy) Validate() error {
 	for _, allowance := range []*int{
 		p.PerPRAllowances.InitialPackets, p.PerPRAllowances.InitialFindings,
 		p.PerPRAllowances.LateRepairPackets, p.PerPRAllowances.LateRepairFindingIDs,
-		p.PerPRAllowances.PacketSize,
+		p.PerPRAllowances.PacketSize, p.PerPRAllowances.PacketObligations,
 	} {
 		if allowance != nil && *allowance < 0 {
 			return invalid(CodeInvalidPolicy, "perPrAllowances", "configured allowances must be non-negative")
@@ -1451,8 +1452,8 @@ func validateDisposition(policy Policy, targetSHA string, finding Finding, refs 
 		if finding.RepairAuthorization == RepairLateBounded && (policy.PerPRAllowances.LateRepairFindingIDs == nil || *policy.PerPRAllowances.LateRepairFindingIDs <= 0) {
 			return invalid(CodeAuthorityMismatch, p+".repairAuthorization", "late repair is unavailable without a positive owner-configured finding-ID allowance")
 		}
-		if finding.RepairAuthorization == RepairBounded && finding.Origin != OriginFirstPass {
-			return invalid(CodeAuthorityMismatch, p+".repairAuthorization", "ordinary bounded repair applies only to first-pass findings")
+		if finding.RepairAuthorization == RepairBounded && finding.Origin != OriginFirstPass && finding.PriorID == "" && finding.RuleID != RuleRegression {
+			return invalid(CodeAuthorityMismatch, p+".repairAuthorization", "ordinary bounded repair requires a first pass, prior ID or paired regression")
 		}
 		if finding.RepairAuthorization == RepairLateBounded && finding.Origin != OriginLateDiscovery && finding.Origin != OriginDemonstratedRepeat && finding.Origin != OriginUnknown {
 			return invalid(CodeAuthorityMismatch, p+".repairAuthorization", "late repair applies only to late, repeated, or unknown-origin findings")

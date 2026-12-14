@@ -3,8 +3,8 @@
 This is a design contract for a future native-review assessment extension. The
 Go types and structural validator live in
 [`backend/internal/reviewcontract/v1.go`](../backend/internal/reviewcontract/v1.go).
-They are not connected to the review submit endpoint, review verdicts, routing,
-dispatch, or worker repair. Enabling the contract requires a separate
+The internal full-review path derives decisions from recorded inputs. The live
+review submit endpoint and automatic launcher still use the existing protocol. Enabling the contract requires a separate
 owner-authorized runtime change.
 
 The contract preserves the current single and batched review-submit shape as
@@ -157,7 +157,7 @@ target spans and a paired comparison with the same input, oracle, fixture, and
 environment digests. A `paired_static` comparison uses those pinned spans and
 digests without a producer receipt. A `trusted_observation_pair` also binds to
 a policy-approved producer receipt over that exact comparison. `bounded_local`
-repair is only valid for `first_pass` findings; `late_bounded_local` requires a
+repair applies to first-pass findings, retained IDs and supported regressions; `late_bounded_local` requires a
 late-discovery, demonstrated-repeat, or unknown origin and the configured
 finding-ID allowance. Origin truth remains server-owned and is not inferred by
 this validator. A regression may omit the
@@ -212,27 +212,16 @@ assessment against `LateRepairFindingIDs`; it rejects an assessment over that
 limit. This is an assessment-level check and does not claim to enforce a
 cumulative PR-wide ID budget across multiple assessments.
 
-`LateRepairPackets` is recorded but is not an active authority in v1 because
-`RunAuthority` has no server-owned PR identity or durable packet ledger. For a
-future activation, one accepted top-level submission for one PR is one packet;
-a batch of review items in that submission counts as the same packet, and late
-finding IDs count across the whole batch. The server must supply and persist
-the PR identity and prior packet/ID usage before enforcing those cumulative
-limits. A positive `LateRepairPackets` value alone does not authorize a late
-repair.
-
-`InitialPackets` and `InitialFindings` are likewise recorded but inactive in
-v1 because the reference validator has no server-owned PR identity or durable
-cumulative counters. `PacketSize` is inactive because the reference validator
-receives a decoded submission rather than the original HTTP request bytes. None
-of these values caps submissions or grants authority in v1. Activation must
-enforce them at the submission boundary with the required server-owned state.
+The full-review reducer also checks cumulative per-PR usage. A late exception
+requires positive `LateRepairPackets` and `LateRepairFindingIDs`. The optional
+`PacketObligations` caps all independent repairs in a packet. Overflow holds the
+whole assessment. `InitialPackets` and `InitialFindings` limit first-pass work
+when set. `PacketSize` bounds compact assessment bytes in recorded replay.
+Any future transport must also bound the original request before decoding.
 
 The allowance values `one late packet`, `three finding IDs`, and `three packet
 obligations` are candidate shadow settings from the design basis only. They
-are not approved defaults or protocol invariants. An unset field creates no
-allowance; of the configured allowance fields, only `LateRepairFindingIDs` is
-currently enforced, within one assessment.
+are not approved defaults or protocol invariants. Unset late limits grant no late repair authority.
 
 ## Completion and compatibility
 
@@ -279,12 +268,43 @@ policy membership. It does not decide whether a rule semantically applies,
 whether a guard is sufficient, whether harm is material, whether a repair is
 correct, or what the AO verdict should be. Those remain reviewer judgments.
 
-The new `reviewledger` reducer and SQLite store methods provide dormant durable
-per-PR findings, append-only transitions, compare-and-swap revisions, non-verdict
-holds, grouped owner decisions, and unique allowance reservations. Legacy
-review history remains explicitly unknown unless it can be established from
-stored review facts. These methods use synthetic plans in tests and are not
-called by the live review path.
+### Full-input admission and shadow replay (#180)
+
+`reviewledger.FullPlanDigest` binds the immutable evidence, strict run authority,
+coverage and expected ledger revision. Only an internal automatic run carrying
+that digest can use this path. The stored envelope intentionally lacks the
+top-level fields a legacy evidence reader requires. Automatic admission refuses
+a return to legacy after strict enrollment and pauses for an active hold.
+
+`reviewledger.EvaluateFull` takes the pre-decision ledger, recorded input and
+remaining round and allowance counts. It has no runtime, notification, model,
+storage or provider dependencies. Replay requires the **original** assessment
+before ID assignment. The decision basis retains that assessment, its authority,
+the trusted witness qualifications and usage. The assessment digest checks
+identity only. The server supplying the record must independently establish
+span contents, comparison provenance, common witnesses, combined harms,
+scope, materiality, containment and expiry. Reviewer JSON cannot supply these
+qualifications. Replay does not establish the accuracy of semantic judgments.
+
+`CommitReviewFindingAssessment` reloads the persisted run and ledger, checks
+ownership, head and the active #57 reservation, and runs that same reducer.
+An unresolved decision persists a non-verdict hold and preserves trusted
+coverage. Where there are outstanding IDs it records one grouped request
+with the attention level. No owner notification is dispatched by this slice.
+An accepted verdict, debit, pending native request and eligible allowance
+reservations commit together. A final changes request has no handoff.
+Recovery checks the ledger revision and packet fingerprint. Only the admitted
+projection goes through the existing Chat or terminal guard. GitHub receives
+a summary with advisories and no inline threads, since a pinned source span
+alone does not establish a valid diff anchor.
+
+There is no live planner, enrollment setting or rollout in this change.
+Before enabling a cohort, wire authenticated evidence qualification, current
+owner-policy checks at execution and recovery, explicit hold adjudication,
+and the authorized attention surface. Coordinate ordered effect recovery
+with #204. Preserve the ledger and pending receipts during rollback. An older
+binary cannot safely take over strict work. Human approval and merge remain
+independent.
 
 The live submit route, generated OpenAPI schema, frontend client, verdict
 selection, automatic dispatch, routing, and external human feedback behavior

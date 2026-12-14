@@ -1060,6 +1060,9 @@ func (s *Service) submitOne(ctx context.Context, workerID domain.SessionID, revi
 	if run.SessionID != workerID {
 		return domain.ReviewRun{}, fmt.Errorf("%w: review run %q does not belong to worker %q", ErrInvalid, runID, workerID)
 	}
+	if run.StrictPlanDigest != "" {
+		return domain.ReviewRun{}, fmt.Errorf("%w: strict review requires a verified full assessment", ErrInvalid)
+	}
 	if err := s.verifyReviewEvidence(ctx, run); err != nil {
 		return domain.ReviewRun{}, fmt.Errorf("%w: %w", ErrInvalid, err)
 	}

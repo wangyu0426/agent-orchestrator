@@ -80,7 +80,17 @@ func (s *Store) CommitReviewFindingAssessment(ctx context.Context, in reviewledg
 				return err
 			}
 		}
-		prepared, err := reviewledger.Prepare(current, in)
+		var prepared reviewledger.Prepared
+		var usage reviewledger.Usage
+		if in.Full != nil {
+			usage, err = fullUsage(ctx, tx, run, key)
+			if err != nil {
+				return err
+			}
+			prepared, err = reviewledger.EvaluateFull(current, in, usage)
+		} else {
+			prepared, err = reviewledger.Prepare(current, in)
+		}
 		if err != nil {
 			return err
 		}
@@ -94,8 +104,24 @@ func (s *Store) CommitReviewFindingAssessment(ctx context.Context, in reviewledg
 		if err := writePreparedFindingLedger(ctx, tx, prepared); err != nil {
 			return err
 		}
-		if err := writePreparedReviewResult(ctx, tx, q, run, prepared, in); err != nil {
+		if in.Full != nil && !prepared.HoldActive {
+			err = commitFull(ctx, tx, q, run, prepared, in, usage)
+		} else {
+			if in.Full != nil {
+				in = reviewledger.CommitInput{Full: in.Full}
+				err = recordAutomaticReviewVerdictTx(ctx, tx, run, domain.ReviewRunCancelled, "")
+			}
+			if err == nil {
+				err = writePreparedReviewResult(ctx, tx, q, run, prepared, in)
+			}
+		}
+		if err != nil {
 			return err
+		}
+		if in.Full != nil && prepared.HoldActive {
+			if err := groupFullHold(ctx, tx, prepared); err != nil {
+				return err
+			}
 		}
 		committedReceipt = prepared.ReceiptJSON
 		committedReplay = false
@@ -369,11 +395,11 @@ func hasLegacyReviewHistory(ctx context.Context, q interface {
 func writePreparedFindingLedger(ctx context.Context, tx *sql.Tx, p reviewledger.Prepared) error {
 	result, err := tx.ExecContext(ctx, `UPDATE pr_review_finding_ledger SET
 		revision = ?, base_sha = ?, target_sha = ?, policy_owner_id = ?, policy_revision = ?, policy_digest = ?, policy_json = ?,
-		coverage_revision = ?, plan_digest = ?, hold_active = ?, hold_reason = ?, decision_basis_json = ?,
+		coverage_revision = CASE WHEN ? THEN coverage_revision ELSE ? END, plan_digest = ?, hold_active = ?, hold_reason = ?, decision_basis_json = ?,
 		updated_at = CURRENT_TIMESTAMP
 		WHERE provider = ? AND host = ? AND repository = ? AND pr_number = ? AND revision = ?`,
 		p.NextRevision, p.BaseSHA, p.TargetSHA, p.PolicyOwnerID, p.PolicyRevision, p.PolicyDigest, p.PolicyJSON,
-		p.CoverageRevision, p.PlanDigest, boolInt(p.HoldActive), p.HoldReason, p.DecisionBasisJSON,
+		p.HoldActive && p.Decision.Attention != "", p.CoverageRevision, p.PlanDigest, boolInt(p.HoldActive), p.HoldReason, p.DecisionBasisJSON,
 		p.Key.Provider, p.Key.Host, p.Key.Repository, p.Key.Number, p.ExpectedRevision)
 	if err != nil {
 		return fmt.Errorf("compare-and-swap finding ledger revision: %w", err)

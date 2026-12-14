@@ -1,0 +1,169 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"math"
+	"strings"
+
+	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+	"github.com/aoagents/agent-orchestrator/backend/internal/reviewledger"
+	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite/gen"
+)
+
+// Older readers see no valid top-level evidence plan and refuse submission.
+type strictEvidence struct {
+	StrictPlanDigest string                     `json:"strictPlanDigest"`
+	Plan             *domain.ReviewEvidencePlan `json:"fullEvidence"`
+}
+
+func fullUsage(ctx context.Context, tx *sql.Tx, run domain.ReviewRun, k reviewledger.Key) (reviewledger.Usage, error) {
+	var u reviewledger.Usage
+	err := tx.QueryRowContext(ctx, `SELECT effective_limit-rounds_used FROM pr_review_round_budget b JOIN pr ON pr.url=b.pr_url
+ WHERE pr.url=? AND pr.session_id=? AND pr.pr_state IN ('open','draft') AND pr.head_sha=? AND active_run_id=? AND active_head_sha=pr.head_sha AND exhausted=0`, run.PRURL, run.SessionID, run.TargetSHA, run.ID).Scan(&u.RoundsLeft)
+	if err != nil {
+		return u, fmt.Errorf("%w: missing current round reservation: %w", reviewledger.ErrStale, err)
+	}
+	err = tx.QueryRowContext(ctx, `SELECT count(*) FILTER(WHERE allowance_id='late-packet'),count(*) FILTER(WHERE allowance_id='late-id'),
+ count(*) FILTER(WHERE allowance_id='initial-packet'),count(*) FILTER(WHERE allowance_id='initial-id')
+ FROM pr_review_finding_admission WHERE provider=? AND host=? AND repository=? AND pr_number=?`, k.Provider, k.Host, k.Repository, k.Number).Scan(&u.LatePackets, &u.LateIDs, &u.InitialPackets, &u.InitialIDs)
+	return u, err
+}
+
+func commitFull(ctx context.Context, tx *sql.Tx, q *gen.Queries, run domain.ReviewRun, p reviewledger.Prepared, in reviewledger.CommitInput, u reviewledger.Usage) error {
+	d, k := p.Decision, p.Key
+	run.GithubReviewExpectedActor, run.GithubReviewPRAuthor = in.Full.Reviewer, in.Full.Author
+	if run.GithubReviewExpectedActor == "" || run.GithubReviewPRAuthor == "" || strings.EqualFold(strings.TrimSuffix(in.Full.Reviewer, "[bot]"), strings.TrimSuffix(in.Full.Author, "[bot]")) {
+		return reviewledger.ErrInvalid
+	}
+	run.Verdict, run.Body = d.Verdict, d.Summary
+	run.GithubReviewEvent, run.WorkerHandoff = "APPROVE", "not_required"
+	if d.Verdict == domain.VerdictChangesRequested {
+		run.GithubReviewEvent, run.WorkerHandoff = "REQUEST_CHANGES", "disabled"
+		if u.RoundsLeft == 1 {
+			run.WorkerHandoff = "round_limit_exhausted"
+		} else if d.Feedback != "" {
+			run.WorkerHandoff = "pending"
+		}
+	}
+	fingerprint := reviewledger.FullFingerprint(run, d.Feedback)
+	n, err := q.CommitNativeReviewVerdict(ctx, gen.CommitNativeReviewVerdictParams{ID: run.ID, Verdict: run.Verdict, Body: run.Body, Fingerprint: fingerprint, GithubReviewEvent: run.GithubReviewEvent, GithubReviewComments: "[]", GithubReviewExpectedActor: in.Full.Reviewer, GithubReviewPRAuthor: in.Full.Author, AutoInjectReview: d.Feedback != "", WorkerHandoff: run.WorkerHandoff})
+	if err != nil {
+		return err
+	}
+	if n != 1 {
+		return reviewledger.ErrStale
+	}
+	if err := recordAutomaticReviewVerdictTx(ctx, tx, run, domain.ReviewRunComplete, run.Verdict); err != nil {
+		return err
+	}
+	if d.Feedback == "" {
+		return nil
+	}
+	limits := in.Authority.Policy.PerPRAllowances
+	for _, group := range []struct {
+		name                 string
+		ids                  []string
+		packets, count       int
+		packetLimit, idLimit *int
+	}{
+		{"late", d.LateIDs, u.LatePackets, u.LateIDs, limits.LateRepairPackets, limits.LateRepairFindingIDs},
+		{"initial", d.InitialIDs, u.InitialPackets, u.InitialIDs, limits.InitialPackets, limits.InitialFindings},
+	} {
+		if len(group.ids) == 0 {
+			continue
+		}
+		for i, id := range append([]string{""}, group.ids...) {
+			name, ordinal, limit := group.name+"-id", group.count+i, group.idLimit
+			if i == 0 {
+				name, ordinal, limit = group.name+"-packet", group.packets+1, group.packetLimit
+			}
+			bound := math.MaxInt
+			if limit != nil {
+				bound = *limit
+			}
+			digest := reviewledger.DigestPayload([]byte(fingerprint + id))
+			_, err = tx.ExecContext(ctx, `INSERT INTO pr_review_finding_admission(reservation_id,provider,host,repository,pr_number,allowance_id,ordinal,configured_limit,run_id,target_sha,policy_owner_id,policy_revision,policy_digest,packet_digest,state,ledger_revision) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,'reserved',?)`, name+"-"+digest, k.Provider, k.Host, k.Repository, k.Number, name, ordinal, bound, run.ID, run.TargetSHA, p.PolicyOwnerID, p.PolicyRevision, p.PolicyDigest, digest, p.NextRevision)
+			if err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// FullReviewFeedback checks the durable decision is still current before either effect.
+func (s *Store) FullReviewFeedback(ctx context.Context, run domain.ReviewRun) (string, error) {
+	var feedback string
+	err := s.readDB.QueryRowContext(ctx, `SELECT json_extract(t.decision_basis_json,'$.Decision.Feedback')
+ FROM pr_review_finding_submission s JOIN pr_review_finding_ledger l USING(provider,host,repository,pr_number)
+ JOIN pr_review_finding_transition t ON t.run_id=s.run_id AND t.ordinal=0 AND t.ledger_revision=s.ledger_revision
+ WHERE s.run_id=? AND l.revision=s.ledger_revision AND l.hold_active=0 AND l.policy_digest=s.policy_digest AND l.plan_digest=? AND l.target_sha=? AND s.result_verdict=?
+ AND NOT EXISTS(SELECT 1 FROM pr_review_finding f WHERE f.provider=s.provider AND f.host=s.host
+ AND f.repository=s.repository AND f.pr_number=s.pr_number AND f.state='deferred'
+ AND (julianday(f.deferral_expires_at) IS NULL OR julianday(f.deferral_expires_at)<=julianday('now')))`, run.ID, run.StrictPlanDigest, run.TargetSHA, run.Verdict).Scan(&feedback)
+	if err != nil {
+		return "", err
+	}
+	if run.GithubReviewComments != "[]" || reviewledger.FullFingerprint(run, feedback) != run.GithubReviewRequestFingerprint {
+		return "", reviewledger.ErrInvalid
+	}
+	return feedback, nil
+}
+
+// A missing planner after restart must not release an enrolled PR to legacy
+// automation. Keep the fence even when the first attempt failed before T2.
+func checkStrictContinuity(ctx context.Context, tx *sql.Tx, run domain.ReviewRun) error {
+	k, err := reviewledger.CanonicalPR(run.PRURL)
+	if err != nil || k.Provider != "github" {
+		if run.StrictPlanDigest != "" {
+			return reviewledger.ErrInvalid
+		}
+		return nil
+	}
+	var held, prior bool
+	err = tx.QueryRowContext(ctx, `SELECT COALESCE((SELECT hold_active FROM pr_review_finding_ledger
+ WHERE provider=? AND host=? AND repository=? AND pr_number=?),0),
+ EXISTS(SELECT 1 FROM review_run WHERE pr_url=? AND review_evidence_json LIKE '%"strictPlanDigest":%')
+ OR EXISTS(SELECT 1 FROM pr_review_finding_ledger WHERE provider=? AND host=? AND repository=? AND pr_number=?)`,
+		k.Provider, k.Host, k.Repository, k.Number, run.PRURL, k.Provider, k.Host, k.Repository, k.Number).Scan(&held, &prior)
+	if err != nil {
+		return err
+	}
+	if held || prior && run.StrictPlanDigest == "" {
+		return fmt.Errorf("%w: strict review requires current authority and a cleared hold", reviewledger.ErrConflict)
+	}
+	if run.StrictPlanDigest != "" && (run.EvidencePlan == nil || !run.EvidencePlan.MatchesRun(run)) {
+		return reviewledger.ErrInvalid
+	}
+	return nil
+}
+
+func groupFullHold(ctx context.Context, tx *sql.Tx, p reviewledger.Prepared) error {
+	var ids []string
+	for _, f := range p.Findings {
+		switch f.State {
+		case reviewledger.StateHeld, reviewledger.StateOpen, reviewledger.StateConfirmed, reviewledger.StateDeferred:
+			ids = append(ids, f.ID)
+		}
+	}
+	// Coverage-only holds are already recorded on the assessment.
+	if len(ids) == 0 {
+		return nil
+	}
+	current, _, err := loadReviewFindingLedger(ctx, tx, p.Key)
+	if err != nil {
+		return err
+	}
+	payload, err := json.Marshal(map[string]any{"findingIds": ids, "attention": p.Decision.Attention, "reason": p.HoldReason})
+	if err != nil {
+		return err
+	}
+	req, err := reviewledger.PrepareDecisionRequest(current, reviewledger.DecisionRequestInput{ExpectedRevision: p.NextRevision, TargetSHA: p.TargetSHA, PolicyOwnerID: p.PolicyOwnerID, PolicyRevision: p.PolicyRevision, PolicyDigest: p.PolicyDigest, CoverageRevision: current.CoverageRevision, PlanDigest: p.PlanDigest, Payload: payload, DecisionBasisJSON: p.DecisionBasisJSON})
+	if err != nil {
+		return err
+	}
+	return writeDecisionRequest(ctx, tx, p.Key, current, req, "full-owner-"+p.RunID)
+}

@@ -71,37 +71,7 @@ func (s *Store) RecordReviewFindingDecisionRequest(ctx context.Context, prURL st
 		if err != nil {
 			return err
 		}
-		result, err := tx.ExecContext(ctx, `UPDATE pr_review_finding_ledger SET
-			revision = ?, owner_request_revision = ?, owner_request_payload_digest = ?, decision_basis_json = ?, updated_at = CURRENT_TIMESTAMP
-			WHERE provider = ? AND host = ? AND repository = ? AND pr_number = ? AND revision = ?`,
-			request.LedgerRevision, request.Revision, request.PayloadDigest, request.DecisionBasisJSON,
-			key.Provider, key.Host, key.Repository, key.Number, input.ExpectedRevision)
-		if err != nil {
-			return fmt.Errorf("advance grouped request revision: %w", err)
-		}
-		if n, err := result.RowsAffected(); err != nil || n != 1 {
-			if err != nil {
-				return err
-			}
-			return fmt.Errorf("%w: grouped request lost ledger compare-and-swap", reviewledger.ErrStale)
-		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO pr_review_finding_decision_request (
-			provider, host, repository, pr_number, request_revision, expected_revision, ledger_revision, target_sha,
-			policy_owner_id, policy_revision, policy_digest, coverage_revision, plan_digest,
-			payload_digest, payload_json, decision_basis_json
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			key.Provider, key.Host, key.Repository, key.Number, request.Revision, request.ExpectedRevision, request.LedgerRevision,
-			request.TargetSHA, request.PolicyOwnerID, request.PolicyRevision, request.PolicyDigest,
-			request.CoverageRevision, request.PlanDigest, request.PayloadDigest, request.PayloadJSON, request.DecisionBasisJSON); err != nil {
-			return fmt.Errorf("persist grouped owner request: %w", err)
-		}
-		if err := appendFindingEvent(ctx, tx, key, request.LedgerRevision, 0, transitionID, "owner_request", "", "", "", "", "", input.TargetSHA, "ao", current.BaseSHA,
-			request.PolicyOwnerID, request.PolicyRevision, request.PolicyDigest, request.CoverageRevision,
-			request.PlanDigest, "[]", "", request.DecisionBasisJSON, request.Revision,
-			request.PayloadDigest, request.PayloadJSON); err != nil {
-			return err
-		}
-		return nil
+		return writeDecisionRequest(ctx, tx, key, current, request, transitionID)
 	})
 	if err != nil {
 		return reviewledger.DecisionRequest{}, false, err
@@ -515,6 +485,40 @@ func appendFindingEvent(ctx context.Context, tx *sql.Tx, key reviewledger.Key, r
 		requestRevision, requestDigest, payload)
 	if err != nil {
 		return fmt.Errorf("append review finding event: %w", err)
+	}
+	return nil
+}
+
+func writeDecisionRequest(ctx context.Context, tx *sql.Tx, key reviewledger.Key, current reviewledger.Ledger, request reviewledger.DecisionRequest, transitionID string) error {
+	result, err := tx.ExecContext(ctx, `UPDATE pr_review_finding_ledger SET
+			revision = ?, owner_request_revision = ?, owner_request_payload_digest = ?, decision_basis_json = ?, updated_at = CURRENT_TIMESTAMP
+			WHERE provider = ? AND host = ? AND repository = ? AND pr_number = ? AND revision = ?`,
+		request.LedgerRevision, request.Revision, request.PayloadDigest, request.DecisionBasisJSON,
+		key.Provider, key.Host, key.Repository, key.Number, request.ExpectedRevision)
+	if err != nil {
+		return fmt.Errorf("advance grouped request revision: %w", err)
+	}
+	if n, err := result.RowsAffected(); err != nil || n != 1 {
+		if err != nil {
+			return err
+		}
+		return fmt.Errorf("%w: grouped request lost ledger compare-and-swap", reviewledger.ErrStale)
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO pr_review_finding_decision_request (
+			provider, host, repository, pr_number, request_revision, expected_revision, ledger_revision, target_sha,
+			policy_owner_id, policy_revision, policy_digest, coverage_revision, plan_digest,
+			payload_digest, payload_json, decision_basis_json
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		key.Provider, key.Host, key.Repository, key.Number, request.Revision, request.ExpectedRevision, request.LedgerRevision,
+		request.TargetSHA, request.PolicyOwnerID, request.PolicyRevision, request.PolicyDigest,
+		request.CoverageRevision, request.PlanDigest, request.PayloadDigest, request.PayloadJSON, request.DecisionBasisJSON); err != nil {
+		return fmt.Errorf("persist grouped owner request: %w", err)
+	}
+	if err := appendFindingEvent(ctx, tx, key, request.LedgerRevision, 0, transitionID, "owner_request", "", "", "", "", "", request.TargetSHA, "ao", current.BaseSHA,
+		request.PolicyOwnerID, request.PolicyRevision, request.PolicyDigest, request.CoverageRevision,
+		request.PlanDigest, "[]", "", request.DecisionBasisJSON, request.Revision,
+		request.PayloadDigest, request.PayloadJSON); err != nil {
+		return err
 	}
 	return nil
 }
