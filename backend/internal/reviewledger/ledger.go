@@ -115,7 +115,7 @@ type Ledger struct {
 	// FindingsTruncated reports inactive history outside the bounded operational view.
 	// Every outstanding finding remains available for reducer validation.
 	FindingsTruncated bool
-	Findings                  map[string]Finding
+	Findings          map[string]Finding
 }
 
 // MaxFindingsInPlanContext bounds inactive history loaded alongside outstanding findings.
