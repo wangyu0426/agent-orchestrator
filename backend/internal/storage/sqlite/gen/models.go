@@ -671,6 +671,185 @@ type PRReview struct {
 	TargetSha        string
 }
 
+type PRReviewFinding struct {
+	ID                      string
+	Provider                string
+	Host                    string
+	Repository              string
+	PRNumber                int64
+	Origin                  string
+	OriginRunID             string
+	OriginHeadSha           string
+	OriginPolicyOwnerID     string
+	OriginPolicyRevision    string
+	OriginPolicyDigest      string
+	RuleID                  string
+	State                   string
+	Disposition             string
+	FindingJson             string
+	EvidenceJson            string
+	ResolutionEvidenceJson  string
+	PreviousFindingID       string
+	RecurrenceCount         int64
+	LatestRunID             string
+	LatestHeadSha           string
+	LatestPolicyRevision    string
+	LatestPolicyDigest      string
+	DeferralPolicyID        string
+	DeferralPredicate       string
+	DeferralContainment     string
+	DeferralExpiry          string
+	DeferralAccountableRole string
+	DeferralExpiresAt       sql.NullTime
+	CreatedAt               time.Time
+	UpdatedAt               time.Time
+}
+
+type PRReviewFindingAdmission struct {
+	ReservationID   string
+	Provider        string
+	Host            string
+	Repository      string
+	PRNumber        int64
+	AllowanceID     string
+	Ordinal         int64
+	ConfiguredLimit int64
+	RunID           string
+	TargetSha       string
+	PolicyOwnerID   string
+	PolicyRevision  string
+	PolicyDigest    string
+	PacketDigest    string
+	State           string
+	CreatedAt       time.Time
+}
+
+type PRReviewFindingDecisionRequest struct {
+	Provider          string
+	Host              string
+	Repository        string
+	PRNumber          int64
+	RequestRevision   int64
+	LedgerRevision    int64
+	TargetSha         string
+	PolicyOwnerID     string
+	PolicyRevision    string
+	PolicyDigest      string
+	CoverageRevision  int64
+	PlanDigest        string
+	PayloadDigest     string
+	PayloadJson       string
+	DecisionBasisJson string
+	CreatedAt         time.Time
+}
+
+type PRReviewFindingLedger struct {
+	Provider                  string
+	Host                      string
+	Repository                string
+	PRNumber                  int64
+	Revision                  int64
+	BaseSha                   string
+	TargetSha                 string
+	PolicyOwnerID             string
+	PolicyRevision            string
+	PolicyDigest              string
+	CoverageRevision          int64
+	PlanDigest                string
+	HoldActive                int64
+	HoldReason                string
+	DecisionBasisJson         string
+	OwnerRequestRevision      int64
+	OwnerRequestPayloadDigest string
+	LegacyHistoryUnknown      int64
+	UpdatedAt                 time.Time
+}
+
+type PRReviewFindingOwnerDisposition struct {
+	DispositionID           string
+	Provider                string
+	Host                    string
+	Repository              string
+	PRNumber                int64
+	FindingID               string
+	RequestRevision         int64
+	ExpectedRevision        int64
+	LedgerRevision          int64
+	TargetSha               string
+	PolicyOwnerID           string
+	PolicyRevision          string
+	PolicyDigest            string
+	CoverageRevision        int64
+	PlanDigest              string
+	Disposition             string
+	RequestDigest           string
+	EvidenceJson            string
+	DecisionBasisJson       string
+	Reason                  string
+	Actor                   string
+	DeferralPolicyID        string
+	DeferralPredicate       string
+	DeferralContainment     string
+	DeferralExpiry          string
+	DeferralAccountableRole string
+	DeferralExpiresAt       sql.NullTime
+	CreatedAt               time.Time
+}
+
+type PRReviewFindingSubmission struct {
+	RunID            string
+	Provider         string
+	Host             string
+	Repository       string
+	PRNumber         int64
+	BaseSha          string
+	TargetSha        string
+	PolicyOwnerID    string
+	PolicyRevision   string
+	PolicyDigest     string
+	CoverageRevision int64
+	PlanDigest       string
+	ExpectedRevision int64
+	LedgerRevision   int64
+	RequestDigest    string
+	ResultStatus     string
+	ResultVerdict    string
+	AssessmentJson   string
+	ReceiptJson      string
+	CreatedAt        time.Time
+}
+
+type PRReviewFindingTransition struct {
+	TransitionID              string
+	Provider                  string
+	Host                      string
+	Repository                string
+	PRNumber                  int64
+	LedgerRevision            int64
+	Ordinal                   int64
+	FindingID                 string
+	Transition                string
+	PreviousFindingID         string
+	RunID                     string
+	Actor                     string
+	BaseSha                   string
+	HeadSha                   string
+	PolicyOwnerID             string
+	PolicyRevision            string
+	PolicyDigest              string
+	CoverageRevision          int64
+	PlanDigest                string
+	FromState                 string
+	ToState                   string
+	EvidenceJson              string
+	Reason                    string
+	DecisionBasisJson         string
+	OwnerRequestRevision      int64
+	OwnerRequestPayloadDigest string
+	TransitionPayloadJson     string
+	CreatedAt                 time.Time
+}
+
 type PRReviewRound struct {
 	PRURL       string
 	RoundNumber int64
