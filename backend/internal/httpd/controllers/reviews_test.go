@@ -167,7 +167,11 @@ func (f *fakeReviewService) SubmitMany(_ context.Context, _ domain.SessionID, re
 	}
 	runs := make([]domain.ReviewRun, 0, len(reviews))
 	for _, review := range reviews {
-		runs = append(runs, domain.ReviewRun{ID: review.RunID, Verdict: review.Verdict, Body: review.Body, GithubReviewID: review.GithubReviewID})
+		run := domain.ReviewRun{ID: review.RunID, Verdict: review.Verdict, Body: review.Body, GithubReviewID: review.GithubReviewID}
+		if review.Assessment != nil {
+			run.Status, run.Verdict, run.Assessment = domain.ReviewRunRunning, domain.VerdictNone, review.Assessment
+		}
+		runs = append(runs, run)
 	}
 	return runs, nil
 }
@@ -547,6 +551,54 @@ func TestReviewsSubmitAcceptsBatchedReviews(t *testing.T) {
 			t.Fatalf("body missing %s: %s", want, body)
 		}
 	}
+}
+
+func TestReviewsSubmitRoundTripsTypedAssessmentForSingleAndBatch(t *testing.T) {
+	assessment := `{"version":1,"runId":"run-1","targetSha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","policy":{"ownerId":"owner","revision":"r1","sourceKind":"owner_config","sourceId":"settings","digest":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},"acceptance":[],"acceptanceDigest":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","planDigest":"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","completion":"complete","consistency":"checked","coverage":[],"evidence":[],"prior":[],"findings":[]}`
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{name: "single", body: `{"runId":"run-1","verdict":"approved","assessment":` + assessment + `}`},
+		{name: "batch", body: `{"reviews":[{"runId":"run-1","verdict":"approved","assessment":` + assessment + `}]}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc := &fakeReviewService{}
+			srv := newReviewTestServer(t, svc)
+			body, status, headers := doRequest(t, srv, "POST", "/api/v1/sessions/mer-1/reviews/submit", tc.body)
+			assertJSON(t, headers)
+			if status != http.StatusOK || len(svc.submitted) != 1 {
+				t.Fatalf("submit: status=%d submitted=%+v body=%s", status, svc.submitted, body)
+			}
+			if got := svc.submitted[0].Assessment; got == nil || got.RunID != "run-1" || got.TargetSHA != "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" || got.Policy.Digest == "" {
+				t.Fatalf("forwarded assessment = %+v", got)
+			}
+			if !strings.Contains(string(body), `"assessmentAccepted":true`) {
+				t.Fatalf("response did not confirm pending assessment ingress: %s", body)
+			}
+		})
+	}
+}
+
+func TestReviewsSubmitRejectsUnknownAssessmentFieldsAndMixedBatchEnvelope(t *testing.T) {
+	srv := newReviewTestServer(t, &fakeReviewService{})
+	assessment := `{"version":1,"runId":"run-1","targetSha":"head","unknownClaim":"approved"}`
+	body, status, headers := doRequest(t, srv, "POST", "/api/v1/sessions/mer-1/reviews/submit", `{"runId":"run-1","verdict":"approved","assessment":`+assessment+`}`)
+	assertJSON(t, headers)
+	if status != http.StatusBadRequest {
+		t.Fatalf("unknown nested assessment field status=%d body=%s", status, body)
+	}
+
+	assessment = `{"version":1,"runId":"run-1","targetSha":"head","policy":{"ownerId":"owner","unknownPolicyField":true}}`
+	body, status, headers = doRequest(t, srv, "POST", "/api/v1/sessions/mer-1/reviews/submit", `{"runId":"run-1","verdict":"approved","assessment":`+assessment+`}`)
+	assertJSON(t, headers)
+	if status != http.StatusBadRequest {
+		t.Fatalf("unknown nested policy field status=%d body=%s", status, body)
+	}
+
+	body, status, headers = doRequest(t, srv, "POST", "/api/v1/sessions/mer-1/reviews/submit", `{"runId":"run-1","reviews":[{"runId":"run-2","verdict":"approved"}]}`)
+	assertJSON(t, headers)
+	assertErrorCode(t, body, status, http.StatusUnprocessableEntity, "REVIEW_INVALID")
 }
 
 func TestReviewsSubmitMapsInvalidRequestTo422(t *testing.T) {

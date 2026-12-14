@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+	"github.com/aoagents/agent-orchestrator/backend/internal/reviewcontract"
 )
 
 // ErrReviewerStartupUnconfirmed is returned when bounded post-launch
@@ -178,6 +179,9 @@ type ReviewTask struct {
 	TargetSHA string
 	// Evidence carries the immutable source snapshot selected for this run.
 	Evidence domain.ReviewEvidencePlan
+	// AssessmentContext is present only when the server selected strict mode for
+	// this run. It gives the reviewer the identities that a submission must echo.
+	AssessmentContext *reviewcontract.AssessmentContext
 	// SnapshotPath and PatchPath point into the AO-owned content-addressed
 	// evidence store. They are resolved from EvidenceID before each launch.
 	SnapshotPath string

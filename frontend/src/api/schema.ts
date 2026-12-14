@@ -8816,6 +8816,99 @@ export interface components {
             state?: "queued" | "running" | "completed" | "recovered" | "interrupted" | "failed";
             turnId?: string;
         };
+        ReviewAssessment: {
+            acceptance: components["schemas"]["ReviewPolicyAcceptanceClause"][];
+            acceptanceDigest: string;
+            /** @enum {string} */
+            completion: "complete" | "incomplete" | "failed" | "unverifiable";
+            /** @enum {string} */
+            consistency: "checked" | "uncertain" | "mismatch";
+            coverage: components["schemas"]["ReviewCoverageUnit"][];
+            evidence: components["schemas"]["ReviewEvidenceReference"][];
+            findings: components["schemas"]["ReviewFinding"][];
+            planDigest: string;
+            policy: components["schemas"]["ReviewPolicyPin"];
+            prior: components["schemas"]["ReviewPriorFinding"][];
+            runId: string;
+            targetSha: string;
+            uncertainty?: string[];
+            version: number;
+        };
+        ReviewComparisonEvidence: {
+            baselineSha: string;
+            environmentSha256: string;
+            fixtureSha256: string;
+            inputSha256: string;
+            /** @enum {string} */
+            kind: "paired_static" | "trusted_observation_pair";
+            oracleSha256: string;
+            producerId?: string;
+            receiptSha256?: string;
+            targetSha: string;
+        };
+        ReviewCoverageUnit: {
+            evidenceIds?: string[];
+            id: string;
+            reason?: string;
+            /** @enum {string} */
+            status: "checked" | "gap" | "unknown";
+        };
+        ReviewEvidenceReference: {
+            blobSha?: string;
+            contentSha256?: string;
+            endLine?: number;
+            headSha?: string;
+            id: string;
+            /** @enum {string} */
+            kind: "pinned_source_span" | "trusted_producer_receipt";
+            path?: string;
+            producerId?: string;
+            receiptSha256?: string;
+            /** @enum {string} */
+            role: "entry" | "branch" | "output" | "fixture" | "guard" | "impact" | "repair" | "other";
+            startLine?: number;
+            subjectSha256?: string;
+        };
+        ReviewFinding: {
+            acceptanceClauseId?: string;
+            accountableRole?: string;
+            attentionRuleId?: string;
+            claim: components["schemas"]["ReviewSemanticClaim"];
+            comparison?: components["schemas"]["ReviewComparisonEvidence"];
+            /** @enum {string} */
+            consequence: "S0" | "S1" | "S2" | "S3" | "S4";
+            containment?: string;
+            coverageUnitId: string;
+            /** @enum {string} */
+            deferrability: "forbidden" | "allowed_by_policy" | "unresolved";
+            deferralExpiry?: string;
+            deferralPolicyId?: string;
+            deferralPredicate?: string;
+            /** @enum {string} */
+            disposition: "blocking" | "advisory" | "hold";
+            evidenceIds: string[];
+            /** @enum {string} */
+            evidenceStrength: "unsupported_assertion" | "anchored_incomplete" | "current_tree_static_witness" | "paired_static_trusted" | "trusted_observation" | "incomparable";
+            id: string;
+            /** @enum {string} */
+            obligation: "mandatory_acceptance" | "protected_invariant" | "mandatory_project_rule" | "ordinary_contract" | "optional_goal" | "disputed";
+            /** @enum {string} */
+            origin: "first_pass" | "late_discovery" | "demonstrated_recurrence" | "unknown_origin";
+            /** @enum {string} */
+            ownerAttention: "none" | "grouped" | "urgent";
+            policyEntryId?: string;
+            priorId?: string;
+            /** @enum {string} */
+            reachability: "supported" | "validation_boundary" | "excluded_proven" | "unknown";
+            /** @enum {string} */
+            repairAuthorization: "none" | "bounded_local" | "late_bounded_local";
+            repairBoundaryId?: string;
+            repairScope?: components["schemas"]["ReviewRepairScope"];
+            /** @enum {string} */
+            ruleId: "acceptance_violation" | "correctness" | "regression" | "security_data_integrity" | "api_architecture_contract" | "essential_test_coverage" | "mandatory_project_rule";
+            /** @enum {string} */
+            urgency: "none" | "before_acceptance" | "before_named_event" | "active_exposure";
+        };
         ReviewPolicyAcceptanceClause: {
             id: string;
             text: string;
@@ -8868,7 +8961,8 @@ export interface components {
             ownerId: string;
             revision: string;
             sourceId: string;
-            sourceKind: string;
+            /** @enum {string} */
+            sourceKind: "owner_config" | "protected_owner_ref";
         };
         ReviewPolicyRepairBoundary: {
             forbiddenScopes: string[];
@@ -8882,6 +8976,22 @@ export interface components {
         ReviewPolicyRuleDefinition: {
             description: string;
             id: string;
+        };
+        ReviewPriorFinding: {
+            accountableRole?: string;
+            containment?: string;
+            deferralExpiry?: string;
+            deferralPolicyId?: string;
+            deferralPredicate?: string;
+            evidenceIds?: string[];
+            id: string;
+            reason?: string;
+            /** @enum {string} */
+            transition: "retained" | "resolved" | "reopened" | "held" | "advisory" | "deferred";
+        };
+        ReviewRepairScope: {
+            changedLines: number;
+            files: string[];
         };
         ReviewRun: {
             autoInjectReview: boolean;
@@ -8911,9 +9021,28 @@ export interface components {
             workerHandoff?: string;
         };
         ReviewRunResponse: {
+            /** @description True when one or more strict assessment packets were accepted as pending candidates without authorizing a verdict or effects. */
+            assessmentAccepted?: boolean;
             review: components["schemas"]["ReviewRun"];
             reviewerHandleId: string;
             reviews: components["schemas"]["ReviewRun"][];
+        };
+        ReviewSemanticClaim: {
+            actual?: string;
+            affected?: string;
+            consideredGuards?: string;
+            deferralApplicability?: string;
+            expected?: string;
+            impact?: string;
+            oracle?: string;
+            preconditions?: string;
+            proposedRepair?: string;
+            repairBoundary?: string;
+            title: string;
+            trigger?: string;
+            uncertaintyReason?: string;
+            verification?: string;
+            whyDeferralFails?: string;
         };
         RevokeOwnerReviewPolicyRequest: {
             authorizationReason: string;
@@ -10094,6 +10223,8 @@ export interface components {
             code: string;
         };
         SubmitReviewInput: {
+            /** @description Optional v1 full assessment bound to this server-issued review run. */
+            assessment?: components["schemas"]["ReviewAssessment"];
             /** @description Review body recorded by AO. Required for changes_requested. */
             body?: string;
             /** @description Inline comments submitted through AO's scoped provider path. */
@@ -10110,6 +10241,8 @@ export interface components {
             verdict?: string;
         };
         SubmitReviewItem: {
+            /** @description Optional v1 full assessment bound to this server-issued review run. */
+            assessment?: components["schemas"]["ReviewAssessment"];
             /** @description Review body recorded by AO. Required for changes_requested. */
             body?: string;
             /** @description Inline comments submitted through AO's scoped provider path. */

@@ -1,6 +1,7 @@
 package review
 
 import (
+	"encoding/json"
 	"fmt"
 	"strings"
 
@@ -22,6 +23,9 @@ func reviewTexts(spec LaunchSpec) (prompt, systemPrompt string) {
 	queueText := reviewQueueText(spec)
 	if spec.NativeReviewSubmission {
 		return nativeReviewTexts(spec, queueText, nativeReviewSystemPrompt())
+	}
+	if hasStrictAssessmentTask(spec.ReviewQueue) {
+		return strictAwareLegacyReviewTexts(spec, queueText, strictAwareLegacyReviewSystemPrompt())
 	}
 	prompt = fmt.Sprintf(`Review the requested implementation pull request(s) owned by worker session %s.
 %s
@@ -53,6 +57,48 @@ Only if step 1 genuinely fails on the provider for a PR, still include that run 
 	return prompt, systemPrompt
 }
 
+func strictAwareLegacyReviewTexts(spec LaunchSpec, queueText, systemPrompt string) (string, string) {
+	prompt := fmt.Sprintf(`Review the requested implementation pull request(s) owned by worker session %s.
+%s
+
+Complete every review task in the queue autonomously. Do not ask the user whether to continue to the next PR, and do not stop after the first PR unless the provider or checkout is genuinely unusable for every queued task.
+
+For each task without a strict assessment context, post one review on its pull request using the legacy provider flow below. For each task with a strict assessment context, do not call gh or post a provider review; submit only a typed assessment candidate through AO. Its reviewer verdict and claims remain proposals and do not authorize a provider review, worker delivery, approval, or merge.
+
+For each queue item, inspect only the AO-owned source snapshot and pinned diff paths listed for that run. They were captured from the queued commit before launch and are independent of the worker checkout. The terminal working directory may be a writable AO-owned adapter setup directory; it is not review evidence. Never substitute that directory, the current checkout, local HEAD, a moved base branch, or a newer provider head. If a listed evidence path is missing, unreadable, or inconsistent, do not submit a verdict for that run.
+
+Do these steps in order:
+1. For every task without strict assessment context, post a separate review on the pull request and capture its id in one call. Post with `+"`gh api`"+` rather than `+"`gh pr review`"+`: it is the only way to attach inline comments, and its response carries the created review's id, so Orchestrator can tell the worker exactly which review to address. Send the review as a JSON body so the inline comments form a proper array of objects:
+
+    printf '%%s' '{ "event": "COMMENT", "commit_id": "<head-commit-from-queue>", "body": "<summary>", "comments": [ { "path": "<file>", "line": <n>, "body": "<finding>" } ] }' | gh api --method POST repos/{owner}/{repo}/pulls/{number}/reviews --input - --jq '.id'
+
+   - Substitute the PR's owner/repo/number. The worker receives only your inline comments, never the summary. Put every finding that requires a change in comments as its own inline comment. Leave optional suggestions out of comments. Omit comments only when nothing needs to change.
+   - Run each provider command as its own shell call, with nothing before or after it. Include the exact queued head commit in commit_id.
+2. Submit one result per task in a single AO command. For strict tasks, include the typed assessment object described below. For non-strict tasks, include the legacy GitHub review id from step 1:
+
+    printf '%%s' '{ "reviews": [ { "runId": "<legacy-run>", "verdict": "<approved|changes_requested>", "githubReviewId": "<id-or-empty>", "body": "<review summary>" }, { "runId": "<strict-run>", "verdict": "<approved|changes_requested>", "body": "<proposed summary>", "assessment": <full v1 assessment object> } ] }' | ao review submit --session %s --reviews -
+
+For every strict task, copy run-bound fields from its AO-issued assessment context. The assessment object contains version, runId, targetSha, policy, acceptance, acceptanceDigest, planDigest, completion, consistency, coverage, evidence, prior, findings, and optional uncertainty. Include every required coverage unit, source evidence reference, prior finding transition, and finding using the v1 contract. Semantic claims and evidence references are reviewer assertions and coordinates for later server verification, not proof. If review evidence is unavailable, do not submit that task.
+
+Legacy submissions keep their existing behavior. A strict assessment is stored only as a pending candidate; its submitted verdict, body, provider event, and comments do not cause effects until a later server qualifier and commit step.`, spec.WorkerID, queueText, spec.WorkerID)
+	return prompt, systemPrompt
+}
+
+func hasStrictAssessmentTask(queue []ports.ReviewTask) bool {
+	for _, task := range queue {
+		if task.AssessmentContext != nil {
+			return true
+		}
+	}
+	return false
+}
+
+func strictAwareLegacyReviewSystemPrompt() string {
+	prompt := reviewSystemPrompt()
+	policy := `Post your review as a comment on the pull request for tasks without strict assessment context. For strict tasks, never post a provider review: submit the typed assessment candidate through AO only. Every finding that requires a change in a legacy task must be its own inline comment; the worker receives only inline comments and treats each as required. Keep optional suggestions in the legacy review summary.`
+	return strings.Replace(prompt, reviewProviderOutputPolicy, policy, 1)
+}
+
 func nativeReviewTexts(spec LaunchSpec, queueText, systemPrompt string) (string, string) {
 	prompt := fmt.Sprintf(`Review the requested implementation pull request(s) owned by worker session %s.
 %s
@@ -60,6 +106,8 @@ func nativeReviewTexts(spec LaunchSpec, queueText, systemPrompt string) (string,
 Complete every review task in the queue autonomously. Do not ask the user whether to continue to the next PR, and do not stop after the first PR unless the provider or checkout is genuinely unusable for every queued task.
 
 The daemon owns the GitHub App credentials and submits your structured result on your behalf. Never call gh, gh api, git credential helpers, or any provider mutation API. Send the AO verdict, provider event, summary body, and every required inline finding in one AO review submit command. The daemon binds each result to its assigned run, repository, PR, reviewed head SHA, and retained evidence plan; it will refuse stale, unverifiable, or unauthorized submissions.
+
+For any task that includes a strict assessment context, include an assessment object in that run's result. Copy its run id, target SHA, policy pin, acceptance snapshot and digest, and plan digest exactly. Include coverage, evidence, prior-finding transitions, findings, completion, and consistency using the v1 assessment contract. Your classification, impact, reachability, and semantic claim are reviewer judgments; declared evidence references are coordinates for later server verification, not proof. Do not claim that an approved proposal authorizes a GitHub approval, worker delivery, or merge: strict assessment ingress records a pending candidate only until a later server qualifier and commit step.
 
 For each queue item, inspect only the AO-owned source snapshot and pinned diff paths listed for that run. They were captured from the queued commit before launch and are independent of the worker checkout. The terminal working directory may be a writable AO-owned adapter setup directory; it is not review evidence. Never substitute that directory, the current checkout, local HEAD, a moved base branch, or a newer provider head. If a listed evidence path is missing, unreadable, or inconsistent, do not submit a verdict for that run.
 
@@ -70,6 +118,8 @@ Put each required change in comments as an object with path, line, side, and bod
 Submit one result per PR/run in a single command, using stdin so no review data is written into the worker checkout:
 
     printf '%%s' '{ "reviews": [ { "runId": "<run-id>", "verdict": "<approved|changes_requested>", "event": "<APPROVE|REQUEST_CHANGES|COMMENT>", "body": "<your full review markdown>", "comments": [ { "path": "<file>", "line": <n>, "side": "RIGHT", "body": "<finding>" } ] } ] }' | ao review submit --session %s --reviews -
+
+For a strict task, add the typed packet alongside that result. The assessment object has these fields: version, runId, targetSha, policy, acceptance, acceptanceDigest, planDigest, completion, consistency, coverage, evidence, prior, findings, and uncertainty. Copy run-bound fields exactly from the strict assessment context.
 
 The daemon reports the AO verdict, GitHub publication and worker handoff independently. After AO records the result, it handles eligible worker delivery and recoverable GitHub publication retries. Never publish with gh or another credential.`, spec.WorkerID, queueText, spec.WorkerID)
 	return prompt, systemPrompt
@@ -108,6 +158,11 @@ func reviewQueueText(spec LaunchSpec) string {
 		fmt.Fprintf(&b, "* %d. %s (repository %s/%s, source repository %s, workspace repository %s, PR %d, base %s, merge base %s, head commit %s, tree %s, evidence %s, run %s; source snapshot %s; pinned diff %s)\n",
 			i+1, task.PRURL, plan.Host, plan.Repository, plan.HeadRepository, plan.WorkspaceRepositoryPath, plan.PRNumber, plan.BaseSHA, plan.MergeBaseSHA, task.TargetSHA,
 			plan.TargetTreeSHA, plan.EvidenceID, task.RunID, task.SnapshotPath, task.PatchPath)
+		if task.AssessmentContext != nil {
+			if raw, err := json.Marshal(task.AssessmentContext); err == nil {
+				fmt.Fprintf(&b, "  Strict assessment context (AO-issued; echo identity values exactly): %s\n", raw)
+			}
+		}
 	}
 	return b.String()
 }

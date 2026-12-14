@@ -109,8 +109,9 @@ ao review submit [worker-session-id] [flags]
 | Flag | Meaning | Default / Required |
 |---|---|---|
 | `--body string` | Review body: a path to a Markdown file, or `-` to read from stdin | - |
+| `--assessment string` | Typed v1 assessment JSON path, or `-` to read from stdin; for a single run only | - |
 | `--review-id string` | Id of the GitHub PR review just posted (the `.id` from the `gh api` POST that created the review) | - |
-| `--reviews string` | JSON review results array or object: a path, or `-` to read from stdin | - |
+| `--reviews string` | JSON review results array or object: a path, or `-` to read from stdin; each item may include `assessment` | - |
 | `--run string` | Review run id | Required |
 | `--session string` | Worker session id (or pass it as the positional argument) | - |
 | `--verdict string` | Review verdict: `approved` or `changes_requested` | Required |
@@ -120,6 +121,16 @@ parsed result in memory and retries the same idempotent request for up to 30
 seconds. Validation errors return immediately. If the daemon remains unavailable,
 the command reports failure and can be repeated safely; daemon idempotency
 handles the case where an earlier connection dropped after committing the result.
+
+Strict assessment mode is selected by the daemon and cannot be requested in the
+submission JSON. A strict run requires its typed assessment; an older verdict-only
+client is rejected. An accepted assessment is stored as a pending candidate and
+`ao review submit` reports `validated assessment` without treating the proposed
+verdict, summary, provider event, or comments as authoritative. Until the later
+qualifier and commit integration is connected, the candidate causes no provider
+review, worker notification, or approval effect. For `--reviews`, include an
+`assessment` object on each strict run item; do not pass the single-run
+`--assessment` flag with `--reviews`.
 
 **Examples:**
 
@@ -131,6 +142,12 @@ ao review submit mer-3 --run review-run-1 --verdict approved
 ```bash
 # Submit a changes-requested review with a body from stdin
 echo "Please fix the null check on line 42." | ao review submit --session mer-3 --run review-run-1 --verdict changes_requested --body -
+```
+
+```bash
+# Submit one typed candidate from a file. The daemon reports it as pending.
+ao review submit mer-3 --run review-run-2 --verdict changes_requested \
+  --body review-summary.md --assessment assessment.json
 ```
 
 ---

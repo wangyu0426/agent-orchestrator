@@ -1,7 +1,6 @@
-// Package reviewcontract contains the version 1 design contract for structured
-// native review assessments. It is deliberately not wired into review
-// submission, verdict, routing, or dispatch paths. Runtime activation requires
-// a separate owner-authorized change.
+// Package reviewcontract contains the version 1 typed assessment contract used
+// at strict review submission. It validates reviewer claims against server-
+// issued run authority; it does not qualify evidence or authorize effects.
 package reviewcontract
 
 import (
@@ -358,7 +357,7 @@ type Allowances struct {
 type PolicyPin struct {
 	OwnerID    string           `json:"ownerId"`
 	Revision   string           `json:"revision"`
-	SourceKind PolicySourceKind `json:"sourceKind"`
+	SourceKind PolicySourceKind `json:"sourceKind" enum:"owner_config,protected_owner_ref"`
 	SourceID   string           `json:"sourceId"`
 	Digest     string           `json:"digest"`
 }
@@ -409,27 +408,73 @@ const (
 // the effective owner policy.
 // RunAuthority is server-issued context used to validate a submitted assessment.
 type RunAuthority struct {
-	Mode             RunMode
-	RunID            string
-	TargetSHA        string
-	Policy           Policy
-	Acceptance       []AcceptanceClause
-	PlanDigest       string
-	RequiredCoverage []string
-	PriorFindings    []PriorFindingAuthority
+	Mode             RunMode                 `json:"mode"`
+	RunID            string                  `json:"runId"`
+	TargetSHA        string                  `json:"targetSha"`
+	Policy           Policy                  `json:"policy"`
+	Acceptance       []AcceptanceClause      `json:"acceptance"`
+	PlanDigest       string                  `json:"planDigest"`
+	RequiredCoverage []string                `json:"requiredCoverage"`
+	PriorFindings    []PriorFindingAuthority `json:"priorFindings"`
+}
+
+// AssessmentContext is the server-issued, reviewer-visible subset of a strict
+// run authority. It contains references the reviewer must echo in Assessment;
+// it is never accepted as authority from a submission.
+type AssessmentContext struct {
+	Version          int                     `json:"version"`
+	RunID            string                  `json:"runId"`
+	TargetSHA        string                  `json:"targetSha"`
+	Policy           PolicyPin               `json:"policy"`
+	PolicyDefinition Policy                  `json:"policyDefinition"`
+	Acceptance       []AcceptanceClause      `json:"acceptance"`
+	AcceptanceDigest string                  `json:"acceptanceDigest"`
+	PlanDigest       string                  `json:"planDigest"`
+	RequiredCoverage []string                `json:"requiredCoverage"`
+	PriorFindings    []PriorFindingAuthority `json:"priorFindings"`
+}
+
+// ReviewerContext produces the values a reviewer needs to construct a strict
+// assessment, after checking that the stored server authority is coherent.
+func (a RunAuthority) ReviewerContext() (AssessmentContext, error) {
+	if a.Mode != RunModeStrict || strings.TrimSpace(a.RunID) == "" || !validObjectID(a.TargetSHA) || !validDigest(a.PlanDigest) {
+		return AssessmentContext{}, invalid(CodeAuthorityMismatch, "run", "strict run id, head, and plan digest are required")
+	}
+	if err := a.Policy.Validate(); err != nil {
+		return AssessmentContext{}, err
+	}
+	if !reflect.DeepEqual(a.Acceptance, a.Policy.Acceptance) {
+		return AssessmentContext{}, invalid(CodeAuthorityMismatch, "run.acceptance", "task acceptance differs from the server-pinned policy")
+	}
+	pin, err := a.Policy.Pin()
+	if err != nil {
+		return AssessmentContext{}, err
+	}
+	acceptanceDigest, err := SnapshotDigest(a.Acceptance)
+	if err != nil {
+		return AssessmentContext{}, err
+	}
+	if len(a.RequiredCoverage) == 0 {
+		return AssessmentContext{}, invalid(CodeAuthorityMismatch, "run.requiredCoverage", "strict run requires at least one coverage unit")
+	}
+	return AssessmentContext{
+		Version: Version, RunID: a.RunID, TargetSHA: a.TargetSHA, Policy: pin, PolicyDefinition: a.Policy,
+		Acceptance: append([]AcceptanceClause{}, a.Acceptance...), AcceptanceDigest: acceptanceDigest,
+		PlanDigest: a.PlanDigest, RequiredCoverage: append([]string{}, a.RequiredCoverage...),
+		PriorFindings: append([]PriorFindingAuthority{}, a.PriorFindings...),
+	}, nil
 }
 
 // PriorFindingAuthority identifies an earlier finding and its trusted disposition.
 type PriorFindingAuthority struct {
-	ID          string
-	Disposition ApprovalDisposition
-	RuleID      RuleID
+	ID          string              `json:"id"`
+	Disposition ApprovalDisposition `json:"disposition"`
+	RuleID      RuleID              `json:"ruleId"`
 }
 
-// Submission is the optional versioned assessment extension for the existing
-// review-submit shape. It is a planning/reference contract and is not yet an
-// accepted field on the live HTTP API.
-// Submission matches the existing single or batch review-submit envelope.
+// Submission mirrors the existing single or batch review-submit envelope.
+// Its optional assessment is accepted only when the server selected strict
+// mode for the referenced run.
 type Submission struct {
 	RunID          string              `json:"runId,omitempty"`
 	Verdict        string              `json:"verdict,omitempty"`
@@ -458,8 +503,8 @@ type Assessment struct {
 	Acceptance       []AcceptanceClause  `json:"acceptance"`
 	AcceptanceDigest string              `json:"acceptanceDigest"`
 	PlanDigest       string              `json:"planDigest"`
-	Completion       Completion          `json:"completion"`
-	Consistency      Consistency         `json:"consistency"`
+	Completion       Completion          `json:"completion" enum:"complete,incomplete,failed,unverifiable"`
+	Consistency      Consistency         `json:"consistency" enum:"checked,uncertain,mismatch"`
 	Coverage         []CoverageUnit      `json:"coverage"`
 	Evidence         []EvidenceReference `json:"evidence"`
 	Prior            []PriorFinding      `json:"prior"`
@@ -467,10 +512,31 @@ type Assessment struct {
 	Uncertainty      []string            `json:"uncertainty,omitempty"`
 }
 
+// UnmarshalJSON closes the assessment schema, including all nested objects.
+// The surrounding legacy submit envelope remains forward-compatible, while a
+// typed assessment cannot silently lose misspelled or unsupported fields.
+func (a *Assessment) UnmarshalJSON(data []byte) error {
+	type assessmentJSON Assessment
+	decoder := json.NewDecoder(strings.NewReader(string(data)))
+	decoder.DisallowUnknownFields()
+	var decoded assessmentJSON
+	if err := decoder.Decode(&decoded); err != nil {
+		return fmt.Errorf("decode review assessment: %w", err)
+	}
+	if err := decoder.Decode(new(any)); err != io.EOF {
+		if err == nil {
+			return errors.New("decode review assessment: multiple JSON values")
+		}
+		return fmt.Errorf("decode review assessment: %w", err)
+	}
+	*a = Assessment(decoded)
+	return nil
+}
+
 // CoverageUnit records review coverage and its evidence or gap reason.
 type CoverageUnit struct {
 	ID          string         `json:"id"`
-	Status      CoverageStatus `json:"status"`
+	Status      CoverageStatus `json:"status" enum:"checked,gap,unknown"`
 	EvidenceIDs []string       `json:"evidenceIds,omitempty"`
 	Reason      string         `json:"reason,omitempty"`
 }
@@ -478,7 +544,7 @@ type CoverageUnit struct {
 // PriorFinding records the transition and evidence for a server-issued finding ID.
 type PriorFinding struct {
 	ID                string          `json:"id"`
-	Transition        PriorTransition `json:"transition"`
+	Transition        PriorTransition `json:"transition" enum:"retained,resolved,reopened,held,advisory,deferred"`
 	EvidenceIDs       []string        `json:"evidenceIds,omitempty"`
 	Reason            string          `json:"reason,omitempty"`
 	DeferralPolicyID  string          `json:"deferralPolicyId,omitempty"`
@@ -491,24 +557,24 @@ type PriorFinding struct {
 // Finding keeps approval, repair, attention, impact, reach, and evidence decisions separate.
 type Finding struct {
 	ID                  string              `json:"id"`
-	RuleID              RuleID              `json:"ruleId"`
+	RuleID              RuleID              `json:"ruleId" enum:"acceptance_violation,correctness,regression,security_data_integrity,api_architecture_contract,essential_test_coverage,mandatory_project_rule"`
 	PolicyEntryID       string              `json:"policyEntryId,omitempty"`
 	AcceptanceClauseID  string              `json:"acceptanceClauseId,omitempty"`
 	CoverageUnitID      string              `json:"coverageUnitId"`
 	PriorID             string              `json:"priorId,omitempty"`
-	Origin              FindingOrigin       `json:"origin"`
-	Disposition         ApprovalDisposition `json:"disposition"`
-	RepairAuthorization RepairAuthority     `json:"repairAuthorization"`
+	Origin              FindingOrigin       `json:"origin" enum:"first_pass,late_discovery,demonstrated_recurrence,unknown_origin"`
+	Disposition         ApprovalDisposition `json:"disposition" enum:"blocking,advisory,hold"`
+	RepairAuthorization RepairAuthority     `json:"repairAuthorization" enum:"none,bounded_local,late_bounded_local"`
 	RepairBoundaryID    string              `json:"repairBoundaryId,omitempty"`
 	RepairScope         *RepairScope        `json:"repairScope,omitempty"`
-	OwnerAttention      Attention           `json:"ownerAttention"`
+	OwnerAttention      Attention           `json:"ownerAttention" enum:"none,grouped,urgent"`
 	AttentionRuleID     string              `json:"attentionRuleId,omitempty"`
-	Obligation          Obligation          `json:"obligation"`
-	Consequence         Consequence         `json:"consequence"`
-	Reachability        Reachability        `json:"reachability"`
-	EvidenceStrength    EvidenceStrength    `json:"evidenceStrength"`
-	Urgency             Urgency             `json:"urgency"`
-	Deferrability       Deferrability       `json:"deferrability"`
+	Obligation          Obligation          `json:"obligation" enum:"mandatory_acceptance,protected_invariant,mandatory_project_rule,ordinary_contract,optional_goal,disputed"`
+	Consequence         Consequence         `json:"consequence" enum:"S0,S1,S2,S3,S4"`
+	Reachability        Reachability        `json:"reachability" enum:"supported,validation_boundary,excluded_proven,unknown"`
+	EvidenceStrength    EvidenceStrength    `json:"evidenceStrength" enum:"unsupported_assertion,anchored_incomplete,current_tree_static_witness,paired_static_trusted,trusted_observation,incomparable"`
+	Urgency             Urgency             `json:"urgency" enum:"none,before_acceptance,before_named_event,active_exposure"`
+	Deferrability       Deferrability       `json:"deferrability" enum:"forbidden,allowed_by_policy,unresolved"`
 	DeferralPolicyID    string              `json:"deferralPolicyId,omitempty"`
 	DeferralPredicate   string              `json:"deferralPredicate,omitempty"`
 	Containment         string              `json:"containment,omitempty"`
@@ -544,8 +610,8 @@ type SemanticClaim struct {
 // EvidenceReference points to exact source coordinates or a trusted producer receipt.
 type EvidenceReference struct {
 	ID            string       `json:"id"`
-	Kind          EvidenceKind `json:"kind"`
-	Role          EvidenceRole `json:"role"`
+	Kind          EvidenceKind `json:"kind" enum:"pinned_source_span,trusted_producer_receipt"`
+	Role          EvidenceRole `json:"role" enum:"entry,branch,output,fixture,guard,impact,repair,other"`
 	HeadSHA       string       `json:"headSha,omitempty"`
 	Path          string       `json:"path,omitempty"`
 	BlobSHA       string       `json:"blobSha,omitempty"`
@@ -559,7 +625,7 @@ type EvidenceReference struct {
 
 // ComparisonEvidence binds a regression claim to comparable baseline and target inputs.
 type ComparisonEvidence struct {
-	Kind              ComparisonKind `json:"kind"`
+	Kind              ComparisonKind `json:"kind" enum:"paired_static,trusted_observation_pair"`
 	BaselineSHA       string         `json:"baselineSha"`
 	TargetSHA         string         `json:"targetSha"`
 	InputSHA256       string         `json:"inputSha256"`
@@ -969,6 +1035,12 @@ func validateAssessment(authority RunAuthority, assessment *Assessment, full boo
 			return invalid(CodeIncomplete, "assessment", "strict run requires a version 1 assessment; legacy fallback is not allowed")
 		}
 		return nil
+	}
+	if authority.Mode != RunModeStrict {
+		return invalid(CodeAuthorityMismatch, "assessment", "a full assessment is accepted only for a server-selected strict run")
+	}
+	if _, err := authority.ReviewerContext(); err != nil {
+		return err
 	}
 	if err := authority.Policy.Validate(); err != nil {
 		return err
@@ -1584,6 +1656,9 @@ func (s Submission) Validate(authorities map[string]RunAuthority) error {
 		if s.RunID == "" || !validVerdict(s.Verdict) {
 			return invalid(CodeInvalidSchema, "submission", "single submission requires a run id and approved or changes_requested verdict")
 		}
+		if err := validateSubmissionFields(s.Verdict, s.Event, s.Comments, "submission"); err != nil {
+			return err
+		}
 		authority, exists := authorities[s.RunID]
 		if !exists || authority.RunID != s.RunID {
 			return invalid(CodeAuthorityMismatch, "submission.runId", "run is absent from server-issued authority")
@@ -1610,11 +1685,39 @@ func (s Submission) Validate(authorities map[string]RunAuthority) error {
 		if !exists || authority.RunID != item.RunID {
 			return invalid(CodeAuthorityMismatch, fmt.Sprintf("submission.reviews[%d].runId", i), "run is absent from server-issued authority")
 		}
+		if err := validateSubmissionFields(item.Verdict, item.Event, item.Comments, fmt.Sprintf("submission.reviews[%d]", i)); err != nil {
+			return err
+		}
 		if err := ValidateAssessment(authority, item.Assessment); err != nil {
 			return fmt.Errorf("batch item %s: %w", item.RunID, err)
 		}
 		if err := validateSubmissionVerdict(item.Verdict, authority, item.Assessment, fmt.Sprintf("submission.reviews[%d]", i)); err != nil {
 			return fmt.Errorf("batch item %s: %w", item.RunID, err)
+		}
+	}
+	return nil
+}
+
+func validateSubmissionFields(verdict, event string, comments []SubmissionComment, fieldPath string) error {
+	switch strings.ToUpper(strings.TrimSpace(event)) {
+	case "":
+	case "APPROVE":
+		if verdict != "approved" {
+			return invalid(CodeInvalidSchema, fieldPath+".event", "APPROVE requires approved verdict")
+		}
+	case "REQUEST_CHANGES":
+		if verdict != "changes_requested" {
+			return invalid(CodeInvalidSchema, fieldPath+".event", "REQUEST_CHANGES requires changes_requested verdict")
+		}
+	case "COMMENT":
+	default:
+		return invalid(CodeInvalidSchema, fieldPath+".event", "event must be APPROVE, REQUEST_CHANGES, or COMMENT")
+	}
+	for i, comment := range comments {
+		if strings.TrimSpace(comment.Path) == "" || comment.Line < 1 ||
+			(strings.ToUpper(strings.TrimSpace(comment.Side)) != "LEFT" && strings.ToUpper(strings.TrimSpace(comment.Side)) != "RIGHT") ||
+			strings.TrimSpace(comment.Body) == "" {
+			return invalid(CodeInvalidSchema, fmt.Sprintf("%s.comments[%d]", fieldPath, i), "inline comment requires path, positive line, LEFT/RIGHT side, and body")
 		}
 	}
 	return nil

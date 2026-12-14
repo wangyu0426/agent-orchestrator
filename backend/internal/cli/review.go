@@ -17,6 +17,7 @@ import (
 	"github.com/spf13/pflag"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/config"
+	"github.com/aoagents/agent-orchestrator/backend/internal/reviewcontract"
 )
 
 const (
@@ -105,19 +106,21 @@ type reviewAgentConfig struct {
 
 // reviewRunResponse mirrors controllers.ReviewRunResponse.
 type reviewRunResponse struct {
-	Review           reviewRun   `json:"review"`
-	Reviews          []reviewRun `json:"reviews"`
-	ReviewerHandleID string      `json:"reviewerHandleId"`
+	Review             reviewRun   `json:"review"`
+	Reviews            []reviewRun `json:"reviews"`
+	ReviewerHandleID   string      `json:"reviewerHandleId"`
+	AssessmentAccepted bool        `json:"assessmentAccepted,omitempty"`
 }
 
 // submitReviewItem mirrors controllers.SubmitReviewItem.
 type submitReviewItem struct {
-	RunID          string                `json:"runId"`
-	Verdict        string                `json:"verdict"`
-	Event          string                `json:"event,omitempty"`
-	Body           string                `json:"body,omitempty"`
-	GithubReviewID string                `json:"githubReviewId,omitempty"`
-	Comments       []submitReviewComment `json:"comments,omitempty"`
+	RunID          string                     `json:"runId"`
+	Verdict        string                     `json:"verdict"`
+	Event          string                     `json:"event,omitempty"`
+	Body           string                     `json:"body,omitempty"`
+	GithubReviewID string                     `json:"githubReviewId,omitempty"`
+	Comments       []submitReviewComment      `json:"comments,omitempty"`
+	Assessment     *reviewcontract.Assessment `json:"assessment,omitempty"`
 }
 
 type submitReviewComment struct {
@@ -129,23 +132,25 @@ type submitReviewComment struct {
 
 // submitReviewRequest mirrors controllers.SubmitReviewInput.
 type submitReviewRequest struct {
-	RunID          string                `json:"runId,omitempty"`
-	Verdict        string                `json:"verdict,omitempty"`
-	Event          string                `json:"event,omitempty"`
-	Body           string                `json:"body,omitempty"`
-	GithubReviewID string                `json:"githubReviewId,omitempty"`
-	Comments       []submitReviewComment `json:"comments,omitempty"`
-	Reviews        []submitReviewItem    `json:"reviews,omitempty"`
+	RunID          string                     `json:"runId,omitempty"`
+	Verdict        string                     `json:"verdict,omitempty"`
+	Event          string                     `json:"event,omitempty"`
+	Body           string                     `json:"body,omitempty"`
+	GithubReviewID string                     `json:"githubReviewId,omitempty"`
+	Comments       []submitReviewComment      `json:"comments,omitempty"`
+	Assessment     *reviewcontract.Assessment `json:"assessment,omitempty"`
+	Reviews        []submitReviewItem         `json:"reviews,omitempty"`
 }
 
 type reviewSubmitOptions struct {
-	session  string
-	runID    string
-	verdict  string
-	body     string
-	reviewID string
-	event    string
-	reviews  string
+	session    string
+	runID      string
+	verdict    string
+	body       string
+	reviewID   string
+	event      string
+	reviews    string
+	assessment string
 }
 
 type reviewSessionOptions struct {
@@ -332,6 +337,7 @@ func newReviewSubmitCommand(ctx *commandContext) *cobra.Command {
 	cmd.Flags().StringVar(&opts.reviewID, "review-id", "", "Id of the GitHub PR review just posted (the .id from the gh api POST that created the review)")
 	cmd.Flags().StringVar(&opts.event, "event", "", "Native GitHub review event when daemon App submission is enabled: APPROVE, REQUEST_CHANGES, or COMMENT")
 	cmd.Flags().StringVar(&opts.reviews, "reviews", "", "JSON review results array or object: a path, or - to read from stdin")
+	cmd.Flags().StringVar(&opts.assessment, "assessment", "", "Typed v1 assessment JSON: a path, or - to read from stdin")
 	return cmd
 }
 
@@ -370,25 +376,42 @@ func (c *commandContext) submitReview(cmd *cobra.Command, args []string, opts re
 		}
 		body = string(raw)
 	}
+	var assessment *reviewcontract.Assessment
+	if path := strings.TrimSpace(opts.assessment); path != "" {
+		if path == "-" && strings.TrimSpace(opts.body) == "-" {
+			return usageError{errors.New("usage: --body - and --assessment - cannot both read from stdin")}
+		}
+		raw, err := readReviewInput(cmd, path, "review assessment")
+		if err != nil {
+			return err
+		}
+		assessment = new(reviewcontract.Assessment)
+		if err := json.Unmarshal(raw, assessment); err != nil {
+			return usageError{fmt.Errorf("decode review assessment JSON: %w", err)}
+		}
+	}
 	reviewID := strings.TrimSpace(opts.reviewID)
 	path := "sessions/" + url.PathEscape(session) + "/reviews/submit"
 	var res reviewRunResponse
-	if err := c.postReviewJSON(cmd.Context(), path, submitReviewRequest{RunID: runID, Verdict: verdict, Event: strings.TrimSpace(opts.event), Body: body, GithubReviewID: reviewID}, &res); err != nil {
+	if err := c.postReviewJSON(cmd.Context(), path, submitReviewRequest{RunID: runID, Verdict: verdict, Event: strings.TrimSpace(opts.event), Body: body, GithubReviewID: reviewID, Assessment: assessment}, &res); err != nil {
 		return err
 	}
-	// A submit response always carries the recorded run's ID and verdict; a
-	// structurally valid but half-populated result is a broken contract, not
-	// a success to print.
-	if strings.TrimSpace(res.Review.ID) == "" || strings.TrimSpace(res.Review.Verdict) == "" {
+	// An accepted strict packet remains pending and therefore carries no
+	// authoritative verdict. Legacy submissions still require a populated result.
+	if strings.TrimSpace(res.Review.ID) == "" || (res.AssessmentAccepted && assessment == nil) || (!res.AssessmentAccepted && strings.TrimSpace(res.Review.Verdict) == "") {
 		return fmt.Errorf("daemon returned empty review result for %s", session)
+	}
+	if res.AssessmentAccepted {
+		_, err := fmt.Fprintf(cmd.OutOrStdout(), "validated assessment for run %s; strict verdict and effects remain pending\n", res.Review.ID)
+		return err
 	}
 	_, err := fmt.Fprintf(cmd.OutOrStdout(), "recorded %s review for %s%s\n", res.Review.Verdict, session, providerReviewSuffix(res.Review))
 	return err
 }
 
 func (c *commandContext) submitReviewBatch(cmd *cobra.Command, session string, opts reviewSubmitOptions) error {
-	if strings.TrimSpace(opts.runID) != "" || strings.TrimSpace(opts.verdict) != "" || strings.TrimSpace(opts.body) != "" || strings.TrimSpace(opts.reviewID) != "" || strings.TrimSpace(opts.event) != "" {
-		return usageError{errors.New("usage: --reviews cannot be combined with --run, --verdict, --event, --body, or --review-id")}
+	if strings.TrimSpace(opts.runID) != "" || strings.TrimSpace(opts.verdict) != "" || strings.TrimSpace(opts.body) != "" || strings.TrimSpace(opts.reviewID) != "" || strings.TrimSpace(opts.event) != "" || strings.TrimSpace(opts.assessment) != "" {
+		return usageError{errors.New("usage: --reviews cannot be combined with --run, --verdict, --event, --body, --assessment, or --review-id")}
 	}
 	reviews, err := readReviewItems(cmd, strings.TrimSpace(opts.reviews))
 	if err != nil {
@@ -403,22 +426,55 @@ func (c *commandContext) submitReviewBatch(cmd *cobra.Command, session string, o
 	// carry its run ID and verdict. An empty array falls back to requiring
 	// a fully-populated single review. Anything less is a broken contract,
 	// not a success to print.
-	if len(res.Reviews) > 0 {
-		for _, run := range res.Reviews {
-			if strings.TrimSpace(run.ID) == "" || strings.TrimSpace(run.Verdict) == "" {
+	assessmentRuns := make(map[string]bool, len(reviews))
+	for _, item := range reviews {
+		assessmentRuns[item.RunID] = item.Assessment != nil
+	}
+	returned := res.Reviews
+	if len(returned) == 0 && strings.TrimSpace(res.Review.ID) != "" {
+		returned = []reviewRun{res.Review}
+	}
+	acceptedAssessments := 0
+	if len(returned) > 0 {
+		for _, run := range returned {
+			if strings.TrimSpace(run.ID) == "" {
+				return fmt.Errorf("daemon returned empty review result for %s", session)
+			}
+			if assessmentRuns[run.ID] {
+				if run.Status != "running" || strings.TrimSpace(run.Verdict) != "" {
+					return fmt.Errorf("daemon returned an authoritative result for pending assessment %s", run.ID)
+				}
+				acceptedAssessments++
+			} else if strings.TrimSpace(run.Verdict) == "" {
 				return fmt.Errorf("daemon returned empty review result for %s", session)
 			}
 		}
-	} else if strings.TrimSpace(res.Review.ID) == "" || strings.TrimSpace(res.Review.Verdict) == "" {
+	} else if strings.TrimSpace(res.Review.ID) == "" || (!res.AssessmentAccepted && strings.TrimSpace(res.Review.Verdict) == "") {
 		return fmt.Errorf("daemon returned empty review result for %s", session)
 	}
 	count := len(res.Reviews)
 	if count == 0 {
-		count = len(reviews)
+		count = len(returned)
+	}
+	if acceptedAssessments > 0 {
+		if !res.AssessmentAccepted {
+			return fmt.Errorf("daemon did not confirm assessment acceptance for %s", session)
+		}
+		if acceptedAssessments == count {
+			_, err := fmt.Fprintf(cmd.OutOrStdout(), "validated %d assessment(s) for %s; strict verdicts and effects remain pending\n", acceptedAssessments, session)
+			return err
+		}
+	} else if res.AssessmentAccepted {
+		return fmt.Errorf("daemon confirmed an assessment that was not returned for %s", session)
 	}
 	_, err = fmt.Fprintf(cmd.OutOrStdout(), "recorded %d review(s) for %s\n", count, session)
 	if err != nil {
 		return err
+	}
+	if acceptedAssessments > 0 {
+		if _, err := fmt.Fprintf(cmd.OutOrStdout(), "validated %d assessment(s); strict verdicts and effects remain pending\n", acceptedAssessments); err != nil {
+			return err
+		}
 	}
 	for _, run := range res.Reviews {
 		if run.GithubReviewState == "" {
@@ -681,18 +737,15 @@ func writeReviewList(cmd *cobra.Command, session string, res listReviewsResponse
 }
 
 func readReviewItems(cmd *cobra.Command, path string) ([]submitReviewItem, error) {
-	var raw []byte
-	var err error
-	if path == "-" {
-		raw, err = io.ReadAll(cmd.InOrStdin())
-	} else {
-		raw, err = os.ReadFile(path)
-	}
+	raw, err := readReviewInput(cmd, path, "review results")
 	if err != nil {
-		return nil, usageError{fmt.Errorf("read review results: %w", err)}
+		return nil, err
 	}
 	var req submitReviewRequest
 	if err := json.Unmarshal(raw, &req); err == nil && len(req.Reviews) > 0 {
+		if req.RunID != "" || req.Verdict != "" || req.Event != "" || req.Body != "" || req.GithubReviewID != "" || len(req.Comments) > 0 || req.Assessment != nil {
+			return nil, usageError{errors.New("decode review results JSON: batch cannot also contain single-submission fields")}
+		}
 		return req.Reviews, nil
 	}
 	var reviews []submitReviewItem
@@ -703,4 +756,18 @@ func readReviewItems(cmd *cobra.Command, path string) ([]submitReviewItem, error
 		return nil, usageError{errors.New("usage: --reviews requires at least one review result")}
 	}
 	return reviews, nil
+}
+
+func readReviewInput(cmd *cobra.Command, path, description string) ([]byte, error) {
+	var raw []byte
+	var err error
+	if path == "-" {
+		raw, err = io.ReadAll(cmd.InOrStdin())
+	} else {
+		raw, err = os.ReadFile(path)
+	}
+	if err != nil {
+		return nil, usageError{fmt.Errorf("read %s: %w", description, err)}
+	}
+	return raw, nil
 }

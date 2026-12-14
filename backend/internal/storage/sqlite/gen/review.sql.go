@@ -421,6 +421,17 @@ func (q *Queries) GetReviewRun(ctx context.Context, id string) (ReviewRun, error
 	return i, err
 }
 
+const getReviewRunAssessment = `-- name: GetReviewRunAssessment :one
+SELECT assessment_json FROM review_run_assessment WHERE run_id = ?
+`
+
+func (q *Queries) GetReviewRunAssessment(ctx context.Context, runID string) (string, error) {
+	row := q.db.QueryRowContext(ctx, getReviewRunAssessment, runID)
+	var assessment_json string
+	err := row.Scan(&assessment_json)
+	return assessment_json, err
+}
+
 const getReviewRunBySessionPRAndSHA = `-- name: GetReviewRunBySessionPRAndSHA :one
 SELECT id, review_id, session_id, harness, pr_url, target_sha, status, verdict, body, created_at, github_review_id, delivered_at, batch_id, auto_inject_review, trigger_source, completed_at, github_review_state, github_review_author, github_review_commit_sha, github_review_error, github_review_request_fingerprint, github_review_event, github_review_comments, github_review_expected_actor, github_review_pr_author, worker_handoff, review_evidence_json
 FROM review_run WHERE session_id = ? AND pr_url = ? AND target_sha = ? ORDER BY created_at DESC LIMIT 1
@@ -1312,6 +1323,34 @@ type RecordReviewChatControllerErrorParams struct {
 
 func (q *Queries) RecordReviewChatControllerError(ctx context.Context, arg RecordReviewChatControllerErrorParams) (int64, error) {
 	result, err := q.db.ExecContext(ctx, recordReviewChatControllerError, arg.ControllerError, arg.UpdatedAt, arg.ID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
+const recordReviewRunAssessment = `-- name: RecordReviewRunAssessment :execrows
+INSERT INTO review_run_assessment (run_id, assessment_json)
+SELECT ?, ?
+WHERE EXISTS (
+    SELECT 1 FROM review_run
+    WHERE id = ? AND status = 'running' AND verdict = ''
+      AND github_review_request_fingerprint = ''
+      AND json_valid(review_evidence_json)
+      AND json_extract(review_evidence_json, '$.strictPlanDigest') != ''
+)
+ON CONFLICT (run_id) DO UPDATE SET assessment_json = excluded.assessment_json
+WHERE review_run_assessment.assessment_json = excluded.assessment_json
+`
+
+type RecordReviewRunAssessmentParams struct {
+	RunID          string
+	AssessmentJson string
+	ID             string
+}
+
+func (q *Queries) RecordReviewRunAssessment(ctx context.Context, arg RecordReviewRunAssessmentParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, recordReviewRunAssessment, arg.RunID, arg.AssessmentJson, arg.ID)
 	if err != nil {
 		return 0, err
 	}

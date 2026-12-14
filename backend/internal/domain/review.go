@@ -5,6 +5,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/aoagents/agent-orchestrator/backend/internal/reviewcontract"
 	"github.com/aoagents/agent-orchestrator/backend/pkg/contract"
 )
 
@@ -88,6 +89,12 @@ type ReviewRun struct {
 	TargetSHA string `json:"targetSha"`
 	// StrictPlanDigest pins full assessment authority for an automatic native run.
 	StrictPlanDigest string `json:"-"`
+	// AssessmentAuthority is selected and persisted by the server before a
+	// strict reviewer launch. It is never accepted from a submit request.
+	AssessmentAuthority *reviewcontract.RunAuthority `json:"-"`
+	// Assessment is the structurally validated reviewer packet awaiting the
+	// downstream evidence qualifier and authoritative verdict commit.
+	Assessment *reviewcontract.Assessment `json:"-"`
 	// EvidencePlan pins the immutable source snapshot used by this run. It is
 	// persisted with the run but is not exposed through review APIs.
 	EvidencePlan *ReviewEvidencePlan `json:"-"`
