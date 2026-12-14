@@ -1482,12 +1482,8 @@ func (m *Manager) withoutNativeReviewFeedback(ctx context.Context, prURL string,
 	if len(runs) == 0 {
 		return reviews, comments, nil
 	}
-	pendingBots := map[string]bool{}
 	nativeIDs := make(map[string]bool)
 	for _, run := range runs {
-		if run.StrictPlanDigest != "" && run.GithubReviewID == "" && strings.HasSuffix(run.GithubReviewExpectedActor, "[bot]") {
-			pendingBots[strings.ToLower(run.GithubReviewExpectedActor)] = true
-		}
 		if run.GithubReviewID != "" {
 			nativeIDs[run.GithubReviewID] = true
 		}
@@ -1515,7 +1511,7 @@ func (m *Manager) withoutNativeReviewFeedback(ctx context.Context, prURL string,
 	}
 	feedbackComments := make([]ports.PRCommentObservation, 0, len(comments))
 	for _, comment := range comments {
-		if !nativeIDs[comment.ReviewID] && !pendingBots[strings.ToLower(comment.Author)] {
+		if !nativeIDs[comment.ReviewID] {
 			feedbackComments = append(feedbackComments, comment)
 		}
 	}
