@@ -11,15 +11,35 @@ import (
 	c "github.com/aoagents/agent-orchestrator/backend/internal/reviewcontract"
 )
 
+const (
+	maxVerifiedWitnessEvidence = 10000
+	maxEvidenceIDsPerWitness   = 2000
+)
+
 // FullRecord is trusted replay data, never decoded from reviewer submissions.
 // The evidence resolver attests the exact assessment after checking spans,
 // receipts, witness identity, combined impact and owner-authorized exceptions.
 type FullRecord struct {
-	Scope              string
-	VerifiedAssessment string
-	Witnesses          []Witness
-	At                 time.Time
-	Reviewer, Author   string
+	Scope                string
+	VerifiedAssessment   string
+	QualificationVersion int
+	QualificationDigest  string
+	EvidencePlanID       string
+	PolicyDigest         string
+	VerifiedEvidence     []EvidenceQualification
+	VerifiedCoverage     []string
+	HoldReasons          []string
+	Witnesses            []Witness
+	At                   time.Time
+	Reviewer, Author     string
+}
+
+// EvidenceQualification records a deterministic, server-side check of one
+// assessment reference. A verified span proves its bytes and coordinates only;
+// it does not prove the reviewer's semantic claim.
+type EvidenceQualification struct {
+	ID     string `json:"id"`
+	Digest string `json:"digest"`
 }
 
 // Witness records the trusted qualification of one assessment finding.
@@ -30,6 +50,23 @@ type Witness struct {
 	Disputed          bool
 	ActiveUncontained bool
 	ExpiresAt         time.Time
+	VerifiedEvidence  []string `json:"verifiedEvidence,omitempty"`
+}
+
+// SealFullRecord binds the qualified output so persisted decision bases can be
+// replayed without changing its identity. It is an integrity digest, not a
+// substitute for the evidence resolver that creates the record.
+func SealFullRecord(record FullRecord) FullRecord {
+	record.QualificationDigest = ""
+	encoded, _ := json.Marshal(record)
+	record.QualificationDigest = DigestPayload(encoded)
+	return record
+}
+
+// ValidFullRecordDigest checks the deterministic qualification envelope.
+func ValidFullRecordDigest(record FullRecord) bool {
+	want := record.QualificationDigest
+	return want != "" && SealFullRecord(record).QualificationDigest == want
 }
 
 // Usage snapshots cumulative reservations and remaining rounds before this verdict.
@@ -67,9 +104,76 @@ func checkRecord(l Ledger, in CommitInput, u Usage) error {
 	if l.HoldActive || r == nil || a == nil || r.Scope != "full" || r.At.IsZero() || in.Run.TriggerSource != domain.ReviewTriggerAuto ||
 		in.Run.EvidencePlan == nil || in.Run.EvidencePlan.Provider != "github" || in.Run.StrictPlanDigest != FullPlanDigest(in) || in.Authority.PlanDigest != in.Run.StrictPlanDigest ||
 		!reflect.DeepEqual(in.Authority.Acceptance, in.Authority.Policy.Acceptance) || len(in.Authority.RequiredCoverage) == 0 ||
-		r.VerifiedAssessment != c.TextDigest(marshalString(a)) || len(r.Witnesses) != len(a.Findings) ||
+		r.VerifiedAssessment != c.TextDigest(marshalString(a)) || r.QualificationVersion != 1 || !ValidFullRecordDigest(*r) ||
+		r.EvidencePlanID != in.Run.EvidencePlan.EvidenceID || r.PolicyDigest != a.Policy.Digest || len(r.Witnesses) != len(a.Findings) ||
 		min(u.InitialPackets, u.InitialIDs, u.LatePackets, u.LateIDs) < 0 || u.RoundsLeft < 1 || in.CoverageRevision <= l.CoverageRevision {
 		return fmt.Errorf("%w: incomplete or mismatched full review record", ErrInvalid)
+	}
+	if len(r.VerifiedEvidence) > 2000 || len(r.VerifiedCoverage) > 1000 || len(r.HoldReasons) > 32 {
+		return fmt.Errorf("%w: full review qualification exceeds its bounded shape", ErrInvalid)
+	}
+	refs := make(map[string]c.EvidenceReference, len(a.Evidence))
+	for _, ref := range a.Evidence {
+		refs[ref.ID] = ref
+	}
+	verifiedEvidence := make(map[string]bool, len(r.VerifiedEvidence))
+	for _, item := range r.VerifiedEvidence {
+		ref, ok := refs[item.ID]
+		if !ok || verifiedEvidence[item.ID] || item.Digest != c.TextDigest(marshalString(ref)) {
+			return fmt.Errorf("%w: full review qualification contains an unknown or mismatched evidence reference", ErrInvalid)
+		}
+		verifiedEvidence[item.ID] = true
+	}
+	witnessEvidenceCount := 0
+	for i, witness := range r.Witnesses {
+		if len(witness.VerifiedEvidence) > maxEvidenceIDsPerWitness {
+			return fmt.Errorf("%w: full review witness evidence exceeds its bounded shape", ErrInvalid)
+		}
+		witnessEvidenceCount += len(witness.VerifiedEvidence)
+		if witnessEvidenceCount > maxVerifiedWitnessEvidence {
+			return fmt.Errorf("%w: full review witness evidence exceeds its bounded shape", ErrInvalid)
+		}
+		seen := map[string]bool{}
+		for _, id := range witness.VerifiedEvidence {
+			if !verifiedEvidence[id] || !contains(a.Findings[i].EvidenceIDs, id) || seen[id] {
+				return fmt.Errorf("%w: full review witness contains an unqualified evidence reference", ErrInvalid)
+			}
+			seen[id] = true
+		}
+	}
+	verifiedCoverage := make(map[string]bool, len(r.VerifiedCoverage))
+	for _, id := range r.VerifiedCoverage {
+		if id == "" || verifiedCoverage[id] {
+			return fmt.Errorf("%w: full review qualification contains duplicate coverage", ErrInvalid)
+		}
+		verifiedCoverage[id] = true
+	}
+	coverageIDs := make(map[string]bool, len(a.Coverage))
+	for _, unit := range a.Coverage {
+		if coverageIDs[unit.ID] {
+			return fmt.Errorf("%w: duplicate assessment coverage unit", ErrInvalid)
+		}
+		coverageIDs[unit.ID] = true
+		if verifiedCoverage[unit.ID] {
+			if unit.Status != c.CoverageChecked || len(unit.EvidenceIDs) == 0 {
+				return fmt.Errorf("%w: verified coverage does not match a checked evidence-backed unit", ErrInvalid)
+			}
+			for _, id := range unit.EvidenceIDs {
+				if !verifiedEvidence[id] {
+					return fmt.Errorf("%w: verified coverage references unqualified evidence", ErrInvalid)
+				}
+			}
+		}
+	}
+	for _, id := range r.VerifiedCoverage {
+		if !coverageIDs[id] {
+			return fmt.Errorf("%w: full review qualification contains unknown coverage", ErrInvalid)
+		}
+	}
+	for _, reason := range r.HoldReasons {
+		if reason == "" || len(reason) > 128 {
+			return fmt.Errorf("%w: invalid full review qualification hold reason", ErrInvalid)
+		}
 	}
 	if limit := in.Authority.Policy.PerPRAllowances.PacketSize; limit != nil && len(marshalString(a)) > *limit {
 		return fmt.Errorf("%w: assessment exceeds packet limit", ErrInvalid)
@@ -95,6 +199,9 @@ func mandatory(o c.Obligation) bool {
 
 func decide(l Ledger, in CommitInput, a *c.Assessment, p Prepared, u Usage) FullDecision {
 	hold := func(reason string) FullDecision { return FullDecision{Attention: c.AttentionGrouped, Reason: reason} }
+	if len(in.Full.HoldReasons) > 0 {
+		return hold(in.Full.HoldReasons[0])
+	}
 	for i, f := range a.Findings {
 		if in.Full.Witnesses[i].Material && f.OwnerAttention == c.AttentionUrgent && f.Urgency == c.UrgencyActiveExposure && in.Full.Witnesses[i].ActiveUncontained && f.Disposition != c.ApprovalAdvisory {
 			return FullDecision{Attention: c.AttentionUrgent, Reason: "verified active exposure"}
@@ -104,8 +211,13 @@ func decide(l Ledger, in CommitInput, a *c.Assessment, p Prepared, u Usage) Full
 		return hold("incomplete or uncertain assessment")
 	}
 	for _, unit := range a.Coverage {
-		if unit.Status != c.CoverageChecked {
+		if unit.Status != c.CoverageChecked || !contains(in.Full.VerifiedCoverage, unit.ID) {
 			return hold("coverage gap")
+		}
+	}
+	for _, id := range in.Authority.RequiredCoverage {
+		if !contains(in.Full.VerifiedCoverage, id) {
+			return hold("required coverage lacks a trusted producer receipt")
 		}
 	}
 	d := FullDecision{Verdict: domain.VerdictApproved, Attention: c.AttentionNone}

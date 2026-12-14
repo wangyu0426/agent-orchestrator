@@ -21,7 +21,9 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 	"github.com/aoagents/agent-orchestrator/backend/internal/reqid"
 	reviewcore "github.com/aoagents/agent-orchestrator/backend/internal/review"
+	"github.com/aoagents/agent-orchestrator/backend/internal/reviewauthority"
 	"github.com/aoagents/agent-orchestrator/backend/internal/reviewcontract"
+	"github.com/aoagents/agent-orchestrator/backend/internal/reviewledger"
 	"github.com/aoagents/agent-orchestrator/backend/internal/service/githubreview"
 	"github.com/aoagents/agent-orchestrator/backend/internal/telemetrymeta"
 )
@@ -101,6 +103,8 @@ type Service struct {
 	reviewRefresher    ThreadRefresher
 	nativeReviewer     NativeReviewSubmitter
 	evidence           reviewcore.EvidenceStore
+	policyAuthority    PolicyRunProvider
+	receiptProvider    reviewcore.TrustedReceiptProvider
 	handoff            NativeReviewHandoff
 	submitLockMu       sync.Mutex
 	submitLocks        map[string]*sync.Mutex
@@ -206,6 +210,25 @@ func WithNativeReviewSubmitter(submitter NativeReviewSubmitter) Option {
 // accepting either legacy or native reviewer results.
 func WithReviewEvidenceStore(evidence reviewcore.EvidenceStore) Option {
 	return func(s *Service) { s.evidence = evidence }
+}
+
+// PolicyRunProvider exposes the owner policy authority used by strict
+// review qualification.
+type PolicyRunProvider interface {
+	RevalidateRun(context.Context, string) (reviewauthority.RunPin, error)
+}
+
+// WithReviewPolicyRunProvider supplies the daemon owner-policy authority used
+// to revalidate a pinned policy before qualifying a strict assessment.
+func WithReviewPolicyRunProvider(provider PolicyRunProvider) Option {
+	return func(s *Service) { s.policyAuthority = provider }
+}
+
+// WithTrustedReviewReceiptProvider supplies the daemon-owned source for
+// authenticated producer receipts. Without it, receipt-backed evidence and
+// coverage remain unqualified and the reducer holds.
+func WithTrustedReviewReceiptProvider(provider reviewcore.TrustedReceiptProvider) Option {
+	return func(s *Service) { s.receiptProvider = provider }
 }
 
 // WithThreadRefresher refreshes a PR's review threads as soon as an AO review
@@ -945,10 +968,13 @@ type assessmentIngressStore interface {
 	GetReviewRunAssessment(context.Context, string) ([]byte, bool, error)
 }
 
+type fullReviewQualificationStore interface {
+	GetReviewFindingLedger(context.Context, string) (reviewledger.Ledger, bool, error)
+}
+
 // ValidateAssessmentIngress validates one submitted assessment against the
-// authority and immutable evidence stored for its run. It is the production
-// ingress for a later qualifier/commit integration and has no write or effect
-// dependencies of its own.
+// authority and immutable evidence stored for its run before it is persisted.
+// Qualification reloads the stored packet and repeats these checks later.
 func (s *Service) ValidateAssessmentIngress(ctx context.Context, workerID domain.SessionID, runID string, assessment *reviewcontract.Assessment) (ValidatedAssessmentIngress, error) {
 	if workerID == "" || runID == "" || assessment == nil {
 		return ValidatedAssessmentIngress{}, fmt.Errorf("%w: worker session, run id, and assessment are required", ErrInvalid)
@@ -979,15 +1005,18 @@ func (s *Service) ValidateAssessmentIngress(ctx context.Context, workerID domain
 	if authority.Mode != reviewcontract.RunModeStrict || authority.RunID != run.ID || authority.TargetSHA != run.TargetSHA || authority.PlanDigest != run.StrictPlanDigest {
 		return ValidatedAssessmentIngress{}, fmt.Errorf("%w: strict review run %q authority does not match its stored identity", ErrInvalid, runID)
 	}
+	encoded, err := json.Marshal(assessment)
+	if err != nil {
+		return ValidatedAssessmentIngress{}, fmt.Errorf("encode review assessment: %w", err)
+	}
+	if len(encoded) > reviewcore.MaxQualificationPacketBytes {
+		return ValidatedAssessmentIngress{}, reviewcore.ErrQualificationBounds
+	}
 	if err := s.verifyReviewEvidence(ctx, run); err != nil {
 		return ValidatedAssessmentIngress{}, fmt.Errorf("%w: %w", ErrInvalid, err)
 	}
 	if err := reviewcontract.ValidateAssessment(authority, assessment); err != nil {
 		return ValidatedAssessmentIngress{}, fmt.Errorf("%w: %w", ErrInvalid, err)
-	}
-	encoded, err := json.Marshal(assessment)
-	if err != nil {
-		return ValidatedAssessmentIngress{}, fmt.Errorf("encode review assessment: %w", err)
 	}
 	var assessmentCopy reviewcontract.Assessment
 	if err := json.Unmarshal(encoded, &assessmentCopy); err != nil {
@@ -1012,11 +1041,72 @@ func (s *Service) LoadValidatedAssessmentIngress(ctx context.Context, workerID d
 	if !found {
 		return ValidatedAssessmentIngress{}, fmt.Errorf("%w: review assessment for run %q", ErrNotFound, runID)
 	}
+	if len(raw) > reviewcore.MaxQualificationPacketBytes {
+		return ValidatedAssessmentIngress{}, reviewcore.ErrQualificationBounds
+	}
 	var assessment reviewcontract.Assessment
 	if err := json.Unmarshal(raw, &assessment); err != nil {
 		return ValidatedAssessmentIngress{}, fmt.Errorf("%w: stored review assessment is malformed: %w", ErrInvalid, err)
 	}
 	return s.ValidateAssessmentIngress(ctx, workerID, runID, &assessment)
+}
+
+// QualifyFullAssessment loads the accepted run-bound packet, revalidates its
+// current owner policy pin, joins current provider PR facts and authoritative
+// prior ledger obligations, then constructs the bounded reducer record. It
+// performs no verdict, provider, notification, or worker effect.
+func (s *Service) QualifyFullAssessment(ctx context.Context, workerID domain.SessionID, runID string) (reviewcore.FullQualification, error) {
+	ingress, err := s.LoadValidatedAssessmentIngress(ctx, workerID, runID)
+	if err != nil {
+		return reviewcore.FullQualification{}, err
+	}
+	if s.policyAuthority == nil {
+		return reviewcore.FullQualification{}, errors.New("review policy authority is not configured")
+	}
+	policyPin, err := s.policyAuthority.RevalidateRun(ctx, runID)
+	if err != nil {
+		return reviewcore.FullQualification{}, fmt.Errorf("revalidate owner review policy: %w", err)
+	}
+	var currentPR domain.PullRequest
+	matches := 0
+	prs, err := s.store.ListPRsBySession(ctx, workerID)
+	if err != nil {
+		return reviewcore.FullQualification{}, err
+	}
+	for _, pr := range prs {
+		if sameReviewPR(pr.URL, ingress.Run.PRURL) {
+			currentPR = pr
+			matches++
+		}
+	}
+	if matches != 1 {
+		return reviewcore.FullQualification{}, fmt.Errorf("%w: current provider PR identity is unavailable or ambiguous", ErrInvalid)
+	}
+	ledgerStore, ok := s.store.(fullReviewQualificationStore)
+	if !ok {
+		return reviewcore.FullQualification{}, errors.New("review finding ledger provider is not configured")
+	}
+	ledger, _, err := ledgerStore.GetReviewFindingLedger(ctx, ingress.Run.PRURL)
+	if err != nil {
+		return reviewcore.FullQualification{}, err
+	}
+	if ledger.Findings == nil {
+		ledger.Findings = map[string]reviewledger.Finding{}
+	}
+	qualified, err := reviewcore.QualifyFullAssessment(ctx, reviewcore.FullQualificationInput{
+		Run: ingress.Run, Authority: ingress.Authority, Assessment: ingress.Assessment,
+		PolicyPin: policyPin, Ledger: ledger, CurrentPR: currentPR, Evidence: s.evidence, Receipts: s.receiptProvider,
+	})
+	if err != nil {
+		return reviewcore.FullQualification{}, fmt.Errorf("qualify strict review assessment: %w", err)
+	}
+	return qualified, nil
+}
+
+func sameReviewPR(left, right string) bool {
+	leftRef, leftErr := domain.ParseChangeRequestURL(left)
+	rightRef, rightErr := domain.ParseChangeRequestURL(right)
+	return leftErr == nil && rightErr == nil && leftRef.Key() == rightRef.Key()
 }
 
 func nativeReviewRequestFingerprint(run domain.ReviewRun, verdict domain.ReviewVerdict, event, body string, comments []githubreview.Comment) string {
