@@ -199,13 +199,13 @@ func mandatory(o c.Obligation) bool {
 
 func decide(l Ledger, in CommitInput, a *c.Assessment, p Prepared, u Usage) FullDecision {
 	hold := func(reason string) FullDecision { return FullDecision{Attention: c.AttentionGrouped, Reason: reason} }
-	if len(in.Full.HoldReasons) > 0 {
-		return hold(in.Full.HoldReasons[0])
-	}
 	for i, f := range a.Findings {
 		if in.Full.Witnesses[i].Material && f.OwnerAttention == c.AttentionUrgent && f.Urgency == c.UrgencyActiveExposure && in.Full.Witnesses[i].ActiveUncontained && f.Disposition != c.ApprovalAdvisory {
 			return FullDecision{Attention: c.AttentionUrgent, Reason: "verified active exposure"}
 		}
+	}
+	if len(in.Full.HoldReasons) > 0 {
+		return hold(in.Full.HoldReasons[0])
 	}
 	if p.HoldActive || hasHold(a) {
 		return hold("incomplete or uncertain assessment")

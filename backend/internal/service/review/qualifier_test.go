@@ -52,6 +52,22 @@ func (p qualifierReceiptProvider) ResolveTrustedReceipt(_ context.Context, query
 	return receipt, ok, nil
 }
 
+type qualifierPRRefresher struct {
+	store        *fakeStore
+	refreshedPRs []domain.PullRequest
+	err          error
+	calls        []string
+}
+
+func (r *qualifierPRRefresher) RefreshPR(_ context.Context, workerID domain.SessionID, prURL string) error {
+	r.calls = append(r.calls, string(workerID)+":"+prURL)
+	if r.err != nil {
+		return r.err
+	}
+	r.store.prs = append([]domain.PullRequest(nil), r.refreshedPRs...)
+	return nil
+}
+
 type unavailableQualifierEvidence struct{}
 
 func (unavailableQualifierEvidence) Capture(context.Context, reviewcore.EvidenceRequest) (domain.ReviewEvidencePlan, error) {
@@ -68,6 +84,7 @@ type fullQualifierFixture struct {
 	evidence       *reviewcore.GitReviewEvidenceStore
 	provider       *qualifierReceiptProvider
 	policyProvider *qualifierPolicyProvider
+	refresher      *qualifierPRRefresher
 	run            domain.ReviewRun
 	authority      reviewcontract.RunAuthority
 	policyPin      reviewauthority.RunPin
@@ -77,6 +94,10 @@ type fullQualifierFixture struct {
 
 func TestServiceQualifyFullAssessmentUsesPinnedInputsAndReplaysDeterministically(t *testing.T) {
 	f := newFullQualifierFixture(t, false)
+	// The persisted row is stale and closed; qualification must use the fresh
+	// provider observation supplied by the PR refresher.
+	f.store.prs[0].Closed = true
+	f.store.prs[0].HeadSHA = "stale-head"
 	first, err := f.qualify()
 	if err != nil {
 		t.Fatalf("QualifyFullAssessment: %v", err)
@@ -93,6 +114,9 @@ func TestServiceQualifyFullAssessmentUsesPinnedInputsAndReplaysDeterministically
 	}
 	if len(first.Record.HoldReasons) != 0 {
 		t.Fatalf("valid fixture has hold reasons: %v", first.Record.HoldReasons)
+	}
+	if !reflect.DeepEqual(f.refresher.calls, []string{"worker-1:" + f.run.PRURL, "worker-1:" + f.run.PRURL}) {
+		t.Fatalf("qualification did not refresh the provider PR on each run: %v", f.refresher.calls)
 	}
 	if !containsString(first.Record.VerifiedCoverage, "acceptance:AC-1") || !containsString(first.Record.VerifiedCoverage, "component:implementation") {
 		t.Fatalf("trusted producer receipts did not qualify required coverage: %v", first.Record.VerifiedCoverage)
@@ -125,6 +149,73 @@ func TestServiceQualifyFullAssessmentUsesPinnedInputsAndReplaysDeterministically
 	}
 	if prepared.Verdict != string(domain.VerdictApproved) {
 		t.Fatalf("complete independently qualified input verdict = %q, want approved", prepared.Verdict)
+	}
+}
+
+func TestServiceQualifyFullAssessmentFailsClosedWithoutFreshOpenPR(t *testing.T) {
+	tests := []struct {
+		name   string
+		mutate func(*fullQualifierFixture)
+	}{
+		{
+			name: "refresher unavailable",
+			mutate: func(f *fullQualifierFixture) {
+				f.service.prRefresher = nil
+			},
+		},
+		{
+			name: "provider refresh unavailable",
+			mutate: func(f *fullQualifierFixture) {
+				f.refresher.err = errors.New("provider unavailable")
+			},
+		},
+		{
+			name: "PR missing after refresh",
+			mutate: func(f *fullQualifierFixture) {
+				f.refresher.refreshedPRs = nil
+			},
+		},
+		{
+			name: "closed PR",
+			mutate: func(f *fullQualifierFixture) {
+				pr := f.currentPR
+				pr.Closed = true
+				f.refresher.refreshedPRs = []domain.PullRequest{pr}
+			},
+		},
+		{
+			name: "merged PR",
+			mutate: func(f *fullQualifierFixture) {
+				pr := f.currentPR
+				pr.Merged = true
+				f.refresher.refreshedPRs = []domain.PullRequest{pr}
+			},
+		},
+		{
+			name: "updated head",
+			mutate: func(f *fullQualifierFixture) {
+				pr := f.currentPR
+				pr.HeadSHA = "new-head"
+				f.refresher.refreshedPRs = []domain.PullRequest{pr}
+			},
+		},
+		{
+			name: "updated base",
+			mutate: func(f *fullQualifierFixture) {
+				pr := f.currentPR
+				pr.BaseSHA = "new-base"
+				f.refresher.refreshedPRs = []domain.PullRequest{pr}
+			},
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			f := newFullQualifierFixture(t, false)
+			test.mutate(f)
+			if _, err := f.qualify(); err == nil {
+				t.Fatal("qualification succeeded without a fresh matching open PR")
+			}
+		})
 	}
 }
 
@@ -259,10 +350,10 @@ func TestServiceQualifyFullAssessmentRevalidatesRepositoryPolicyAndObligations(t
 		name   string
 		mutate func(*fullQualifierFixture)
 	}{
-		{name: "wrong repository", mutate: func(f *fullQualifierFixture) { f.store.prs[0].Repo = "someone/else" }},
-		{name: "wrong child repository", mutate: func(f *fullQualifierFixture) { f.store.prs[0].HeadRepo = "attacker/other" }},
-		{name: "stale head", mutate: func(f *fullQualifierFixture) { f.store.prs[0].HeadSHA = strings.Repeat("b", 40) }},
-		{name: "changed base", mutate: func(f *fullQualifierFixture) { f.store.prs[0].BaseSHA = strings.Repeat("c", 40) }},
+		{name: "wrong repository", mutate: func(f *fullQualifierFixture) { f.refresher.refreshedPRs[0].Repo = "someone/else" }},
+		{name: "wrong child repository", mutate: func(f *fullQualifierFixture) { f.refresher.refreshedPRs[0].HeadRepo = "attacker/other" }},
+		{name: "stale head", mutate: func(f *fullQualifierFixture) { f.refresher.refreshedPRs[0].HeadSHA = strings.Repeat("b", 40) }},
+		{name: "changed base", mutate: func(f *fullQualifierFixture) { f.refresher.refreshedPRs[0].BaseSHA = strings.Repeat("c", 40) }},
 		{name: "malicious policy snapshot", mutate: func(f *fullQualifierFixture) { f.policyProvider.pin.Snapshot.Policy.Revision = "attacker-policy" }},
 		{name: "missing authoritative obligation", mutate: func(f *fullQualifierFixture) {
 			f.store.ledger.Findings["prior-open"] = reviewledger.Finding{
@@ -627,12 +718,13 @@ func newFullQualifierFixture(t *testing.T, child bool) *fullQualifierFixture {
 	}
 	store.assessmentJSON[runID] = encodedAssessment
 	policyProvider := &qualifierPolicyProvider{pin: ownerPin}
+	refresher := &qualifierPRRefresher{store: baseStore, refreshedPRs: []domain.PullRequest{currentPR}}
 	svc := New(nil, store,
 		WithReviewEvidenceStore(evidence), WithReviewPolicyRunProvider(policyProvider),
-		WithTrustedReviewReceiptProvider(provider),
+		WithTrustedReviewReceiptProvider(provider), WithPRRefresher(refresher),
 	)
 	return &fullQualifierFixture{
-		service: svc, store: store, evidence: evidence, provider: provider, policyProvider: policyProvider, run: run,
+		service: svc, store: store, evidence: evidence, provider: provider, policyProvider: policyProvider, refresher: refresher, run: run,
 		authority: authority, policyPin: ownerPin, assessment: assessment, currentPR: currentPR,
 	}
 }

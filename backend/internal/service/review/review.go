@@ -1067,6 +1067,17 @@ func (s *Service) QualifyFullAssessment(ctx context.Context, workerID domain.Ses
 	if err != nil {
 		return reviewcore.FullQualification{}, fmt.Errorf("revalidate owner review policy: %w", err)
 	}
+	if s.prRefresher == nil {
+		return reviewcore.FullQualification{}, fmt.Errorf("%w: fresh provider PR state is unavailable", ErrInvalid)
+	}
+	refreshCtx, cancel := context.WithTimeout(ctx, prRefreshTimeout)
+	defer cancel()
+	if err := s.prRefresher.RefreshPR(refreshCtx, workerID, ingress.Run.PRURL); err != nil {
+		return reviewcore.FullQualification{}, fmt.Errorf("%w: refresh provider PR before qualification: %w", ErrInvalid, err)
+	}
+	if err := refreshCtx.Err(); err != nil {
+		return reviewcore.FullQualification{}, fmt.Errorf("%w: refresh provider PR before qualification: %w", ErrInvalid, err)
+	}
 	var currentPR domain.PullRequest
 	matches := 0
 	prs, err := s.store.ListPRsBySession(ctx, workerID)
@@ -1081,6 +1092,9 @@ func (s *Service) QualifyFullAssessment(ctx context.Context, workerID domain.Ses
 	}
 	if matches != 1 {
 		return reviewcore.FullQualification{}, fmt.Errorf("%w: current provider PR identity is unavailable or ambiguous", ErrInvalid)
+	}
+	if currentPR.Closed || currentPR.Merged {
+		return reviewcore.FullQualification{}, fmt.Errorf("%w: current provider PR is closed or merged", ErrInvalid)
 	}
 	ledgerStore, ok := s.store.(fullReviewQualificationStore)
 	if !ok {

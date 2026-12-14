@@ -312,7 +312,7 @@ func validateQualificationIdentity(in FullQualificationInput) error {
 	}
 	key, err := reviewledger.CanonicalPR(run.PRURL)
 	if err != nil || key.Provider != plan.Provider || key.Host != plan.Host || key.Repository != plan.Repository || key.Number != plan.PRNumber ||
-		in.CurrentPR.URL == "" || in.CurrentPR.Number != plan.PRNumber || in.CurrentPR.HeadSHA != run.TargetSHA || in.CurrentPR.BaseSHA != plan.BaseSHA ||
+		in.CurrentPR.URL == "" || in.CurrentPR.Closed || in.CurrentPR.Merged || in.CurrentPR.Number != plan.PRNumber || in.CurrentPR.HeadSHA != run.TargetSHA || in.CurrentPR.BaseSHA != plan.BaseSHA ||
 		!strings.EqualFold(in.CurrentPR.Provider, plan.Provider) || !strings.EqualFold(in.CurrentPR.Host, plan.Host) ||
 		!strings.EqualFold(in.CurrentPR.Repo, plan.Repository) || !strings.EqualFold(in.CurrentPR.HeadRepo, plan.HeadRepository) ||
 		!sameCanonicalPR(in.CurrentPR.URL, run.PRURL) ||
@@ -419,15 +419,17 @@ func qualifyCoverage(in FullQualificationInput, refs map[string]reviewcontract.E
 			continue
 		}
 		digest := coverageSubjectDigest(in, unit)
-		attested := false
+		allAttested := true
 		for _, id := range unit.EvidenceIDs {
 			ref, refOK := refs[id]
 			receipt, receiptOK := receipts[id]
 			if refOK && receiptOK && verified[id] && ref.SubjectSHA256 == digest && receipt.SubjectSHA256 == digest && contains(receipt.CoverageUnitIDs, unit.ID) {
-				attested = true
+				continue
 			}
+			allAttested = false
+			break
 		}
-		if attested {
+		if allAttested {
 			qualified = append(qualified, unit.ID)
 		}
 	}

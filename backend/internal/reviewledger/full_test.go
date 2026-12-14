@@ -201,6 +201,25 @@ func TestFullAttentionRequiresVerifiedExposure(t *testing.T) {
 	}
 }
 
+func TestFullUrgentAttentionSurvivesOtherQualificationHolds(t *testing.T) {
+	in := fullFixture(t, false)
+	f := &in.Assessment.Findings[0]
+	f.OwnerAttention, f.Urgency, f.AttentionRuleID = c.AttentionUrgent, c.UrgencyActiveExposure, "active"
+	in.Authority.Policy.AttentionRules = []c.AttentionRule{{ID: "active", Level: c.AttentionUrgent, Trigger: "active harm", AccountableRole: "owner", RuleIDs: []c.RuleID{f.RuleID}, RequiredEvidence: []string{c.AttentionEvidenceSourceSpan}}}
+	pinFull(t, &in)
+	in.Full.HoldReasons = []string{"another_evidence_item_is_uncertain"}
+	in.Full.Witnesses[0].ActiveUncontained = true
+	in.Full = ptrFullRecord(SealFullRecord(*in.Full))
+
+	p, err := EvaluateFull(Ledger{}, in, Usage{RoundsLeft: 2})
+	require.NoError(t, err)
+	require.True(t, p.HoldActive)
+	require.Empty(t, p.Verdict)
+	require.Equal(t, c.AttentionUrgent, p.Decision.Attention)
+	require.Equal(t, "verified active exposure", p.Decision.Reason)
+	require.Empty(t, p.Decision.Feedback)
+}
+
 func TestFullRegressionRequiresCoveredBaseline(t *testing.T) {
 	in := fullFixture(t, true)
 	f := &in.Assessment.Findings[0]
