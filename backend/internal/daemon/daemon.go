@@ -64,6 +64,7 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/previewserver"
 	"github.com/aoagents/agent-orchestrator/backend/internal/providerkeys"
 	"github.com/aoagents/agent-orchestrator/backend/internal/push"
+	"github.com/aoagents/agent-orchestrator/backend/internal/reviewauthority"
 	"github.com/aoagents/agent-orchestrator/backend/internal/runfile"
 	agentsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/agent"
 	"github.com/aoagents/agent-orchestrator/backend/internal/service/agentaccounts"
@@ -179,6 +180,7 @@ func Run(buildVersion string) (retErr error) {
 	// the daemon only, never in the environment inherited by launched agents.
 	var scheduledIntakeOwnerDigest [32]byte
 	var autoReviewRoundOwnerDigest [32]byte
+	var reviewPolicyOwnerDigest [32]byte
 	autoReviewRoundOwnerToken, roundTokenErr := config.AutoReviewRoundOwnerToken()
 	if err := os.Unsetenv(config.AutoReviewRoundOwnerTokenEnv); err != nil {
 		return fmt.Errorf("scrub automatic review round owner capability: %w", err)
@@ -188,6 +190,16 @@ func Run(buildVersion string) (retErr error) {
 	}
 	if autoReviewRoundOwnerToken != "" {
 		autoReviewRoundOwnerDigest = sha256.Sum256([]byte(autoReviewRoundOwnerToken))
+	}
+	reviewPolicyOwnerToken, reviewPolicyTokenErr := config.ReviewPolicyOwnerToken()
+	if err := os.Unsetenv(config.ReviewPolicyOwnerTokenEnv); err != nil {
+		return fmt.Errorf("scrub review policy owner capability: %w", err)
+	}
+	if reviewPolicyTokenErr != nil {
+		return reviewPolicyTokenErr
+	}
+	if reviewPolicyOwnerToken != "" {
+		reviewPolicyOwnerDigest = sha256.Sum256([]byte(reviewPolicyOwnerToken))
 	}
 	ownerToken, tokenErr := config.ScheduledIntakeOwnerToken(cfg.DataDir)
 	if err := os.Unsetenv(config.ScheduledIntakeOwnerTokenEnv); err != nil {
@@ -1426,68 +1438,70 @@ func Run(buildVersion string) (retErr error) {
 	// the session's own must not replace its activity or transcript.
 	hookActivity := hookprocess.New(lcStack.LCM, store, runtimeAdapter, nil, log)
 	srv, err := httpd.NewWithDeps(cfg, log, termMgr, httpd.APIDeps{
-		SessionForks:         sessionForkSvc,
-		Awake:                awakeSvc,
-		Projects:             projectSvc,
-		DependencyGraphs:     dependencyGraphSvc,
-		DependencyGraphPlans: dependencyGraphPlanner,
-		Roadmap:              roadmapSvc,
-		ScheduledIntakes:     scheduledIntakes,
-		IntakeOwnerDigest:    scheduledIntakeOwnerDigest,
-		ReviewOwnerDigest:    autoReviewRoundOwnerDigest,
-		ArtifactVersions:     lcStack.ArtifactVersions,
-		HostID:               hostIdentity.HostID,
-		Endpoints:            bs,
-		Agents:               agentSvc,
-		CodexAccounts:        agentSvc,
-		AgentAccounts:        freshAccountUsage{agentAccountSvc, usagePipeline},
-		SystemChecks:         systemChecks,
-		Installer:            systemInstall,
-		ComputerUse:          computerUse,
-		Sessions:             sessionSvc,
-		Automations:          automationSvc,
-		DesktopWorkspaces:    sessionSvc,
-		PRs:                  prActions,
-		Reviews:              reviewSvc,
-		Notifications:        notifier,
-		Reports:              reportSvc,
-		NotificationStream:   notificationHub,
-		Push:                 pushRegistry,
-		Presence:             presenceTracker,
-		ClientTimeZone:       clienttz.NewRecorder(ctx, cfg.DataDir),
-		DeviceRoster:         deviceRoster,
-		DeviceLive:           presenceTracker,
-		DeviceAccess:         bs,
-		AccessDevices:        accessDevices,
-		Import:               importsvc.New(importsvc.Deps{Store: store}),
-		SessionImport:        sessionImportSvc,
-		Directories:          fsbrowsersvc.New(),
-		ShellTerminals:       shellTermSvc,
-		PaneTerminals:        shellTermSvc,
-		Cues:                 cuesvc.New(cuesvc.Deps{Store: store, Sessions: sessionSvc, Terminals: shellTermSvc}),
-		AgentAuth:            agentAuthSvc,
-		GitHub:               newGitHubStatusService(githubpat.New(cfg.DataDir), prReader),
-		GitHubBroker:         ghAuth.workerBroker,
-		Conversations:        chatSvc,
-		ConversationSearch:   store,
-		Settings:             settingsSvc,
-		CDC:                  store,
-		Events:               cdcPipe.Broadcaster,
-		Activity:             hookActivity,
-		PRRefresh:            reviewRefresher,
-		NativeSessions:       nativeSessions,
-		UsageHooks:           usageCollector,
-		UsageSummary:         freshUsageSummary{usagesvc.NewSummaryReader(store), usagePipeline},
-		UsageReport:          freshUsageReport{usageReportReader(store, usagePricing), usagePipeline},
-		UsageLimitHistory:    usagesvc.NewLimitHistoryReader(store, agentAccountSvc),
-		UsageLimitSetting:    store,
-		UsagePrices:          usagePrices(usagePricing),
-		CodexEfficiency:      codexEfficiencyReader,
-		SessionMemory:        memoryReader,
-		SessionSteps:         lcStack.LCM,
-		Telemetry:            telemetrySink,
-		TelemetryIdentity:    telemetryIdentity,
-		LifetimeSessions:     store.LifetimeSessions,
+		SessionForks:            sessionForkSvc,
+		Awake:                   awakeSvc,
+		Projects:                projectSvc,
+		DependencyGraphs:        dependencyGraphSvc,
+		DependencyGraphPlans:    dependencyGraphPlanner,
+		Roadmap:                 roadmapSvc,
+		ScheduledIntakes:        scheduledIntakes,
+		IntakeOwnerDigest:       scheduledIntakeOwnerDigest,
+		ReviewOwnerDigest:       autoReviewRoundOwnerDigest,
+		ReviewPolicies:          reviewauthority.NewProvider(store, nil),
+		ReviewPolicyOwnerDigest: reviewPolicyOwnerDigest,
+		ArtifactVersions:        lcStack.ArtifactVersions,
+		HostID:                  hostIdentity.HostID,
+		Endpoints:               bs,
+		Agents:                  agentSvc,
+		CodexAccounts:           agentSvc,
+		AgentAccounts:           freshAccountUsage{agentAccountSvc, usagePipeline},
+		SystemChecks:            systemChecks,
+		Installer:               systemInstall,
+		ComputerUse:             computerUse,
+		Sessions:                sessionSvc,
+		Automations:             automationSvc,
+		DesktopWorkspaces:       sessionSvc,
+		PRs:                     prActions,
+		Reviews:                 reviewSvc,
+		Notifications:           notifier,
+		Reports:                 reportSvc,
+		NotificationStream:      notificationHub,
+		Push:                    pushRegistry,
+		Presence:                presenceTracker,
+		ClientTimeZone:          clienttz.NewRecorder(ctx, cfg.DataDir),
+		DeviceRoster:            deviceRoster,
+		DeviceLive:              presenceTracker,
+		DeviceAccess:            bs,
+		AccessDevices:           accessDevices,
+		Import:                  importsvc.New(importsvc.Deps{Store: store}),
+		SessionImport:           sessionImportSvc,
+		Directories:             fsbrowsersvc.New(),
+		ShellTerminals:          shellTermSvc,
+		PaneTerminals:           shellTermSvc,
+		Cues:                    cuesvc.New(cuesvc.Deps{Store: store, Sessions: sessionSvc, Terminals: shellTermSvc}),
+		AgentAuth:               agentAuthSvc,
+		GitHub:                  newGitHubStatusService(githubpat.New(cfg.DataDir), prReader),
+		GitHubBroker:            ghAuth.workerBroker,
+		Conversations:           chatSvc,
+		ConversationSearch:      store,
+		Settings:                settingsSvc,
+		CDC:                     store,
+		Events:                  cdcPipe.Broadcaster,
+		Activity:                hookActivity,
+		PRRefresh:               reviewRefresher,
+		NativeSessions:          nativeSessions,
+		UsageHooks:              usageCollector,
+		UsageSummary:            freshUsageSummary{usagesvc.NewSummaryReader(store), usagePipeline},
+		UsageReport:             freshUsageReport{usageReportReader(store, usagePricing), usagePipeline},
+		UsageLimitHistory:       usagesvc.NewLimitHistoryReader(store, agentAccountSvc),
+		UsageLimitSetting:       store,
+		UsagePrices:             usagePrices(usagePricing),
+		CodexEfficiency:         codexEfficiencyReader,
+		SessionMemory:           memoryReader,
+		SessionSteps:            lcStack.LCM,
+		Telemetry:               telemetrySink,
+		TelemetryIdentity:       telemetryIdentity,
+		LifetimeSessions:        store.LifetimeSessions,
 		UsageFlush: func(ctx context.Context) {
 			if usage != nil {
 				usage.flush(ctx, false)

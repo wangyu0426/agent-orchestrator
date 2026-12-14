@@ -1574,10 +1574,27 @@ func (c *conversation) emit(event ports.ChatEvent) {
 
 func (c *conversation) settleOpenItems(turnID string, turnState ...domain.TurnState) {
 	c.mu.Lock()
-	messages := c.messages
-	thoughts := c.thoughts
-	nestedMessages := c.nestedMessages
-	tools := c.tools
+	messages := make(map[string]string, len(c.messages))
+	for id, text := range c.messages {
+		messages[id] = text
+	}
+	thoughts := make(map[string]string, len(c.thoughts))
+	for id, text := range c.thoughts {
+		thoughts[id] = text
+	}
+	nestedMessages := make(map[string]nestedMessageState, len(c.nestedMessages))
+	for id, item := range c.nestedMessages {
+		nestedMessages[id] = item
+	}
+	// Notification processing updates toolState fields under c.mu. Copy each
+	// struct here so rendering a settled snapshot never reads those fields while
+	// a later update changes them.
+	tools := make(map[string]toolState, len(c.tools))
+	for id, tool := range c.tools {
+		if tool != nil {
+			tools[id] = *tool
+		}
+	}
 	c.mu.Unlock()
 	recovered := len(turnState) > 0 && turnState[0] == domain.TurnStateRecovered
 	activityStatus := domain.ActivityStatusCompleted
@@ -1609,7 +1626,7 @@ func (c *conversation) settleOpenItems(turnID string, turnState ...domain.TurnSt
 	for _, id := range toolIDs {
 		tool := tools[id]
 		if tool.status == acpsdk.ToolCallStatusPending || tool.status == acpsdk.ToolCallStatusInProgress || tool.status == "" {
-			snapshot := *tool
+			snapshot := tool
 			snapshot.status = acpsdk.ToolCallStatusFailed
 			event := c.toolEvent(turnID, &snapshot, true)
 			if recovered {

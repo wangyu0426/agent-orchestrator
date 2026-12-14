@@ -5879,6 +5879,212 @@ paths:
       summary: Remember project permissions for future sessions
       tags:
       - projects
+  /api/v1/projects/{id}/review-authority/{sourceID}:
+    get:
+      operationId: inspectOwnerReviewPolicy
+      parameters:
+      - description: Project identifier (registry key).
+        in: path
+        name: id
+        required: true
+        schema:
+          description: Project identifier (registry key).
+          type: string
+      - description: Owner-selected stable task or policy source identifier.
+        in: path
+        name: sourceID
+        required: true
+        schema:
+          description: Owner-selected stable task or policy source identifier.
+          type: string
+      - description: Bearer token configured by the daemon owner.
+        in: header
+        name: Authorization
+        required: true
+        schema:
+          description: Bearer token configured by the daemon owner.
+          type: string
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OwnerReviewPolicyResponse'
+          description: OK
+        "403":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Forbidden
+        "404":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Found
+        "409":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Conflict
+        "501":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Implemented
+      summary: Read one owner-registered review policy and its authorization lineage
+      tags:
+      - projects
+    put:
+      operationId: registerOwnerReviewPolicy
+      parameters:
+      - description: Project identifier (registry key).
+        in: path
+        name: id
+        required: true
+        schema:
+          description: Project identifier (registry key).
+          type: string
+      - description: Owner-selected stable task or policy source identifier.
+        in: path
+        name: sourceID
+        required: true
+        schema:
+          description: Owner-selected stable task or policy source identifier.
+          type: string
+      - description: Bearer token configured by the daemon owner.
+        in: header
+        name: Authorization
+        required: true
+        schema:
+          description: Bearer token configured by the daemon owner.
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RegisterOwnerReviewPolicyRequest'
+        required: true
+      responses:
+        "201":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OwnerReviewPolicyResponse'
+          description: Created
+        "400":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Bad Request
+        "403":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Forbidden
+        "404":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Found
+        "409":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Conflict
+        "422":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Unprocessable Entity
+        "501":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Implemented
+      summary: Register a new owner-authorized review policy and task acceptance revision
+      tags:
+      - projects
+  /api/v1/projects/{id}/review-authority/{sourceID}/revoke:
+    post:
+      operationId: revokeOwnerReviewPolicy
+      parameters:
+      - description: Project identifier (registry key).
+        in: path
+        name: id
+        required: true
+        schema:
+          description: Project identifier (registry key).
+          type: string
+      - description: Owner-selected stable task or policy source identifier.
+        in: path
+        name: sourceID
+        required: true
+        schema:
+          description: Owner-selected stable task or policy source identifier.
+          type: string
+      - description: Bearer token configured by the daemon owner.
+        in: header
+        name: Authorization
+        required: true
+        schema:
+          description: Bearer token configured by the daemon owner.
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RevokeOwnerReviewPolicyRequest'
+        required: true
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OwnerReviewPolicyResponse'
+          description: OK
+        "400":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Bad Request
+        "403":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Forbidden
+        "404":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Found
+        "409":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Conflict
+        "501":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Implemented
+      summary: Revoke the active owner review policy source
+      tags:
+      - projects
   /api/v1/projects/{id}/roadmap:
     get:
       operationId: getProjectRoadmap
@@ -24036,6 +24242,126 @@ components:
       - id
       - projectId
       type: object
+    OwnerReviewPolicy:
+      properties:
+        acceptance:
+          items:
+            $ref: '#/components/schemas/ReviewPolicyAcceptanceClause'
+          type: array
+        attentionRules:
+          items:
+            $ref: '#/components/schemas/ReviewPolicyAttentionRule'
+          type: array
+        deferrals:
+          items:
+            $ref: '#/components/schemas/ReviewPolicyDeferralPolicy'
+          type: array
+        evidenceProducers:
+          items:
+            $ref: '#/components/schemas/ReviewPolicyEvidenceProducer'
+          type: array
+        excludedInputs:
+          items:
+            $ref: '#/components/schemas/ReviewPolicyEntry'
+          type: array
+        mandatoryRules:
+          items:
+            $ref: '#/components/schemas/ReviewPolicyEntry'
+          type: array
+        ownerId:
+          type: string
+        perPrAllowances:
+          $ref: '#/components/schemas/ReviewPolicyAllowances'
+        protectedInvariants:
+          items:
+            $ref: '#/components/schemas/ReviewPolicyEntry'
+          type: array
+        repairBoundaries:
+          items:
+            $ref: '#/components/schemas/ReviewPolicyRepairBoundary'
+          type: array
+        revision:
+          type: string
+        rules:
+          items:
+            $ref: '#/components/schemas/ReviewPolicyRuleDefinition'
+          type: array
+        sourceId:
+          type: string
+        sourceKind:
+          type: string
+        supportedInputs:
+          items:
+            $ref: '#/components/schemas/ReviewPolicyEntry'
+          type: array
+        taskClass:
+          type: string
+        version:
+          type: integer
+      required:
+      - version
+      - ownerId
+      - revision
+      - sourceKind
+      - sourceId
+      - taskClass
+      - rules
+      - acceptance
+      - supportedInputs
+      - excludedInputs
+      - protectedInvariants
+      - mandatoryRules
+      - evidenceProducers
+      - repairBoundaries
+      - deferrals
+      - attentionRules
+      - perPrAllowances
+      type: object
+    OwnerReviewPolicyResponse:
+      properties:
+        revision:
+          $ref: '#/components/schemas/OwnerReviewPolicyRevision'
+      required:
+      - revision
+      type: object
+    OwnerReviewPolicyRevision:
+      properties:
+        acceptanceDigest:
+          type: string
+        active:
+          type: boolean
+        authorization:
+          $ref: '#/components/schemas/ReviewPolicyAuthorization'
+        createdAt:
+          format: date-time
+          type: string
+        lineageDigest:
+          type: string
+        policy:
+          $ref: '#/components/schemas/OwnerReviewPolicy'
+        policyPin:
+          $ref: '#/components/schemas/ReviewPolicyPin'
+        previousDigest:
+          type: string
+        projectId:
+          type: string
+        sequence:
+          format: int64
+          type: integer
+        sourceId:
+          type: string
+      required:
+      - projectId
+      - sourceId
+      - sequence
+      - policy
+      - policyPin
+      - acceptanceDigest
+      - lineageDigest
+      - authorization
+      - createdAt
+      - active
+      type: object
     PRAttachmentAccessResponse:
       properties:
         allowed:
@@ -24687,6 +25013,20 @@ components:
       - otherFiles
       - otherRootFiles
       type: object
+    RegisterOwnerReviewPolicyRequest:
+      properties:
+        authorizationReason:
+          type: string
+        expectedPreviousDigest:
+          description: Current policy digest for compare-and-set updates; omit only
+            for the first revision.
+          type: string
+        policy:
+          $ref: '#/components/schemas/OwnerReviewPolicy'
+      required:
+      - policy
+      - authorizationReason
+      type: object
     RegisterPushDeviceRequest:
       properties:
         deviceName:
@@ -25075,6 +25415,203 @@ components:
         turnId:
           type: string
       type: object
+    ReviewPolicyAcceptanceClause:
+      properties:
+        id:
+          type: string
+        text:
+          type: string
+        textSha256:
+          type: string
+      required:
+      - id
+      - text
+      - textSha256
+      type: object
+    ReviewPolicyAllowances:
+      properties:
+        initialFindings:
+          type:
+          - "null"
+          - integer
+        initialPackets:
+          type:
+          - "null"
+          - integer
+        lateRepairFindingIds:
+          type:
+          - "null"
+          - integer
+        lateRepairPackets:
+          type:
+          - "null"
+          - integer
+        packetObligations:
+          type:
+          - "null"
+          - integer
+        packetSize:
+          type:
+          - "null"
+          - integer
+      type: object
+    ReviewPolicyAttentionRule:
+      properties:
+        accountableRole:
+          type: string
+        id:
+          type: string
+        level:
+          type: string
+        requiredEvidence:
+          items:
+            type: string
+          type: array
+        ruleIds:
+          items:
+            type: string
+          type: array
+        trigger:
+          type: string
+      required:
+      - id
+      - ruleIds
+      - trigger
+      - requiredEvidence
+      - accountableRole
+      - level
+      type: object
+    ReviewPolicyAuthorization:
+      properties:
+        actor:
+          type: string
+        authorizedAt:
+          format: date-time
+          type: string
+        method:
+          type: string
+        reason:
+          type: string
+      required:
+      - method
+      - actor
+      - reason
+      - authorizedAt
+      type: object
+    ReviewPolicyDeferralPolicy:
+      properties:
+        accountableRole:
+          type: string
+        containment:
+          type: string
+        expiryEvent:
+          type: string
+        id:
+          type: string
+        predicate:
+          type: string
+        ruleIds:
+          items:
+            type: string
+          type: array
+      required:
+      - id
+      - ruleIds
+      - predicate
+      - containment
+      - expiryEvent
+      - accountableRole
+      type: object
+    ReviewPolicyEntry:
+      properties:
+        id:
+          type: string
+        ruleIds:
+          items:
+            type: string
+          type: array
+        text:
+          type: string
+        textSha256:
+          type: string
+      required:
+      - id
+      - text
+      - textSha256
+      type: object
+    ReviewPolicyEvidenceProducer:
+      properties:
+        description:
+          type: string
+        id:
+          type: string
+        kind:
+          type: string
+      required:
+      - id
+      - kind
+      - description
+      type: object
+    ReviewPolicyPin:
+      properties:
+        digest:
+          type: string
+        ownerId:
+          type: string
+        revision:
+          type: string
+        sourceId:
+          type: string
+        sourceKind:
+          type: string
+      required:
+      - ownerId
+      - revision
+      - sourceKind
+      - sourceId
+      - digest
+      type: object
+    ReviewPolicyRepairBoundary:
+      properties:
+        forbiddenScopes:
+          items:
+            type: string
+          type: array
+        id:
+          type: string
+        maxChangedLines:
+          type: integer
+        maxFiles:
+          type: integer
+        pathPatterns:
+          items:
+            type: string
+          type: array
+        ruleIds:
+          items:
+            type: string
+          type: array
+        verification:
+          type: string
+      required:
+      - id
+      - ruleIds
+      - pathPatterns
+      - maxFiles
+      - maxChangedLines
+      - verification
+      - forbiddenScopes
+      type: object
+    ReviewPolicyRuleDefinition:
+      properties:
+        description:
+          type: string
+        id:
+          type: string
+      required:
+      - id
+      - description
+      type: object
     ReviewRun:
       properties:
         autoInjectReview:
@@ -25160,6 +25697,13 @@ components:
       - review
       - reviews
       - reviewerHandleId
+      type: object
+    RevokeOwnerReviewPolicyRequest:
+      properties:
+        authorizationReason:
+          type: string
+      required:
+      - authorizationReason
       type: object
     RoadmapAttempt:
       properties:

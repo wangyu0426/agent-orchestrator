@@ -15,8 +15,9 @@ import (
 
 // Older readers see no valid top-level evidence plan and refuse submission.
 type strictEvidence struct {
-	StrictPlanDigest string                     `json:"strictPlanDigest"`
-	Plan             *domain.ReviewEvidencePlan `json:"fullEvidence"`
+	StrictPlanDigest         string                     `json:"strictPlanDigest"`
+	StrictAuthorityPinDigest string                     `json:"strictAuthorityPinDigest,omitempty"`
+	Plan                     *domain.ReviewEvidencePlan `json:"fullEvidence"`
 }
 
 func fullUsage(ctx context.Context, tx *sql.Tx, run domain.ReviewRun, k reviewledger.Key) (reviewledger.Usage, error) {
@@ -125,8 +126,9 @@ func checkStrictContinuity(ctx context.Context, tx *sql.Tx, run domain.ReviewRun
 	err = tx.QueryRowContext(ctx, `SELECT COALESCE((SELECT hold_active FROM pr_review_finding_ledger
  WHERE provider=? AND host=? AND repository=? AND pr_number=?),0),
  EXISTS(SELECT 1 FROM review_run WHERE pr_url=? AND review_evidence_json LIKE '%"strictPlanDigest":%')
- OR EXISTS(SELECT 1 FROM pr_review_finding_ledger WHERE provider=? AND host=? AND repository=? AND pr_number=?)`,
-		k.Provider, k.Host, k.Repository, k.Number, run.PRURL, k.Provider, k.Host, k.Repository, k.Number).Scan(&held, &prior)
+ OR EXISTS(SELECT 1 FROM pr_review_finding_ledger WHERE provider=? AND host=? AND repository=? AND pr_number=?)
+ OR EXISTS(SELECT 1 FROM owner_review_run_authority_pin WHERE pr_url=?)`,
+		k.Provider, k.Host, k.Repository, k.Number, run.PRURL, k.Provider, k.Host, k.Repository, k.Number, run.PRURL).Scan(&held, &prior)
 	if err != nil {
 		return err
 	}

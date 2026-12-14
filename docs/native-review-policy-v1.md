@@ -1,10 +1,12 @@
 # Native review policy and finding contract v1
 
-This is a design contract for a future native-review assessment extension. The
-Go types and structural validator live in
+This is the design contract for a future native-review assessment extension.
+The Go types and structural validator live in
 [`backend/internal/reviewcontract/v1.go`](../backend/internal/reviewcontract/v1.go).
-The internal full-review path derives decisions from recorded inputs. The live
-review submit endpoint and automatic launcher still use the existing protocol. Enabling the contract requires a separate
+Daemon-owned policy registration and immutable policy/run snapshots are now
+provided separately by [owner review policy authority](owner-review-policy-authority.md).
+The live review submit endpoint and automatic launcher still use the existing
+protocol. Applying an assessment to verdicts requires a separate
 owner-authorized runtime change.
 
 The contract preserves the current single and batched review-submit shape as
