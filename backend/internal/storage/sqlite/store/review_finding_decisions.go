@@ -189,19 +189,10 @@ func (s *Store) ApplyReviewFindingOwnerDisposition(ctx context.Context, prURL st
 		} else if !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
-		clearHold := false
-		if finding.State == reviewledger.StateHeld && current.HoldActive {
-			var otherHeld int
-			if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM pr_review_finding WHERE provider = ? AND host = ? AND repository = ? AND pr_number = ? AND state = 'held' AND id != ?`,
-				key.Provider, key.Host, key.Repository, key.Number, finding.ID).Scan(&otherHeld); err != nil {
-				return err
-			}
-			clearHold = otherHeld == 0
-		}
+		// The ledger hold can also represent assessment-wide uncertainty, which
+		// is not resolved by changing one finding's owner disposition. Only a
+		// complete assessment may clear the global hold fence.
 		nextHold, holdReason := current.HoldActive, current.HoldReason
-		if clearHold {
-			nextHold, holdReason = false, ""
-		}
 		result, err := tx.ExecContext(ctx, `UPDATE pr_review_finding_ledger SET revision = ?, hold_active = ?, hold_reason = ?, decision_basis_json = ?, updated_at = CURRENT_TIMESTAMP
 			WHERE provider = ? AND host = ? AND repository = ? AND pr_number = ? AND revision = ?`,
 			disposition.LedgerRevision, boolInt(nextHold), holdReason, disposition.DecisionBasisJSON,
@@ -304,8 +295,8 @@ func (s *Store) ReserveReviewFindingAdmission(ctx context.Context, prURL string,
 			return err
 		}
 		var used int
-		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM pr_review_finding_admission WHERE provider = ? AND host = ? AND repository = ? AND pr_number = ?`,
-			key.Provider, key.Host, key.Repository, key.Number).Scan(&used); err != nil {
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM pr_review_finding_admission WHERE provider = ? AND host = ? AND repository = ? AND pr_number = ? AND allowance_id = ?`,
+			key.Provider, key.Host, key.Repository, key.Number, input.AllowanceID).Scan(&used); err != nil {
 			return err
 		}
 		if input.Ordinal != used+1 {

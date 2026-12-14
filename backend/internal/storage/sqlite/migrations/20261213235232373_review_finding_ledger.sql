@@ -243,7 +243,7 @@ CREATE TABLE pr_review_finding_admission (
     packet_digest              TEXT NOT NULL,
     state                      TEXT NOT NULL CHECK (state IN ('reserved', 'committed')),
     created_at                 TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    UNIQUE (provider, host, repository, pr_number, ordinal),
+    UNIQUE (provider, host, repository, pr_number, allowance_id, ordinal),
     FOREIGN KEY (provider, host, repository, pr_number)
         REFERENCES pr_review_finding_ledger (provider, host, repository, pr_number)
 );

@@ -184,6 +184,83 @@ func TestDecisionHistoryAndAllowanceReservationUseLedgerCAS(t *testing.T) {
 	if _, _, err := s.ReserveReviewFindingAdmission(ctx, fixture.run.PRURL, second); err != nil {
 		t.Fatalf("second configured use: %v", err)
 	}
+	ledger, _, err = s.GetReviewFindingLedger(ctx, fixture.run.PRURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	independentAllowance := reservation
+	independentAllowance.ReservationID = "other-allowance-reservation-1"
+	independentAllowance.AllowanceID = "other-allowance"
+	independentAllowance.Ordinal = 1
+	independentAllowance.ConfiguredLimit = 1
+	independentAllowance.PacketDigest = strings.Repeat("e", 64)
+	independentAllowance.ExpectedRevision = ledger.Revision
+	if got, replay, err := s.ReserveReviewFindingAdmission(ctx, fixture.run.PRURL, independentAllowance); err != nil || replay ||
+		got.AllowanceID != independentAllowance.AllowanceID || got.Ordinal != 1 {
+		t.Fatalf("independent allowance ordinal: %+v replay=%v err=%v", got, replay, err)
+	}
+}
+
+func TestOwnerDispositionKeepsAssessmentHoldFenceUntilCompleteRecheck(t *testing.T) {
+	ctx := context.Background()
+	s := sqlitetest.MustOpen(t)
+	fixture := seedLedgerRun(t, s, "hold-disposition", "https://github.com/acme/ledger-repo/pull/47", strings.Repeat("7", 40), false)
+	input := ledgerCommitInput(t, fixture, "", false)
+	assessment := input.Assessment
+	assessment.Consistency = reviewcontract.ConsistencyUncertain
+	finding := storageTestFinding()
+	finding.Disposition, finding.EvidenceStrength = reviewcontract.ApprovalHold, reviewcontract.EvidenceAnchoredIncomplete
+	finding.Claim.UncertaintyReason = "The current witness is incomplete."
+	assessment.Findings = []reviewcontract.Finding{finding}
+	assessment.Uncertainty = []string{"Could not establish complete review coverage."}
+	input.Assessment = assessment
+	if _, _, err := s.CommitReviewFindingAssessment(ctx, input); err != nil {
+		t.Fatalf("commit assessment hold: %v", err)
+	}
+	ledger, found, err := s.GetReviewFindingLedger(ctx, fixture.run.PRURL)
+	if err != nil || !found || !ledger.HoldActive {
+		t.Fatalf("held ledger = %+v found=%v err=%v", ledger, found, err)
+	}
+	var findingID string
+	for findingID = range ledger.Findings {
+		break
+	}
+	requestInput := reviewledger.DecisionRequestInput{ExpectedRevision: ledger.Revision, TargetSHA: ledger.TargetSHA,
+		PolicyOwnerID: ledger.PolicyOwnerID, PolicyRevision: ledger.PolicyRevision, PolicyDigest: ledger.PolicyDigest,
+		CoverageRevision: ledger.CoverageRevision, PlanDigest: ledger.PlanDigest,
+		Payload:           []byte(`{"findingIds":["` + findingID + `"],"decision":"resolve"}`),
+		DecisionBasisJSON: `{"basis":"owner reviewed current evidence"}`}
+	request, replay, err := s.RecordReviewFindingDecisionRequest(ctx, fixture.run.PRURL, requestInput)
+	if err != nil || replay {
+		t.Fatalf("record owner request: %+v replay=%v err=%v", request, replay, err)
+	}
+	ledger, _, err = s.GetReviewFindingLedger(ctx, fixture.run.PRURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ownerInput := reviewledger.OwnerDispositionInput{DispositionID: "resolve-held-finding", FindingID: findingID,
+		RequestRevision: request.Revision, RequestDigest: request.PayloadDigest, ExpectedRevision: ledger.Revision,
+		TargetSHA: ledger.TargetSHA, CurrentHeadSHA: ledger.TargetSHA, PolicyOwnerID: ledger.PolicyOwnerID,
+		PolicyRevision: ledger.PolicyRevision, PolicyDigest: ledger.PolicyDigest, CoverageRevision: ledger.CoverageRevision,
+		PlanDigest: ledger.PlanDigest, Disposition: "resolved", Evidence: []reviewcontract.EvidenceReference{
+			storageTestSpan("owner-hold-evidence", ledger.TargetSHA, reviewcontract.EvidenceOutput, 60)},
+		DecisionBasisJSON: `{"basis":"owner reviewed current evidence"}`, Reason: "The specific finding is repaired.",
+		Actor: "project-owner", Now: time.Date(2026, 12, 14, 0, 0, 0, 0, time.UTC)}
+	if _, replay, err := s.ApplyReviewFindingOwnerDisposition(ctx, fixture.run.PRURL, ownerInput); err != nil || replay {
+		t.Fatalf("resolve held finding: replay=%v err=%v", replay, err)
+	}
+	ledger, _, err = s.GetReviewFindingLedger(ctx, fixture.run.PRURL)
+	if err != nil || !ledger.HoldActive {
+		t.Fatalf("owner disposition cleared assessment hold: ledger=%+v err=%v", ledger, err)
+	}
+	admission := reviewledger.AdmissionInput{ReservationID: "blocked-by-assessment-hold", AllowanceID: "late-packet",
+		Ordinal: 1, ConfiguredLimit: 1, RunID: fixture.run.ID, TargetSHA: ledger.TargetSHA, CurrentHeadSHA: ledger.TargetSHA,
+		PolicyOwnerID: ledger.PolicyOwnerID, PolicyRevision: ledger.PolicyRevision, PolicyDigest: ledger.PolicyDigest,
+		CoverageRevision: ledger.CoverageRevision, PlanDigest: ledger.PlanDigest, PacketDigest: strings.Repeat("f", 64),
+		ExpectedRevision: ledger.Revision}
+	if _, _, err := s.ReserveReviewFindingAdmission(ctx, fixture.run.PRURL, admission); !errors.Is(err, reviewledger.ErrInvalid) {
+		t.Fatalf("assessment-wide hold did not fence admission: %v", err)
+	}
 }
 
 func TestHeldFindingSurvivesStoreRestartWithoutVerdictDebit(t *testing.T) {
