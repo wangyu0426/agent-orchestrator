@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -36,6 +37,10 @@ func TestCommitReviewFindingAssessmentIsAtomicAndIdempotent(t *testing.T) {
 	ledger, found, err := s.GetReviewFindingLedger(ctx, fixture.run.PRURL)
 	if err != nil || !found || ledger.Revision != 1 || len(ledger.Findings) != 1 || ledger.LegacyHistoryUnknown {
 		t.Fatalf("committed ledger = %+v found=%v err=%v", ledger, found, err)
+	}
+	policyJSON, err := json.Marshal(input.Authority.Policy)
+	if err != nil || ledger.PolicyJSON != string(policyJSON) {
+		t.Fatalf("persisted pinned policy = %q, want %q (marshal error %v)", ledger.PolicyJSON, policyJSON, err)
 	}
 	var finding reviewledger.Finding
 	for _, finding = range ledger.Findings {

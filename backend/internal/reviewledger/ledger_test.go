@@ -328,6 +328,170 @@ func TestOwnerDecisionIsBoundToRequestRevisionAndCurrentEvidence(t *testing.T) {
 	}
 }
 
+func TestOwnerDispositionAppliesV1EvidenceValidation(t *testing.T) {
+	policy := ledgerTestPolicy()
+	authority, run := ledgerTestRun(policy, "evidence-run", strings.Repeat("9", 40))
+	assessment := ledgerTestAssessment(t, authority)
+	finding := ledgerTestFinding()
+	finding.ID = ""
+	assessment.Findings = []reviewcontract.Finding{finding}
+	prepared, err := Prepare(Ledger{Findings: map[string]Finding{}}, ledgerTestInput(t, authority, run, assessment, "changes_requested", 0, 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	current := applyPrepared(Ledger{LegacyHistoryUnknown: false}, prepared)
+	findingID := prepared.AssignedIDs[0]
+	request, err := PrepareDecisionRequest(current, DecisionRequestInput{ExpectedRevision: current.Revision,
+		TargetSHA: current.TargetSHA, PolicyOwnerID: current.PolicyOwnerID, PolicyRevision: current.PolicyRevision,
+		PolicyDigest: current.PolicyDigest, CoverageRevision: current.CoverageRevision, PlanDigest: current.PlanDigest,
+		Payload: []byte(`{"findingIds":["` + findingID + `"]}`), DecisionBasisJSON: `{"basis":"owner checkpoint"}`})
+	if err != nil {
+		t.Fatal(err)
+	}
+	current.Revision, current.OwnerRequestRevision, current.OwnerRequestPayloadDigest = request.LedgerRevision, request.Revision, request.PayloadDigest
+	input := OwnerDispositionInput{DispositionID: "evidence-decision", FindingID: findingID,
+		RequestRevision: request.Revision, RequestDigest: request.PayloadDigest, ExpectedRevision: current.Revision,
+		TargetSHA: current.TargetSHA, CurrentHeadSHA: current.TargetSHA, PolicyOwnerID: current.PolicyOwnerID,
+		PolicyRevision: current.PolicyRevision, PolicyDigest: current.PolicyDigest, CoverageRevision: current.CoverageRevision,
+		PlanDigest: current.PlanDigest, Disposition: "confirmed", Evidence: []reviewcontract.EvidenceReference{
+			ledgerTestSpan("owner-witness", current.TargetSHA, reviewcontract.EvidenceOutput, 50)},
+		DecisionBasisJSON: `{"basis":"current evidence"}`, Reason: "Confirmed against current evidence.",
+		Actor: "project-owner", Now: time.Date(2026, 12, 14, 0, 0, 0, 0, time.UTC)}
+	validSource := input.Evidence[0]
+	invalidSources := []struct {
+		name string
+		edit func(*reviewcontract.EvidenceReference)
+	}{
+		{"invalid head object ID", func(ref *reviewcontract.EvidenceReference) { ref.HeadSHA = "not-an-object-id" }},
+		{"invalid blob object ID", func(ref *reviewcontract.EvidenceReference) { ref.BlobSHA = strings.Repeat("g", 40) }},
+		{"malformed content digest", func(ref *reviewcontract.EvidenceReference) { ref.ContentSHA256 = "sha256:bad" }},
+		{"unsafe repository path", func(ref *reviewcontract.EvidenceReference) { ref.Path = "../outside.go" }},
+		{"missing evidence role", func(ref *reviewcontract.EvidenceReference) { ref.Role = "" }},
+		{"unknown evidence role", func(ref *reviewcontract.EvidenceReference) { ref.Role = "owner-assertion" }},
+		{"source span with receipt fields", func(ref *reviewcontract.EvidenceReference) { ref.ProducerID = "go-tests" }},
+	}
+	for _, test := range invalidSources {
+		t.Run(test.name, func(t *testing.T) {
+			bad := input
+			bad.Evidence = []reviewcontract.EvidenceReference{validSource}
+			test.edit(&bad.Evidence[0])
+			if _, err := PrepareOwnerDisposition(current, current.Findings[findingID], request, bad); !errors.Is(err, ErrInvalid) {
+				t.Fatalf("invalid evidence accepted: %v", err)
+			}
+		})
+	}
+	duplicate := input
+	duplicate.Evidence = []reviewcontract.EvidenceReference{validSource, validSource}
+	if _, err := PrepareOwnerDisposition(current, current.Findings[findingID], request, duplicate); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("duplicate evidence IDs accepted: %v", err)
+	}
+	validReceipt := reviewcontract.EvidenceReference{ID: "trusted-receipt", Kind: reviewcontract.EvidenceReceipt,
+		Role: reviewcontract.EvidenceOutput, HeadSHA: current.TargetSHA, ProducerID: "go-tests",
+		ReceiptSHA256: "sha256:" + strings.Repeat("a", 64), SubjectSHA256: "sha256:" + strings.Repeat("b", 64)}
+	if _, err := PrepareOwnerDisposition(current, current.Findings[findingID], request, withOwnerEvidence(input, validReceipt)); err != nil {
+		t.Fatalf("policy-approved receipt rejected: %v", err)
+	}
+	invalidReceipts := []struct {
+		name string
+		edit func(*reviewcontract.EvidenceReference)
+	}{
+		{"unapproved producer", func(ref *reviewcontract.EvidenceReference) { ref.ProducerID = "unknown-tests" }},
+		{"malformed receipt digest", func(ref *reviewcontract.EvidenceReference) { ref.ReceiptSHA256 = "fabricated" }},
+		{"receipt with source path", func(ref *reviewcontract.EvidenceReference) { ref.Path = "backend/test.go" }},
+	}
+	for _, test := range invalidReceipts {
+		t.Run(test.name, func(t *testing.T) {
+			badReceipt := validReceipt
+			test.edit(&badReceipt)
+			if _, err := PrepareOwnerDisposition(current, current.Findings[findingID], request, withOwnerEvidence(input, badReceipt)); !errors.Is(err, ErrInvalid) {
+				t.Fatalf("invalid receipt accepted: %v", err)
+			}
+		})
+	}
+	withoutPolicy := current
+	withoutPolicy.PolicyJSON = ""
+	if _, err := PrepareOwnerDisposition(withoutPolicy, withoutPolicy.Findings[findingID], request, withOwnerEvidence(input, validReceipt)); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("receipt without current pinned policy error = %v", err)
+	}
+}
+
+func TestOwnerDeferralUsesCurrentPolicyAfterRetainedFinding(t *testing.T) {
+	oldPolicy := ledgerTestPolicy()
+	firstAuth, firstRun := ledgerTestRun(oldPolicy, "deferral-policy-v1", strings.Repeat("a", 40))
+	first := ledgerTestAssessment(t, firstAuth)
+	finding := ledgerTestFinding()
+	finding.ID, finding.RuleID = "", reviewcontract.RuleCorrectness
+	finding.CoverageUnitID, finding.AcceptanceClauseID = "component:review-contract", ""
+	finding.Obligation, finding.Deferrability = reviewcontract.ObligationOptionalGoal, reviewcontract.DeferralAllowed
+	finding.Disposition, finding.EvidenceIDs = reviewcontract.ApprovalBlocking, []string{"entry", "branch", "output"}
+	finding.DeferralPolicyID = "bounded-preview-deferral"
+	finding.DeferralPredicate = oldPolicy.Deferrals[0].Predicate
+	finding.Containment, finding.DeferralExpiry, finding.AccountableRole = oldPolicy.Deferrals[0].Containment, oldPolicy.Deferrals[0].ExpiryEvent, oldPolicy.Deferrals[0].AccountableRole
+	finding.Claim.DeferralApplicability = "The preview feature remains disabled in this plan."
+	first.Findings = []reviewcontract.Finding{finding}
+	created, err := Prepare(Ledger{Findings: map[string]Finding{}}, ledgerTestInput(t, firstAuth, firstRun, first, "changes_requested", 0, 1))
+	if err != nil {
+		t.Fatalf("create deferrable finding: %v", err)
+	}
+	current := applyPrepared(Ledger{LegacyHistoryUnknown: false}, created)
+	findingID := created.AssignedIDs[0]
+	oldFindingJSON := current.Findings[findingID].FindingJSON
+
+	newPolicy := oldPolicy
+	newPolicy.Revision = "policy-v2"
+	newPolicy.Deferrals = append([]reviewcontract.DeferralPolicy(nil), oldPolicy.Deferrals...)
+	newPolicy.Deferrals[0].Predicate = "The owner has disabled preview through the current policy."
+	secondAuth, secondRun := ledgerTestRun(newPolicy, "deferral-policy-v2", strings.Repeat("b", 40))
+	secondAuth.PriorFindings = []reviewcontract.PriorFindingAuthority{{ID: findingID, RuleID: reviewcontract.RuleCorrectness,
+		Disposition: reviewcontract.ApprovalBlocking}}
+	second := ledgerTestAssessment(t, secondAuth)
+	second.Prior = []reviewcontract.PriorFinding{{ID: findingID, Transition: reviewcontract.PriorRetained}}
+	updated, err := Prepare(current, ledgerTestInput(t, secondAuth, secondRun, second, "changes_requested", current.Revision, 2))
+	if err != nil {
+		t.Fatalf("retain finding after policy update: %v", err)
+	}
+	current = applyPrepared(current, updated)
+	if current.Findings[findingID].FindingJSON != oldFindingJSON || current.PolicyRevision != newPolicy.Revision {
+		t.Fatalf("test did not retain old finding details under current policy: finding=%+v policy=%s", current.Findings[findingID], current.PolicyRevision)
+	}
+	request, err := PrepareDecisionRequest(current, DecisionRequestInput{ExpectedRevision: current.Revision,
+		TargetSHA: current.TargetSHA, PolicyOwnerID: current.PolicyOwnerID, PolicyRevision: current.PolicyRevision,
+		PolicyDigest: current.PolicyDigest, CoverageRevision: current.CoverageRevision, PlanDigest: current.PlanDigest,
+		Payload: []byte(`{"findingIds":["` + findingID + `"]}`), DecisionBasisJSON: `{"basis":"owner checkpoint"}`})
+	if err != nil {
+		t.Fatal(err)
+	}
+	current.Revision, current.OwnerRequestRevision, current.OwnerRequestPayloadDigest = request.LedgerRevision, request.Revision, request.PayloadDigest
+	now := time.Date(2026, 12, 14, 0, 0, 0, 0, time.UTC)
+	input := OwnerDispositionInput{DispositionID: "current-policy-deferral", FindingID: findingID,
+		RequestRevision: request.Revision, RequestDigest: request.PayloadDigest, ExpectedRevision: current.Revision,
+		TargetSHA: current.TargetSHA, CurrentHeadSHA: current.TargetSHA, PolicyOwnerID: current.PolicyOwnerID,
+		PolicyRevision: current.PolicyRevision, PolicyDigest: current.PolicyDigest, CoverageRevision: current.CoverageRevision,
+		PlanDigest: current.PlanDigest, Disposition: "deferred", Evidence: []reviewcontract.EvidenceReference{
+			ledgerTestSpan("owner-witness", current.TargetSHA, reviewcontract.EvidenceOutput, 70)},
+		DecisionBasisJSON: `{"basis":"current owner policy"}`, Reason: "The current deferral terms apply.", Actor: "project-owner",
+		DeferralPolicyID: "bounded-preview-deferral", DeferralPredicate: oldPolicy.Deferrals[0].Predicate,
+		Containment: oldPolicy.Deferrals[0].Containment, DeferralExpiry: oldPolicy.Deferrals[0].ExpiryEvent,
+		AccountableRole: oldPolicy.Deferrals[0].AccountableRole, Now: now, ExpiresAt: now.Add(time.Hour)}
+	if _, err := PrepareOwnerDisposition(current, current.Findings[findingID], request, input); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("obsolete policy terms error = %v", err)
+	}
+	input.DeferralPredicate = newPolicy.Deferrals[0].Predicate
+	if _, err := PrepareOwnerDisposition(current, current.Findings[findingID], request, input); err != nil {
+		t.Fatalf("current owner policy terms rejected: %v", err)
+	}
+	withoutPolicy := current
+	withoutPolicy.PolicyJSON = ""
+	if _, err := PrepareOwnerDisposition(withoutPolicy, withoutPolicy.Findings[findingID], request, input); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("deferral without current policy snapshot error = %v", err)
+	}
+}
+
+func withOwnerEvidence(input OwnerDispositionInput, evidence reviewcontract.EvidenceReference) OwnerDispositionInput {
+	input.Evidence = []reviewcontract.EvidenceReference{evidence}
+	return input
+}
+
 func TestExpiredDeferralCannotBeRecorded(t *testing.T) {
 	policy := ledgerTestPolicy()
 	authority, run := ledgerTestRun(policy, "defer-run", strings.Repeat("a", 40))
@@ -405,7 +569,7 @@ func applyPrepared(current Ledger, p Prepared) Ledger {
 		findings[finding.ID] = finding
 	}
 	return Ledger{Key: p.Key, Revision: p.NextRevision, TargetSHA: p.TargetSHA, PolicyOwnerID: p.PolicyOwnerID,
-		PolicyRevision: p.PolicyRevision, PolicyDigest: p.PolicyDigest, CoverageRevision: p.CoverageRevision,
+		PolicyRevision: p.PolicyRevision, PolicyDigest: p.PolicyDigest, PolicyJSON: p.PolicyJSON, CoverageRevision: p.CoverageRevision,
 		PlanDigest: p.PlanDigest, HoldActive: p.HoldActive, HoldReason: p.HoldReason,
 		DecisionBasisJSON: p.DecisionBasisJSON, LegacyHistoryUnknown: p.LegacyHistoryUnknown, Findings: findings}
 }
@@ -502,7 +666,7 @@ func ledgerTestPolicy() reviewcontract.Policy {
 			TextSHA256: reviewcontract.TextDigest("Durable integrity is preserved."), RuleIDs: []reviewcontract.RuleID{reviewcontract.RuleSecurityIntegrity}}},
 		MandatoryRules: []reviewcontract.PolicyEntry{{ID: "cli", Text: "CLI remains a thin daemon client.",
 			TextSHA256: reviewcontract.TextDigest("CLI remains a thin daemon client."), RuleIDs: []reviewcontract.RuleID{reviewcontract.RuleMandatoryProject}}},
-		EvidenceProducers: []reviewcontract.EvidenceProducer{}, RepairBoundaries: []reviewcontract.RepairBoundary{},
+		EvidenceProducers: []reviewcontract.EvidenceProducer{{ID: "go-tests", Kind: "go_test", Description: "Trusted Go test runner receipt."}}, RepairBoundaries: []reviewcontract.RepairBoundary{},
 		Deferrals: []reviewcontract.DeferralPolicy{{ID: "bounded-preview-deferral", RuleIDs: []reviewcontract.RuleID{reviewcontract.RuleCorrectness},
 			Predicate: "The feature remains disabled by default.", Containment: "Keep the preview path disabled.",
 			ExpiryEvent: "Recheck when preview support is enabled.", AccountableRole: "desktop-owner"}},

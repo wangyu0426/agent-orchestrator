@@ -756,6 +756,7 @@ type PRReviewFindingLedger struct {
 	PolicyOwnerID             string
 	PolicyRevision            string
 	PolicyDigest              string
+	PolicyJson                string
 	CoverageRevision          int64
 	PlanDigest                string
 	HoldActive                int64

@@ -175,26 +175,12 @@ func PrepareOwnerDisposition(current Ledger, finding Finding, request DecisionRe
 	if in.Disposition != "confirmed" && in.Disposition != "rejected" && in.Disposition != "resolved" && in.Disposition != "deferred" {
 		return OwnerDisposition{}, fmt.Errorf("%w: unknown owner disposition", ErrInvalid)
 	}
-	currentEvidence := false
-	seenEvidence := map[string]struct{}{}
-	for _, evidence := range in.Evidence {
-		if evidence.ID == "" || evidence.HeadSHA != in.TargetSHA || (evidence.Kind != reviewcontract.EvidenceSourceSpan && evidence.Kind != reviewcontract.EvidenceReceipt) {
-			return OwnerDisposition{}, fmt.Errorf("%w: owner disposition evidence must be uniquely identified and pinned to the current head", ErrInvalid)
-		}
-		if evidence.Kind == reviewcontract.EvidenceSourceSpan && (evidence.Path == "" || evidence.BlobSHA == "" || evidence.ContentSHA256 == "" || evidence.StartLine < 1 || evidence.EndLine < evidence.StartLine) {
-			return OwnerDisposition{}, fmt.Errorf("%w: owner source evidence requires a path, content identity, and line range", ErrInvalid)
-		}
-		if evidence.Kind == reviewcontract.EvidenceReceipt && (evidence.ProducerID == "" || evidence.ReceiptSHA256 == "" || evidence.SubjectSHA256 == "") {
-			return OwnerDisposition{}, fmt.Errorf("%w: owner receipt evidence requires producer and receipt digests", ErrInvalid)
-		}
-		if _, duplicate := seenEvidence[evidence.ID]; duplicate {
-			return OwnerDisposition{}, fmt.Errorf("%w: duplicate owner evidence id %q", ErrInvalid, evidence.ID)
-		}
-		seenEvidence[evidence.ID] = struct{}{}
-		currentEvidence = true
+	policy, err := ledgerPinnedPolicy(current)
+	if err != nil {
+		return OwnerDisposition{}, err
 	}
-	if !currentEvidence {
-		return OwnerDisposition{}, fmt.Errorf("%w: current-head evidence is required", ErrInvalid)
+	if err := reviewcontract.ValidateEvidenceReferences(policy, in.TargetSHA, in.Evidence); err != nil {
+		return OwnerDisposition{}, fmt.Errorf("%w: invalid owner disposition evidence: %w", ErrInvalid, err)
 	}
 	basis, err := normalizeObjectJSON(in.DecisionBasisJSON)
 	if err != nil {
@@ -205,11 +191,10 @@ func PrepareOwnerDisposition(current Ledger, finding Finding, request DecisionRe
 			return OwnerDisposition{}, fmt.Errorf("%w: deferral requires containment, accountable role, and a future expiry", ErrInvalid)
 		}
 		var detail reviewcontract.Finding
-		if json.Unmarshal([]byte(finding.FindingJSON), &detail) != nil || detail.Deferrability != reviewcontract.DeferralAllowed ||
+		if policy == nil || json.Unmarshal([]byte(finding.FindingJSON), &detail) != nil || detail.Deferrability != reviewcontract.DeferralAllowed ||
 			detail.Obligation == reviewcontract.ObligationAcceptance || detail.Obligation == reviewcontract.ObligationProtected ||
-			detail.Obligation == reviewcontract.ObligationProjectRule || detail.DeferralPolicyID != in.DeferralPolicyID ||
-			detail.DeferralPredicate != in.DeferralPredicate || detail.Containment != in.Containment ||
-			detail.DeferralExpiry != in.DeferralExpiry || detail.AccountableRole != in.AccountableRole {
+			detail.Obligation == reviewcontract.ObligationProjectRule ||
+			!policy.MatchesDeferralTerms(in.DeferralPolicyID, finding.RuleID, in.DeferralPredicate, in.Containment, in.DeferralExpiry, in.AccountableRole) {
 			return OwnerDisposition{}, fmt.Errorf("%w: finding is not deferrable under the pinned owner policy", ErrInvalid)
 		}
 	} else if in.DeferralPolicyID != "" || in.DeferralPredicate != "" || in.Containment != "" || in.DeferralExpiry != "" || in.AccountableRole != "" || !in.ExpiresAt.IsZero() {
@@ -231,6 +216,24 @@ func PrepareOwnerDisposition(current Ledger, finding Finding, request DecisionRe
 		DeferralPolicyID: in.DeferralPolicyID, DeferralPredicate: in.DeferralPredicate,
 		Containment: in.Containment, DeferralExpiry: in.DeferralExpiry, AccountableRole: in.AccountableRole,
 		ExpiresAt: in.ExpiresAt.UTC(), RequestDigest: digest}, nil
+}
+
+func ledgerPinnedPolicy(current Ledger) (*reviewcontract.Policy, error) {
+	if strings.TrimSpace(current.PolicyJSON) == "" {
+		return nil, nil
+	}
+	var policy reviewcontract.Policy
+	if err := json.Unmarshal([]byte(current.PolicyJSON), &policy); err != nil {
+		return nil, fmt.Errorf("%w: decode current pinned owner policy: %w", ErrInvalid, err)
+	}
+	pin, err := policy.Pin()
+	if err != nil {
+		return nil, fmt.Errorf("%w: validate current pinned owner policy: %w", ErrInvalid, err)
+	}
+	if pin.OwnerID != current.PolicyOwnerID || pin.Revision != current.PolicyRevision || pin.Digest != current.PolicyDigest {
+		return nil, fmt.Errorf("%w: stored owner policy does not match the current ledger pin", ErrInvalid)
+	}
+	return &policy, nil
 }
 
 func contains(values []string, target string) bool {

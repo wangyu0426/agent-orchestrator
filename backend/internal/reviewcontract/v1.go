@@ -921,6 +921,14 @@ func (p Policy) findDeferral(id string, rule RuleID) *DeferralPolicy {
 	return nil
 }
 
+// MatchesDeferralTerms reports whether the exact deferral terms are authorized
+// for rule by this policy revision.
+func (p Policy) MatchesDeferralTerms(id string, rule RuleID, predicate, containment, expiryEvent, accountableRole string) bool {
+	deferral := p.findDeferral(id, rule)
+	return deferral != nil && deferral.Predicate == predicate && deferral.Containment == containment &&
+		deferral.ExpiryEvent == expiryEvent && deferral.AccountableRole == accountableRole
+}
+
 func (p Policy) attentionRule(id string, rule RuleID, level Attention) *AttentionRule {
 	for _, rulePolicy := range p.AttentionRules {
 		if rulePolicy.ID == id && rulePolicy.Level == level && containsRule(rulePolicy.RuleIDs, rule) {
@@ -1134,6 +1142,32 @@ func validateEvidence(policy Policy, assessment *Assessment) (map[string]Evidenc
 		refs[ref.ID] = ref
 	}
 	return refs, nil
+}
+
+// ValidateEvidenceReferences applies the v1 evidence reference rules to
+// evidence used by a persisted owner decision. A nil policy still validates
+// pinned source spans; trusted producer receipts require a supplied policy
+// that enumerates their producer.
+func ValidateEvidenceReferences(policy *Policy, targetSHA string, evidence []EvidenceReference) error {
+	if !validObjectID(targetSHA) {
+		return invalid(CodeInvalidReference, "targetSha", "target head must be a valid Git object ID")
+	}
+	effectivePolicy := Policy{}
+	if policy != nil {
+		if _, err := policy.Pin(); err != nil {
+			return err
+		}
+		effectivePolicy = *policy
+	}
+	if _, err := validateEvidence(effectivePolicy, &Assessment{Evidence: evidence}); err != nil {
+		return err
+	}
+	for i, ref := range evidence {
+		if ref.HeadSHA != targetSHA {
+			return invalid(CodeAuthorityMismatch, fmt.Sprintf("evidence[%d].headSha", i), "owner evidence must be pinned to the exact current head")
+		}
+	}
+	return nil
 }
 
 func validateCoverage(required []string, targetSHA string, assessment *Assessment, refs map[string]EvidenceReference) error {

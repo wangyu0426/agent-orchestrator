@@ -13,6 +13,7 @@ CREATE TABLE pr_review_finding_ledger (
     policy_owner_id                TEXT NOT NULL DEFAULT '',
     policy_revision                TEXT NOT NULL DEFAULT '',
     policy_digest                  TEXT NOT NULL DEFAULT '',
+    policy_json                    TEXT NOT NULL DEFAULT '',
     coverage_revision              INTEGER NOT NULL DEFAULT 0 CHECK (coverage_revision >= 0),
     plan_digest                    TEXT NOT NULL DEFAULT '',
     hold_active                    INTEGER NOT NULL DEFAULT 0 CHECK (hold_active IN (0, 1)),

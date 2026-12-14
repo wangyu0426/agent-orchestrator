@@ -103,6 +103,7 @@ type Ledger struct {
 	PolicyOwnerID             string
 	PolicyRevision            string
 	PolicyDigest              string
+	PolicyJSON                string
 	CoverageRevision          int64
 	PlanDigest                string
 	HoldActive                bool
@@ -211,6 +212,7 @@ type Prepared struct {
 	PolicyOwnerID        string
 	PolicyRevision       string
 	PolicyDigest         string
+	PolicyJSON           string
 	CoverageRevision     int64
 	PlanDigest           string
 	ExpectedRevision     int64
@@ -381,12 +383,16 @@ func Prepare(current Ledger, in CommitInput) (Prepared, error) {
 	} else if strings.TrimSpace(in.Verdict) != "" {
 		return Prepared{}, fmt.Errorf("%w: a held assessment cannot carry a verdict", ErrInvalid)
 	}
+	policyJSON, err := json.Marshal(in.Authority.Policy)
+	if err != nil {
+		return Prepared{}, fmt.Errorf("%w: encode pinned owner policy: %w", ErrInvalid, err)
+	}
 
 	prepared := Prepared{
 		Key: key, RunID: in.Run.ID, Actor: "reviewer:" + string(in.Run.Harness),
 		BaseSHA: in.Run.EvidencePlan.BaseSHA, TargetSHA: in.Run.TargetSHA,
 		PolicyOwnerID: in.Authority.Policy.OwnerID, PolicyRevision: in.Authority.Policy.Revision,
-		PolicyDigest: assessment.Policy.Digest, CoverageRevision: in.CoverageRevision,
+		PolicyDigest: assessment.Policy.Digest, PolicyJSON: string(policyJSON), CoverageRevision: in.CoverageRevision,
 		PlanDigest: in.Authority.PlanDigest, ExpectedRevision: in.ExpectedRevision,
 		NextRevision: current.Revision + 1, RequestDigest: in.RequestDigest,
 		Status: "accepted", Verdict: in.Verdict, DecisionBasisJSON: normalizeJSON(in.DecisionBasisJSON),
