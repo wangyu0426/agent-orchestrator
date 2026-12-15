@@ -116,6 +116,7 @@ func TestOccupancyRetainedUntilVerifiedMerge(t *testing.T) {
 	second := validEnvelope()
 	second.TaskID = "task-2"
 	second.IdempotencyKey = "task-2-attempt-1"
+	second.Branch = "ao/task-2-muse-remote"
 	if _, err := pool.Begin(second); err == nil {
 		t.Fatal("second dispatch admitted while pool occupied")
 	}
@@ -131,6 +132,45 @@ func TestOccupancyRetainedUntilVerifiedMerge(t *testing.T) {
 	}
 	if _, err := pool.Begin(second); err != nil {
 		t.Fatalf("dispatch after verified merge refused: %v", err)
+	}
+}
+
+// Regression (P1-03 remaining): stale merged-PR evidence from a first
+// dispatch must not complete a second dispatch, whether the second
+// reuses the first branch or replays the bound PR under a new branch.
+func TestStaleMergedPRCannotCompleteSecondDispatch(t *testing.T) {
+	pool := NewPool(testConfig())
+	dispatch(t, pool, Outcome{Kind: OutcomeTurnEnded})
+	merged := observedPR()
+	merged.Draft = false
+	merged.State = PRMerged
+	merged.MergedIntoExpectedBase = true
+	snap, err := pool.Observe(validEnvelope().IdempotencyKey, merged)
+	if err != nil || snap.Occupied() {
+		t.Fatalf("first dispatch verified merge: %+v err=%v", snap, err)
+	}
+
+	// Same repository/branch/issue under a new dispatch identity is
+	// rejected at admission, even after occupancy released.
+	reused := validEnvelope()
+	reused.TaskID = "task-2"
+	reused.IdempotencyKey = "task-2-attempt-1"
+	if _, err := pool.Begin(reused); err == nil {
+		t.Fatal("second dispatch reused first dispatch's branch ownership")
+	}
+
+	// A new branch does not launder the old PR: replaying the bound
+	// merged PR (head ref relabeled to the new branch) is held.
+	second := reused
+	second.Branch = "ao/task-2-muse-remote"
+	if _, err := pool.Begin(second); err != nil {
+		t.Fatalf("second dispatch with fresh branch refused: %v", err)
+	}
+	replay := merged
+	replay.HeadRef = second.Branch
+	snap, err = pool.Observe(second.IdempotencyKey, replay)
+	if err == nil || snap.Milestone != MilestoneUnknownHeld || !snap.Occupied() {
+		t.Fatalf("stale PR replay: %+v err=%v, want unknown_held and occupied", snap, err)
 	}
 }
 

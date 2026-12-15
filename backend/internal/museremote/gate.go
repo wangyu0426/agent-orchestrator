@@ -3,6 +3,7 @@ package museremote
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync"
 )
 
@@ -51,25 +52,51 @@ func (r *record) snapshot() Snapshot {
 // observation or resolution that produced it.
 //
 // This in-memory pool defines semantics only. Live dispatch must back
-// occupancy with the durable delegated journal (#153) so daemon restart
-// still sees the in-flight or held dispatch and refuses a second one.
+// occupancy and ownership with the durable delegated journal (#153) so
+// daemon restart still sees the in-flight or held dispatch, refuses a
+// second one, and cannot replay previously bound PR evidence.
 type Pool struct {
 	mu      sync.Mutex
 	cfg     Config
 	records map[string]*record
 	active  string
+	// branchOwners binds repository+branch ownership to one dispatch
+	// identity for the life of the pool, including after occupancy
+	// release, so a later dispatch cannot reuse a branch whose PR
+	// evidence could be replayed against it.
+	branchOwners map[string]string
+	// prOwners binds repository+PR number to the first dispatch it was
+	// successfully observed for. The same dispatch may reconcile/rework
+	// on its original PR; no other dispatch may bind that PR.
+	prOwners map[string]string
 }
 
 // NewPool returns an empty pool for the contract configuration.
 func NewPool(cfg Config) *Pool {
-	return &Pool{cfg: cfg, records: make(map[string]*record)}
+	return &Pool{
+		cfg:          cfg,
+		records:      make(map[string]*record),
+		branchOwners: make(map[string]string),
+		prOwners:     make(map[string]string),
+	}
+}
+
+func branchOwnershipKey(repository, branch string) string {
+	return strings.ToLower(repository) + "\x00" + branch
+}
+
+func prOwnershipKey(repository string, number int) string {
+	return fmt.Sprintf("%s\x00#%d", strings.ToLower(repository), number)
 }
 
 // Begin validates the envelope, claims occupancy, and records dispatch
 // intent atomically. It fails while another dispatch occupies the pool,
 // including turn-ended, awaiting-approval, unknown, draft-ACK,
 // reviewable, approved, and closed-unmerged dispatches. Duplicate
-// idempotency keys are rejected rather than dispatched twice.
+// idempotency keys and reuse of a previously owned repository/branch
+// are rejected rather than dispatched: branch ownership is unique per
+// dispatch identity, so stale PR evidence from an earlier dispatch
+// cannot complete a later one.
 func (p *Pool) Begin(env Envelope) (Snapshot, error) {
 	if err := env.Validate(p.cfg); err != nil {
 		return Snapshot{}, err
@@ -79,6 +106,11 @@ func (p *Pool) Begin(env Envelope) (Snapshot, error) {
 	if _, exists := p.records[env.IdempotencyKey]; exists {
 		return Snapshot{}, fmt.Errorf("muse remote dispatch %q already recorded; reconcile instead of redispatching", env.IdempotencyKey)
 	}
+	if owner, exists := p.branchOwners[branchOwnershipKey(env.Repository, env.Branch)]; exists {
+		return Snapshot{}, fmt.Errorf(
+			"muse remote branch %q in %s already owned by dispatch %s; branch ownership cannot be reused by a different dispatch",
+			env.Branch, env.Repository, p.records[owner].envelope.TaskID)
+	}
 	if p.active != "" {
 		holder := p.records[p.active]
 		return Snapshot{}, fmt.Errorf(
@@ -87,6 +119,7 @@ func (p *Pool) Begin(env Envelope) (Snapshot, error) {
 	}
 	rec := &record{envelope: env, turn: TurnSubmitted, milestone: MilestoneNone}
 	p.records[env.IdempotencyKey] = rec
+	p.branchOwners[branchOwnershipKey(env.Repository, env.Branch)] = env.IdempotencyKey
 	p.active = env.IdempotencyKey
 	return rec.snapshot(), nil
 }
@@ -215,8 +248,12 @@ func (p *Pool) recordOutcome(idempotencyKey string, outcome Outcome) (Snapshot, 
 // facts. Classification, milestone, and observation are published in
 // one critical section. A mismatched observation holds the dispatch as
 // unknown and returns an error; it never completes or releases it.
-// Approval is pinned to the observed head: a later observation at a
-// different head without fresh approval downgrades back to reviewable.
+// A PR binds to the first dispatch it is successfully observed for:
+// replaying that PR against a different dispatch is rejected and held,
+// while the owning dispatch may keep reconciling/reworking on its
+// original PR. Approval is pinned to the observed head: a later
+// observation at a different head without fresh approval downgrades
+// back to reviewable.
 func (p *Pool) Observe(idempotencyKey string, obs ObservedPR) (Snapshot, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -234,6 +271,14 @@ func (p *Pool) Observe(idempotencyKey string, obs ObservedPR) (Snapshot, error) 
 		rec.milestone = MilestoneUnknownHeld
 		return rec.snapshot(), err
 	}
+	prKey := prOwnershipKey(obs.Repository, obs.Number)
+	if owner, exists := p.prOwners[prKey]; exists && owner != idempotencyKey {
+		rec.milestone = MilestoneUnknownHeld
+		return rec.snapshot(), fmt.Errorf(
+			"observed PR #%d in %s already bound to dispatch %s; stale evidence cannot complete dispatch %s",
+			obs.Number, obs.Repository, p.records[owner].envelope.TaskID, rec.envelope.TaskID)
+	}
+	p.prOwners[prKey] = idempotencyKey
 	observed := obs
 	rec.observed = &observed
 	rec.milestone = milestone

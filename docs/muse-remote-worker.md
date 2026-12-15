@@ -134,6 +134,16 @@ journal, dispatcher, or SCM observer.
   head without fresh approval downgrades to reviewable. Zero or
   multiple matching candidates hold for reconciliation/operator
   decision; ambiguity never binds by guessing.
+- **Evidence ownership**: repository/branch ownership is unique per
+  dispatch identity for the life of the pool, including after occupancy
+  release, and a PR binds to the first dispatch it is successfully
+  observed for. A different dispatch can neither reuse the branch nor
+  replay the bound PR — including an already-merged PR — to complete
+  itself; the owning dispatch may keep reconciling/reworking on its
+  original PR. This is prototype-local, in-memory protection only:
+  durable ownership, restart-safe replay protection, authoritative
+  current-head observations, and real dispatch correlation remain
+  required integration gates owned by #153/#155.
 
 Observed Muse behavior: an ACP `end_turn` may precede asynchronous
 background messages or human decision widgets. Turn end therefore
@@ -220,6 +230,7 @@ AO_MUSE_REMOTE_REPOSITORIES=owner/repo[,owner/other-repo]
 | Daemon restart with active/held submission | Ledger restores the held slot; second dispatch refused |
 | Worker credential expiry/revocation | Fail closed; no fallback to operator, Worker App, or personal credentials |
 | Duplicate PRs for one branch/task | Ambiguity stays unclaimed/held for explicit operator resolution |
+| Stale merged PR replayed against a later dispatch | Branch reuse rejected at admission; bound PR replay rejected and held; only the owning dispatch reconciles on its original PR |
 
 ## Acceptance gates for live dispatch
 
