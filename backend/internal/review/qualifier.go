@@ -133,6 +133,9 @@ func QualifyFullAssessment(ctx context.Context, in FullQualificationInput) (Full
 	if err := reviewledger.ValidatePriorAuthority(in.Ledger, in.Authority.PriorFindings); err != nil {
 		return FullQualification{}, fmt.Errorf("validate authoritative prior obligations: %w", err)
 	}
+	if err := validateIncrementalAuthority(in); err != nil {
+		return FullQualification{}, err
+	}
 	if in.Ledger.Key != (reviewledger.Key{}) {
 		key, err := reviewledger.CanonicalPR(in.Run.PRURL)
 		if err != nil || in.Ledger.Key != key {
@@ -166,13 +169,40 @@ func QualifyFullAssessment(ctx context.Context, in FullQualificationInput) (Full
 		if err := ctx.Err(); err != nil {
 			return FullQualification{}, err
 		}
-		return unqualifiedRecord(in, assessmentJSON, []string{"pinned_evidence_unavailable"}), nil
+		return unqualifiedRecord(in, assessmentJSON, impactScopeHoldReasons(in, "pinned_evidence_unavailable")), nil
+	}
+	impactPaths := map[string]bool(nil)
+	if in.Run.ReviewPlan != nil && in.Run.ReviewPlan.Mode == domain.ReviewPlanModeIncremental {
+		scoped, ok := in.Evidence.(reviewImpactScopeStore)
+		if !ok || in.Run.ReviewPlan.Impact == nil {
+			return unqualifiedRecord(in, assessmentJSON, impactScopeHoldReasons(in, "impact_scope_unavailable")), nil
+		}
+		scope, err := scoped.ResolveImpactScope(ctx, plan, *in.Run.ReviewPlan.Impact)
+		if err != nil {
+			if ctx.Err() != nil {
+				return FullQualification{}, ctx.Err()
+			}
+			return unqualifiedRecord(in, assessmentJSON, impactScopeHoldReasons(in, "impact_scope_unavailable")), nil
+		}
+		view.WorkspacePath = scope.WorkspacePath
+		impactPaths = make(map[string]bool, len(in.Run.ReviewPlan.Impact.SelectedPaths))
+		for _, path := range in.Run.ReviewPlan.Impact.SelectedPaths {
+			impactPaths[path] = true
+		}
 	}
 
 	refs := make(map[string]reviewcontract.EvidenceReference, len(in.Assessment.Evidence))
 	verified := make(map[string]bool, len(in.Assessment.Evidence))
 	receipts := make(map[string]TrustedReceipt)
 	reasons := make(map[string]struct{})
+	if impactPaths != nil {
+		for _, ref := range in.Assessment.Evidence {
+			if ref.Kind == reviewcontract.EvidenceSourceSpan &&
+				(!impactPaths[ref.Path] || (ref.HeadSHA != plan.TargetSHA && ref.HeadSHA != in.Run.ReviewPlan.Impact.BaselineSHA)) {
+				reasons["impact_scope_violation"] = struct{}{}
+			}
+		}
+	}
 	for _, ref := range in.Assessment.Evidence {
 		refs[ref.ID] = ref
 	}
@@ -304,6 +334,25 @@ func QualifyFullAssessment(ctx context.Context, in FullQualificationInput) (Full
 	return fullQualification(in, record), nil
 }
 
+func impactScopeHoldReasons(in FullQualificationInput, reason string) []string {
+	reasons := []string{reason}
+	plan := in.Run.ReviewPlan
+	if plan == nil || plan.Mode != domain.ReviewPlanModeIncremental || plan.Impact == nil {
+		return reasons
+	}
+	allowed := make(map[string]bool, len(plan.Impact.SelectedPaths))
+	for _, path := range plan.Impact.SelectedPaths {
+		allowed[path] = true
+	}
+	for _, ref := range in.Assessment.Evidence {
+		if ref.Kind == reviewcontract.EvidenceSourceSpan &&
+			(!allowed[ref.Path] || (ref.HeadSHA != plan.TargetSHA && ref.HeadSHA != plan.Impact.BaselineSHA)) {
+			return append(reasons, "impact_scope_violation")
+		}
+	}
+	return reasons
+}
+
 func validateQualificationIdentity(in FullQualificationInput) error {
 	run, plan, authority := in.Run, in.Run.EvidencePlan, in.Authority
 	if run.ID == "" || run.TriggerSource != domain.ReviewTriggerAuto || run.Status != domain.ReviewRunRunning ||
@@ -331,7 +380,68 @@ func validateQualificationIdentity(in FullQualificationInput) error {
 		!strings.EqualFold(plan.Provider, "github") {
 		return errors.New("review qualification: immutable evidence plan is incomplete")
 	}
+	if run.ReviewPlan != nil {
+		if run.ReviewPlan.Mode == domain.ReviewPlanModeIncremental {
+			impact := run.ReviewPlan.Impact
+			if impact == nil || !domain.ValidReviewImpactPlan(*impact) || impact.BaselineRunID != run.ReviewPlan.BaselineRunID ||
+				impact.BaselineSHA != run.ReviewPlan.BaselineSHA || impact.CurrentEvidenceID != plan.EvidenceID ||
+				impact.TargetSHA != plan.TargetSHA || run.ReviewPlan.PolicyHash == "" {
+				return errors.New("review qualification: incremental impact plan is missing, stale, or untrusted")
+			}
+		} else if run.ReviewPlan.Impact != nil {
+			return errors.New("review qualification: non-incremental run carries an impact selection")
+		}
+	}
 	return nil
+}
+
+func validateIncrementalAuthority(in FullQualificationInput) error {
+	plan := in.Run.ReviewPlan
+	if plan == nil || plan.Mode != domain.ReviewPlanModeIncremental {
+		return nil
+	}
+	impact := plan.Impact
+	if impact == nil || !domain.ValidReviewImpactPlan(*impact) || impact.TargetSHA != in.Run.TargetSHA || impact.CurrentEvidenceID != in.Run.EvidencePlan.EvidenceID {
+		return errors.New("review qualification: incremental impact plan is invalid")
+	}
+	active := make([]string, 0)
+	for id, finding := range in.Ledger.Findings {
+		if isOutstandingImpactFinding(finding.State) {
+			active = append(active, id)
+		}
+	}
+	sort.Strings(active)
+	if !equalSortedStrings(active, impact.OutstandingFindingIDs) {
+		return errors.New("review qualification: impact plan omitted or changed an outstanding finding")
+	}
+	expected := append(append([]string{}, impact.OutstandingFindingIDs...), impact.RelevantResolvedIDs...)
+	sort.Strings(expected)
+	actual := make([]string, 0, len(in.Authority.PriorFindings))
+	for _, finding := range in.Authority.PriorFindings {
+		actual = append(actual, finding.ID)
+	}
+	sort.Strings(actual)
+	if !equalSortedStrings(expected, actual) {
+		return errors.New("review qualification: impact plan and strict prior finding authority differ")
+	}
+	for _, id := range impact.RelevantResolvedIDs {
+		if finding, ok := in.Ledger.Findings[id]; !ok || finding.State != reviewledger.StateResolved {
+			return errors.New("review qualification: impact plan includes an unknown resolved finding")
+		}
+	}
+	return nil
+}
+
+func equalSortedStrings(left, right []string) bool {
+	if len(left) != len(right) {
+		return false
+	}
+	for i := range left {
+		if left[i] != right[i] {
+			return false
+		}
+	}
+	return true
 }
 
 func unqualifiedRecord(in FullQualificationInput, encoded []byte, reasons []string) FullQualification {

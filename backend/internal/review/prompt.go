@@ -168,7 +168,19 @@ func reviewQueueText(spec LaunchSpec) string {
 			case domain.ReviewPlanModeFull, domain.ReviewPlanModeFullFallback:
 				b.WriteString("  Inspect the complete pinned merge-base-to-target diff. Verify every outstanding or held prior finding against current evidence; thread resolution or absence is not proof of repair.\n")
 			case domain.ReviewPlanModeIncremental:
-				b.WriteString("  Inspect the pinned baseline-to-target delta and every listed impacted caller, callee, contract consumer, fixture, and cross-file invariant. Verify every outstanding or held prior finding against current evidence; thread resolution or absence is not proof of repair.\n")
+				if reviewPlan.Impact == nil {
+					b.WriteString("  Incremental scope is invalid; report incomplete coverage and uncertainty.\n")
+					break
+				}
+				impact := reviewPlan.Impact
+				fmt.Fprintf(&b, "  AO bounded impact plan: v%d %s; digest %s; baseline snapshot %s; selected paths (%d files, %d bytes): %s.\n",
+					impact.Version, impact.Algorithm, impact.Digest, task.BaselineSnapshotPath,
+					impact.SelectedFileCount, impact.SelectedBytes, strings.Join(impact.SelectedPaths, ", "))
+				fmt.Fprintf(&b, "  Changed symbols: %s. Changed paths: %s. Impacted callers/callees: %s. Contract consumers: %s. Tests/fixtures: %s. Cross-file invariant tests: %s.\n",
+					displayImpactList(impact.ChangedSymbols), displayImpactList(impact.ChangedPaths), displayImpactList(impact.ImpactedPaths),
+					displayImpactList(impact.ContractPaths), displayImpactList(impact.TestPaths), displayImpactList(impact.InvariantPaths))
+				fmt.Fprintf(&b, "  Retained outstanding finding IDs: %s. Relevant resolved IDs eligible for evidence-backed reopening: %s. Inspect every prior ID explicitly; omission, a closed thread, or absence from the delta cannot clear an obligation. Late material risks remain governed by the pinned policy and finding ledger; do not filter them to changed lines.\n",
+					displayImpactList(impact.OutstandingFindingIDs), displayImpactList(impact.RelevantResolvedIDs))
 			}
 		}
 		if task.AssessmentContext != nil {
@@ -178,6 +190,13 @@ func reviewQueueText(spec LaunchSpec) string {
 		}
 	}
 	return b.String()
+}
+
+func displayImpactList(values []string) string {
+	if len(values) == 0 {
+		return "(none)"
+	}
+	return strings.Join(values, ", ")
 }
 
 func displayPlanValue(value string) string {

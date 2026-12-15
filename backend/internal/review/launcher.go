@@ -676,16 +676,29 @@ func (l *agentLauncher) terminalReviewEvidence(ctx context.Context, spec LaunchS
 			return domain.ReviewEvidencePlan{}, "", false, errors.New("review evidence: terminal launch queue index is invalid")
 		}
 		task := spec.ReviewQueue[spec.ReviewIndex]
+		queuedRun := domain.ReviewRun{ID: task.RunID, PRURL: task.PRURL, TargetSHA: task.TargetSHA, ReviewPlan: task.ReviewPlan}
 		if task.RunID != spec.RunID || task.TargetSHA != spec.TargetSHA || task.PRURL != spec.PRURL ||
-			!task.Evidence.MatchesRun(domain.ReviewRun{ID: task.RunID, PRURL: task.PRURL, TargetSHA: task.TargetSHA}) {
+			!task.Evidence.MatchesRun(queuedRun) {
 			return domain.ReviewEvidencePlan{}, "", false, errors.New("review evidence: terminal launch does not match its queued run")
 		}
 		view, err := store.Resolve(ctx, task.Evidence)
 		if err != nil {
 			return domain.ReviewEvidencePlan{}, "", false, fmt.Errorf("resolve terminal review evidence for run %s: %w", task.RunID, err)
 		}
+		if task.ReviewPlan != nil && task.ReviewPlan.Mode == domain.ReviewPlanModeIncremental {
+			if task.ReviewPlan.Impact == nil {
+				return domain.ReviewEvidencePlan{}, "", false, errors.New("review impact scope: incremental task has no persisted impact plan")
+			}
+			view, err = store.ResolveImpactScope(ctx, task.Evidence, *task.ReviewPlan.Impact)
+			if err != nil {
+				return domain.ReviewEvidencePlan{}, "", false, fmt.Errorf("resolve terminal impact scope for run %s: %w", task.RunID, err)
+			}
+		}
 		if filepath.Clean(view.WorkspacePath) != filepath.Clean(task.SnapshotPath) {
 			return domain.ReviewEvidencePlan{}, "", false, errors.New("review evidence: queued snapshot path does not match its content-addressed plan")
+		}
+		if filepath.Clean(view.PatchPath) != filepath.Clean(task.PatchPath) || filepath.Clean(view.BaselineWorkspacePath) != filepath.Clean(task.BaselineSnapshotPath) {
+			return domain.ReviewEvidencePlan{}, "", false, errors.New("review impact scope: queued paths do not match the persisted scope")
 		}
 		return task.Evidence, view.WorkspacePath, true, nil
 	}
@@ -712,6 +725,15 @@ func (l *agentLauncher) terminalReviewEvidence(ctx context.Context, spec LaunchS
 		view, err := store.Resolve(ctx, *run.EvidencePlan)
 		if err != nil {
 			return domain.ReviewEvidencePlan{}, "", false, fmt.Errorf("resolve restored review evidence for run %s: %w", run.ID, err)
+		}
+		if run.ReviewPlan != nil && run.ReviewPlan.Mode == domain.ReviewPlanModeIncremental {
+			if run.ReviewPlan.Impact == nil {
+				return domain.ReviewEvidencePlan{}, "", false, errors.New("review impact scope: restored incremental run has no persisted plan")
+			}
+			view, err = store.ResolveImpactScope(ctx, *run.EvidencePlan, *run.ReviewPlan.Impact)
+			if err != nil {
+				return domain.ReviewEvidencePlan{}, "", false, fmt.Errorf("resolve restored impact scope for run %s: %w", run.ID, err)
+			}
 		}
 		if filepath.Clean(view.WorkspacePath) == filepath.Clean(spec.WorkspacePath) {
 			matchedPlan = *run.EvidencePlan
@@ -750,7 +772,7 @@ func (l *agentLauncher) terminalReviewEvidencePaths(ctx context.Context, spec La
 		}
 	} else {
 		for _, task := range spec.ReviewQueue {
-			run := domain.ReviewRun{ID: task.RunID, PRURL: task.PRURL, TargetSHA: task.TargetSHA}
+			run := domain.ReviewRun{ID: task.RunID, PRURL: task.PRURL, TargetSHA: task.TargetSHA, ReviewPlan: task.ReviewPlan}
 			if !task.Evidence.MatchesRun(run) {
 				return nil, fmt.Errorf("review evidence: queued task %s has no matching persisted evidence plan", task.RunID)
 			}
@@ -772,7 +794,21 @@ func (l *agentLauncher) terminalReviewEvidencePaths(ctx context.Context, spec La
 			return nil, fmt.Errorf("resolve reviewer sandbox evidence for run %s: %w", item.run.ID, err)
 		}
 		root := store.evidenceDir(item.plan.EvidenceID)
-		if !filepath.IsAbs(root) || filepath.Clean(view.WorkspacePath) != filepath.Join(filepath.Clean(root), "snapshot") || filepath.Clean(view.PatchPath) != filepath.Join(filepath.Clean(root), "patch.diff") {
+		if item.run.ReviewPlan != nil && item.run.ReviewPlan.Mode == domain.ReviewPlanModeIncremental {
+			if item.run.ReviewPlan.Impact == nil {
+				return nil, fmt.Errorf("review impact scope: run %s has no durable impact plan", item.run.ID)
+			}
+			view, err = store.ResolveImpactScope(ctx, item.plan, *item.run.ReviewPlan.Impact)
+			if err != nil {
+				return nil, fmt.Errorf("resolve sandbox impact scope for run %s: %w", item.run.ID, err)
+			}
+			root = view.ScopeRoot
+			if !filepath.IsAbs(root) || filepath.Clean(view.WorkspacePath) != filepath.Join(filepath.Clean(root), "target") ||
+				filepath.Clean(view.BaselineWorkspacePath) != filepath.Join(filepath.Clean(root), "baseline") ||
+				filepath.Clean(view.PatchPath) != filepath.Join(filepath.Clean(root), "delta.patch") {
+				return nil, fmt.Errorf("review impact scope: run %s resolved outside its content-addressed scope", item.run.ID)
+			}
+		} else if !filepath.IsAbs(root) || filepath.Clean(view.WorkspacePath) != filepath.Join(filepath.Clean(root), "snapshot") || filepath.Clean(view.PatchPath) != filepath.Join(filepath.Clean(root), "patch.diff") {
 			return nil, fmt.Errorf("review evidence: run %s resolved outside its content-addressed evidence root", item.run.ID)
 		}
 		if !restoring && (filepath.Clean(item.snapshotPath) != filepath.Clean(view.WorkspacePath) || filepath.Clean(item.patchPath) != filepath.Clean(view.PatchPath)) {

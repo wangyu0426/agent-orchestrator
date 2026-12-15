@@ -104,6 +104,59 @@ func TestManualReviewRunPersistsImmutableEvidencePlan(t *testing.T) {
 	}
 }
 
+func TestIncrementalReviewPlanSurvivesStoreReloadAndOutcomeUpdate(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	workerID := seedRoundBudgetPR(t, s, "incremental-evidence-worker", "incremental-evidence-head")
+	now := time.Now().UTC().Truncate(time.Second)
+	run := domain.ReviewRun{
+		ID: "incremental-evidence-run", ReviewID: "review-" + string(workerID), SessionID: workerID,
+		Harness: domain.ReviewerCodex, TriggerSource: domain.ReviewTriggerManual,
+		PRURL: roundBudgetPR, TargetSHA: "incremental-evidence-head", Status: domain.ReviewRunRunning,
+		Verdict: domain.VerdictNone, CreatedAt: now,
+	}
+	evidence := &domain.ReviewEvidencePlan{
+		Version: 1, RunID: run.ID, RunPRURL: run.PRURL, PRURL: run.PRURL,
+		Provider: "github", Host: "github.com", Repository: "acme/repo", PRNumber: 41,
+		HeadRepository: "contributor/repo", WorkspaceRepositoryPath: "modules/repo",
+		BaseSHA: "base-commit", MergeBaseSHA: "merge-base-commit", TargetSHA: run.TargetSHA,
+		TargetTreeSHA: "target-tree", ArchiveSHA256: "archive-hash", SnapshotSHA256: "snapshot-hash",
+		PatchSHA256: "patch-hash", EvidenceID: "incremental-current-evidence",
+	}
+	impact := domain.ReviewImpactPlan{
+		Version: 1, Algorithm: "go-impact-v1", BaselineRunID: "covered-run", BaselineEvidenceID: "covered-evidence",
+		BaselineSHA: "covered-head", TargetSHA: run.TargetSHA, CurrentEvidenceID: evidence.EvidenceID,
+		ChangedPaths: []string{"pkg/changed.go"}, ChangedSymbols: []string{"Changed"},
+		ImpactedPaths: []string{}, ContractPaths: []string{}, TestPaths: []string{}, InvariantPaths: []string{},
+		SelectedPaths: []string{"pkg/changed.go"}, OutstandingFindingIDs: []string{}, RelevantResolvedIDs: []string{},
+		SelectedFileCount: 1, SelectedBytes: 25,
+		DeltaPatchSHA256: "sha256:" + strings.Repeat("a", 64), ScopeDigest: "sha256:" + strings.Repeat("b", 64),
+	}
+	impact.Digest, _ = domain.ReviewImpactPlanDigest(impact)
+	run.ReviewPlan = &domain.ReviewPlan{
+		Version: 1, Mode: domain.ReviewPlanModeIncremental, BaselineRunID: impact.BaselineRunID,
+		BaselineSHA: impact.BaselineSHA, BaseSHA: evidence.BaseSHA, MergeBaseSHA: evidence.MergeBaseSHA,
+		TargetSHA: evidence.TargetSHA, PolicyHash: "policy-1", CoverageOutcome: domain.ReviewPlanCoveragePending, Impact: &impact,
+	}
+	run.EvidencePlan = evidence
+	if err := s.InsertReviewRun(ctx, run); err != nil {
+		t.Fatalf("insert incremental review run: %v", err)
+	}
+	stored, ok, err := s.GetReviewRun(ctx, run.ID)
+	if err != nil || !ok || stored.ReviewPlan == nil || stored.ReviewPlan.Impact == nil ||
+		stored.ReviewPlan.Impact.Digest != impact.Digest || !domain.ValidReviewImpactPlan(*stored.ReviewPlan.Impact) {
+		t.Fatalf("stored impact plan = %+v found=%v err=%v", stored.ReviewPlan, ok, err)
+	}
+	if updated, err := s.UpdateReviewRunResult(ctx, run.ID, domain.ReviewRunFailed, domain.VerdictNone, "provider failure", "", false); err != nil || !updated {
+		t.Fatalf("fail incremental review: updated=%v err=%v", updated, err)
+	}
+	stored, ok, err = s.GetReviewRun(ctx, run.ID)
+	if err != nil || !ok || stored.ReviewPlan == nil || stored.ReviewPlan.Impact == nil ||
+		stored.ReviewPlan.CoverageOutcome != domain.ReviewPlanCoverageFailed || stored.ReviewPlan.Impact.Digest != impact.Digest {
+		t.Fatalf("failed incremental plan changed identity: plan=%+v found=%v err=%v", stored.ReviewPlan, ok, err)
+	}
+}
+
 func TestStrictReviewAssessmentIsRunBoundAndIdempotent(t *testing.T) {
 	ctx := context.Background()
 	s := newTestStore(t)

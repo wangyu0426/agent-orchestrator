@@ -6,10 +6,12 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+	"github.com/aoagents/agent-orchestrator/backend/internal/reviewledger"
 )
 
 func TestGitReviewEvidencePinsObjectsAcrossWorkerAndBaseMovement(t *testing.T) {
@@ -88,6 +90,87 @@ func TestGitReviewEvidenceChecksBaselineAncestryAndMissingObjects(t *testing.T) 
 	}
 	if _, err := store.IsAncestor(context.Background(), repo.path, plan, strings.Repeat("f", 40)); !errors.Is(err, errReviewEvidenceObjectUnavailable) {
 		t.Fatalf("missing baseline object error = %v; want missing-object failure", err)
+	}
+}
+
+func TestGitReviewEvidenceBuildsAndRestoresBoundedImpactScope(t *testing.T) {
+	repoPath := filepath.Join(t.TempDir(), "repo")
+	if err := os.MkdirAll(repoPath, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	gitEvidence(t, repoPath, "init", "-b", "main")
+	gitEvidence(t, repoPath, "config", "user.name", "Review Evidence Test")
+	gitEvidence(t, repoPath, "config", "user.email", "review-evidence@example.invalid")
+	gitEvidence(t, repoPath, "remote", "add", "origin", "https://github.com/acme/widget.git")
+	writeEvidenceFile(t, repoPath, "pkg/helper.go", "package pkg\nfunc Adjust(value int) int { return value + 1 }\n")
+	writeEvidenceFile(t, repoPath, "pkg/callee.go", "package pkg\nfunc Clamp(value int) int { return value }\n")
+	writeEvidenceFile(t, repoPath, "pkg/caller.go", "package pkg\nfunc Calculate(value int) int { return Adjust(value) }\n")
+	writeEvidenceFile(t, repoPath, "pkg/caller_test.go", "package pkg\nfunc TestCalculate() { _ = Calculate(1) }\n")
+	writeEvidenceFile(t, repoPath, "pkg/unrelated.go", "package pkg\nfunc Unrelated() int { return 7 }\n")
+	base := commitEvidenceTree(t, repoPath, "base")
+	gitEvidence(t, repoPath, "switch", "-c", "feature")
+	writeEvidenceFile(t, repoPath, "pkg/helper.go", "package pkg\nfunc Adjust(value int) int { return Clamp(value + 2) }\n")
+	target := commitEvidenceTree(t, repoPath, "feature update")
+	gitEvidence(t, repoPath, "update-ref", "refs/remotes/origin/main", base)
+	gitEvidence(t, repoPath, "update-ref", "refs/remotes/origin/feature", target)
+
+	store := newTestGitReviewEvidenceStore(t)
+	baseRepo := evidenceRepo{path: repoPath, base: base, target: base}
+	currentRepo := evidenceRepo{path: repoPath, base: base, target: target}
+	baselineRequest := evidenceRequest(baseRepo, "baseline-run", "https://github.com/acme/widget/pull/41", "acme/widget")
+	currentRequest := evidenceRequest(currentRepo, "current-run", "https://github.com/acme/widget/pull/41", "acme/widget")
+	baselineEvidence, err := store.Capture(context.Background(), baselineRequest)
+	if err != nil {
+		t.Fatalf("capture baseline: %v", err)
+	}
+	currentEvidence, err := store.Capture(context.Background(), currentRequest)
+	if err != nil {
+		t.Fatalf("capture current: %v", err)
+	}
+	baselineRun := domain.ReviewRun{ID: "baseline-run", PRURL: baselineRequest.RunPRURL, TargetSHA: base,
+		Status: domain.ReviewRunComplete, EvidencePlan: &baselineEvidence,
+		ReviewPlan: &domain.ReviewPlan{Version: 1, Mode: domain.ReviewPlanModeFull, BaseSHA: base, MergeBaseSHA: base,
+			TargetSHA: base, PolicyHash: "policy-1", CoverageOutcome: domain.ReviewPlanCoverageComplete}}
+	currentRun := domain.ReviewRun{ID: "current-run", PRURL: currentRequest.RunPRURL, TargetSHA: target,
+		Status: domain.ReviewRunRunning, EvidencePlan: &currentEvidence}
+	impact, fallback, err := store.BuildImpactPlan(context.Background(), repoPath, currentRun, baselineRun, reviewledger.Ledger{})
+	if err != nil || fallback != "" || !domain.ValidReviewImpactPlan(impact) {
+		t.Fatalf("impact plan=%+v fallback=%q err=%v", impact, fallback, err)
+	}
+	if !slices.Contains(impact.SelectedPaths, "pkg/helper.go") || !slices.Contains(impact.SelectedPaths, "pkg/callee.go") ||
+		!slices.Contains(impact.SelectedPaths, "pkg/caller.go") || !slices.Contains(impact.SelectedPaths, "pkg/caller_test.go") ||
+		slices.Contains(impact.SelectedPaths, "pkg/unrelated.go") {
+		t.Fatalf("unexpected impact scope: %#v", impact.SelectedPaths)
+	}
+	view, err := store.ResolveImpactScope(context.Background(), currentEvidence, impact)
+	if err != nil {
+		t.Fatalf("resolve durable impact scope: %v", err)
+	}
+	if view.ScopeRoot == "" || filepath.Clean(view.WorkspacePath) != filepath.Join(filepath.Clean(view.ScopeRoot), "target") ||
+		filepath.Clean(view.BaselineWorkspacePath) != filepath.Join(filepath.Clean(view.ScopeRoot), "baseline") {
+		t.Fatalf("impact view paths = %+v", view)
+	}
+	if _, err := os.Stat(filepath.Join(view.WorkspacePath, "pkg", "unrelated.go")); !os.IsNotExist(err) {
+		t.Fatalf("bounded target contains an unrelated file: %v", err)
+	}
+	patch, err := os.ReadFile(view.PatchPath)
+	if err != nil || !strings.Contains(string(patch), "Clamp(value + 2)") || strings.Contains(string(patch), "Unrelated") {
+		t.Fatalf("bounded patch err=%v contents=%q", err, patch)
+	}
+	queueRun := currentRun
+	queueRun.ReviewPlan = &domain.ReviewPlan{Version: 1, Mode: domain.ReviewPlanModeIncremental,
+		BaselineRunID: baselineRun.ID, BaselineSHA: baselineRun.TargetSHA, BaseSHA: currentEvidence.BaseSHA,
+		MergeBaseSHA: currentEvidence.MergeBaseSHA, TargetSHA: currentEvidence.TargetSHA, PolicyHash: "policy-1",
+		CoverageOutcome: domain.ReviewPlanCoveragePending, Impact: &impact}
+	queue, err := New(Deps{Evidence: store}).reviewQueue(context.Background(), []domain.ReviewRun{queueRun})
+	if err != nil || len(queue) != 1 || queue[0].SnapshotPath != view.WorkspacePath ||
+		queue[0].BaselineSnapshotPath != view.BaselineWorkspacePath || queue[0].PatchPath != view.PatchPath {
+		t.Fatalf("incremental review queue=%+v err=%v", queue, err)
+	}
+	// Recovery after a model or process switch resolves the same content-addressed input.
+	restored, err := store.ResolveImpactScope(context.Background(), currentEvidence, impact)
+	if err != nil || restored != view {
+		t.Fatalf("restored scope=%+v err=%v; want %+v", restored, err, view)
 	}
 }
 

@@ -1,9 +1,12 @@
 package review
 
 import (
+	"sort"
 	"strings"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+	"github.com/aoagents/agent-orchestrator/backend/internal/reviewcontract"
+	"github.com/aoagents/agent-orchestrator/backend/internal/reviewledger"
 )
 
 // PlanSelectionInput contains only server-observed evidence. Reviewer output is
@@ -22,6 +25,8 @@ type PlanSelectionInput struct {
 	MissingObjects       bool
 	CrossCutting         bool
 	ImpactUncertain      bool
+	ImpactPlan           *domain.ReviewImpactPlan
+	ImpactFallbackReason string
 }
 
 // SelectReviewPlan chooses a deterministic review mode. Incremental selection
@@ -75,7 +80,7 @@ func SelectReviewPlan(in PlanSelectionInput) domain.ReviewPlan {
 	}
 	if baseline.ReviewPlan == nil || baseline.EvidencePlan == nil ||
 		baseline.ReviewPlan.CoverageOutcome != domain.ReviewPlanCoverageComplete ||
-		!baseline.EvidencePlan.MatchesRun(*baseline) {
+		!baseline.EvidencePlan.MatchesRun(*baseline) || !reviewPlanMatchesEvidence(*baseline.ReviewPlan, *baseline.EvidencePlan) {
 		return fallback("baseline_coverage_untrusted")
 	}
 	if baseline.ReviewPlan.Mode != domain.ReviewPlanModeFull && baseline.ReviewPlan.Mode != domain.ReviewPlanModeFullFallback && baseline.ReviewPlan.Mode != domain.ReviewPlanModeIncremental {
@@ -112,8 +117,60 @@ func SelectReviewPlan(in PlanSelectionInput) domain.ReviewPlan {
 	if !in.IncrementalEnabled {
 		return fallback("incremental_selection_disabled")
 	}
+	if in.ImpactFallbackReason != "" {
+		return fallback(in.ImpactFallbackReason)
+	}
+	if in.ImpactPlan == nil {
+		return fallback("impact_plan_unavailable")
+	}
+	if !domain.ValidReviewImpactPlan(*in.ImpactPlan) || in.ImpactPlan.BaselineRunID != baseline.ID ||
+		in.ImpactPlan.BaselineEvidenceID != baseline.EvidencePlan.EvidenceID || in.ImpactPlan.BaselineSHA != baseline.TargetSHA ||
+		in.ImpactPlan.CurrentEvidenceID != in.Evidence.EvidenceID || in.ImpactPlan.TargetSHA != in.Run.TargetSHA {
+		return fallback("impact_plan_stale")
+	}
 	plan.Mode = domain.ReviewPlanModeIncremental
+	plan.Impact = in.ImpactPlan
 	return plan
+}
+
+func incrementalBaselineCandidate(current, baseline domain.ReviewRun, policyHash string) bool {
+	if current.EvidencePlan == nil || !current.EvidencePlan.MatchesRun(current) ||
+		(baseline.Status != domain.ReviewRunComplete && baseline.Status != domain.ReviewRunDelivered) || baseline.EvidencePlan == nil ||
+		!baseline.EvidencePlan.MatchesRun(baseline) || baseline.ReviewPlan == nil ||
+		baseline.ReviewPlan.CoverageOutcome != domain.ReviewPlanCoverageComplete ||
+		!reviewPlanMatchesEvidence(*baseline.ReviewPlan, *baseline.EvidencePlan) ||
+		baseline.ReviewPlan.PolicyHash != policyHash || baseline.EvidencePlan.BaseSHA != current.EvidencePlan.BaseSHA ||
+		baseline.EvidencePlan.MergeBaseSHA != current.EvidencePlan.MergeBaseSHA {
+		return false
+	}
+	return sameCanonicalReviewPlanPR(current.EvidencePlan, baseline.EvidencePlan) &&
+		strings.EqualFold(current.EvidencePlan.HeadRepository, baseline.EvidencePlan.HeadRepository) &&
+		strings.EqualFold(current.EvidencePlan.WorkspaceRepositoryPath, baseline.EvidencePlan.WorkspaceRepositoryPath)
+}
+
+func reviewPlanMatchesEvidence(plan domain.ReviewPlan, evidence domain.ReviewEvidencePlan) bool {
+	return plan.BaseSHA == evidence.BaseSHA && plan.MergeBaseSHA == evidence.MergeBaseSHA &&
+		plan.TargetSHA == evidence.TargetSHA
+}
+
+func impactPriorAuthority(ledger reviewledger.Ledger, active []reviewcontract.PriorFindingAuthority, resolvedIDs []string) []reviewcontract.PriorFindingAuthority {
+	byID := make(map[string]reviewcontract.PriorFindingAuthority, len(active)+len(resolvedIDs))
+	for _, prior := range active {
+		byID[prior.ID] = prior
+	}
+	for _, id := range resolvedIDs {
+		finding, ok := ledger.Findings[id]
+		if !ok || finding.State != reviewledger.StateResolved {
+			continue
+		}
+		byID[id] = reviewcontract.PriorFindingAuthority{ID: id, Disposition: finding.Disposition, RuleID: finding.RuleID}
+	}
+	result := make([]reviewcontract.PriorFindingAuthority, 0, len(byID))
+	for _, prior := range byID {
+		result = append(result, prior)
+	}
+	sort.Slice(result, func(i, j int) bool { return result[i].ID < result[j].ID })
+	return result
 }
 
 func sameCanonicalReviewPlanPR(left, right *domain.ReviewEvidencePlan) bool {

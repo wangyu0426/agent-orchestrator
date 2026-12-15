@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"sort"
 	"strings"
 	"time"
 
@@ -122,6 +123,9 @@ func checkRecord(l Ledger, in CommitInput, u Usage) error {
 		min(u.InitialPackets, u.InitialIDs, u.LatePackets, u.LateIDs) < 0 || u.RoundsLeft < 1 || in.CoverageRevision <= l.CoverageRevision {
 		return fmt.Errorf("%w: incomplete or mismatched full review record", ErrInvalid)
 	}
+	if err := validateIncrementalPlanScope(l, in); err != nil {
+		return err
+	}
 	if len(r.VerifiedEvidence) > 2000 || len(r.VerifiedCoverage) > 1000 || len(r.HoldReasons) > 32 {
 		return fmt.Errorf("%w: full review qualification exceeds its bounded shape", ErrInvalid)
 	}
@@ -204,6 +208,80 @@ func checkRecord(l Ledger, in CommitInput, u Usage) error {
 		}
 	}
 	return nil
+}
+
+func validateIncrementalPlanScope(ledger Ledger, in CommitInput) error {
+	plan := in.Run.ReviewPlan
+	if plan == nil {
+		return nil
+	}
+	if plan.Mode != domain.ReviewPlanModeIncremental {
+		if plan.Impact != nil {
+			return fmt.Errorf("%w: non-incremental run carries an impact plan", ErrInvalid)
+		}
+		return nil
+	}
+	if plan.Impact == nil || !domain.ValidReviewImpactPlan(*plan.Impact) || in.Run.EvidencePlan == nil ||
+		plan.Impact.BaselineRunID != plan.BaselineRunID || plan.Impact.BaselineSHA != plan.BaselineSHA ||
+		plan.Impact.CurrentEvidenceID != in.Run.EvidencePlan.EvidenceID || plan.Impact.TargetSHA != in.Run.TargetSHA ||
+		plan.PolicyHash == "" {
+		return fmt.Errorf("%w: incremental plan identity is incomplete", ErrInvalid)
+	}
+	impact := plan.Impact
+	active := make([]string, 0)
+	for id, finding := range ledger.Findings {
+		switch finding.State {
+		case StateOpen, StateHeld, StateConfirmed, StateDeferred:
+			active = append(active, id)
+		}
+	}
+	sort.Strings(active)
+	if !sameStringSlice(active, impact.OutstandingFindingIDs) {
+		return fmt.Errorf("%w: incremental plan omitted or changed an outstanding finding", ErrInvalid)
+	}
+	expected := append(append([]string{}, impact.OutstandingFindingIDs...), impact.RelevantResolvedIDs...)
+	sort.Strings(expected)
+	actual := make([]string, 0, len(in.Authority.PriorFindings))
+	for _, prior := range in.Authority.PriorFindings {
+		actual = append(actual, prior.ID)
+	}
+	sort.Strings(actual)
+	if !sameStringSlice(expected, actual) {
+		return fmt.Errorf("%w: incremental plan and prior finding authority differ", ErrInvalid)
+	}
+	for _, id := range impact.RelevantResolvedIDs {
+		if finding, ok := ledger.Findings[id]; !ok || finding.State != StateResolved {
+			return fmt.Errorf("%w: incremental plan includes an unknown resolved finding", ErrInvalid)
+		}
+	}
+	allowed := make(map[string]bool, len(impact.SelectedPaths))
+	for _, path := range impact.SelectedPaths {
+		allowed[path] = true
+	}
+	violatesScope := false
+	for _, ref := range in.Assessment.Evidence {
+		if ref.Kind == c.EvidenceSourceSpan &&
+			(!allowed[ref.Path] || (ref.HeadSHA != impact.TargetSHA && ref.HeadSHA != impact.BaselineSHA)) {
+			violatesScope = true
+			break
+		}
+	}
+	if violatesScope && !contains(in.Full.HoldReasons, "impact_scope_violation") {
+		return fmt.Errorf("%w: impact scope violation was not held by qualification", ErrInvalid)
+	}
+	return nil
+}
+
+func sameStringSlice(left, right []string) bool {
+	if len(left) != len(right) {
+		return false
+	}
+	for i := range left {
+		if left[i] != right[i] {
+			return false
+		}
+	}
+	return true
 }
 
 func mandatory(o c.Obligation) bool {

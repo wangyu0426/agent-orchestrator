@@ -132,6 +132,45 @@ func TestReviewPromptIncludesDurableFullFallbackPlan(t *testing.T) {
 	}
 }
 
+func TestReviewPromptCarriesBoundedImpactPlanAndRetainedFindingIDs(t *testing.T) {
+	task := reviewTaskFixture("incremental-run", "https://github.com/o/r/pull/1", "head-2", 1)
+	impact := domain.ReviewImpactPlan{
+		Version: 1, Algorithm: "go-impact-v1", BaselineRunID: "baseline-run", BaselineEvidenceID: "baseline-evidence",
+		BaselineSHA: "head-1", TargetSHA: "head-2", CurrentEvidenceID: task.Evidence.EvidenceID,
+		ChangedPaths: []string{"pkg/changed.go"}, ChangedSymbols: []string{"Changed"},
+		ImpactedPaths: []string{"pkg/caller.go"}, ContractPaths: []string{"pkg/contract.go"},
+		TestPaths: []string{"pkg/caller_test.go", "pkg/testdata/case.json"}, InvariantPaths: []string{"pkg/caller_test.go"},
+		SelectedPaths:         []string{"pkg/caller.go", "pkg/caller_test.go", "pkg/changed.go", "pkg/contract.go", "pkg/testdata/case.json"},
+		OutstandingFindingIDs: []string{"F-open", "F-held"}, RelevantResolvedIDs: []string{"F-resolved"},
+		SelectedFileCount: 5, SelectedBytes: 120,
+		DeltaPatchSHA256: "sha256:" + strings.Repeat("a", 64), ScopeDigest: "sha256:" + strings.Repeat("b", 64),
+	}
+	impact.Digest, _ = domain.ReviewImpactPlanDigest(impact)
+	task.SnapshotPath = "/ao/impact/target"
+	task.PatchPath = "/ao/impact/delta.patch"
+	task.BaselineSnapshotPath = "/ao/impact/baseline"
+	task.ReviewPlan = &domain.ReviewPlan{
+		Version: 1, Mode: domain.ReviewPlanModeIncremental, BaselineRunID: "baseline-run", BaselineSHA: "head-1",
+		BaseSHA: "base", MergeBaseSHA: "merge-base", TargetSHA: "head-2", PolicyHash: "policy-1",
+		CoverageOutcome: domain.ReviewPlanCoveragePending, Impact: &impact,
+	}
+	launch := launchSpec()
+	launch.ReviewQueue = []ports.ReviewTask{task}
+	prompt, _ := reviewTexts(launch)
+	for _, want := range []string{
+		"AO bounded impact plan: v1 go-impact-v1; digest " + impact.Digest,
+		"baseline snapshot /ao/impact/baseline",
+		"selected paths (5 files, 120 bytes): pkg/caller.go, pkg/caller_test.go, pkg/changed.go, pkg/contract.go, pkg/testdata/case.json",
+		"Changed symbols: Changed. Changed paths: pkg/changed.go. Impacted callers/callees: pkg/caller.go.",
+		"Retained outstanding finding IDs: F-open, F-held. Relevant resolved IDs eligible for evidence-backed reopening: F-resolved.",
+		"Late material risks remain governed by the pinned policy and finding ledger; do not filter them to changed lines.",
+	} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("incremental prompt missing %q:\n%s", want, prompt)
+		}
+	}
+}
+
 func TestStrictAssessmentContextUsesStructuredTransportAndIsIncludedInPrompt(t *testing.T) {
 	task := reviewTaskFixture("strict-run", "https://github.com/o/r/pull/1", "sha1", 1)
 	task.AssessmentContext = &reviewcontract.AssessmentContext{

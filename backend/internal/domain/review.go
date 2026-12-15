@@ -1,6 +1,9 @@
 package domain
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"strings"
 	"time"
@@ -174,6 +177,123 @@ type ReviewPlan struct {
 	PolicyHash      string                    `json:"policyHash,omitempty"`
 	FallbackReason  string                    `json:"fallbackReason,omitempty"`
 	CoverageOutcome ReviewPlanCoverageOutcome `json:"coverageOutcome" enum:"pending,complete,held,unqualified,failed,cancelled"`
+	Impact          *ReviewImpactPlan         `json:"impact,omitempty"`
+}
+
+// ReviewImpactPlan is an immutable, bounded set of source objects selected for
+// one incremental review. The server persists it with the run and binds it to
+// the strict assessment digest. Full and full-fallback plans omit this value.
+type ReviewImpactPlan struct {
+	Version               int      `json:"version"`
+	Algorithm             string   `json:"algorithm"`
+	BaselineRunID         string   `json:"baselineRunId"`
+	BaselineEvidenceID    string   `json:"baselineEvidenceId"`
+	BaselineSHA           string   `json:"baselineSha"`
+	TargetSHA             string   `json:"targetSha"`
+	CurrentEvidenceID     string   `json:"currentEvidenceId"`
+	ChangedPaths          []string `json:"changedPaths"`
+	ChangedSymbols        []string `json:"changedSymbols"`
+	ImpactedPaths         []string `json:"impactedPaths"`
+	ContractPaths         []string `json:"contractPaths"`
+	TestPaths             []string `json:"testPaths"`
+	InvariantPaths        []string `json:"invariantPaths"`
+	SelectedPaths         []string `json:"selectedPaths"`
+	OutstandingFindingIDs []string `json:"outstandingFindingIds"`
+	RelevantResolvedIDs   []string `json:"relevantResolvedFindingIds"`
+	SelectedFileCount     int      `json:"selectedFileCount"`
+	SelectedBytes         int64    `json:"selectedBytes"`
+	DeltaPatchSHA256      string   `json:"deltaPatchSha256"`
+	ScopeDigest           string   `json:"scopeDigest"`
+	Digest                string   `json:"digest"`
+}
+
+// ReviewImpactPlanDigest returns the stable identity of an impact plan. The
+// digest field itself is cleared so the value is safe to recompute after load.
+func ReviewImpactPlanDigest(plan ReviewImpactPlan) (string, error) {
+	plan.Digest = ""
+	encoded, err := json.Marshal(plan)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(encoded)
+	return "sha256:" + hex.EncodeToString(sum[:]), nil
+}
+
+// ValidReviewImpactPlan checks the bounded shape and content-addressed
+// identity of a version 1 Go impact selection.
+func ValidReviewImpactPlan(plan ReviewImpactPlan) bool {
+	if plan.Version != 1 || plan.Algorithm != "go-impact-v1" || plan.BaselineRunID == "" ||
+		plan.BaselineEvidenceID == "" || plan.BaselineSHA == "" || plan.TargetSHA == "" || plan.CurrentEvidenceID == "" ||
+		plan.SelectedFileCount != len(plan.SelectedPaths) || plan.SelectedFileCount == 0 || plan.SelectedFileCount > 64 ||
+		plan.SelectedBytes < 0 || plan.SelectedBytes > 8<<20 || len(plan.ChangedPaths) == 0 ||
+		len(plan.ChangedPaths) > 32 || len(plan.ChangedSymbols) > 256 || len(plan.ImpactedPaths) > 64 ||
+		len(plan.ContractPaths) > 64 || len(plan.TestPaths) > 64 || len(plan.InvariantPaths) > 64 ||
+		len(plan.OutstandingFindingIDs) > 256 || len(plan.RelevantResolvedIDs) > 256 ||
+		!validReviewPlanDigest(plan.DeltaPatchSHA256) || !validReviewPlanDigest(plan.ScopeDigest) || !validReviewPlanDigest(plan.Digest) {
+		return false
+	}
+	for _, paths := range [][]string{plan.ChangedPaths, plan.ImpactedPaths, plan.ContractPaths, plan.TestPaths, plan.InvariantPaths, plan.SelectedPaths} {
+		if !sortedUniqueReviewPaths(paths) {
+			return false
+		}
+	}
+	for _, values := range [][]string{plan.ChangedSymbols, plan.OutstandingFindingIDs, plan.RelevantResolvedIDs} {
+		if !sortedUniqueReviewIDs(values) {
+			return false
+		}
+	}
+	selected := make(map[string]bool, len(plan.SelectedPaths))
+	for _, path := range plan.SelectedPaths {
+		selected[path] = true
+	}
+	for _, paths := range [][]string{plan.ChangedPaths, plan.ImpactedPaths, plan.ContractPaths, plan.TestPaths, plan.InvariantPaths} {
+		for _, path := range paths {
+			if !selected[path] {
+				return false
+			}
+		}
+	}
+	want, err := ReviewImpactPlanDigest(plan)
+	return err == nil && want == plan.Digest
+}
+
+func sortedUniqueReviewPaths(paths []string) bool {
+	for i, value := range paths {
+		if !safeReviewPlanPath(value) || (i > 0 && paths[i-1] >= value) {
+			return false
+		}
+	}
+	return true
+}
+
+func sortedUniqueReviewIDs(values []string) bool {
+	for i, value := range values {
+		if strings.TrimSpace(value) == "" || (i > 0 && values[i-1] >= value) {
+			return false
+		}
+	}
+	return true
+}
+
+func safeReviewPlanPath(value string) bool {
+	if value == "" || strings.ContainsAny(value, "\\\x00") || strings.HasPrefix(value, "/") || value == "." ||
+		(len(value) >= 2 && value[1] == ':' && ((value[0] >= 'a' && value[0] <= 'z') || (value[0] >= 'A' && value[0] <= 'Z'))) {
+		return false
+	}
+	for _, part := range strings.Split(value, "/") {
+		if part == "" || part == "." || part == ".." {
+			return false
+		}
+	}
+	return true
+}
+
+func validReviewPlanDigest(value string) bool {
+	if len(value) != len("sha256:")+64 || !strings.HasPrefix(value, "sha256:") {
+		return false
+	}
+	_, err := hex.DecodeString(strings.TrimPrefix(value, "sha256:"))
+	return err == nil
 }
 
 // ReviewEvidencePlan identifies the exact PR metadata and content-addressed

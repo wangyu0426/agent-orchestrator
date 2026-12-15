@@ -110,11 +110,21 @@ no extra provider write, worker send, notification, dispatch, model call,
 verdict, or allowance debit. Strict runs do not write this legacy missingness
 row.
 
-Strict source selection is server-controlled and full-only. The production
-selector remains unset, and no live cohort is enrolled. The trusted receipt
-provider is also not wired, so selected assessments without verifiable receipts
-hold without a verdict or debit. Enabling strict work still requires the
-separate #181 owner rollout approval.
+Strict source selection is server-controlled. Incremental selection is an
+explicitly injected qualification capability that defaults off and is not wired
+by production daemon construction. When enabled by an offline qualification
+test, the planner can issue a bounded, content-addressed impact plan from a
+trustworthy covered baseline. The reviewer receives an immutable selected
+snapshot and narrowed patch; restart and harness changes reload the same scope
+by its durable digest. Qualification and the atomic ledger reducer enforce the
+selected paths while preserving active finding obligations and selected
+resolved history. Missing coverage, uncertain reach, policy/base drift, stale
+objects, and any bound overflow take the existing full-fallback path. A
+fallback cannot clear a hold, add a verdict/debit, or create a second reviewer
+pass. No live cohort is enrolled. The trusted receipt provider is also not
+wired, so assessments without verifiable receipts hold without a verdict or
+debit. Comparative replay and rollout qualification remain in #181 and require
+separate owner approval.
 
 ## Contract source
 

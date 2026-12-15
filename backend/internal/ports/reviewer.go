@@ -185,8 +185,9 @@ type ReviewTask struct {
 	AssessmentContext *reviewcontract.AssessmentContext
 	// SnapshotPath and PatchPath point into the AO-owned content-addressed
 	// evidence store. They are resolved from EvidenceID before each launch.
-	SnapshotPath string
-	PatchPath    string
+	SnapshotPath         string
+	PatchPath            string
+	BaselineSnapshotPath string
 }
 
 // ReviewCommandSpec is how to launch a reviewer: the argv, any extra env, and

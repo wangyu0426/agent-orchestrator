@@ -8909,6 +8909,30 @@ export interface components {
             /** @enum {string} */
             urgency: "none" | "before_acceptance" | "before_named_event" | "active_exposure";
         };
+        ReviewImpactPlan: {
+            algorithm: string;
+            baselineEvidenceId: string;
+            baselineRunId: string;
+            baselineSha: string;
+            changedPaths: string[];
+            changedSymbols: string[];
+            contractPaths: string[];
+            currentEvidenceId: string;
+            deltaPatchSha256: string;
+            digest: string;
+            impactedPaths: string[];
+            invariantPaths: string[];
+            outstandingFindingIds: string[];
+            relevantResolvedFindingIds: string[];
+            scopeDigest: string;
+            /** Format: int64 */
+            selectedBytes: number;
+            selectedFileCount: number;
+            selectedPaths: string[];
+            targetSha: string;
+            testPaths: string[];
+            version: number;
+        };
         ReviewPlan: {
             baseSha: string;
             baselineRunId?: string;
@@ -8916,6 +8940,7 @@ export interface components {
             /** @enum {string} */
             coverageOutcome: "pending" | "complete" | "held" | "unqualified" | "failed" | "cancelled";
             fallbackReason?: string;
+            impact?: components["schemas"]["ReviewImpactPlan"];
             mergeBaseSha: string;
             /** @enum {string} */
             mode: "full" | "incremental" | "full_fallback";

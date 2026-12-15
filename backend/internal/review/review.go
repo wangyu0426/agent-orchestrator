@@ -148,8 +148,18 @@ type EvidenceRequest struct {
 
 // EvidenceView is an isolated tree snapshot plus its pinned diff.
 type EvidenceView struct {
-	WorkspacePath string
-	PatchPath     string
+	WorkspacePath         string
+	PatchPath             string
+	BaselineWorkspacePath string
+	ScopeRoot             string
+}
+
+type reviewImpactPlanner interface {
+	BuildImpactPlan(ctx stdctx.Context, workspaceRoot string, current, baseline domain.ReviewRun, ledger reviewledger.Ledger) (domain.ReviewImpactPlan, string, error)
+}
+
+type reviewImpactScopeStore interface {
+	ResolveImpactScope(ctx stdctx.Context, current domain.ReviewEvidencePlan, impact domain.ReviewImpactPlan) (EvidenceView, error)
 }
 
 // Deps wires the engine.
@@ -176,6 +186,9 @@ type Deps struct {
 	// FullReviewAdmission is the server-controlled, full-only strict plan seam.
 	// A nil or unselected provider preserves legacy auto-review behavior.
 	FullReviewAdmission reviewadmission.Provider
+	// AllowIncrementalReviewSelection is a test/qualification capability fence.
+	// Production wiring leaves it false until a separate owner-approved rollout.
+	AllowIncrementalReviewSelection bool
 
 	// Clock and NewID are injectable for deterministic tests.
 	Clock func() time.Time
@@ -198,6 +211,7 @@ type Engine struct {
 	reviewerQuotaPrimary   domain.ReviewerHarness
 	nativeReviewSubmission bool
 	fullReviewAdmission    reviewadmission.Provider
+	allowIncrementalReview bool
 
 	chatRecoveryDone <-chan struct{}
 
@@ -236,6 +250,7 @@ func New(d Deps) *Engine {
 		reviewerQuotaPrimary:   d.ReviewerQuotaPrimary,
 		nativeReviewSubmission: d.NativeReviewSubmissions,
 		fullReviewAdmission:    d.FullReviewAdmission,
+		allowIncrementalReview: d.AllowIncrementalReviewSelection,
 	}
 }
 
@@ -348,6 +363,8 @@ type TriggerOptions struct {
 	// The same reviewer is never started twice on one head at the same time:
 	// a person's rerun reuses that running pass, an agent's rerun is told so.
 	Rerun bool
+	// ForceFullReview bypasses incremental input selection for this trigger.
+	ForceFullReview bool
 	// BranchPRLookupFoundNone reports that the caller looked up open PRs from
 	// the worker's branch just before this trigger and found none, so a
 	// no-PR error may say so.
@@ -700,16 +717,44 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 						}
 					}
 				}
-				// The current strict reducer qualifies full policy coverage only.
-				// Impact selection stays disabled until an owner-approved qualification
-				// establishes equivalent protected-finding handling.
+				var impactPlan *domain.ReviewImpactPlan
+				impactFallbackReason := ""
+				if e.allowIncrementalReview && baseline != nil && baselineIsAncestor && !missingObjects &&
+					!ancestryUnknown && !ledger.HoldActive && incrementalBaselineCandidate(run, *baseline, policyPin.Digest) {
+					planner, ok := e.evidence.(reviewImpactPlanner)
+					if !ok {
+						impactFallbackReason = "impact_analyzer_unavailable"
+					} else {
+						candidate, fallback, buildErr := planner.BuildImpactPlan(ctx, worker.Metadata.WorkspacePath, run, *baseline, ledger)
+						if buildErr != nil {
+							if ctx.Err() != nil {
+								failErr := e.failRunningRestoredRuns(ctx, append(append([]domain.ReviewRun{}, restarted...), created...), buildErr.Error())
+								return TriggerResult{}, errors.Join(buildErr, failErr)
+							}
+							impactFallbackReason = "impact_plan_unavailable"
+						} else if fallback != "" {
+							impactFallbackReason = fallback
+						} else {
+							impactPlan = &candidate
+						}
+					}
+				}
 				reviewPlan := SelectReviewPlan(PlanSelectionInput{
 					Run: run, Evidence: run.EvidencePlan, PolicyHash: policyPin.Digest, Baseline: baseline,
 					BaselineExpected: baselineExpected, BaselineLookupFailed: baselineLookupFailed,
-					OutstandingHold: ledger.HoldActive, IncrementalEnabled: false,
+					ExplicitFull:    opts.ForceFullReview,
+					OutstandingHold: ledger.HoldActive, IncrementalEnabled: e.allowIncrementalReview,
 					BaselineIsAncestor: baselineIsAncestor, MissingObjects: missingObjects, ImpactUncertain: ancestryUnknown,
+					ImpactPlan: impactPlan, ImpactFallbackReason: impactFallbackReason,
 				})
 				run.ReviewPlan = &reviewPlan
+				if reviewPlan.Mode == domain.ReviewPlanModeIncremental && reviewPlan.Impact != nil {
+					authority.PriorFindings = impactPriorAuthority(ledger, authority.PriorFindings, reviewPlan.Impact.RelevantResolvedIDs)
+					if err := reviewledger.ValidatePriorAuthority(ledger, authority.PriorFindings); err != nil {
+						failErr := e.failRunningRestoredRuns(ctx, append(append([]domain.ReviewRun{}, restarted...), created...), err.Error())
+						return TriggerResult{}, errors.Join(err, failErr)
+					}
+				}
 				planInput := reviewledger.CommitInput{Run: run, Authority: authority, ExpectedRevision: ledger.Revision, CoverageRevision: ledger.CoverageRevision + 1}
 				authority.PlanDigest = reviewledger.FullPlanDigest(planInput)
 				run.StrictPlanDigest, run.AssessmentAuthority = authority.PlanDigest, &authority
@@ -1761,6 +1806,19 @@ func (e *Engine) reviewQueue(ctx stdctx.Context, runs []domain.ReviewRun) ([]por
 		if err != nil {
 			return nil, fmt.Errorf("resolve immutable evidence for run %s: %w", run.ID, err)
 		}
+		if run.ReviewPlan != nil && run.ReviewPlan.Mode == domain.ReviewPlanModeIncremental {
+			if run.ReviewPlan.Impact == nil {
+				return nil, fmt.Errorf("review impact scope: incremental run %s has no persisted impact plan", run.ID)
+			}
+			scoped, ok := e.evidence.(reviewImpactScopeStore)
+			if !ok {
+				return nil, fmt.Errorf("review impact scope: selected evidence store cannot resolve a bounded scope")
+			}
+			view, err = scoped.ResolveImpactScope(ctx, plan, *run.ReviewPlan.Impact)
+			if err != nil {
+				return nil, fmt.Errorf("resolve bounded impact scope for run %s: %w", run.ID, err)
+			}
+		}
 		var assessmentContext *reviewcontract.AssessmentContext
 		if run.StrictPlanDigest != "" || run.AssessmentAuthority != nil {
 			if e.fullReviewAdmission == nil {
@@ -1790,7 +1848,7 @@ func (e *Engine) reviewQueue(ctx stdctx.Context, runs []domain.ReviewRun) ([]por
 			RunID: run.ID, PRURL: run.PRURL, TargetSHA: run.TargetSHA,
 			ReviewPlan: run.ReviewPlan,
 			Evidence:   plan, AssessmentContext: assessmentContext,
-			SnapshotPath: view.WorkspacePath, PatchPath: view.PatchPath,
+			SnapshotPath: view.WorkspacePath, PatchPath: view.PatchPath, BaselineSnapshotPath: view.BaselineWorkspacePath,
 		})
 	}
 	return queue, nil

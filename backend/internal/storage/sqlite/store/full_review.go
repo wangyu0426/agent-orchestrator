@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"sort"
 	"strings"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
@@ -70,15 +71,18 @@ func validateReviewPlan(run domain.ReviewRun) error {
 	}
 	switch plan.Mode {
 	case domain.ReviewPlanModeFull:
-		if plan.FallbackReason != "" {
+		if plan.FallbackReason != "" || plan.Impact != nil {
 			return fmt.Errorf("review run %s has a fallback reason for a full plan", run.ID)
 		}
 	case domain.ReviewPlanModeIncremental:
-		if plan.BaselineRunID == "" || plan.BaselineSHA == "" || plan.FallbackReason != "" {
+		if plan.BaselineRunID == "" || plan.BaselineSHA == "" || plan.FallbackReason != "" || plan.Impact == nil ||
+			!domain.ValidReviewImpactPlan(*plan.Impact) || plan.Impact.BaselineRunID != plan.BaselineRunID ||
+			plan.Impact.BaselineSHA != plan.BaselineSHA || plan.Impact.TargetSHA != evidence.TargetSHA ||
+			plan.Impact.CurrentEvidenceID != evidence.EvidenceID {
 			return fmt.Errorf("review run %s has an incomplete incremental plan", run.ID)
 		}
 	case domain.ReviewPlanModeFullFallback:
-		if plan.FallbackReason == "" {
+		if plan.FallbackReason == "" || plan.Impact != nil {
 			return fmt.Errorf("review run %s has no full-fallback reason", run.ID)
 		}
 	default:
@@ -98,8 +102,35 @@ func validateReviewPlan(run domain.ReviewRun) error {
 		if err != nil || pin.Digest != plan.PolicyHash {
 			return fmt.Errorf("strict review run %s has a mismatched review-plan policy hash", run.ID)
 		}
+		if plan.Mode == domain.ReviewPlanModeIncremental {
+			if run.AssessmentAuthority == nil {
+				return fmt.Errorf("strict incremental review run %s has no assessment authority", run.ID)
+			}
+			expected := append(append([]string{}, plan.Impact.OutstandingFindingIDs...), plan.Impact.RelevantResolvedIDs...)
+			actual := make([]string, 0, len(run.AssessmentAuthority.PriorFindings))
+			for _, finding := range run.AssessmentAuthority.PriorFindings {
+				actual = append(actual, finding.ID)
+			}
+			sort.Strings(expected)
+			sort.Strings(actual)
+			if !sameReviewIDSlice(expected, actual) {
+				return fmt.Errorf("strict incremental review run %s has mismatched prior finding authority", run.ID)
+			}
+		}
 	}
 	return nil
+}
+
+func sameReviewIDSlice(left, right []string) bool {
+	if len(left) != len(right) {
+		return false
+	}
+	for i := range left {
+		if left[i] != right[i] {
+			return false
+		}
+	}
+	return true
 }
 
 func persistReviewPlanOutcomeTx(ctx context.Context, tx *sql.Tx, run domain.ReviewRun, outcome domain.ReviewPlanCoverageOutcome) error {
