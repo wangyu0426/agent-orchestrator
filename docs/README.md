@@ -36,8 +36,8 @@ in [gemini-cli.md](gemini-cli.md).
 | [operator-gateway/README.md](../operator-gateway/README.md) | Read-only operator gateway route contract, tests, versioned deployment, rollback, and HTTPS smoke. |
 | [scm-observer.md](scm-observer.md)                     | SCM subsystem: polling pipeline, durable-state invariants, PR identity model, and the rename/transfer design.         |
 | [github-review-identities.md](github-review-identities.md) | Separate Worker and Reviewer GitHub Apps, native review events, permissions, ruleset effects, migration, and rollback. |
-| [review-assessments.md](review-assessments.md) | Typed run-bound review assessment transport, strict pending-candidate behavior, and downstream validation interface. |
-| [native-review-policy-v1.md](native-review-policy-v1.md) | Design-only versioned owner policy, typed findings, evidence, and compatibility contract for native review. |
+| [review-assessments.md](review-assessments.md) | Typed run-bound assessments, full-only strict admission and qualification, atomic submission, evidence holds, and rollout fences. |
+| [native-review-policy-v1.md](native-review-policy-v1.md) | Versioned owner policy, typed findings and evidence, reducer behavior, and strict-review compatibility and rollout contract. |
 | [owner-review-policy-authority.md](owner-review-policy-authority.md) | Daemon-owned owner policy registration, immutable revision/run pins, authorization, and remaining owner decisions. |
 | [automatic-review-round-budgets.md](automatic-review-round-budgets.md) | Per-PR automatic verdict limits, configuration precedence, owner authorization, and upgrade baseline. |
 | [worker-quota-failover.md](worker-quota-failover.md) | Daemon-wide worker quota routing, Quotum configuration, and session recovery. |

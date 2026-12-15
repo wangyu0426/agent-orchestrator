@@ -522,12 +522,7 @@ func TestStrictAssessmentSubmissionStaysPendingWithoutAuthoritativeEffects(t *te
 	run := strictAssessmentRun(authority)
 	store := &fakeStore{ok: true, run: run}
 	notifications := &fakeNotificationSink{}
-	providerCalls := 0
 	service := newTestService(nil, store,
-		WithNativeReviewSubmitter(nativeReviewFixture{publish: func(context.Context, githubreview.Request) (githubreview.Result, error) {
-			providerCalls++
-			return githubreview.Result{ID: "provider-review"}, nil
-		}}),
 		WithNotificationSink(notifications),
 	)
 	assessment := strictAssessmentFixture(t, authority, true)
@@ -541,8 +536,8 @@ func TestStrictAssessmentSubmissionStaysPendingWithoutAuthoritativeEffects(t *te
 	if len(result) != 1 || result[0].Status != domain.ReviewRunRunning || result[0].Verdict != domain.VerdictNone || result[0].Body != "" || result[0].GithubReviewID != "" || result[0].Assessment == nil {
 		t.Fatalf("strict submission result = %+v; want pending assessment without reviewer-selected outcome fields", result)
 	}
-	if store.assessmentCalls != 1 || store.updateCalls != 0 || providerCalls != 0 || len(notifications.intents) != 0 {
-		t.Fatalf("strict submission effects: assessment writes=%d verdict writes=%d provider calls=%d notifications=%d", store.assessmentCalls, store.updateCalls, providerCalls, len(notifications.intents))
+	if store.assessmentCalls != 1 || store.updateCalls != 0 || len(notifications.intents) != 0 {
+		t.Fatalf("strict submission effects: assessment writes=%d verdict writes=%d notifications=%d", store.assessmentCalls, store.updateCalls, len(notifications.intents))
 	}
 	if store.run.Status != domain.ReviewRunRunning || store.run.Verdict != domain.VerdictNone || store.run.Body != "" || store.run.GithubReviewID != "" {
 		t.Fatalf("stored strict run acquired authoritative state: %+v", store.run)

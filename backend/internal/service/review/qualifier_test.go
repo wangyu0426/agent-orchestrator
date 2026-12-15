@@ -705,7 +705,7 @@ func newFullQualifierFixture(t *testing.T, child bool) *fullQualifierFixture {
 	}
 	currentPR := domain.PullRequest{
 		URL: prURL, Number: 41, Provider: "github", Host: "github.com", Repo: repository, HeadRepo: headRepository,
-		HeadSHA: targetSHA, BaseSHA: baseSHA,
+		HeadSHA: targetSHA, BaseSHA: baseSHA, Author: "worker[bot]",
 	}
 	baseStore := &fakeStore{
 		ok: true, run: run, prs: []domain.PullRequest{currentPR},

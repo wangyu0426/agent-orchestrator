@@ -11,6 +11,9 @@ import (
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
+	"github.com/aoagents/agent-orchestrator/backend/internal/reviewauthority"
+	"github.com/aoagents/agent-orchestrator/backend/internal/reviewcontract"
+	"github.com/aoagents/agent-orchestrator/backend/internal/reviewledger"
 	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite"
 	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite/sqlitetest"
 )
@@ -529,6 +532,115 @@ func TestReviewQueueRestoresPersistedEvidenceAndFailsClosed(t *testing.T) {
 	if _, err := engine.reviewQueue(context.Background(), []domain.ReviewRun{wrongPR}); err == nil || !strings.Contains(err.Error(), "does not match its persisted evidence plan") {
 		t.Fatalf("reviewQueue changed PR identity = %v, want run identity mismatch", err)
 	}
+}
+
+func TestAutoNativeReviewAdmissionPinsFullPlanBeforeLaunchAndSurvivesRestart(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	store := sqlitetest.MustOpenAt(t, dataDir)
+	t.Cleanup(func() {
+		if store != nil {
+			_ = store.Close()
+		}
+	})
+	worker := liveWorker()
+	worker.ProjectID = "mer"
+	seedReviewWorker(t, store, worker)
+	headSHA, baseSHA := strings.Repeat("a", 40), strings.Repeat("b", 40)
+	pr := domain.PullRequest{URL: "https://github.com/o/r/pull/1", SessionID: worker.ID, Provider: "github", Host: "github.com",
+		Repo: "o/r", HeadRepo: "o/r", Number: 1, BaseSHA: baseSHA, HeadSHA: headSHA}
+	if err := store.WriteSCMObservation(ctx, pr, nil, nil, nil, nil, ports.ReviewWritePreserve); err != nil {
+		t.Fatalf("seed current PR observation: %v", err)
+	}
+	owner := reviewauthority.NewProvider(store, nil)
+	policy := lifecycleAdmissionTestPolicy()
+	if _, err := owner.RegisterOwnerPolicy(ctx, string(worker.ProjectID), policy.SourceID, policy, "", "owner approved full plan lifecycle test"); err != nil {
+		t.Fatalf("register owner review policy: %v", err)
+	}
+	selectorCalls := 0
+	admission := reviewauthority.NewFullReviewPlanProvider(owner, func(_ context.Context, projectID, prURL string) (string, bool, error) {
+		selectorCalls++
+		if projectID != string(worker.ProjectID) || prURL != pr.URL {
+			t.Fatalf("full review selector got project=%q PR=%q", projectID, prURL)
+		}
+		return policy.SourceID, true, nil
+	})
+	launcher := &fakeLauncher{handle: "reviewer-pane"}
+	spawnObserved := false
+	launcher.onSpawn = func(spec LaunchSpec) {
+		spawnObserved = true
+		persisted, found, err := store.GetReviewRun(ctx, spec.RunID)
+		if err != nil || !found {
+			t.Fatalf("run was not durable before launcher spawn: found=%v err=%v", found, err)
+		}
+		if persisted.StrictPlanDigest == "" || persisted.AssessmentAuthority == nil || persisted.AssessmentAuthority.PlanDigest != persisted.StrictPlanDigest {
+			t.Fatalf("launcher saw an unpinned strict run: %+v", persisted)
+		}
+		if len(spec.ReviewQueue) != 1 || spec.ReviewQueue[0].AssessmentContext == nil || spec.ReviewQueue[0].AssessmentContext.PlanDigest != persisted.StrictPlanDigest {
+			t.Fatalf("launcher task omitted full assessment context: %+v", spec.ReviewQueue)
+		}
+		pin, err := owner.RevalidateRun(ctx, spec.RunID)
+		if err != nil || pin.PolicyDigest == "" {
+			t.Fatalf("owner run pin was not durable before spawn: pin=%+v err=%v", pin, err)
+		}
+	}
+	ids := 0
+	engine := New(Deps{Store: store, Sessions: fakeSessions{rec: worker, ok: true}, PRs: fakePRs{prs: []domain.PullRequest{pr}},
+		Projects: fakeProjects{}, Evidence: &fakeReviewEvidence{}, Launcher: launcher,
+		NativeReviewSubmissions: true, FullReviewAdmission: admission,
+		Clock: func() time.Time { return time.Date(2026, 12, 15, 0, 0, ids, 0, time.UTC) },
+		NewID: func() string { ids++; return fmt.Sprintf("strict-lifecycle-%d", ids) },
+	})
+	result, err := engine.TriggerWithOptions(ctx, worker.ID, TriggerOptions{Source: domain.ReviewTriggerAuto})
+	if err != nil {
+		t.Fatalf("TriggerWithOptions(auto): %v", err)
+	}
+	if !result.Created || result.Run.ID == "" || selectorCalls != 1 || !spawnObserved || !launcher.spawned {
+		t.Fatalf("strict launch result=%+v selectorCalls=%d spawnObserved=%v launcher=%+v", result, selectorCalls, spawnObserved, launcher)
+	}
+	run, found, err := store.GetReviewRun(ctx, result.Run.ID)
+	if err != nil || !found || run.StrictPlanDigest == "" || run.AssessmentAuthority == nil {
+		t.Fatalf("persisted strict run=%+v found=%v err=%v", run, found, err)
+	}
+	ledger, _, err := store.GetReviewFindingLedger(ctx, run.PRURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantPlan := reviewledger.FullPlanDigest(reviewledger.CommitInput{Run: run, Authority: *run.AssessmentAuthority,
+		ExpectedRevision: ledger.Revision, CoverageRevision: ledger.CoverageRevision + 1})
+	if wantPlan != run.StrictPlanDigest {
+		t.Fatalf("stored plan digest=%q, recomputed full plan digest=%q", run.StrictPlanDigest, wantPlan)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	store = nil
+	store, err = sqlite.Open(dataDir)
+	if err != nil {
+		t.Fatalf("reopen SQLite after launch: %v", err)
+	}
+	owner = reviewauthority.NewProvider(store, nil)
+	restarted, found, err := store.GetReviewRun(ctx, run.ID)
+	if err != nil || !found || restarted.StrictPlanDigest != run.StrictPlanDigest || restarted.AssessmentAuthority == nil || restarted.EvidencePlan == nil {
+		t.Fatalf("run plan after restart=%+v found=%v err=%v", restarted, found, err)
+	}
+	if _, err := owner.RevalidateRun(ctx, run.ID); err != nil {
+		t.Fatalf("owner authority pin after restart: %v", err)
+	}
+}
+
+func lifecycleAdmissionTestPolicy() reviewcontract.Policy {
+	text := "The required behavior is enforced at the reviewed boundary."
+	acceptance := reviewcontract.AcceptanceClause{ID: "AC-1", Text: text, TextSHA256: reviewcontract.TextDigest(text)}
+	rules := make([]reviewcontract.RuleDefinition, 0, 7)
+	for _, id := range []reviewcontract.RuleID{reviewcontract.RuleAcceptanceViolation, reviewcontract.RuleCorrectness,
+		reviewcontract.RuleRegression, reviewcontract.RuleSecurityIntegrity, reviewcontract.RuleAPIArchitecture,
+		reviewcontract.RuleEssentialTests, reviewcontract.RuleMandatoryProject} {
+		rules = append(rules, reviewcontract.RuleDefinition{ID: id, Description: "Owner-selected " + string(id)})
+	}
+	return reviewcontract.Policy{Version: reviewcontract.Version, OwnerID: "project-owner", Revision: "lifecycle-v1",
+		SourceKind: reviewcontract.PolicySourceOwnerConfig, SourceID: "project-settings/review", TaskClass: "backend",
+		Rules: rules, Acceptance: []reviewcontract.AcceptanceClause{acceptance}}
 }
 
 func (f *fakeReviewEvidence) Capture(_ context.Context, request EvidenceRequest) (domain.ReviewEvidencePlan, error) {

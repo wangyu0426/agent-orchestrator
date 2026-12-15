@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/config"
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
@@ -18,7 +19,13 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/requestscope"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 	reviewcore "github.com/aoagents/agent-orchestrator/backend/internal/review"
+	"github.com/aoagents/agent-orchestrator/backend/internal/reviewauthority"
+	"github.com/aoagents/agent-orchestrator/backend/internal/reviewcontract"
+	"github.com/aoagents/agent-orchestrator/backend/internal/reviewledger"
+	"github.com/aoagents/agent-orchestrator/backend/internal/service/githubreview"
 	reviewsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/review"
+	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite"
+	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite/sqlitetest"
 )
 
 type fakeReviewService struct {
@@ -608,6 +615,132 @@ func TestReviewsSubmitMapsInvalidRequestTo422(t *testing.T) {
 	body, status, headers := doRequest(t, srv, "POST", "/api/v1/sessions/mer-1/reviews/submit", `{"runId":"run-1","verdict":"approved","event":"COMMENT"}`)
 	assertJSON(t, headers)
 	assertErrorCode(t, body, status, http.StatusUnprocessableEntity, "REVIEW_INVALID")
+}
+
+func TestReviewsSubmitStrictVerdictOnlyAndMalformedAssessmentFailClosed(t *testing.T) {
+	store, sessionID, runID, service, native := strictControllerSubmissionFixture(t)
+	srv := newReviewTestServer(t, service)
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{name: "verdict-only bypass", body: `{"runId":"` + runID + `","verdict":"approved","body":"reviewer says approve"}`},
+		{name: "malformed typed assessment", body: `{"runId":"` + runID + `","verdict":"approved","assessment":{}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body, status, headers := doRequest(t, srv, "POST", "/api/v1/sessions/"+string(sessionID)+"/reviews/submit", tc.body)
+			assertJSON(t, headers)
+			assertErrorCode(t, body, status, http.StatusUnprocessableEntity, "REVIEW_INVALID")
+			run, found, err := store.GetReviewRun(context.Background(), runID)
+			if err != nil || !found || run.Status != domain.ReviewRunRunning || run.Verdict != domain.VerdictNone {
+				t.Fatalf("invalid strict request changed run: run=%+v found=%v err=%v", run, found, err)
+			}
+			if _, found, err := store.GetReviewRunAssessment(context.Background(), runID); err != nil || found {
+				t.Fatalf("invalid strict request persisted assessment: found=%v err=%v", found, err)
+			}
+			budget, err := store.GetStoredAutoReviewRoundBudget(context.Background(), run.PRURL, run.TargetSHA)
+			if err != nil || budget.RoundsUsed != 0 || native.validations != 0 || native.submissions != 0 {
+				t.Fatalf("invalid strict request effects: budget=%+v provider=%+v err=%v", budget, native, err)
+			}
+		})
+	}
+}
+
+type strictControllerEvidence struct{}
+
+func (strictControllerEvidence) Capture(context.Context, reviewcore.EvidenceRequest) (domain.ReviewEvidencePlan, error) {
+	return domain.ReviewEvidencePlan{}, fmt.Errorf("capture is not used by submission")
+}
+
+func (strictControllerEvidence) Resolve(context.Context, domain.ReviewEvidencePlan) (reviewcore.EvidenceView, error) {
+	return reviewcore.EvidenceView{WorkspacePath: "/ao/pinned-review/snapshot", PatchPath: "/ao/pinned-review/patch.diff"}, nil
+}
+
+type strictControllerNativeReviewer struct{ validations, submissions int }
+
+func (n *strictControllerNativeReviewer) Validate(context.Context, githubreview.Request) (githubreview.Target, error) {
+	n.validations++
+	return githubreview.Target{Author: "worker[bot]", Reviewer: "reviewer[bot]"}, nil
+}
+
+func (n *strictControllerNativeReviewer) Submit(context.Context, githubreview.Request) (githubreview.Result, error) {
+	n.submissions++
+	return githubreview.Result{}, nil
+}
+
+func strictControllerSubmissionFixture(t *testing.T) (*sqlite.Store, domain.SessionID, string, *reviewsvc.Service, *strictControllerNativeReviewer) {
+	t.Helper()
+	ctx := context.Background()
+	store := sqlitetest.MustOpen(t)
+	t.Cleanup(func() { _ = store.Close() })
+	const projectID = "strict-http-project"
+	const prURL = "https://github.com/test/strict-http/pull/1"
+	const runID = "strict-http-run"
+	baseSHA, headSHA := strings.Repeat("b", 40), strings.Repeat("a", 40)
+	now := time.Now().UTC().Truncate(time.Second)
+	if err := store.UpsertProject(ctx, domain.ProjectRecord{ID: projectID, Path: t.TempDir(), RegisteredAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	session, err := store.CreateSession(ctx, domain.SessionRecord{ProjectID: projectID, Kind: domain.KindWorker, Harness: domain.HarnessFake,
+		Metadata: domain.SessionMetadata{WorkspacePath: t.TempDir()}, Activity: domain.Activity{State: domain.ActivityActive, LastActivityAt: now}, CreatedAt: now, UpdatedAt: now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const reviewID = "strict-http-review"
+	if err := store.UpsertReview(ctx, domain.Review{ID: reviewID, SessionID: session.ID, ProjectID: session.ProjectID,
+		Harness: domain.ReviewerCodex, PRURL: prURL, CreatedAt: now, UpdatedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	pr := domain.PullRequest{URL: prURL, SessionID: session.ID, Number: 1, Provider: "github", Host: "github.com",
+		Repo: "test/strict-http", HeadRepo: "test/strict-http", BaseSHA: baseSHA, HeadSHA: headSHA, Author: "worker[bot]"}
+	if err := store.WriteSCMObservation(ctx, pr, nil, nil, nil, nil, ports.ReviewWritePreserve); err != nil {
+		t.Fatal(err)
+	}
+	policy := strictControllerPolicy()
+	owner := reviewauthority.NewProvider(store, nil)
+	if _, err := owner.RegisterOwnerPolicy(ctx, projectID, policy.SourceID, policy, "", "owner approved strict route test policy"); err != nil {
+		t.Fatal(err)
+	}
+	plan := domain.ReviewEvidencePlan{Version: 1, RunID: runID, RunPRURL: prURL, PRURL: prURL, Provider: "github", Host: "github.com",
+		Repository: "test/strict-http", PRNumber: 1, BaseSHA: baseSHA, MergeBaseSHA: baseSHA, HeadRepository: "test/strict-http",
+		WorkspaceRepositoryPath: ".", TargetSHA: headSHA, TargetTreeSHA: strings.Repeat("c", 40),
+		ArchiveSHA256: strings.Repeat("d", 64), SnapshotSHA256: strings.Repeat("e", 64), PatchSHA256: strings.Repeat("f", 64), EvidenceID: "strict-http-evidence"}
+	authority := reviewcontract.RunAuthority{Mode: reviewcontract.RunModeStrict, RunID: runID, TargetSHA: headSHA,
+		Policy: policy, Acceptance: append([]reviewcontract.AcceptanceClause(nil), policy.Acceptance...), RequiredCoverage: []string{"acceptance:AC-1"}}
+	run := domain.ReviewRun{ID: runID, ReviewID: reviewID, SessionID: session.ID, Harness: domain.ReviewerCodex,
+		TriggerSource: domain.ReviewTriggerAuto, PRURL: prURL, TargetSHA: headSHA, EvidencePlan: &plan,
+		Status: domain.ReviewRunRunning, Verdict: domain.VerdictNone, CreatedAt: now}
+	ledger, _, err := store.GetReviewFindingLedger(ctx, prURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	authority.PlanDigest = reviewledger.FullPlanDigest(reviewledger.CommitInput{Run: run, Authority: authority,
+		ExpectedRevision: ledger.Revision, CoverageRevision: ledger.CoverageRevision + 1})
+	run.StrictPlanDigest, run.AssessmentAuthority = authority.PlanDigest, &authority
+	if _, admitted, reason, err := store.TryInsertAutomaticReviewRun(ctx, run, 3, "strict-http-test"); err != nil || !admitted {
+		t.Fatalf("admit strict route test run: admitted=%v reason=%q err=%v", admitted, reason, err)
+	}
+	if _, err := owner.PinRun(ctx, runID, projectID, policy.SourceID); err != nil {
+		t.Fatalf("pin strict route authority: %v", err)
+	}
+	native := &strictControllerNativeReviewer{}
+	service := reviewsvc.New(nil, store, reviewsvc.WithReviewEvidenceStore(strictControllerEvidence{}),
+		reviewsvc.WithReviewPolicyRunProvider(owner), reviewsvc.WithNativeReviewSubmitter(native))
+	return store, session.ID, runID, service, native
+}
+
+func strictControllerPolicy() reviewcontract.Policy {
+	text := "The owner-required behavior is enforced."
+	acceptance := reviewcontract.AcceptanceClause{ID: "AC-1", Text: text, TextSHA256: reviewcontract.TextDigest(text)}
+	rules := make([]reviewcontract.RuleDefinition, 0, 7)
+	for _, id := range []reviewcontract.RuleID{reviewcontract.RuleAcceptanceViolation, reviewcontract.RuleCorrectness,
+		reviewcontract.RuleRegression, reviewcontract.RuleSecurityIntegrity, reviewcontract.RuleAPIArchitecture,
+		reviewcontract.RuleEssentialTests, reviewcontract.RuleMandatoryProject} {
+		rules = append(rules, reviewcontract.RuleDefinition{ID: id, Description: "Owner-selected " + string(id)})
+	}
+	return reviewcontract.Policy{Version: reviewcontract.Version, OwnerID: "project-owner", Revision: "strict-http-v1",
+		SourceKind: reviewcontract.PolicySourceOwnerConfig, SourceID: "project-settings/strict-http", TaskClass: "backend",
+		Rules: rules, Acceptance: []reviewcontract.AcceptanceClause{acceptance}}
 }
 
 func TestReviewsSubmitMapsConflictTo409(t *testing.T) {

@@ -460,6 +460,7 @@ func startSession(ctx context.Context, cfg config.Config, ghAuth githubAuthWirin
 		reviewerQuotaPrimary = domain.ReviewerHarness(cfg.ReviewerQuota.Primary.Harness)
 	}
 	reviewEvidence := reviewcore.NewGitReviewEvidenceStore(cfg.DataDir)
+	reviewPolicyProvider := reviewauthority.NewProvider(store, nil)
 	reviewEngine := reviewcore.New(reviewcore.Deps{
 		// The manager's installer gate is bound after the installer is built.
 		HarnessUse:              mgr,
@@ -470,6 +471,10 @@ func startSession(ctx context.Context, cfg config.Config, ghAuth githubAuthWirin
 		WorkspaceRepos:          store,
 		Evidence:                reviewEvidence,
 		NativeReviewSubmissions: ghAuth.nativeReviewer != nil,
+		// No owner source selector is configured on this release, so normal
+		// automatic reviews stay legacy. The full-only path is ready for an
+		// explicitly approved selector without changing scheduler behavior.
+		FullReviewAdmission: reviewauthority.NewFullReviewPlanProvider(reviewPolicyProvider, nil),
 		Launcher: reviewcore.NewLauncher(reviewers, runtime, cfg.DataDir,
 			reviewcore.WithRunFilePath(cfg.RunFilePath),
 			reviewcore.WithAgentAuth(reviewerAgentAuth{readiness: agentReadiness}),
@@ -481,7 +486,7 @@ func startSession(ctx context.Context, cfg config.Config, ghAuth githubAuthWirin
 	})
 	reviewOpts := []reviewsvc.Option{
 		reviewsvc.WithReviewEvidenceStore(reviewEvidence),
-		reviewsvc.WithReviewPolicyRunProvider(reviewauthority.NewProvider(store, nil)),
+		reviewsvc.WithReviewPolicyRunProvider(reviewPolicyProvider),
 		reviewsvc.WithTelemetry(telemetry),
 		reviewsvc.WithNotificationSink(notifications),
 		reviewsvc.WithCodexAccountOperationGate(codexOperationGate),

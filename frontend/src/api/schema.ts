@@ -9021,7 +9021,7 @@ export interface components {
             workerHandoff?: string;
         };
         ReviewRunResponse: {
-            /** @description True when one or more strict assessment packets were accepted as pending candidates without authorizing a verdict or effects. */
+            /** @description True when one or more strict assessment packets passed schema and run binding; inspect the review result for a verdict or non-verdict hold. */
             assessmentAccepted?: boolean;
             review: components["schemas"]["ReviewRun"];
             reviewerHandleId: string;

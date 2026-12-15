@@ -20,7 +20,9 @@ import (
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
+	"github.com/aoagents/agent-orchestrator/backend/internal/reviewadmission"
 	"github.com/aoagents/agent-orchestrator/backend/internal/reviewcontract"
+	"github.com/aoagents/agent-orchestrator/backend/internal/reviewledger"
 )
 
 // ErrInvalid and ErrNotFound let the transport layer map failures to 422/404.
@@ -163,6 +165,9 @@ type Deps struct {
 	// NativeReviewSubmissions switches launched reviewers to the daemon-only
 	// structured submit route when a scoped GitHub App reviewer is configured.
 	NativeReviewSubmissions bool
+	// FullReviewAdmission is the server-controlled, full-only strict plan seam.
+	// A nil or unselected provider preserves legacy auto-review behavior.
+	FullReviewAdmission reviewadmission.Provider
 
 	// Clock and NewID are injectable for deterministic tests.
 	Clock func() time.Time
@@ -184,6 +189,7 @@ type Engine struct {
 	projectDefaults        domain.ProjectDefaults
 	reviewerQuotaPrimary   domain.ReviewerHarness
 	nativeReviewSubmission bool
+	fullReviewAdmission    reviewadmission.Provider
 
 	chatRecoveryDone <-chan struct{}
 
@@ -221,6 +227,7 @@ func New(d Deps) *Engine {
 		projectDefaults:        d.ProjectDefaults,
 		reviewerQuotaPrimary:   d.ReviewerQuotaPrimary,
 		nativeReviewSubmission: d.NativeReviewSubmissions,
+		fullReviewAdmission:    d.FullReviewAdmission,
 	}
 }
 
@@ -625,6 +632,44 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 			return TriggerResult{}, errors.Join(evidenceErr, failErr)
 		}
 		run.EvidencePlan = &evidencePlan
+		if source == domain.ReviewTriggerAuto && e.nativeReviewSubmission && e.fullReviewAdmission != nil {
+			ledgerStore, ok := e.store.(interface {
+				GetReviewFindingLedger(stdctx.Context, string) (reviewledger.Ledger, bool, error)
+			})
+			if !ok {
+				err := fmt.Errorf("%w: full review finding ledger is unavailable", ErrInvalid)
+				failErr := e.failRunningRestoredRuns(ctx, append(append([]domain.ReviewRun{}, restarted...), created...), err.Error())
+				return TriggerResult{}, errors.Join(err, failErr)
+			}
+			ledger, _, err := ledgerStore.GetReviewFindingLedger(ctx, run.PRURL)
+			if err != nil {
+				failErr := e.failRunningRestoredRuns(ctx, append(append([]domain.ReviewRun{}, restarted...), created...), err.Error())
+				return TriggerResult{}, errors.Join(err, failErr)
+			}
+			authority, selected, err := e.fullReviewAdmission.Prepare(ctx, string(worker.ProjectID), run, ledger)
+			if err != nil {
+				failErr := e.failRunningRestoredRuns(ctx, append(append([]domain.ReviewRun{}, restarted...), created...), err.Error())
+				return TriggerResult{}, errors.Join(err, failErr)
+			}
+			if selected {
+				if authority.Mode != reviewcontract.RunModeStrict || authority.RunID != run.ID || authority.TargetSHA != run.TargetSHA || authority.PlanDigest != "" {
+					err := fmt.Errorf("%w: full review provider returned mismatched run authority", ErrInvalid)
+					failErr := e.failRunningRestoredRuns(ctx, append(append([]domain.ReviewRun{}, restarted...), created...), err.Error())
+					return TriggerResult{}, errors.Join(err, failErr)
+				}
+				if err := reviewledger.ValidatePriorAuthority(ledger, authority.PriorFindings); err != nil {
+					failErr := e.failRunningRestoredRuns(ctx, append(append([]domain.ReviewRun{}, restarted...), created...), err.Error())
+					return TriggerResult{}, errors.Join(err, failErr)
+				}
+				planInput := reviewledger.CommitInput{Run: run, Authority: authority, ExpectedRevision: ledger.Revision, CoverageRevision: ledger.CoverageRevision + 1}
+				authority.PlanDigest = reviewledger.FullPlanDigest(planInput)
+				run.StrictPlanDigest, run.AssessmentAuthority = authority.PlanDigest, &authority
+				if _, err := authority.ReviewerContext(); err != nil {
+					failErr := e.failRunningRestoredRuns(ctx, append(append([]domain.ReviewRun{}, restarted...), created...), err.Error())
+					return TriggerResult{}, errors.Join(err, failErr)
+				}
+			}
+		}
 		var insertErr error
 		inserted := false
 		if source == domain.ReviewTriggerAuto {
@@ -740,6 +785,15 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 
 	queueRuns := append([]domain.ReviewRun{}, restarted...)
 	queueRuns = append(queueRuns, created...)
+	for _, run := range created {
+		if run.StrictPlanDigest == "" {
+			continue
+		}
+		if err := e.fullReviewAdmission.Pin(ctx, string(worker.ProjectID), run); err != nil {
+			failErr := e.failRunningRestoredRuns(ctx, queueRuns, err.Error())
+			return TriggerResult{}, errors.Join(fmt.Errorf("pin strict review authority before launch: %w", err), failErr)
+		}
+	}
 	queue, queueErr := e.reviewQueue(ctx, queueRuns)
 	if queueErr != nil {
 		if failErr := e.failRunningRestoredRuns(ctx, queueRuns, queueErr.Error()); failErr != nil {
@@ -1660,6 +1714,19 @@ func (e *Engine) reviewQueue(ctx stdctx.Context, runs []domain.ReviewRun) ([]por
 		}
 		var assessmentContext *reviewcontract.AssessmentContext
 		if run.StrictPlanDigest != "" || run.AssessmentAuthority != nil {
+			if e.fullReviewAdmission == nil {
+				return nil, fmt.Errorf("review assessment: strict run %s cannot be relaunched without its admission provider", run.ID)
+			}
+			worker, found, err := e.sessions.GetSession(ctx, run.SessionID)
+			if err != nil {
+				return nil, fmt.Errorf("review assessment: resolve strict run project %s: %w", run.ID, err)
+			}
+			if !found {
+				return nil, fmt.Errorf("review assessment: strict run %s has no worker session", run.ID)
+			}
+			if err := e.fullReviewAdmission.Revalidate(ctx, string(worker.ProjectID), run); err != nil {
+				return nil, fmt.Errorf("review assessment: revalidate strict run %s authority: %w", run.ID, err)
+			}
 			if run.AssessmentAuthority == nil || run.AssessmentAuthority.RunID != run.ID ||
 				run.AssessmentAuthority.TargetSHA != run.TargetSHA || run.AssessmentAuthority.PlanDigest != run.StrictPlanDigest {
 				return nil, fmt.Errorf("review assessment: strict run %s has no matching server authority", run.ID)
