@@ -849,6 +849,13 @@ func TestFullAdmissionCommitsNativeEffectsOnce(t *testing.T) {
 			fixture.authority.RunID, fixture.authority.TargetSHA = run.ID, run.TargetSHA
 			repair := storageTestSpan("repair", run.TargetSHA, reviewcontract.EvidenceRepair, 40)
 			fixture.authority.Policy.RepairBoundaries = []reviewcontract.RepairBoundary{{ID: "local", RuleIDs: []reviewcontract.RuleID{reviewcontract.RuleAcceptanceViolation}, PathPatterns: []string{repair.Path}, MaxFiles: 1, MaxChangedLines: 3, Verification: "verify"}}
+			policyPin, err := fixture.authority.Policy.Pin()
+			if err != nil {
+				t.Fatal(err)
+			}
+			run.ReviewPlan = &domain.ReviewPlan{Version: 1, Mode: domain.ReviewPlanModeFull,
+				BaseSHA: run.EvidencePlan.BaseSHA, MergeBaseSHA: run.EvidencePlan.MergeBaseSHA, TargetSHA: run.TargetSHA,
+				PolicyHash: policyPin.Digest, CoverageOutcome: domain.ReviewPlanCoveragePending}
 			if err := s.WriteSCMObservation(ctx, domain.PullRequest{URL: run.PRURL, SessionID: run.SessionID, Number: 41, HeadSHA: run.TargetSHA}, nil, nil, nil, nil, ports.ReviewWritePreserve); err != nil {
 				t.Fatal(err)
 			}
@@ -916,6 +923,13 @@ func TestFullAdmissionCommitsNativeEffectsOnce(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			wantCoverageOutcome := domain.ReviewPlanCoverageComplete
+			if tc.limit == 2 {
+				wantCoverageOutcome = domain.ReviewPlanCoverageHeld
+			}
+			if saved.ReviewPlan == nil || saved.ReviewPlan.CoverageOutcome != wantCoverageOutcome {
+				t.Fatalf("durable review plan outcome = %+v, want %q", saved.ReviewPlan, wantCoverageOutcome)
+			}
 			db := openRawDB(t, dir)
 			if count := countRows(t, db, "SELECT count(*) FROM review_run_shadow_evaluation"); count != 0 {
 				t.Fatalf("strict full verdict recorded a legacy shadow missingness row: %d", count)
@@ -923,6 +937,7 @@ func TestFullAdmissionCommitsNativeEffectsOnce(t *testing.T) {
 			legacy := in.Run
 			legacy.StrictPlanDigest = ""
 			legacy.AssessmentAuthority = nil
+			legacy.ReviewPlan = nil
 			legacy.ID = "legacy"
 			if _, ok, _, err := s.TryInsertAutomaticReviewRun(ctx, legacy, 3, "project"); ok || !errors.Is(err, reviewledger.ErrConflict) {
 				t.Fatalf("unsafe rollback %v", err)
@@ -932,11 +947,22 @@ func TestFullAdmissionCommitsNativeEffectsOnce(t *testing.T) {
 				if err != nil || !ledger.HoldActive || ledger.OwnerRequestRevision != 1 || ledger.CoverageRevision != 0 || saved.Verdict != "" || saved.GithubReviewEvent != "" {
 					t.Fatalf("hold %v %d %d %v", ledger.HoldActive, ledger.OwnerRequestRevision, ledger.CoverageRevision, err)
 				}
+				if _, found, err := s.GetLatestAcceptedReviewBaseline(ctx, ledger); err != nil || found {
+					t.Fatalf("held review was eligible as an accepted baseline: found=%v err=%v", found, err)
+				}
 				budget, err := s.GetStoredAutoReviewRoundBudget(ctx, run.PRURL, run.TargetSHA)
 				if err != nil || budget.RoundsUsed != 0 {
 					t.Fatalf("held debit %+v %v", budget, err)
 				}
 				return
+			}
+			ledger, found, err := s.GetReviewFindingLedger(ctx, run.PRURL)
+			if err != nil || !found {
+				t.Fatalf("read accepted review ledger: found=%v err=%v", found, err)
+			}
+			baseline, found, err := s.GetLatestAcceptedReviewBaseline(ctx, ledger)
+			if err != nil || !found || baseline.ID != run.ID || baseline.ReviewPlan == nil || baseline.ReviewPlan.CoverageOutcome != domain.ReviewPlanCoverageComplete {
+				t.Fatalf("accepted coverage baseline=%+v found=%v err=%v", baseline, found, err)
 			}
 			if !saved.AutoInjectReview || saved.WorkerHandoff != tc.handoff {
 				t.Errorf("auto-inject=%v handoff=%q, want true and %q", saved.AutoInjectReview, saved.WorkerHandoff, tc.handoff)
@@ -1100,6 +1126,12 @@ func checkLateFallback(t *testing.T, s *sqlite.Store, in reviewledger.CommitInpu
 		}
 		in.Full.Witnesses[0].Key = next
 		in.ExpectedRevision, in.CoverageRevision = l.Revision, l.CoverageRevision+1
+		if in.Run.ReviewPlan != nil {
+			plan := *in.Run.ReviewPlan
+			plan.BaseSHA, plan.MergeBaseSHA, plan.TargetSHA = in.Run.EvidencePlan.BaseSHA, in.Run.EvidencePlan.MergeBaseSHA, head
+			plan.PolicyHash, plan.CoverageOutcome = in.Assessment.Policy.Digest, domain.ReviewPlanCoveragePending
+			in.Run.ReviewPlan = &plan
+		}
 		in.Authority.PlanDigest = ""
 		in.Run.StrictPlanDigest = ""
 		in.Run.StrictPlanDigest = reviewledger.FullPlanDigest(in)
@@ -1132,6 +1164,11 @@ func checkLateFallback(t *testing.T, s *sqlite.Store, in reviewledger.CommitInpu
 				t.Fatal(err)
 			}
 			in.Assessment.Policy, in.CurrentPolicyDigest, in.CurrentPolicyRevision = pin, pin.Digest, in.Authority.Policy.Revision
+			if in.Run.ReviewPlan != nil {
+				plan := *in.Run.ReviewPlan
+				plan.PolicyHash = pin.Digest
+				in.Run.ReviewPlan = &plan
+			}
 			in.Authority.PlanDigest = ""
 			in.Run.StrictPlanDigest = ""
 			in.Run.StrictPlanDigest = reviewledger.FullPlanDigest(in)

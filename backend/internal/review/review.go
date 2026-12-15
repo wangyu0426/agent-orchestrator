@@ -114,6 +114,14 @@ type EvidenceStore interface {
 	Resolve(ctx stdctx.Context, plan domain.ReviewEvidencePlan) (EvidenceView, error)
 }
 
+type evidenceHistoryVerifier interface {
+	IsAncestor(ctx stdctx.Context, workspaceRoot string, plan domain.ReviewEvidencePlan, ancestorSHA string) (bool, error)
+}
+
+type reviewCoverageBaselineStore interface {
+	GetLatestAcceptedReviewBaseline(ctx stdctx.Context, ledger reviewledger.Ledger) (domain.ReviewRun, bool, error)
+}
+
 // EvidenceRepository is one registered repository candidate in a
 // session workspace. RelativePath is empty for the root repository.
 type EvidenceRepository struct {
@@ -661,6 +669,47 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 					failErr := e.failRunningRestoredRuns(ctx, append(append([]domain.ReviewRun{}, restarted...), created...), err.Error())
 					return TriggerResult{}, errors.Join(err, failErr)
 				}
+				policyPin, err := authority.Policy.Pin()
+				if err != nil {
+					failErr := e.failRunningRestoredRuns(ctx, append(append([]domain.ReviewRun{}, restarted...), created...), err.Error())
+					return TriggerResult{}, errors.Join(err, failErr)
+				}
+				var baseline *domain.ReviewRun
+				baselineExpected := ledger.CoverageRevision > 0 || ledger.FindingCount > 0 || ledger.HoldActive || ledger.TargetSHA != ""
+				baselineLookupFailed := false
+				if baselineStore, ok := e.store.(reviewCoverageBaselineStore); ok {
+					previous, found, lookupErr := baselineStore.GetLatestAcceptedReviewBaseline(ctx, ledger)
+					if lookupErr != nil {
+						baselineLookupFailed = true
+					} else if found {
+						baseline = &previous
+					}
+				} else if baselineExpected {
+					baselineLookupFailed = true
+				}
+				baselineIsAncestor, missingObjects, ancestryUnknown := false, false, false
+				if baseline != nil && baseline.EvidencePlan != nil {
+					verifier, ok := e.evidence.(evidenceHistoryVerifier)
+					if !ok {
+						ancestryUnknown = true
+					} else {
+						baselineIsAncestor, err = verifier.IsAncestor(ctx, worker.Metadata.WorkspacePath, evidencePlan, baseline.TargetSHA)
+						if err != nil {
+							missingObjects = errors.Is(err, errReviewEvidenceObjectUnavailable)
+							ancestryUnknown = !missingObjects
+						}
+					}
+				}
+				// The current strict reducer qualifies full policy coverage only.
+				// Impact selection stays disabled until an owner-approved qualification
+				// establishes equivalent protected-finding handling.
+				reviewPlan := SelectReviewPlan(PlanSelectionInput{
+					Run: run, Evidence: run.EvidencePlan, PolicyHash: policyPin.Digest, Baseline: baseline,
+					BaselineExpected: baselineExpected, BaselineLookupFailed: baselineLookupFailed,
+					OutstandingHold: ledger.HoldActive, IncrementalEnabled: false,
+					BaselineIsAncestor: baselineIsAncestor, MissingObjects: missingObjects, ImpactUncertain: ancestryUnknown,
+				})
+				run.ReviewPlan = &reviewPlan
 				planInput := reviewledger.CommitInput{Run: run, Authority: authority, ExpectedRevision: ledger.Revision, CoverageRevision: ledger.CoverageRevision + 1}
 				authority.PlanDigest = reviewledger.FullPlanDigest(planInput)
 				run.StrictPlanDigest, run.AssessmentAuthority = authority.PlanDigest, &authority
@@ -1739,7 +1788,8 @@ func (e *Engine) reviewQueue(ctx stdctx.Context, runs []domain.ReviewRun) ([]por
 		}
 		queue = append(queue, ports.ReviewTask{
 			RunID: run.ID, PRURL: run.PRURL, TargetSHA: run.TargetSHA,
-			Evidence: plan, AssessmentContext: assessmentContext,
+			ReviewPlan: run.ReviewPlan,
+			Evidence:   plan, AssessmentContext: assessmentContext,
 			SnapshotPath: view.WorkspacePath, PatchPath: view.PatchPath,
 		})
 	}

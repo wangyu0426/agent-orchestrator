@@ -8909,6 +8909,20 @@ export interface components {
             /** @enum {string} */
             urgency: "none" | "before_acceptance" | "before_named_event" | "active_exposure";
         };
+        ReviewPlan: {
+            baseSha: string;
+            baselineRunId?: string;
+            baselineSha?: string;
+            /** @enum {string} */
+            coverageOutcome: "pending" | "complete" | "held" | "unqualified" | "failed" | "cancelled";
+            fallbackReason?: string;
+            mergeBaseSha: string;
+            /** @enum {string} */
+            mode: "full" | "incremental" | "full_fallback";
+            policyHash?: string;
+            targetSha: string;
+            version: number;
+        };
         ReviewPolicyAcceptanceClause: {
             id: string;
             text: string;
@@ -9012,6 +9026,7 @@ export interface components {
             id: string;
             prUrl: string;
             reviewId: string;
+            reviewPlan?: components["schemas"]["ReviewPlan"];
             sessionId: string;
             status: string;
             targetSha: string;

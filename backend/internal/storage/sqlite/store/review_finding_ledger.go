@@ -551,6 +551,15 @@ func writePreparedReviewResult(ctx context.Context, tx *sql.Tx, q *gen.Queries, 
 	if n == 0 {
 		return fmt.Errorf("%w: review run %q no longer accepts a result", reviewledger.ErrStale, run.ID)
 	}
+	outcome := domain.ReviewPlanCoverageUnqualified
+	if p.HoldActive {
+		outcome = domain.ReviewPlanCoverageHeld
+	} else if verdict == domain.VerdictApproved || verdict == domain.VerdictChangesRequested {
+		outcome = domain.ReviewPlanCoverageComplete
+	}
+	if err := persistReviewPlanOutcomeTx(ctx, tx, run, outcome); err != nil {
+		return err
+	}
 	if verdict != domain.VerdictNone {
 		run.Status, run.Verdict = status, verdict
 		if err := recordAutomaticReviewVerdictTx(ctx, tx, run, status, verdict); err != nil {

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 )
 
@@ -158,6 +159,18 @@ func reviewQueueText(spec LaunchSpec) string {
 		fmt.Fprintf(&b, "* %d. %s (repository %s/%s, source repository %s, workspace repository %s, PR %d, base %s, merge base %s, head commit %s, tree %s, evidence %s, run %s; source snapshot %s; pinned diff %s)\n",
 			i+1, task.PRURL, plan.Host, plan.Repository, plan.HeadRepository, plan.WorkspaceRepositoryPath, plan.PRNumber, plan.BaseSHA, plan.MergeBaseSHA, task.TargetSHA,
 			plan.TargetTreeSHA, plan.EvidenceID, task.RunID, task.SnapshotPath, task.PatchPath)
+		if task.ReviewPlan != nil {
+			reviewPlan := task.ReviewPlan
+			fmt.Fprintf(&b, "  AO review plan: mode %s; fallback reason %s; baseline run %s at %s; policy hash %s; coverage outcome %s.\n",
+				reviewPlan.Mode, displayPlanValue(reviewPlan.FallbackReason), displayPlanValue(reviewPlan.BaselineRunID),
+				displayPlanValue(reviewPlan.BaselineSHA), displayPlanValue(reviewPlan.PolicyHash), reviewPlan.CoverageOutcome)
+			switch reviewPlan.Mode {
+			case domain.ReviewPlanModeFull, domain.ReviewPlanModeFullFallback:
+				b.WriteString("  Inspect the complete pinned merge-base-to-target diff. Verify every outstanding or held prior finding against current evidence; thread resolution or absence is not proof of repair.\n")
+			case domain.ReviewPlanModeIncremental:
+				b.WriteString("  Inspect the pinned baseline-to-target delta and every listed impacted caller, callee, contract consumer, fixture, and cross-file invariant. Verify every outstanding or held prior finding against current evidence; thread resolution or absence is not proof of repair.\n")
+			}
+		}
 		if task.AssessmentContext != nil {
 			if raw, err := json.Marshal(task.AssessmentContext); err == nil {
 				fmt.Fprintf(&b, "  Strict assessment context (AO-issued; echo identity values exactly): %s\n", raw)
@@ -165,4 +178,11 @@ func reviewQueueText(spec LaunchSpec) string {
 		}
 	}
 	return b.String()
+}
+
+func displayPlanValue(value string) string {
+	if strings.TrimSpace(value) == "" {
+		return "none"
+	}
+	return value
 }

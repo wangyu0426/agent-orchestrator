@@ -25710,6 +25710,47 @@ components:
       - claim
       - evidenceIds
       type: object
+    ReviewPlan:
+      properties:
+        baseSha:
+          type: string
+        baselineRunId:
+          type: string
+        baselineSha:
+          type: string
+        coverageOutcome:
+          enum:
+          - pending
+          - complete
+          - held
+          - unqualified
+          - failed
+          - cancelled
+          type: string
+        fallbackReason:
+          type: string
+        mergeBaseSha:
+          type: string
+        mode:
+          enum:
+          - full
+          - incremental
+          - full_fallback
+          type: string
+        policyHash:
+          type: string
+        targetSha:
+          type: string
+        version:
+          type: integer
+      required:
+      - version
+      - mode
+      - baseSha
+      - mergeBaseSha
+      - targetSha
+      - coverageOutcome
+      type: object
     ReviewPolicyAcceptanceClause:
       properties:
         id:
@@ -25994,6 +26035,8 @@ components:
           type: string
         reviewId:
           type: string
+        reviewPlan:
+          $ref: '#/components/schemas/ReviewPlan'
         sessionId:
           type: string
         status:

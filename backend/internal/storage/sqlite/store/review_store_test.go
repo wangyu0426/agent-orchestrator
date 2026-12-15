@@ -81,6 +81,9 @@ func TestManualReviewRunPersistsImmutableEvidencePlan(t *testing.T) {
 		TargetTreeSHA: "target-tree", ArchiveSHA256: "archive-hash", SnapshotSHA256: "snapshot-hash",
 		PatchSHA256: "patch-hash", EvidenceID: "content-addressed-evidence",
 	}
+	run.ReviewPlan = &domain.ReviewPlan{Version: 1, Mode: domain.ReviewPlanModeFullFallback,
+		BaseSHA: plan.BaseSHA, MergeBaseSHA: plan.MergeBaseSHA, TargetSHA: plan.TargetSHA,
+		PolicyHash: "policy-1", FallbackReason: "baseline_unavailable", CoverageOutcome: domain.ReviewPlanCoveragePending}
 	run.EvidencePlan = plan
 	if err := s.InsertReviewRun(ctx, run); err != nil {
 		t.Fatalf("insert manual review run: %v", err)
@@ -88,6 +91,16 @@ func TestManualReviewRunPersistsImmutableEvidencePlan(t *testing.T) {
 	stored, ok, err := s.GetReviewRun(ctx, run.ID)
 	if err != nil || !ok || stored.EvidencePlan == nil || *stored.EvidencePlan != *plan {
 		t.Fatalf("stored evidence plan = %+v found=%v err=%v; want %+v", stored.EvidencePlan, ok, err, plan)
+	}
+	if stored.ReviewPlan == nil || *stored.ReviewPlan != *run.ReviewPlan {
+		t.Fatalf("stored review plan = %+v; want %+v", stored.ReviewPlan, run.ReviewPlan)
+	}
+	if updated, err := s.UpdateReviewRunResult(ctx, run.ID, domain.ReviewRunFailed, domain.VerdictNone, "provider failure", "", false); err != nil || !updated {
+		t.Fatalf("fail planned review: updated=%v err=%v", updated, err)
+	}
+	stored, ok, err = s.GetReviewRun(ctx, run.ID)
+	if err != nil || !ok || stored.ReviewPlan == nil || stored.ReviewPlan.CoverageOutcome != domain.ReviewPlanCoverageFailed {
+		t.Fatalf("failed review plan outcome = %+v ok=%v err=%v", stored.ReviewPlan, ok, err)
 	}
 }
 
@@ -560,11 +573,14 @@ func TestCancellationWinningBeforeNativeReviewClaimPreventsClaim(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("upsert review: %v", err)
 	}
-	if err := s.InsertReviewRun(ctx, domain.ReviewRun{
+	run := domain.ReviewRun{
 		ID: "run-cancel-first", ReviewID: "review-cancel", SessionID: rec.ID, Harness: domain.ReviewerClaudeCode,
 		PRURL: "https://github.com/org/repo/pull/8", TargetSHA: "head-sha",
 		Status: domain.ReviewRunRunning, Verdict: domain.VerdictNone, CreatedAt: now,
-	}); err != nil {
+	}
+	run.EvidencePlan = storageReviewPlanEvidence(run)
+	run.ReviewPlan = storageReviewPlan(run, domain.ReviewPlanModeFull, "", domain.ReviewPlanCoveragePending)
+	if err := s.InsertReviewRun(ctx, run); err != nil {
 		t.Fatalf("insert running run: %v", err)
 	}
 	if n, err := s.CancelRunningReviewRunsBySessionAndHarness(ctx, rec.ID, domain.ReviewerClaudeCode, "cancelled"); err != nil || n != 1 {
@@ -578,7 +594,7 @@ func TestCancellationWinningBeforeNativeReviewClaimPreventsClaim(t *testing.T) {
 	if err != nil || !ok {
 		t.Fatalf("get cancelled run: ok=%v err=%v", ok, err)
 	}
-	if got.Status != domain.ReviewRunCancelled || got.GithubReviewRequestFingerprint != "" {
+	if got.Status != domain.ReviewRunCancelled || got.GithubReviewRequestFingerprint != "" || got.ReviewPlan == nil || got.ReviewPlan.CoverageOutcome != domain.ReviewPlanCoverageCancelled {
 		t.Fatalf("cancelled run = %+v; want no native submission claim", got)
 	}
 }
@@ -599,11 +615,14 @@ func TestSupersedeWinningBeforeNativeReviewClaimPreventsClaim(t *testing.T) {
 		t.Fatalf("upsert review: %v", err)
 	}
 	const prURL = "https://github.com/org/repo/pull/9"
-	if err := s.InsertReviewRun(ctx, domain.ReviewRun{
+	run := domain.ReviewRun{
 		ID: "run-supersede-first", ReviewID: "review-supersede", SessionID: rec.ID, Harness: domain.ReviewerClaudeCode,
 		PRURL: prURL, TargetSHA: "old-sha", Status: domain.ReviewRunRunning,
 		Verdict: domain.VerdictNone, CreatedAt: now,
-	}); err != nil {
+	}
+	run.EvidencePlan = storageReviewPlanEvidence(run)
+	run.ReviewPlan = storageReviewPlan(run, domain.ReviewPlanModeFull, "", domain.ReviewPlanCoveragePending)
+	if err := s.InsertReviewRun(ctx, run); err != nil {
 		t.Fatalf("insert running run: %v", err)
 	}
 	if n, err := s.SupersedeStaleRunningReviewRuns(ctx, rec.ID, prURL, "new-sha", "superseded"); err != nil || n != 1 {
@@ -617,9 +636,24 @@ func TestSupersedeWinningBeforeNativeReviewClaimPreventsClaim(t *testing.T) {
 	if err != nil || !ok {
 		t.Fatalf("get superseded run: ok=%v err=%v", ok, err)
 	}
-	if got.Status != domain.ReviewRunFailed || got.GithubReviewRequestFingerprint != "" {
+	if got.Status != domain.ReviewRunFailed || got.GithubReviewRequestFingerprint != "" || got.ReviewPlan == nil || got.ReviewPlan.CoverageOutcome != domain.ReviewPlanCoverageFailed {
 		t.Fatalf("superseded run = %+v; want no native submission claim", got)
 	}
+}
+
+func storageReviewPlanEvidence(run domain.ReviewRun) *domain.ReviewEvidencePlan {
+	pr, _ := domain.ParseChangeRequestURL(run.PRURL)
+	return &domain.ReviewEvidencePlan{Version: 1, RunID: run.ID, RunPRURL: run.PRURL, PRURL: run.PRURL,
+		Provider: pr.Provider, Host: pr.Host, Repository: pr.Repository, HeadRepository: pr.Repository,
+		WorkspaceRepositoryPath: ".", PRNumber: pr.Number, BaseSHA: "base-sha", MergeBaseSHA: "merge-base-sha",
+		TargetSHA: run.TargetSHA, TargetTreeSHA: "target-tree", ArchiveSHA256: "archive-hash",
+		SnapshotSHA256: "snapshot-hash", PatchSHA256: "patch-hash", EvidenceID: "evidence-" + run.ID}
+}
+
+func storageReviewPlan(run domain.ReviewRun, mode domain.ReviewPlanMode, fallback string, outcome domain.ReviewPlanCoverageOutcome) *domain.ReviewPlan {
+	evidence := run.EvidencePlan
+	return &domain.ReviewPlan{Version: 1, Mode: mode, BaseSHA: evidence.BaseSHA, MergeBaseSHA: evidence.MergeBaseSHA,
+		TargetSHA: evidence.TargetSHA, PolicyHash: "policy-1", FallbackReason: fallback, CoverageOutcome: outcome}
 }
 
 func TestInsertReviewRunAllowsRerunAfterTerminalEmptyVerdict(t *testing.T) {

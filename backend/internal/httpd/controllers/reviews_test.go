@@ -283,8 +283,12 @@ func TestReviewsListIncludesReviewStates(t *testing.T) {
 		ReviewerHandleID:      "review-mer-1",
 		ReviewerHarness:       domain.ReviewerCodex,
 		ReviewerActivityState: domain.ActivityIdle,
-		Runs:                  []domain.ReviewRun{{ID: "run-1", PRURL: "https://github.com/o/r/pull/1", TargetSHA: "sha1", AutoInjectReview: false}},
-		Reviews:               []reviewcore.PRReviewState{{PRURL: "https://github.com/o/r/pull/1", PRNumber: 1, TargetSHA: "sha1", Status: reviewcore.ReviewStateUpToDate}},
+		Runs: []domain.ReviewRun{{ID: "run-1", PRURL: "https://github.com/o/r/pull/1", TargetSHA: "sha1", AutoInjectReview: false,
+			ReviewPlan: &domain.ReviewPlan{Version: 1, Mode: domain.ReviewPlanModeFullFallback,
+				BaselineRunID: "baseline-run", BaselineSHA: "sha0", BaseSHA: "base-sha", MergeBaseSHA: "merge-base-sha",
+				TargetSHA: "sha1", PolicyHash: "policy-hash", FallbackReason: "incremental_selection_disabled",
+				CoverageOutcome: domain.ReviewPlanCoveragePending}}},
+		Reviews: []reviewcore.PRReviewState{{PRURL: "https://github.com/o/r/pull/1", PRNumber: 1, TargetSHA: "sha1", Status: reviewcore.ReviewStateUpToDate}},
 	}})
 
 	body, status, headers := doRequest(t, srv, "GET", "/api/v1/sessions/mer-1/reviews", "")
@@ -297,6 +301,11 @@ func TestReviewsListIncludesReviewStates(t *testing.T) {
 	}
 	if !strings.Contains(string(body), `"autoInjectReview":false`) {
 		t.Fatalf("body missing stored AO injection decision: %s", body)
+	}
+	for _, want := range []string{`"reviewPlan"`, `"mode":"full_fallback"`, `"fallbackReason":"incremental_selection_disabled"`, `"coverageOutcome":"pending"`} {
+		if !strings.Contains(string(body), want) {
+			t.Fatalf("body missing durable review plan field %s: %s", want, body)
+		}
 	}
 	if strings.Contains(string(body), `"items"`) || strings.Contains(string(body), `"reviewItems"`) || strings.Contains(string(body), `"reviewRuns"`) {
 		t.Fatalf("body contains deprecated review item aliases: %s", body)

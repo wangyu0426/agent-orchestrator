@@ -576,6 +576,10 @@ func TestAutoNativeReviewAdmissionPinsFullPlanBeforeLaunchAndSurvivesRestart(t *
 		if persisted.StrictPlanDigest == "" || persisted.AssessmentAuthority == nil || persisted.AssessmentAuthority.PlanDigest != persisted.StrictPlanDigest {
 			t.Fatalf("launcher saw an unpinned strict run: %+v", persisted)
 		}
+		if persisted.ReviewPlan == nil || persisted.ReviewPlan.Mode != domain.ReviewPlanModeFull ||
+			persisted.ReviewPlan.CoverageOutcome != domain.ReviewPlanCoveragePending {
+			t.Fatalf("launcher saw a missing or non-full review plan: %+v", persisted.ReviewPlan)
+		}
 		if len(spec.ReviewQueue) != 1 || spec.ReviewQueue[0].AssessmentContext == nil || spec.ReviewQueue[0].AssessmentContext.PlanDigest != persisted.StrictPlanDigest {
 			t.Fatalf("launcher task omitted full assessment context: %+v", spec.ReviewQueue)
 		}
@@ -621,7 +625,8 @@ func TestAutoNativeReviewAdmissionPinsFullPlanBeforeLaunchAndSurvivesRestart(t *
 	}
 	owner = reviewauthority.NewProvider(store, nil)
 	restarted, found, err := store.GetReviewRun(ctx, run.ID)
-	if err != nil || !found || restarted.StrictPlanDigest != run.StrictPlanDigest || restarted.AssessmentAuthority == nil || restarted.EvidencePlan == nil {
+	if err != nil || !found || restarted.StrictPlanDigest != run.StrictPlanDigest || restarted.AssessmentAuthority == nil || restarted.EvidencePlan == nil ||
+		restarted.ReviewPlan == nil || *restarted.ReviewPlan != *run.ReviewPlan {
 		t.Fatalf("run plan after restart=%+v found=%v err=%v", restarted, found, err)
 	}
 	if _, err := owner.RevalidateRun(ctx, run.ID); err != nil {

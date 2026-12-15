@@ -89,6 +89,8 @@ type ReviewRun struct {
 	TargetSHA string `json:"targetSha"`
 	// StrictPlanDigest pins full assessment authority for an automatic native run.
 	StrictPlanDigest string `json:"-"`
+	// ReviewPlan records the server-selected review scope and its durable outcome.
+	ReviewPlan *ReviewPlan `json:"reviewPlan,omitempty"`
 	// AssessmentAuthority is selected and persisted by the server before a
 	// strict reviewer launch. It is never accepted from a submit request.
 	AssessmentAuthority *reviewcontract.RunAuthority `json:"-"`
@@ -131,6 +133,47 @@ type ReviewRun struct {
 	// AutoInjectReview snapshots the session policy when this result is first
 	// recorded. Later toggle changes must not rewrite or deliver this run.
 	AutoInjectReview bool `json:"autoInjectReview"`
+}
+
+// ReviewPlanMode identifies whether a run uses full or incremental scope.
+type ReviewPlanMode string
+
+// Review plan modes distinguish full review from an eligible delta review.
+const (
+	ReviewPlanModeFull         ReviewPlanMode = "full"
+	ReviewPlanModeIncremental  ReviewPlanMode = "incremental"
+	ReviewPlanModeFullFallback ReviewPlanMode = "full_fallback"
+)
+
+// ReviewPlanCoverageOutcome records whether the selected scope produced
+// trustworthy coverage or ended without a qualified result.
+type ReviewPlanCoverageOutcome string
+
+// Review plan coverage outcomes are updated with the durable run result.
+const (
+	ReviewPlanCoveragePending     ReviewPlanCoverageOutcome = "pending"
+	ReviewPlanCoverageComplete    ReviewPlanCoverageOutcome = "complete"
+	ReviewPlanCoverageHeld        ReviewPlanCoverageOutcome = "held"
+	ReviewPlanCoverageUnqualified ReviewPlanCoverageOutcome = "unqualified"
+	ReviewPlanCoverageFailed      ReviewPlanCoverageOutcome = "failed"
+	ReviewPlanCoverageCancelled   ReviewPlanCoverageOutcome = "cancelled"
+)
+
+// ReviewPlan is the durable, server-selected scope for one review run. It is
+// stored beside the immutable evidence plan and exposed through review-run
+// inspection responses. CoverageOutcome is updated atomically with the
+// authoritative assessment result; the other fields are immutable for a run.
+type ReviewPlan struct {
+	Version         int                       `json:"version"`
+	Mode            ReviewPlanMode            `json:"mode" enum:"full,incremental,full_fallback"`
+	BaselineRunID   string                    `json:"baselineRunId,omitempty"`
+	BaselineSHA     string                    `json:"baselineSha,omitempty"`
+	BaseSHA         string                    `json:"baseSha"`
+	MergeBaseSHA    string                    `json:"mergeBaseSha"`
+	TargetSHA       string                    `json:"targetSha"`
+	PolicyHash      string                    `json:"policyHash,omitempty"`
+	FallbackReason  string                    `json:"fallbackReason,omitempty"`
+	CoverageOutcome ReviewPlanCoverageOutcome `json:"coverageOutcome" enum:"pending,complete,held,unqualified,failed,cancelled"`
 }
 
 // ReviewEvidencePlan identifies the exact PR metadata and content-addressed
