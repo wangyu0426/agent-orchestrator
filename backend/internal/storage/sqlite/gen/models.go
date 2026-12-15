@@ -1340,6 +1340,22 @@ type ShellTerminal struct {
 	AppTitle                  string
 }
 
+type StrictReviewPilotControl struct {
+	ID               int64
+	EnrollmentPaused int64
+	Reason           string
+	Actor            string
+	UpdatedAt        time.Time
+}
+
+type StrictReviewPilotEvent struct {
+	ID        int64
+	Action    string
+	Reason    string
+	Actor     string
+	CreatedAt time.Time
+}
+
 type TelemetryEvent struct {
 	ID          string
 	OccurredAt  time.Time
