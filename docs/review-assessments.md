@@ -126,6 +126,52 @@ wired, so assessments without verifiable receipts hold without a verdict or
 debit. Comparative replay and rollout qualification remain in #181 and require
 separate owner approval.
 
+## Convergence diagnostics and replay limits
+
+`GET /api/v1/sessions/{sessionId}/reviews/convergence?prUrl=<url>&limit=<n>`
+returns a bounded page of persisted per-run facts. The caller must explicitly
+request this route and name one PR; the default is 20 runs and the maximum is
+50. Results are newest first with a stable run-ID tie break. If `hasMore` is
+true, pass `nextBeforeRunId` back as `beforeRunId` to continue the replay. The
+store filters by worker session and canonical PR identity using bounded
+scheme/host aliases, then reads each page in one read-only SQLite snapshot. This
+route does not call the reviewer engine, reconcile reviewer processes, rerun a
+reducer, publish to the provider, or send work to a worker.
+
+Each version 1 item reports the stored plan/policy digest, baseline and reviewed
+SHAs, full/incremental/fallback mode, fallback reason, verdict, assessment rule
+IDs and blocking/advisory/held counts, finding transitions and states, round,
+and any durable escalation reason. `findingStates` summarizes the current PR
+ledger, including outstanding obligations from earlier runs; `transitionStates`
+and new/resolved/reopened counts describe the selected run. Legacy rows without
+a plan, assessment, or structured ledger remain marked missing with a reason.
+`legacyHistoryUnknown` and `findingHistoryTruncated` keep incomplete history
+visible. Usage is explicitly marked missing while worker and reviewer usage
+cannot be joined to an authoritative run/attempt. The harness is recorded, but
+model, effort, and a task-context digest are not; the execution comparability
+field lists those gaps. The projection does not infer zero cost, safe
+acceptance, review quality, or why a worker changed code.
+
+This read API is additive and opt-in. It does not change review selection,
+verdict, publication, retry, CI, merge, or round-budget behavior. Existing
+clients and the default reviews list retain their current shape. To roll back,
+stop calling the diagnostics route; it writes no new rows and requires no live
+configuration change. An owner-controlled smoke/evaluation must separately
+approve its cohort and rubric before any shadow or live use. This issue does not
+enable a cohort, add a reviewer, or relax an existing gate.
+
+The checked-in tests use controlled synthetic assessments and ledgers to verify
+deterministic replay, transition summaries, late escalation facts, missingness,
+and read-only behavior. They do not measure model recall, false approvals,
+rework, owner interruption, completion, or cost. The available sanitized PoR
+#721 history and selected AO #92/#117 review evidence are described in
+`docs/review-drift.md`; they do not provide a paired model/context cohort or a
+complete join from AO attempts to authoritative submissions and usage. Thus
+historical policy comparisons and owner-minute/cost results remain unavailable
+from repository data. The sample floors, windows, intervals, thresholds, and
+stop gates in the #217 refinement remain owner-calibration proposals, not
+qualification results or universal acceptance criteria.
+
 ## Contract source
 
 The typed schema lives in `backend/internal/reviewcontract`; request and response

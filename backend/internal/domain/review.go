@@ -180,6 +180,75 @@ type ReviewPlan struct {
 	Impact          *ReviewImpactPlan         `json:"impact,omitempty"`
 }
 
+// ReviewRunDiagnostics is a bounded, read-only summary derived from one
+// persisted review run, its assessment, finding transitions, and round record.
+// It is returned only when a caller explicitly requests review diagnostics.
+type ReviewRunDiagnostics struct {
+	Version int    `json:"version"`
+	RunID   string `json:"runId"`
+
+	PlanState                      string                        `json:"planState" enum:"recorded,missing"`
+	PlanMissingReason              string                        `json:"planMissingReason,omitempty"`
+	PolicyDigest                   string                        `json:"policyDigest,omitempty"`
+	ReviewerHarness                ReviewerHarness               `json:"reviewerHarness,omitempty"`
+	ExecutionContextState          string                        `json:"executionContextState" enum:"observed,partial,missing"`
+	ExecutionContextMissingReasons []string                      `json:"executionContextMissingReasons"`
+	BaselineRunID                  string                        `json:"baselineRunId,omitempty"`
+	BaselineSHA                    string                        `json:"baselineSha,omitempty"`
+	BaseSHA                        string                        `json:"baseSha,omitempty"`
+	MergeBaseSHA                   string                        `json:"mergeBaseSha,omitempty"`
+	ReviewedHeadSHA                string                        `json:"reviewedHeadSha"`
+	Mode                           ReviewPlanMode                `json:"mode,omitempty" enum:"full,incremental,full_fallback"`
+	FallbackReason                 string                        `json:"fallbackReason,omitempty"`
+	Verdict                        ReviewVerdict                 `json:"verdict,omitempty" enum:"approved,changes_requested"`
+	AssessmentState                string                        `json:"assessmentState" enum:"recorded,missing"`
+	AssessmentReason               string                        `json:"assessmentMissingReason,omitempty"`
+	RuleIDs                        []string                      `json:"ruleIds"`
+	Transitions                    ReviewFindingTransitionCounts `json:"transitions"`
+	TransitionStates               ReviewFindingStateCounts      `json:"transitionStates"`
+	LedgerState                    string                        `json:"ledgerState" enum:"recorded,missing"`
+	LedgerMissingReason            string                        `json:"ledgerMissingReason,omitempty"`
+	LedgerRevision                 int64                         `json:"ledgerRevision"`
+	FindingStates                  ReviewFindingStateCounts      `json:"findingStates"`
+	OutstandingFindings            int                           `json:"outstandingFindings"`
+	FindingHistoryTruncated        bool                          `json:"findingHistoryTruncated"`
+	LegacyHistoryUnknown           bool                          `json:"legacyHistoryUnknown"`
+	ReviewHoldActive               bool                          `json:"reviewHoldActive"`
+	BlockingFindings               int                           `json:"blockingFindings"`
+	AdvisoryFindings               int                           `json:"advisoryFindings"`
+	HeldFindings                   int                           `json:"heldFindings"`
+	RoundNumber                    int                           `json:"roundNumber"`
+	EscalationReason               string                        `json:"escalationReason,omitempty"`
+	UsageEvidence                  ReviewUsageEvidence           `json:"usageEvidence"`
+}
+
+// ReviewFindingTransitionCounts reports only transitions attributed to this
+// run. Counters are derived from the append-only per-PR transition log.
+type ReviewFindingTransitionCounts struct {
+	New      int `json:"new"`
+	Resolved int `json:"resolved"`
+	Reopened int `json:"reopened"`
+}
+
+// ReviewFindingStateCounts reports findings by lifecycle state. Diagnostics
+// uses it for the current PR ledger and for one run's state transitions.
+type ReviewFindingStateCounts struct {
+	Open      int `json:"open"`
+	Held      int `json:"held"`
+	Resolved  int `json:"resolved"`
+	Advisory  int `json:"advisory"`
+	Confirmed int `json:"confirmed"`
+	Rejected  int `json:"rejected"`
+	Deferred  int `json:"deferred"`
+}
+
+// ReviewUsageEvidence reports attribution quality, never treating missing
+// worker or reviewer usage as zero cost.
+type ReviewUsageEvidence struct {
+	State         string `json:"state" enum:"observed,partial,missing"`
+	MissingReason string `json:"missingReason,omitempty"`
+}
+
 // ReviewImpactPlan is an immutable, bounded set of source objects selected for
 // one incremental review. The server persists it with the run and binds it to
 // the strict assessment digest. Full and full-fallback plans omit this value.

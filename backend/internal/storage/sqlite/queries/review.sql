@@ -143,6 +143,18 @@ FROM review_run WHERE session_id = ? AND pr_url = ? AND target_sha = ? AND harne
 SELECT id, review_id, session_id, harness, pr_url, target_sha, status, verdict, body, created_at, github_review_id, delivered_at, batch_id, auto_inject_review, trigger_source, completed_at, github_review_state, github_review_author, github_review_commit_sha, github_review_error, github_review_request_fingerprint, github_review_event, github_review_comments, github_review_expected_actor, github_review_pr_author, worker_handoff, review_evidence_json
 FROM review_run WHERE session_id = ? ORDER BY created_at DESC;
 
+-- name: ListReviewDiagnosticRunsBySessionPR :many
+SELECT r.id, r.harness, r.pr_url, r.target_sha, r.verdict, r.review_evidence_json
+FROM review_run r
+WHERE r.session_id = sqlc.arg(session_id)
+  AND lower(r.pr_url) IN (lower(sqlc.arg(pr_url)), lower(sqlc.arg(pr_url_alt_1)), lower(sqlc.arg(pr_url_alt_2)), lower(sqlc.arg(pr_url_alt_3)))
+  AND (CAST(sqlc.arg(before_run_id) AS TEXT) = '' OR (r.created_at, r.id) < (
+      SELECT cursor.created_at, cursor.id FROM review_run cursor
+      WHERE cursor.id = CAST(sqlc.arg(before_run_id) AS TEXT) AND cursor.session_id = sqlc.arg(session_id)
+        AND lower(cursor.pr_url) IN (lower(sqlc.arg(pr_url)), lower(sqlc.arg(pr_url_alt_1)), lower(sqlc.arg(pr_url_alt_2)), lower(sqlc.arg(pr_url_alt_3)))
+  ))
+ORDER BY r.created_at DESC, r.id DESC LIMIT sqlc.arg(page_limit);
+
 -- name: ListRunningReviewRunsBySession :many
 SELECT id, review_id, session_id, harness, pr_url, target_sha, status, verdict, body, created_at, github_review_id, delivered_at, batch_id, auto_inject_review, trigger_source, completed_at, github_review_state, github_review_author, github_review_commit_sha, github_review_error, github_review_request_fingerprint, github_review_event, github_review_comments, github_review_expected_actor, github_review_pr_author, worker_handoff, review_evidence_json
 FROM review_run WHERE session_id = ? AND status = 'running' AND verdict = '' ORDER BY created_at DESC;

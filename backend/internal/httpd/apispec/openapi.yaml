@@ -13960,6 +13960,68 @@ paths:
       summary: Resolve an external review comment thread
       tags:
       - reviews
+  /api/v1/sessions/{sessionId}/reviews/convergence:
+    get:
+      operationId: listReviewConvergenceDiagnostics
+      parameters:
+      - description: Session identifier, e.g. project-1.
+        in: path
+        name: sessionId
+        required: true
+        schema:
+          description: Session identifier, e.g. project-1.
+          type: string
+      - description: Pull request URL whose persisted review runs should be summarized.
+        in: query
+        name: prUrl
+        required: true
+        schema:
+          description: Pull request URL whose persisted review runs should be summarized.
+          type: string
+      - description: Maximum diagnostic runs to return (default 20).
+        in: query
+        name: limit
+        schema:
+          description: Maximum diagnostic runs to return (default 20).
+          maximum: 50
+          minimum: 1
+          type: integer
+      - description: Continue before the run ID returned by the previous page.
+        in: query
+        name: beforeRunId
+        schema:
+          description: Continue before the run ID returned by the previous page.
+          maxLength: 128
+          type: string
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReviewConvergenceDiagnosticsResponse'
+          description: OK
+        "400":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Bad Request
+        "422":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Unprocessable Entity
+        "501":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Implemented
+      summary: Read bounded, persisted review-convergence diagnostics for one pull
+        request
+      tags:
+      - reviews
   /api/v1/sessions/{sessionId}/reviews/kill:
     post:
       operationId: killReviewSession
@@ -25513,6 +25575,26 @@ components:
       - fixtureSha256
       - environmentSha256
       type: object
+    ReviewConvergenceDiagnosticsResponse:
+      properties:
+        hasMore:
+          type: boolean
+        items:
+          items:
+            $ref: '#/components/schemas/ReviewRunDiagnostics'
+          type: array
+        nextBeforeRunId:
+          type: string
+        pullRequestUrl:
+          type: string
+        version:
+          type: integer
+      required:
+      - version
+      - pullRequestUrl
+      - items
+      - hasMore
+      type: object
     ReviewCoverageUnit:
       properties:
         evidenceIds:
@@ -25709,6 +25791,44 @@ components:
       - deferrability
       - claim
       - evidenceIds
+      type: object
+    ReviewFindingStateCounts:
+      properties:
+        advisory:
+          type: integer
+        confirmed:
+          type: integer
+        deferred:
+          type: integer
+        held:
+          type: integer
+        open:
+          type: integer
+        rejected:
+          type: integer
+        resolved:
+          type: integer
+      required:
+      - open
+      - held
+      - resolved
+      - advisory
+      - confirmed
+      - rejected
+      - deferred
+      type: object
+    ReviewFindingTransitionCounts:
+      properties:
+        new:
+          type: integer
+        reopened:
+          type: integer
+        resolved:
+          type: integer
+      required:
+      - new
+      - resolved
+      - reopened
       type: object
     ReviewImpactPlan:
       properties:
@@ -26157,6 +26277,127 @@ components:
       - createdAt
       - autoInjectReview
       type: object
+    ReviewRunDiagnostics:
+      properties:
+        advisoryFindings:
+          type: integer
+        assessmentMissingReason:
+          type: string
+        assessmentState:
+          enum:
+          - recorded
+          - missing
+          type: string
+        baseSha:
+          type: string
+        baselineRunId:
+          type: string
+        baselineSha:
+          type: string
+        blockingFindings:
+          type: integer
+        escalationReason:
+          type: string
+        executionContextMissingReasons:
+          items:
+            type: string
+          type: array
+        executionContextState:
+          enum:
+          - observed
+          - partial
+          - missing
+          type: string
+        fallbackReason:
+          type: string
+        findingHistoryTruncated:
+          type: boolean
+        findingStates:
+          $ref: '#/components/schemas/ReviewFindingStateCounts'
+        heldFindings:
+          type: integer
+        ledgerMissingReason:
+          type: string
+        ledgerRevision:
+          format: int64
+          type: integer
+        ledgerState:
+          enum:
+          - recorded
+          - missing
+          type: string
+        legacyHistoryUnknown:
+          type: boolean
+        mergeBaseSha:
+          type: string
+        mode:
+          enum:
+          - full
+          - incremental
+          - full_fallback
+          type: string
+        outstandingFindings:
+          type: integer
+        planMissingReason:
+          type: string
+        planState:
+          enum:
+          - recorded
+          - missing
+          type: string
+        policyDigest:
+          type: string
+        reviewHoldActive:
+          type: boolean
+        reviewedHeadSha:
+          type: string
+        reviewerHarness:
+          type: string
+        roundNumber:
+          type: integer
+        ruleIds:
+          items:
+            type: string
+          type: array
+        runId:
+          type: string
+        transitionStates:
+          $ref: '#/components/schemas/ReviewFindingStateCounts'
+        transitions:
+          $ref: '#/components/schemas/ReviewFindingTransitionCounts'
+        usageEvidence:
+          $ref: '#/components/schemas/ReviewUsageEvidence'
+        verdict:
+          enum:
+          - approved
+          - changes_requested
+          type: string
+        version:
+          type: integer
+      required:
+      - version
+      - runId
+      - planState
+      - executionContextState
+      - executionContextMissingReasons
+      - reviewedHeadSha
+      - assessmentState
+      - ruleIds
+      - transitions
+      - transitionStates
+      - ledgerState
+      - ledgerRevision
+      - findingStates
+      - outstandingFindings
+      - findingHistoryTruncated
+      - legacyHistoryUnknown
+      - reviewHoldActive
+      - blockingFindings
+      - advisoryFindings
+      - heldFindings
+      - roundNumber
+      - usageEvidence
+      type: object
     ReviewRunResponse:
       properties:
         assessmentAccepted:
@@ -26211,6 +26452,19 @@ components:
           type: string
       required:
       - title
+      type: object
+    ReviewUsageEvidence:
+      properties:
+        missingReason:
+          type: string
+        state:
+          enum:
+          - observed
+          - partial
+          - missing
+          type: string
+      required:
+      - state
       type: object
     RevokeOwnerReviewPolicyRequest:
       properties:

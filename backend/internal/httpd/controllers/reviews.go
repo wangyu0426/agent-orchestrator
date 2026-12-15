@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"github.com/go-chi/chi/v5"
@@ -42,6 +43,24 @@ type ListReviewsResponse struct {
 	// ActiveReviewers is every reviewer with a live pane or a running pass,
 	// selected reviewer first. Several reviewers can work on one worker at once.
 	ActiveReviewers []domain.ReviewerSurface `json:"activeReviewers"`
+}
+
+// ReviewConvergenceDiagnosticsQuery selects one PR and a bounded page of
+// persisted convergence diagnostics.
+type ReviewConvergenceDiagnosticsQuery struct {
+	PRURL       string `query:"prUrl" required:"true" description:"Pull request URL whose persisted review runs should be summarized."`
+	Limit       int    `query:"limit,omitempty" minimum:"1" maximum:"50" description:"Maximum diagnostic runs to return (default 20)."`
+	BeforeRunID string `query:"beforeRunId,omitempty" maxLength:"128" description:"Continue before the run ID returned by the previous page."`
+}
+
+// ReviewConvergenceDiagnosticsResponse is the envelope for
+// GET /api/v1/sessions/{sessionId}/reviews/convergence.
+type ReviewConvergenceDiagnosticsResponse struct {
+	Version         int                           `json:"version"`
+	PullRequestURL  string                        `json:"pullRequestUrl"`
+	Items           []domain.ReviewRunDiagnostics `json:"items"`
+	HasMore         bool                          `json:"hasMore"`
+	NextBeforeRunID string                        `json:"nextBeforeRunId,omitempty"`
 }
 
 // ReviewRunResponse is the body of submit (200). It carries the run plus the
@@ -134,6 +153,7 @@ type ReviewsController struct {
 func (c *ReviewsController) Register(r chi.Router) {
 	r.Post("/reviews/{reviewSessionID}/activity", c.activity)
 	r.Get("/sessions/{sessionId}/reviews", c.list)
+	r.Get("/sessions/{sessionId}/reviews/convergence", c.convergenceDiagnostics)
 	r.Put("/sessions/{sessionId}/reviews/round-budget", c.authorizeRoundBudget)
 	r.Post("/sessions/{sessionId}/reviews/trigger", c.trigger)
 	r.Post("/sessions/{sessionId}/reviews/rerequest", c.rerequest)
@@ -251,6 +271,53 @@ func (c *ReviewsController) list(w http.ResponseWriter, r *http.Request) {
 		runs = []domain.ReviewRun{}
 	}
 	envelope.WriteJSON(w, http.StatusOK, reviewsResponse(res, reviews, runs))
+}
+
+func (c *ReviewsController) convergenceDiagnostics(w http.ResponseWriter, r *http.Request) {
+	if c.Svc == nil {
+		apispec.NotImplemented(w, r, http.MethodGet, "/api/v1/sessions/{sessionId}/reviews/convergence")
+		return
+	}
+	prURL := strings.TrimSpace(r.URL.Query().Get("prUrl"))
+	if prURL == "" {
+		envelope.WriteAPIError(w, r, http.StatusBadRequest, "bad_request", "REVIEW_DIAGNOSTICS_PR_REQUIRED", "prUrl is required", nil)
+		return
+	}
+	limit := 20
+	if rawLimit := strings.TrimSpace(r.URL.Query().Get("limit")); rawLimit != "" {
+		parsed, err := strconv.Atoi(rawLimit)
+		if err != nil || parsed < 1 || parsed > reviewsvc.MaxReviewConvergenceDiagnosticRuns {
+			envelope.WriteAPIError(w, r, http.StatusBadRequest, "bad_request", "REVIEW_DIAGNOSTICS_LIMIT_INVALID", "limit must be between 1 and 50", nil)
+			return
+		}
+		limit = parsed
+	}
+	beforeRunID := strings.TrimSpace(r.URL.Query().Get("beforeRunId"))
+	if len(beforeRunID) > 128 {
+		envelope.WriteAPIError(w, r, http.StatusBadRequest, "bad_request", "REVIEW_DIAGNOSTICS_CURSOR_INVALID", "beforeRunId must be at most 128 characters", nil)
+		return
+	}
+	diagnosticService, ok := c.Svc.(interface {
+		ConvergenceDiagnostics(context.Context, domain.SessionID, string, string, int) (reviewsvc.ConvergenceDiagnosticsPage, error)
+	})
+	if !ok {
+		apispec.NotImplemented(w, r, http.MethodGet, "/api/v1/sessions/{sessionId}/reviews/convergence")
+		return
+	}
+	diagnostics, err := diagnosticService.ConvergenceDiagnostics(r.Context(), sessionID(r), prURL,
+		beforeRunID, limit)
+	if errors.Is(err, reviewsvc.ErrDiagnosticsUnavailable) {
+		apispec.NotImplemented(w, r, http.MethodGet, "/api/v1/sessions/{sessionId}/reviews/convergence")
+		return
+	}
+	if err != nil {
+		writeReviewError(w, r, err)
+		return
+	}
+	envelope.WriteJSON(w, http.StatusOK, ReviewConvergenceDiagnosticsResponse{
+		Version: 1, PullRequestURL: diagnostics.PullRequestURL, Items: diagnostics.Items,
+		HasMore: diagnostics.HasMore, NextBeforeRunID: diagnostics.NextBeforeRunID,
+	})
 }
 
 func (c *ReviewsController) trigger(w http.ResponseWriter, r *http.Request) {

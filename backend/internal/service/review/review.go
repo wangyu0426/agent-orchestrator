@@ -37,13 +37,14 @@ var errRunSuperseded = errors.New("review: run is no longer running")
 // ErrInvalid and ErrNotFound re-export the engine sentinels so the HTTP
 // controller maps service failures to 422/404 without importing the core.
 var (
-	ErrInvalid              = reviewcore.ErrInvalid
-	ErrNotFound             = reviewcore.ErrNotFound
-	ErrConflict             = reviewcore.ErrConflict
-	ErrReviewAlreadyRunning = reviewcore.ErrReviewAlreadyRunning
-	ErrHeadAlreadyReviewed  = reviewcore.ErrHeadAlreadyReviewed
-	ErrPROwnedElsewhere     = reviewcore.ErrPROwnedElsewhere
-	ErrAgentBinaryNotFound  = ports.ErrAgentBinaryNotFound
+	ErrInvalid                = reviewcore.ErrInvalid
+	ErrNotFound               = reviewcore.ErrNotFound
+	ErrConflict               = reviewcore.ErrConflict
+	ErrDiagnosticsUnavailable = errors.New("review: convergence diagnostics unavailable")
+	ErrReviewAlreadyRunning   = reviewcore.ErrReviewAlreadyRunning
+	ErrHeadAlreadyReviewed    = reviewcore.ErrHeadAlreadyReviewed
+	ErrPROwnedElsewhere       = reviewcore.ErrPROwnedElsewhere
+	ErrAgentBinaryNotFound    = ports.ErrAgentBinaryNotFound
 )
 
 // reviewErrorKind reduces a trigger failure to a safe category. Raw error text
@@ -144,6 +145,22 @@ type Store interface {
 	// comments; the PR summary reads a thread's state from the thread row.
 	MarkPRReviewThreadResolved(ctx context.Context, prURL, threadID string) error
 }
+
+type reviewRunDiagnosticsStore interface {
+	ListReviewRunDiagnosticsBySessionPR(context.Context, domain.SessionID, []string, string, int) ([]domain.ReviewRunDiagnostics, bool, error)
+}
+
+// ConvergenceDiagnosticsPage is a bounded page of durable per-run evidence
+// for one canonical PR.
+type ConvergenceDiagnosticsPage struct {
+	PullRequestURL  string
+	Items           []domain.ReviewRunDiagnostics
+	HasMore         bool
+	NextBeforeRunID string
+}
+
+// MaxReviewConvergenceDiagnosticRuns bounds one diagnostics page.
+const MaxReviewConvergenceDiagnosticRuns = 50
 
 // PRRefresher fetches one pull request fresh from its provider and records it
 // on the worker session. It attaches a PR the session does not track yet, but
@@ -1512,6 +1529,55 @@ func (s *Service) emitReviewNotification(ctx context.Context, run domain.ReviewR
 // List returns a worker's review state.
 func (s *Service) List(ctx context.Context, workerID domain.SessionID) (reviewcore.SessionReviews, error) {
 	return s.engine.List(ctx, workerID)
+}
+
+// ConvergenceDiagnostics reads persisted review evidence for one PR without
+// reconciling reviewer state, starting a run, or applying any effects.
+func (s *Service) ConvergenceDiagnostics(ctx context.Context, workerID domain.SessionID, prURL, beforeRunID string, limit int) (ConvergenceDiagnosticsPage, error) {
+	if workerID == "" || strings.TrimSpace(prURL) == "" || len(beforeRunID) > 128 || limit < 1 || limit > MaxReviewConvergenceDiagnosticRuns {
+		return ConvergenceDiagnosticsPage{}, fmt.Errorf("%w: worker, pull request URL, and a limit from 1 to %d are required", ErrInvalid, MaxReviewConvergenceDiagnosticRuns)
+	}
+	ref, err := domain.ParseChangeRequestURL(strings.TrimSpace(prURL))
+	if err != nil {
+		return ConvergenceDiagnosticsPage{}, fmt.Errorf("%w: pull request URL: %w", ErrInvalid, err)
+	}
+	store, ok := s.store.(reviewRunDiagnosticsStore)
+	if !ok {
+		return ConvergenceDiagnosticsPage{}, ErrDiagnosticsUnavailable
+	}
+	prURLs := reviewPRURLVariants(ref)
+	items, hasMore, err := store.ListReviewRunDiagnosticsBySessionPR(ctx, workerID, prURLs, beforeRunID, limit)
+	if err != nil {
+		return ConvergenceDiagnosticsPage{}, err
+	}
+	out := ConvergenceDiagnosticsPage{PullRequestURL: ref.URL, Items: items, HasMore: hasMore}
+	if hasMore && len(items) != 0 {
+		out.NextBeforeRunID = items[len(items)-1].RunID
+	}
+	return out, nil
+}
+
+func reviewPRURLVariants(ref domain.ChangeRequestReference) []string {
+	parsed, err := url.Parse(ref.URL)
+	if err != nil {
+		return []string{ref.URL}
+	}
+	urls := []string{ref.URL}
+	alternateScheme := "https"
+	if parsed.Scheme == "https" {
+		alternateScheme = "http"
+	}
+	alternate := *parsed
+	alternate.Scheme = alternateScheme
+	urls = append(urls, alternate.String())
+	if ref.Provider == "github" && strings.EqualFold(parsed.Host, "github.com") {
+		www := *parsed
+		www.Host = "www.github.com"
+		urls = append(urls, www.String())
+		www.Scheme = alternateScheme
+		urls = append(urls, www.String())
+	}
+	return urls
 }
 
 // ArchiveReviewer retires the reviewer surface while preserving its history.
