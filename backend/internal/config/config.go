@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+	"github.com/aoagents/agent-orchestrator/backend/internal/museremote"
 	"github.com/aoagents/agent-orchestrator/backend/internal/reviewauthority"
 	"github.com/aoagents/agent-orchestrator/backend/internal/structuredreview"
 	"github.com/aoagents/agent-orchestrator/backend/internal/workerquota"
@@ -284,6 +285,10 @@ type Config struct {
 	// StrictFullReview controls bounded, default-off owner-selected pilot
 	// activation for strict full-input automatic review.
 	StrictFullReview reviewauthority.StrictPilotConfig
+	// MuseRemote is the experimental, default-off gate for a remote Muse
+	// worker. It validates configuration only; no dispatch path consumes
+	// it yet. See docs/muse-remote-worker.md.
+	MuseRemote museremote.Config
 	// ProjectDefaults holds daemon-wide default settings inherited by projects
 	// when per-project config leaves the corresponding field unset.
 	ProjectDefaults domain.ProjectDefaults
@@ -756,6 +761,12 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 	cfg.StrictFullReview = strictPilot
+
+	museRemote, err := loadMuseRemote()
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.MuseRemote = museRemote
 
 	projectDefaults, err := loadProjectDefaults()
 	if err != nil {

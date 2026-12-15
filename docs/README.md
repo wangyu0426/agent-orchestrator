@@ -26,6 +26,7 @@ in [gemini-cli.md](gemini-cli.md).
 | Doc                                                    | What it covers                                                                                                        |
 | ------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------- |
 | [configuration.md](configuration.md) | Human and agent configuration handbook: daemon, projects, role routing, identity, review and dependency roots. |
+| [muse-remote-worker.md](muse-remote-worker.md) | Experimental default-off remote Muse worker design: ACP communication-only contract, evidence/attribution rules, unknown-outcome holding, and live-dispatch acceptance gates. No live dispatch exists. |
 | [documentation-map.md](documentation-map.md)           | Human-facing docs vs the machine-readable contract layer, source of truth per concern, and the CI gates that hold it. |
 | [documentation-coverage.md](documentation-coverage.md) | Stable-release baseline, covered user paths, and hands-on verification still needed. |
 | [Public manual sources](../frontend/src/docs/content/index.mdx) | Existing user guides, configuration, capability catalog, CLI reference, and mobile access pages. |
