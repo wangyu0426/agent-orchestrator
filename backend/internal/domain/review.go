@@ -199,6 +199,7 @@ type ReviewRunDiagnostics struct {
 	MergeBaseSHA                   string                        `json:"mergeBaseSha,omitempty"`
 	ReviewedHeadSHA                string                        `json:"reviewedHeadSha"`
 	Mode                           ReviewPlanMode                `json:"mode,omitempty" enum:"full,incremental,full_fallback"`
+	CoverageOutcome                ReviewPlanCoverageOutcome     `json:"coverageOutcome,omitempty" enum:"pending,complete,held,unqualified,failed,cancelled"`
 	FallbackReason                 string                        `json:"fallbackReason,omitempty"`
 	Verdict                        ReviewVerdict                 `json:"verdict,omitempty" enum:"approved,changes_requested"`
 	AssessmentState                string                        `json:"assessmentState" enum:"recorded,missing"`
@@ -214,6 +215,7 @@ type ReviewRunDiagnostics struct {
 	FindingHistoryTruncated        bool                          `json:"findingHistoryTruncated"`
 	LegacyHistoryUnknown           bool                          `json:"legacyHistoryUnknown"`
 	ReviewHoldActive               bool                          `json:"reviewHoldActive"`
+	HoldReason                     string                        `json:"holdReason,omitempty"`
 	BlockingFindings               int                           `json:"blockingFindings"`
 	AdvisoryFindings               int                           `json:"advisoryFindings"`
 	HeldFindings                   int                           `json:"heldFindings"`
@@ -720,4 +722,48 @@ type ReviewerHandle struct {
 	SessionID SessionID
 	Harness   ReviewerHarness
 	HandleID  string
+}
+
+// StrictReviewStatus exposes the effective strict full-review enrollment,
+// authority readiness, and actionable refusal or hold reasons for one PR.
+type StrictReviewStatus struct {
+	Enrolled                  bool   `json:"enrolled"`
+	EnrollmentState           string `json:"enrollmentState" enum:"disabled,enrolled,paused,blocked,continuity_locked"`
+	EffectiveMode             string `json:"effectiveMode" enum:"legacy,strict_full,blocked"`
+	SourceID                  string `json:"sourceId,omitempty"`
+	PolicyRevision            string `json:"policyRevision,omitempty"`
+	PolicyDigest              string `json:"policyDigest,omitempty"`
+	HoldActive                bool   `json:"holdActive,omitempty"`
+	HoldReason                string `json:"holdReason,omitempty"`
+	RefusalReason             string `json:"refusalReason,omitempty"`
+	TrustedReceiptSourceReady bool   `json:"trustedReceiptSourceReady"`
+	QualificationNote         string `json:"qualificationNote,omitempty"`
+	IncrementalEnabled        bool   `json:"incrementalEnabled"`
+}
+
+// StrictPilotCohortStatus summarizes one configured strict pilot cohort entry
+// and its resolved owner policy authority state.
+type StrictPilotCohortStatus struct {
+	ProjectID      string `json:"projectId"`
+	PRURL          string `json:"prUrl,omitempty"`
+	SourceID       string `json:"sourceId"`
+	AuthorityState string `json:"authorityState" enum:"active,missing,revoked,invalid,error"`
+	PolicyRevision string `json:"policyRevision,omitempty"`
+	PolicyDigest   string `json:"policyDigest,omitempty"`
+	Error          string `json:"error,omitempty"`
+}
+
+// StrictPilotSummary exposes daemon-level strict full-review pilot activation,
+// owner-controlled enrollment pause state, transport readiness, and cohort status.
+type StrictPilotSummary struct {
+	Enabled              bool                      `json:"enabled"`
+	EnrollmentPaused     bool                      `json:"enrollmentPaused"`
+	PauseReason          string                    `json:"pauseReason,omitempty"`
+	PauseActor           string                    `json:"pauseActor,omitempty"`
+	UpdatedAt            *time.Time                `json:"updatedAt,omitempty"`
+	IncrementalEnabled   bool                      `json:"incrementalEnabled"`
+	NativeTransportReady bool                      `json:"nativeTransportReady"`
+	TrustedReceiptReady  bool                      `json:"trustedReceiptReady"`
+	QualificationNote    string                    `json:"qualificationNote,omitempty"`
+	Cohort               []StrictPilotCohortStatus `json:"cohort"`
 }

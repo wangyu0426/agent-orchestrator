@@ -285,6 +285,33 @@ func (l *agentLauncher) reviewChatSupported(profile ports.ReviewerChatProfile) b
 	return l.chat != nil && l.chat.SupportsReviewChat(profile.ReviewChatHarness())
 }
 
+// SupportsStrictReview verifies that harness and transport mode can deliver
+// strict assessment prompts and submit structured results through AO.
+func (l *agentLauncher) SupportsStrictReview(harness domain.ReviewerHarness, mode domain.ReviewerInterfaceMode) error {
+	if l == nil || l.reviewers == nil {
+		return errors.New("reviewer registry is unavailable for strict review")
+	}
+	if strings.TrimSpace(l.dataDir) == "" {
+		return errors.New("reviewer prompt data directory is required for strict review")
+	}
+	reviewer, ok := l.reviewers.Reviewer(harness)
+	if !ok {
+		return fmt.Errorf("reviewer harness %q does not support strict full review", harness)
+	}
+	if checker, ok := reviewer.(interface{ SupportsStrictReview() error }); ok {
+		if err := checker.SupportsStrictReview(); err != nil {
+			return err
+		}
+	}
+	if mode == domain.ReviewerInterfaceChat {
+		profile, ok := reviewer.(ports.ReviewerChatProfile)
+		if !ok || !l.reviewChatSupported(profile) {
+			return fmt.Errorf("reviewer harness %q does not support strict Chat transport", harness)
+		}
+	}
+	return nil
+}
+
 // InterfaceMode returns the reviewer's native interaction surface.
 func (l *agentLauncher) InterfaceMode(harness domain.ReviewerHarness) domain.ReviewerInterfaceMode {
 	reviewer, ok := l.reviewers.Reviewer(harness)

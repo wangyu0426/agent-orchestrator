@@ -607,7 +607,7 @@ func buildPRQuery(refs []ports.SCMPRRef, fields func(ports.SCMPRRef) string) (st
 func scmPRFields() string {
 	return strings.ReplaceAll(`
 number id url state isDraft merged closed title additions deletions changedFiles
-mergeable mergeStateStatus reviewDecision headRefName headRefOid baseRefName baseRefOid
+mergeable mergeStateStatus reviewDecision headRefName headRefOid headRepository{ nameWithOwner } baseRefName baseRefOid
 createdAt updatedAt mergedAt closedAt
 author{ login avatarUrl }
 mergeCommit{ oid }
@@ -751,6 +751,7 @@ func scmObservationFromGraphQL(ref ports.SCMPRRef, pr map[string]any) ports.SCMO
 			Merged:                   merged,
 			Closed:                   closed,
 			SourceBranch:             str(pr["headRefName"]),
+			HeadRepo:                 repoNameWithOwner(pr["headRepository"]),
 			TargetBranch:             str(pr["baseRefName"]),
 			HeadSHA:                  firstNonEmpty(str(pr["headRefOid"]), latestCommitOID(pr)),
 			Title:                    str(pr["title"]),
@@ -1102,6 +1103,11 @@ func repoFullName(repo ports.SCMRepo) string {
 		return repo.Repo
 	}
 	return repo.Owner + "/" + repo.Name
+}
+
+func repoNameWithOwner(raw any) string {
+	m, _ := raw.(map[string]any)
+	return str(m["nameWithOwner"])
 }
 
 func normalizePRState(draft, merged, closed bool) string {

@@ -794,6 +794,10 @@ var schemaNames = map[string]string{ //nolint:gosec // Public OpenAPI type names
 	"ReviewcontractComparisonKind":                    "ReviewComparisonKind",
 	"ControllersAuthorizePRReviewRoundsRequest":       "AuthorizePRReviewRoundsRequest",
 	"ControllersAuthorizePRReviewRoundsResponse":      "AuthorizePRReviewRoundsResponse",
+	"ControllersStrictPilotControlRequest":            "StrictPilotControlRequest",
+	"ControllersStrictPilotStatusResponse":            "StrictPilotStatusResponse",
+	"ControllersStrictPilotControlResponse":           "StrictPilotControlResponse",
+	"ReviewauthorityStrictPilotControl":               "StrictPilotControl",
 	// domain review entities
 	"DomainReviewRun":                     "ReviewRun",
 	"DomainReviewPlan":                    "ReviewPlan",
@@ -804,6 +808,9 @@ var schemaNames = map[string]string{ //nolint:gosec // Public OpenAPI type names
 	"DomainReviewImpactPlan":              "ReviewImpactPlan",
 	"DomainReviewPlanMode":                "ReviewPlanMode",
 	"DomainReviewPlanCoverageOutcome":     "ReviewPlanCoverageOutcome",
+	"DomainStrictReviewStatus":            "StrictReviewStatus",
+	"DomainStrictPilotSummary":            "StrictPilotSummary",
+	"DomainStrictPilotCohortStatus":       "StrictPilotCohortStatus",
 	"ReviewPRReviewState":                 "PRReviewState",
 	"SessionimportCandidate":              "SessionImportCandidate",
 	"SessionimportPreview":                "SessionImportPreview",
@@ -3194,6 +3201,40 @@ func pushOperations() []operation {
 
 func reviewOperations() []operation {
 	return []operation{
+		{
+			method: http.MethodGet, path: "/api/v1/reviews/strict-pilot", id: "getStrictReviewPilotStatus", tag: "reviews",
+			summary:    "Inspect daemon-owned strict full-review pilot activation and cohort authority status",
+			pathParams: []any{controllers.ReviewPolicyOwnerHeader{}},
+			resps: []respUnit{
+				{http.StatusOK, controllers.StrictPilotStatusResponse{}},
+				{http.StatusForbidden, envelope.APIError{}},
+				{http.StatusNotImplemented, envelope.APIError{}},
+			},
+		},
+		{
+			method: http.MethodPost, path: "/api/v1/reviews/strict-pilot/stop", id: "stopStrictReviewPilot", tag: "reviews",
+			summary:    "Pause new strict full-review pilot enrollment while preserving in-flight strict authority and obligations",
+			pathParams: []any{controllers.ReviewPolicyOwnerHeader{}},
+			reqBody:    controllers.StrictPilotControlRequest{},
+			resps: []respUnit{
+				{http.StatusOK, controllers.StrictPilotControlResponse{}},
+				{http.StatusBadRequest, envelope.APIError{}},
+				{http.StatusForbidden, envelope.APIError{}},
+				{http.StatusNotImplemented, envelope.APIError{}},
+			},
+		},
+		{
+			method: http.MethodPost, path: "/api/v1/reviews/strict-pilot/resume", id: "resumeStrictReviewPilot", tag: "reviews",
+			summary:    "Resume strict full-review pilot enrollment for configured cohort entries",
+			pathParams: []any{controllers.ReviewPolicyOwnerHeader{}},
+			reqBody:    controllers.StrictPilotControlRequest{},
+			resps: []respUnit{
+				{http.StatusOK, controllers.StrictPilotControlResponse{}},
+				{http.StatusBadRequest, envelope.APIError{}},
+				{http.StatusForbidden, envelope.APIError{}},
+				{http.StatusNotImplemented, envelope.APIError{}},
+			},
+		},
 		{
 			method: http.MethodGet, path: "/api/v1/sessions/{sessionId}/reviews", id: "listReviews", tag: "reviews",
 			summary:    "List a worker's code-review runs",

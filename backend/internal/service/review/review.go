@@ -107,6 +107,7 @@ type Service struct {
 	evidence           reviewcore.EvidenceStore
 	policyAuthority    PolicyRunProvider
 	receiptProvider    reviewcore.TrustedReceiptProvider
+	strictPilot        *reviewauthority.Pilot
 	handoff            NativeReviewHandoff
 	submitLockMu       sync.Mutex
 	submitLocks        map[string]*sync.Mutex
@@ -247,6 +248,39 @@ func WithReviewPolicyRunProvider(provider PolicyRunProvider) Option {
 // coverage remain unqualified and the reducer holds.
 func WithTrustedReviewReceiptProvider(provider reviewcore.TrustedReceiptProvider) Option {
 	return func(s *Service) { s.receiptProvider = provider }
+}
+
+// WithStrictPilot attaches the daemon-owned strict full-review pilot coordinator
+// for inspection and owner-controlled stop/resume.
+func WithStrictPilot(pilot *reviewauthority.Pilot) Option {
+	return func(s *Service) { s.strictPilot = pilot }
+}
+
+// StrictPilotSummary reports the daemon's strict full-review pilot status,
+// durable pause state, and cohort authority readiness.
+func (s *Service) StrictPilotSummary(ctx context.Context) (domain.StrictPilotSummary, error) {
+	if s.strictPilot == nil {
+		return domain.StrictPilotSummary{Cohort: []domain.StrictPilotCohortStatus{}}, nil
+	}
+	return s.strictPilot.Summary(ctx)
+}
+
+// StopStrictPilot disables new strict pilot enrollment immediately and across
+// restarts while preserving active owner policies and in-flight strict runs.
+func (s *Service) StopStrictPilot(ctx context.Context, reason string) (reviewauthority.StrictPilotControl, error) {
+	if s.strictPilot == nil {
+		return reviewauthority.StrictPilotControl{}, reviewauthority.ErrMissing
+	}
+	return s.strictPilot.Stop(ctx, reason)
+}
+
+// ResumeStrictPilot re-enables strict pilot enrollment for configured cohort
+// entries.
+func (s *Service) ResumeStrictPilot(ctx context.Context, reason string) (reviewauthority.StrictPilotControl, error) {
+	if s.strictPilot == nil {
+		return reviewauthority.StrictPilotControl{}, reviewauthority.ErrMissing
+	}
+	return s.strictPilot.Resume(ctx, reason)
 }
 
 // WithThreadRefresher refreshes a PR's review threads as soon as an AO review

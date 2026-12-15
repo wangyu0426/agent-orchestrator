@@ -355,6 +355,10 @@ func telemetryEmitsSpawned(cfg config.Config) bool {
 // It also returns the manager so the caller can wire Reconcile into the boot
 // sequence.
 func startSession(ctx context.Context, cfg config.Config, ghAuth githubAuthWiring, runtime runtimeselect.Runtime, store *sqlite.Store, lcm *lifecycle.Manager, artifactVersions *artifactversions.Capturer, messenger ports.AgentMessenger, telemetry ports.EventSink, notifications notificationSink, agents ports.AgentResolver, agentReadiness ports.AgentReadinessProvider, previewLifecycle sessionmanager.PreviewLifecycle, browserLifecycle sessionmanager.BrowserLifecycle, browserCapabilities sessionmanager.BrowserCapabilityIssuer, chat sessionmanager.ChatLauncher, reviewerRecoveryDone <-chan struct{}, defaults sessionmanager.SessionModeDefaults, tracker ports.Tracker, codexOperationGate ports.CodexOperationGate, reviewers *reviewer.Resolver, reviewRefresher reviewsvc.ThreadRefresher, log *slog.Logger) (*sessionsvc.Service, *reviewsvc.Service, sessionLifecycle, error) {
+	return startSessionWithReviewReceipts(ctx, cfg, ghAuth, runtime, store, lcm, artifactVersions, messenger, telemetry, notifications, agents, agentReadiness, previewLifecycle, browserLifecycle, browserCapabilities, chat, reviewerRecoveryDone, defaults, tracker, codexOperationGate, reviewers, reviewRefresher, nil, log)
+}
+
+func startSessionWithReviewReceipts(ctx context.Context, cfg config.Config, ghAuth githubAuthWiring, runtime runtimeselect.Runtime, store *sqlite.Store, lcm *lifecycle.Manager, artifactVersions *artifactversions.Capturer, messenger ports.AgentMessenger, telemetry ports.EventSink, notifications notificationSink, agents ports.AgentResolver, agentReadiness ports.AgentReadinessProvider, previewLifecycle sessionmanager.PreviewLifecycle, browserLifecycle sessionmanager.BrowserLifecycle, browserCapabilities sessionmanager.BrowserCapabilityIssuer, chat sessionmanager.ChatLauncher, reviewerRecoveryDone <-chan struct{}, defaults sessionmanager.SessionModeDefaults, tracker ports.Tracker, codexOperationGate ports.CodexOperationGate, reviewers *reviewer.Resolver, reviewRefresher reviewsvc.ThreadRefresher, trustedReceipts reviewcore.TrustedReceiptProvider, log *slog.Logger) (*sessionsvc.Service, *reviewsvc.Service, sessionLifecycle, error) {
 	gitWS, err := gitworktree.New(gitworktree.Options{
 		// Per-session worktrees live under the data dir, so a single AO_DATA_DIR
 		// override moves all durable per-user state together.
@@ -461,6 +465,7 @@ func startSession(ctx context.Context, cfg config.Config, ghAuth githubAuthWirin
 	}
 	reviewEvidence := reviewcore.NewGitReviewEvidenceStore(cfg.DataDir)
 	reviewPolicyProvider := reviewauthority.NewProvider(store, nil)
+	strictPilot := reviewauthority.NewPilot(reviewPolicyProvider, cfg.StrictFullReview, store, ghAuth.nativeReviewer != nil, trustedReceipts != nil)
 	reviewEngine := reviewcore.New(reviewcore.Deps{
 		// The manager's installer gate is bound after the installer is built.
 		HarnessUse:              mgr,
@@ -471,10 +476,11 @@ func startSession(ctx context.Context, cfg config.Config, ghAuth githubAuthWirin
 		WorkspaceRepos:          store,
 		Evidence:                reviewEvidence,
 		NativeReviewSubmissions: ghAuth.nativeReviewer != nil,
-		// No owner source selector is configured on this release, so normal
-		// automatic reviews stay legacy. The full-only path is ready for an
-		// explicitly approved selector without changing scheduler behavior.
-		FullReviewAdmission: reviewauthority.NewFullReviewPlanProvider(reviewPolicyProvider, nil),
+		// Daemon-owned bounded opt-in selector; default-off when disabled or
+		// paused, while keeping incremental selection off.
+		FullReviewAdmission:             reviewauthority.NewFullReviewPlanProvider(reviewPolicyProvider, strictPilot.Selector()),
+		StrictReviewInspector:           strictPilot,
+		AllowIncrementalReviewSelection: false,
 		Launcher: reviewcore.NewLauncher(reviewers, runtime, cfg.DataDir,
 			reviewcore.WithRunFilePath(cfg.RunFilePath),
 			reviewcore.WithAgentAuth(reviewerAgentAuth{readiness: agentReadiness}),
@@ -487,10 +493,14 @@ func startSession(ctx context.Context, cfg config.Config, ghAuth githubAuthWirin
 	reviewOpts := []reviewsvc.Option{
 		reviewsvc.WithReviewEvidenceStore(reviewEvidence),
 		reviewsvc.WithReviewPolicyRunProvider(reviewPolicyProvider),
+		reviewsvc.WithStrictPilot(strictPilot),
 		reviewsvc.WithTelemetry(telemetry),
 		reviewsvc.WithNotificationSink(notifications),
 		reviewsvc.WithCodexAccountOperationGate(codexOperationGate),
 		reviewsvc.WithProjectDefaults(cfg.ProjectDefaults),
+	}
+	if trustedReceipts != nil {
+		reviewOpts = append(reviewOpts, reviewsvc.WithTrustedReviewReceiptProvider(trustedReceipts))
 	}
 	if ghAuth.nativeReviewer != nil {
 		reviewOpts = append(reviewOpts, reviewsvc.WithNativeReviewSubmitter(ghAuth.nativeReviewer),

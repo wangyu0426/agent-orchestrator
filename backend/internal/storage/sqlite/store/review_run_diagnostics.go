@@ -170,9 +170,10 @@ func readDiagnosticLedger(ctx context.Context, db diagnosticQueryer, prURL strin
 	}
 	var revision int64
 	var holdActive, legacyHistoryUnknown int
-	err = db.QueryRowContext(ctx, `SELECT revision, hold_active, legacy_history_unknown
+	var holdReason string
+	err = db.QueryRowContext(ctx, `SELECT revision, hold_active, hold_reason, legacy_history_unknown
 		FROM pr_review_finding_ledger WHERE provider = ? AND host = ? AND repository = ? AND pr_number = ?`,
-		key.Provider, key.Host, key.Repository, key.Number).Scan(&revision, &holdActive, &legacyHistoryUnknown)
+		key.Provider, key.Host, key.Repository, key.Number).Scan(&revision, &holdActive, &holdReason, &legacyHistoryUnknown)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil, true, "no_structured_finding_ledger", nil
 	}
@@ -224,7 +225,7 @@ func readDiagnosticLedger(ctx context.Context, db diagnosticQueryer, prURL strin
 		historyLimit = outstandingFindings
 	}
 	ledger := &reviewledger.Ledger{
-		Revision: revision, HoldActive: holdActive != 0, LegacyHistoryUnknown: legacyHistoryUnknown != 0,
+		Revision: revision, HoldActive: holdActive != 0, HoldReason: holdReason, LegacyHistoryUnknown: legacyHistoryUnknown != 0,
 		FindingsTruncated: totalFindings > historyLimit,
 	}
 	return ledger, counts, ledger.LegacyHistoryUnknown, "", nil

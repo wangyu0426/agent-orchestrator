@@ -21,6 +21,7 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/requestscope"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 	reviewcore "github.com/aoagents/agent-orchestrator/backend/internal/review"
+	"github.com/aoagents/agent-orchestrator/backend/internal/reviewauthority"
 	"github.com/aoagents/agent-orchestrator/backend/internal/reviewcontract"
 	"github.com/aoagents/agent-orchestrator/backend/internal/service/githubreview"
 	reviewsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/review"
@@ -145,12 +146,16 @@ type SubmitReviewInput struct {
 
 // ReviewsController owns the session-scoped /reviews routes. A nil Svc returns 501.
 type ReviewsController struct {
-	Svc               reviewsvc.Manager
-	ReviewOwnerDigest [32]byte
+	Svc                     reviewsvc.Manager
+	ReviewOwnerDigest       [32]byte
+	ReviewPolicyOwnerDigest [32]byte
 }
 
 // Register mounts the review routes on the supplied router.
 func (c *ReviewsController) Register(r chi.Router) {
+	r.Get("/reviews/strict-pilot", c.strictPilotStatus)
+	r.Post("/reviews/strict-pilot/stop", c.stopStrictPilot)
+	r.Post("/reviews/strict-pilot/resume", c.resumeStrictPilot)
 	r.Post("/reviews/{reviewSessionID}/activity", c.activity)
 	r.Get("/sessions/{sessionId}/reviews", c.list)
 	r.Get("/sessions/{sessionId}/reviews/convergence", c.convergenceDiagnostics)
@@ -203,6 +208,81 @@ func (c *ReviewsController) authorizeRoundBudget(w http.ResponseWriter, r *http.
 		return
 	}
 	envelope.WriteJSON(w, http.StatusOK, AuthorizePRReviewRoundsResponse{Budget: budget})
+}
+
+type strictPilotManager interface {
+	StrictPilotSummary(context.Context) (domain.StrictPilotSummary, error)
+	StopStrictPilot(context.Context, string) (reviewauthority.StrictPilotControl, error)
+	ResumeStrictPilot(context.Context, string) (reviewauthority.StrictPilotControl, error)
+}
+
+func (c *ReviewsController) authorizeStrictPilotOwner(w http.ResponseWriter, r *http.Request) bool {
+	return authorizeReviewOwnerCapability(w, r, c.ReviewPolicyOwnerDigest, "strict review pilot control")
+}
+
+func (c *ReviewsController) strictPilotStatus(w http.ResponseWriter, r *http.Request) {
+	if c.Svc == nil {
+		apispec.NotImplemented(w, r, http.MethodGet, "/api/v1/reviews/strict-pilot")
+		return
+	}
+	if !c.authorizeStrictPilotOwner(w, r) {
+		return
+	}
+	mgr, ok := c.Svc.(strictPilotManager)
+	if !ok {
+		apispec.NotImplemented(w, r, http.MethodGet, "/api/v1/reviews/strict-pilot")
+		return
+	}
+	summary, err := mgr.StrictPilotSummary(r.Context())
+	if err != nil {
+		writeReviewAuthorityError(w, r, err)
+		return
+	}
+	envelope.WriteJSON(w, http.StatusOK, StrictPilotStatusResponse{Pilot: summary})
+}
+
+func (c *ReviewsController) stopStrictPilot(w http.ResponseWriter, r *http.Request) {
+	c.mutateStrictPilot(w, r, "/api/v1/reviews/strict-pilot/stop", func(mgr strictPilotManager, reason string) (reviewauthority.StrictPilotControl, error) {
+		return mgr.StopStrictPilot(r.Context(), reason)
+	})
+}
+
+func (c *ReviewsController) resumeStrictPilot(w http.ResponseWriter, r *http.Request) {
+	c.mutateStrictPilot(w, r, "/api/v1/reviews/strict-pilot/resume", func(mgr strictPilotManager, reason string) (reviewauthority.StrictPilotControl, error) {
+		return mgr.ResumeStrictPilot(r.Context(), reason)
+	})
+}
+
+func (c *ReviewsController) mutateStrictPilot(
+	w http.ResponseWriter,
+	r *http.Request,
+	path string,
+	do func(strictPilotManager, string) (reviewauthority.StrictPilotControl, error),
+) {
+	if c.Svc == nil {
+		apispec.NotImplemented(w, r, http.MethodPost, path)
+		return
+	}
+	if !c.authorizeStrictPilotOwner(w, r) {
+		return
+	}
+	mgr, ok := c.Svc.(strictPilotManager)
+	if !ok {
+		apispec.NotImplemented(w, r, http.MethodPost, path)
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 8192)
+	var in StrictPilotControlRequest
+	if err := decodeJSONStrict(r, &in); err != nil {
+		envelope.WriteAPIError(w, r, http.StatusBadRequest, "bad_request", "INVALID_JSON", "Invalid JSON body", nil)
+		return
+	}
+	control, err := do(mgr, in.AuthorizationReason)
+	if err != nil {
+		writeReviewAuthorityError(w, r, err)
+		return
+	}
+	envelope.WriteJSON(w, http.StatusOK, StrictPilotControlResponse{Control: control})
 }
 
 func (c *ReviewsController) activity(w http.ResponseWriter, r *http.Request) {

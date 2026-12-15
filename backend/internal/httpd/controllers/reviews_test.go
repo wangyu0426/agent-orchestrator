@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aoagents/agent-orchestrator/backend/internal/caller"
 	"github.com/aoagents/agent-orchestrator/backend/internal/config"
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/httpd"
@@ -71,6 +72,13 @@ type fakeReviewService struct {
 	diagnosticsPRURL  string
 	diagnosticsCursor string
 	diagnosticsLimit  int
+	pilotSummary      domain.StrictPilotSummary
+	pilotControl      reviewauthority.StrictPilotControl
+	pilotStopCalls    int
+	pilotResumeCalls  int
+	pilotStopReason   string
+	pilotResumeReason string
+	pilotErr          error
 }
 
 func (*fakeReviewService) RecoverChatReviewers(context.Context) error { return nil }
@@ -209,6 +217,39 @@ func (f *fakeReviewService) AuthorizePRReviewRounds(_ context.Context, workerID 
 	f.budgetAuthLimit = limit
 	f.budgetAuthReason = reason
 	return domain.AutoReviewRoundBudget{EffectiveLimit: 5, LatestAuthorizationReason: reason}, nil
+}
+
+func (f *fakeReviewService) StrictPilotSummary(context.Context) (domain.StrictPilotSummary, error) {
+	if f.pilotErr != nil {
+		return domain.StrictPilotSummary{}, f.pilotErr
+	}
+	return f.pilotSummary, nil
+}
+
+func (f *fakeReviewService) StopStrictPilot(_ context.Context, reason string) (reviewauthority.StrictPilotControl, error) {
+	f.pilotStopCalls++
+	f.pilotStopReason = reason
+	if f.pilotErr != nil {
+		return reviewauthority.StrictPilotControl{}, f.pilotErr
+	}
+	if strings.TrimSpace(reason) == "" {
+		return reviewauthority.StrictPilotControl{}, fmt.Errorf("%w: reason is required", reviewauthority.ErrInvalid)
+	}
+	f.pilotControl = reviewauthority.StrictPilotControl{EnrollmentPaused: true, Actor: "owner_capability", Reason: reason}
+	return f.pilotControl, nil
+}
+
+func (f *fakeReviewService) ResumeStrictPilot(_ context.Context, reason string) (reviewauthority.StrictPilotControl, error) {
+	f.pilotResumeCalls++
+	f.pilotResumeReason = reason
+	if f.pilotErr != nil {
+		return reviewauthority.StrictPilotControl{}, f.pilotErr
+	}
+	if strings.TrimSpace(reason) == "" {
+		return reviewauthority.StrictPilotControl{}, fmt.Errorf("%w: reason is required", reviewauthority.ErrInvalid)
+	}
+	f.pilotControl = reviewauthority.StrictPilotControl{EnrollmentPaused: false, Actor: "owner_capability", Reason: reason}
+	return f.pilotControl, nil
 }
 
 func newReviewTestServer(t *testing.T, svc reviewsvc.Manager) *httptest.Server {
@@ -896,5 +937,152 @@ func TestReviewsListIncludesEveryActiveReviewer(t *testing.T) {
 	body, _, _ = doRequest(t, empty, "GET", "/api/v1/sessions/mer-1/reviews", "")
 	if !strings.Contains(string(body), `"activeReviewers":[]`) {
 		t.Fatalf("body = %s, want an empty activeReviewers array, never null", body)
+	}
+}
+
+func TestReviewsStrictPilotEndpointsEnforceOwnerBoundaryAndReturnStatus(t *testing.T) {
+	const ownerToken = "strict-pilot-owner-capability-token-32ch"
+	svc := &fakeReviewService{
+		pilotSummary: domain.StrictPilotSummary{
+			Enabled:              true,
+			NativeTransportReady: true,
+			TrustedReceiptReady:  false,
+			QualificationNote:    "no authenticated trusted receipt producer is wired",
+			Cohort: []domain.StrictPilotCohortStatus{{
+				ProjectID:      "proj-1",
+				PRURL:          "https://github.com/acme/app/pull/10",
+				SourceID:       "owner-v1",
+				AuthorityState: "active",
+				PolicyRevision: "rev-1",
+			}},
+		},
+	}
+	digest := sha256.Sum256([]byte(ownerToken))
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	router := httpd.NewRouterWithControl(config.Config{}, log, nil, httpd.APIDeps{
+		Reviews:                 svc,
+		ReviewPolicyOwnerDigest: digest,
+	}, httpd.ControlDeps{})
+	srv := httptest.NewServer(router)
+	t.Cleanup(srv.Close)
+
+	doOwnerReq := func(method, path, body, token, callerID string) ([]byte, int) {
+		t.Helper()
+		req, err := http.NewRequest(method, srv.URL+path, strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		if callerID != "" {
+			req.Header.Set(caller.Header, callerID)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		raw, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw, resp.StatusCode
+	}
+
+	// Missing, wrong, and worker-caller requests must all fail closed.
+	for _, tc := range []struct {
+		name   string
+		method string
+		path   string
+		body   string
+		token  string
+		caller string
+		code   string
+		status int
+	}{
+		{"missing token get", http.MethodGet, "/api/v1/reviews/strict-pilot", "", "", "", "REVIEW_POLICY_OWNER_REQUIRED", http.StatusForbidden},
+		{"wrong token stop", http.MethodPost, "/api/v1/reviews/strict-pilot/stop", `{"authorizationReason":"pause"}`, "wrong", "", "REVIEW_POLICY_OWNER_REQUIRED", http.StatusForbidden},
+		{"managed caller stop", http.MethodPost, "/api/v1/reviews/strict-pilot/stop", `{"authorizationReason":"pause"}`, ownerToken, "worker-1", "REVIEW_POLICY_OWNER_REQUIRED", http.StatusForbidden},
+		{"blank reason stop", http.MethodPost, "/api/v1/reviews/strict-pilot/stop", `{"authorizationReason":" "}`, ownerToken, "", "INVALID_REVIEW_POLICY", http.StatusBadRequest},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body, status := doOwnerReq(tc.method, tc.path, tc.body, tc.token, tc.caller)
+			assertErrorCode(t, body, status, tc.status, tc.code)
+		})
+	}
+
+	// LAN scope must be rejected even with a valid token.
+	lanReq := httptest.NewRequest(http.MethodPost, "/api/v1/reviews/strict-pilot/stop", strings.NewReader(`{"authorizationReason":"pause"}`))
+	lanReq.Header.Set("Authorization", "Bearer "+ownerToken)
+	lanReq.Header.Set("Content-Type", "application/json")
+	lanReq = lanReq.WithContext(requestscope.WithLAN(lanReq.Context()))
+	lanRec := httptest.NewRecorder()
+	router.ServeHTTP(lanRec, lanReq)
+	assertErrorCode(t, lanRec.Body.Bytes(), lanRec.Code, http.StatusForbidden, "LOOPBACK_ONLY")
+
+	// Authorized owner GET status, POST stop, POST resume.
+	raw, status := doOwnerReq(http.MethodGet, "/api/v1/reviews/strict-pilot", "", ownerToken, "")
+	if status != http.StatusOK {
+		t.Fatalf("GET strict-pilot status = %d body=%s", status, raw)
+	}
+	var gotStatus controllers.StrictPilotStatusResponse
+	mustJSON(t, raw, &gotStatus)
+	if !gotStatus.Pilot.Enabled || gotStatus.Pilot.IncrementalEnabled || len(gotStatus.Pilot.Cohort) != 1 || gotStatus.Pilot.Cohort[0].SourceID != "owner-v1" {
+		t.Fatalf("strict pilot status = %+v", gotStatus)
+	}
+
+	raw, status = doOwnerReq(http.MethodPost, "/api/v1/reviews/strict-pilot/stop", `{"authorizationReason":"eval pause"}`, ownerToken, "")
+	if status != http.StatusOK {
+		t.Fatalf("POST strict-pilot/stop status = %d body=%s", status, raw)
+	}
+	var gotCtrl controllers.StrictPilotControlResponse
+	mustJSON(t, raw, &gotCtrl)
+	if !gotCtrl.Control.EnrollmentPaused || svc.pilotStopCalls != 2 || svc.pilotStopReason != "eval pause" {
+		t.Fatalf("stop control = %+v svc calls=%d", gotCtrl, svc.pilotStopCalls)
+	}
+
+	raw, status = doOwnerReq(http.MethodPost, "/api/v1/reviews/strict-pilot/resume", `{"authorizationReason":"eval resume"}`, ownerToken, "")
+	if status != http.StatusOK {
+		t.Fatalf("POST strict-pilot/resume status = %d body=%s", status, raw)
+	}
+	mustJSON(t, raw, &gotCtrl)
+	if gotCtrl.Control.EnrollmentPaused || svc.pilotResumeCalls != 1 || svc.pilotResumeReason != "eval resume" {
+		t.Fatalf("resume control = %+v svc calls=%d", gotCtrl, svc.pilotResumeCalls)
+	}
+}
+
+func TestReviewsListIncludesStrictReviewStatus(t *testing.T) {
+	svc := &fakeReviewService{
+		list: reviewcore.SessionReviews{
+			Reviews: []reviewcore.PRReviewState{{
+				PRURL:     "https://github.com/acme/app/pull/10",
+				PRNumber:  10,
+				TargetSHA: "abc",
+				Status:    reviewcore.ReviewStateNeedsReview,
+				StrictReview: &domain.StrictReviewStatus{
+					Enrolled:                  true,
+					EnrollmentState:           "enrolled",
+					EffectiveMode:             "strict_full",
+					SourceID:                  "owner-v1",
+					PolicyRevision:            "rev-1",
+					TrustedReceiptSourceReady: false,
+					IncrementalEnabled:        false,
+				},
+			}},
+		},
+	}
+	srv := newReviewTestServer(t, svc)
+	body, status, _ := doRequest(t, srv, http.MethodGet, "/api/v1/sessions/mer-1/reviews", "")
+	if status != http.StatusOK {
+		t.Fatalf("status = %d body=%s", status, body)
+	}
+	var got controllers.ListReviewsResponse
+	mustJSON(t, body, &got)
+	if len(got.Reviews) != 1 || got.Reviews[0].StrictReview == nil || got.Reviews[0].StrictReview.EffectiveMode != "strict_full" {
+		t.Fatalf("reviews strict status = %+v", got.Reviews)
 	}
 }

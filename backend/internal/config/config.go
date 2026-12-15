@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+	"github.com/aoagents/agent-orchestrator/backend/internal/reviewauthority"
 	"github.com/aoagents/agent-orchestrator/backend/internal/structuredreview"
 	"github.com/aoagents/agent-orchestrator/backend/internal/workerquota"
 )
@@ -280,6 +281,9 @@ type Config struct {
 	// StructuredReview controls opt-in parsing and authorization of structured
 	// AO-REVIEW review-body decisions on submitted COMMENTED reviews.
 	StructuredReview structuredreview.Policy
+	// StrictFullReview controls bounded, default-off owner-selected pilot
+	// activation for strict full-input automatic review.
+	StrictFullReview reviewauthority.StrictPilotConfig
 	// ProjectDefaults holds daemon-wide default settings inherited by projects
 	// when per-project config leaves the corresponding field unset.
 	ProjectDefaults domain.ProjectDefaults
@@ -746,6 +750,12 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 	cfg.StructuredReview = srPolicy
+
+	strictPilot, err := loadStrictFullReviewPilot()
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.StrictFullReview = strictPilot
 
 	projectDefaults, err := loadProjectDefaults()
 	if err != nil {

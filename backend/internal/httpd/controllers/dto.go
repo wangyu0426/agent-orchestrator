@@ -4582,6 +4582,24 @@ type AuthorizePRReviewRoundsResponse struct {
 	Budget domain.AutoReviewRoundBudget `json:"budget"`
 }
 
+// StrictPilotControlRequest stops or resumes new strict full-review pilot
+// enrollment on the daemon.
+type StrictPilotControlRequest struct {
+	AuthorizationReason string `json:"authorizationReason" required:"true"`
+}
+
+// StrictPilotStatusResponse returns daemon-level strict pilot enrollment,
+// transport readiness, and cohort authority status.
+type StrictPilotStatusResponse struct {
+	Pilot domain.StrictPilotSummary `json:"pilot"`
+}
+
+// StrictPilotControlResponse returns the updated durable strict pilot
+// enrollment stop/resume state.
+type StrictPilotControlResponse struct {
+	Control reviewauthority.StrictPilotControl `json:"control"`
+}
+
 // MobileDeviceResponse is one row of the device list: a device with its own token,
 // a phone on the pairing password, or the account's devices.
 type MobileDeviceResponse struct {

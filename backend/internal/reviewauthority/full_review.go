@@ -29,28 +29,40 @@ func NewFullReviewPlanProvider(owner *Provider, selector FullReviewSourceSelecto
 	return &fullReviewAdmission{owner: owner, selector: selector}
 }
 
+func (p *fullReviewAdmission) SelectedSource(ctx context.Context, projectID, prURL string) (string, bool, error) {
+	if p == nil || p.selector == nil {
+		return "", false, nil
+	}
+	return p.selector(ctx, projectID, prURL)
+}
+
 func (p *fullReviewAdmission) Prepare(ctx context.Context, projectID string, run domain.ReviewRun, ledger reviewledger.Ledger) (reviewcontract.RunAuthority, bool, error) {
 	if p == nil || p.selector == nil {
 		return reviewcontract.RunAuthority{}, false, nil
 	}
-	if run.TriggerSource != domain.ReviewTriggerAuto || run.EvidencePlan == nil ||
-		!run.EvidencePlan.MatchesRun(run) || run.EvidencePlan.Provider != "github" {
+	if run.TriggerSource != domain.ReviewTriggerAuto {
 		return reviewcontract.RunAuthority{}, false, nil
 	}
 	sourceID, selected, err := p.selector(ctx, projectID, run.PRURL)
 	if err != nil || !selected {
 		return reviewcontract.RunAuthority{}, selected, err
 	}
+	if run.EvidencePlan == nil || !run.EvidencePlan.MatchesRun(run) || run.EvidencePlan.Provider != "github" {
+		return reviewcontract.RunAuthority{}, true, fmt.Errorf("%w: strict full review requires a matching GitHub immutable evidence plan", ErrInvalid)
+	}
 	if p.owner == nil || projectID == "" || sourceID == "" {
-		return reviewcontract.RunAuthority{}, false, errors.New("full review admission requires an owner policy source")
+		return reviewcontract.RunAuthority{}, true, errors.New("full review admission requires an owner policy source")
 	}
 	revision, err := p.owner.Resolve(ctx, projectID, sourceID)
 	if err != nil {
-		return reviewcontract.RunAuthority{}, false, fmt.Errorf("resolve owner review policy: %w", err)
+		return reviewcontract.RunAuthority{}, true, fmt.Errorf("resolve owner review policy: %w", err)
+	}
+	if len(revision.Policy.Acceptance) == 0 {
+		return reviewcontract.RunAuthority{}, true, fmt.Errorf("%w: owner policy does not define immutable acceptance clauses", ErrInvalid)
 	}
 	prior := reviewledger.PriorAuthority(ledger)
 	if err := reviewledger.ValidatePriorAuthority(ledger, prior); err != nil {
-		return reviewcontract.RunAuthority{}, false, err
+		return reviewcontract.RunAuthority{}, true, err
 	}
 	authority := reviewcontract.RunAuthority{
 		Mode: reviewcontract.RunModeStrict, RunID: run.ID, TargetSHA: run.TargetSHA,
@@ -58,7 +70,7 @@ func (p *fullReviewAdmission) Prepare(ctx context.Context, projectID string, run
 		RequiredCoverage: fullCoverageUnits(revision.Policy), PriorFindings: prior,
 	}
 	if len(authority.RequiredCoverage) == 0 {
-		return reviewcontract.RunAuthority{}, false, fmt.Errorf("%w: owner policy does not define full-review coverage", ErrInvalid)
+		return reviewcontract.RunAuthority{}, true, fmt.Errorf("%w: owner policy does not define full-review coverage", ErrInvalid)
 	}
 	return authority, true, nil
 }
