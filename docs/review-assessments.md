@@ -174,6 +174,11 @@ qualification results or universal acceptance criteria.
 
 ## Contract source
 
+The #244 comparative qualification records the available AO #92/#117 joins,
+synthetic-only outcomes, remaining evidence gaps, and a minimal collection
+proposal in [`review-qualification.md`](review-qualification.md). It does not
+authorize a cohort, live reviewer, or rollout.
+
 The typed schema lives in `backend/internal/reviewcontract`; request and response
 shapes live in `backend/internal/httpd/controllers/reviews.go`, and named schema
 registration lives in `backend/internal/httpd/apispec/specgen/build.go`. Run
