@@ -117,13 +117,7 @@ func getReviewRunDiagnostics(ctx context.Context, db diagnosticQueryer, run doma
 	var assessment *reviewcontract.Assessment
 	assessmentMissingReason := ""
 	if !found {
-		assessmentMissingReason, err = readDiagnosticMissingReason(ctx, db, run.ID)
-		if err != nil {
-			return domain.ReviewRunDiagnostics{}, err
-		}
-		if assessmentMissingReason == "" {
-			assessmentMissingReason = "no_persisted_assessment"
-		}
+		assessmentMissingReason = "no_persisted_assessment"
 	} else if len(assessmentJSON) > maxDiagnosticAssessmentBytes {
 		assessmentMissingReason = "assessment_exceeds_diagnostic_limit"
 	} else {
@@ -270,6 +264,7 @@ func readDiagnosticMissingReason(ctx context.Context, db diagnosticQueryer, runI
 func readDiagnosticTransitions(ctx context.Context, db diagnosticQueryer, runID string) ([]reviewledger.DiagnosticTransition, error) {
 	rows, err := db.QueryContext(ctx, `SELECT transition, to_state, COUNT(*)
 		FROM pr_review_finding_transition WHERE run_id = ?
+			AND transition IN ('new', 'retained', 'resolved', 'reopened', 'advisory', 'held', 'confirmed', 'rejected', 'deferred')
 		GROUP BY transition, to_state ORDER BY transition, to_state LIMIT 128`, runID)
 	if err != nil {
 		return nil, fmt.Errorf("read review finding transition counts: %w", err)

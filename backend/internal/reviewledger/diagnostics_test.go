@@ -36,6 +36,8 @@ func TestBuildDiagnosticsIsDeterministicAndRetainsConvergenceFacts(t *testing.T)
 			{Kind: "resolved", ToState: string(StateResolved), Count: 1},
 			{Kind: "reopened", ToState: string(StateOpen), Count: 1},
 			{Kind: "held", ToState: string(StateHeld), Count: 1},
+			{Kind: "assessment", ToState: "held", Count: 1},
+			{Kind: "owner_request", ToState: "held", Count: 1},
 		},
 		UsageState: "missing", UsageMissingReason: "reviewer_run_usage_not_joined",
 	}

@@ -127,6 +127,10 @@ func BuildDiagnostics(in DiagnosticsInput) domain.ReviewRunDiagnostics {
 			out.Transitions.Resolved += transition.Count
 		case "reopened":
 			out.Transitions.Reopened += transition.Count
+		case "retained", "advisory", "held", "confirmed", "rejected", "deferred":
+			// These are finding transitions, but not new/resolved/reopened counts.
+		default:
+			continue
 		}
 		incrementFindingState(&out.TransitionStates, FindingState(transition.ToState), transition.Count)
 	}

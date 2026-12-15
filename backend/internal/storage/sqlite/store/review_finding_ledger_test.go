@@ -590,6 +590,10 @@ func TestHeldFindingSurvivesStoreRestartWithoutVerdictDebit(t *testing.T) {
 	if err != nil || !ok || storedRun.Verdict != domain.VerdictNone {
 		t.Fatalf("held run=%+v ok=%v err=%v", storedRun, ok, err)
 	}
+	diagnostics, err := s.GetReviewRunDiagnostics(ctx, storedRun)
+	if err != nil || diagnostics.TransitionStates.Held != 1 || diagnostics.Transitions.New != 1 {
+		t.Fatalf("held finding transition diagnostics = %+v err=%v", diagnostics, err)
+	}
 	budget, err := s.GetAutoReviewRoundBudget(ctx, fixture.run.PRURL, fixture.run.TargetSHA, 3, "global")
 	if err != nil || budget.RoundsUsed != 0 {
 		t.Fatalf("hold spent a verdict round: %+v err=%v", budget, err)
@@ -1050,6 +1054,14 @@ func TestLegacyAutomaticVerdictRecordsExplicitShadowMissingness(t *testing.T) {
 	}
 	if version != 1 || kind != "missing" || reason != "no_server_selected_full_plan" {
 		t.Fatalf("legacy shadow record version=%d kind=%q reason=%q", version, kind, reason)
+	}
+	run, found, err := s.GetReviewRun(ctx, fixture.run.ID)
+	if err != nil || !found {
+		t.Fatalf("get legacy run for diagnostics: found=%v err=%v", found, err)
+	}
+	diagnostics, err := s.GetReviewRunDiagnostics(ctx, run)
+	if err != nil || diagnostics.AssessmentReason != "no_persisted_assessment" || diagnostics.PlanMissingReason != reason {
+		t.Fatalf("legacy missingness diagnostics = %+v err=%v", diagnostics, err)
 	}
 }
 
