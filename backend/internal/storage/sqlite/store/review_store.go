@@ -331,6 +331,9 @@ func (s *Store) UpdateReviewRunResult(ctx context.Context, id string, status dom
 		}
 		updated = true
 		run.Status, run.Verdict = status, verdict
+		if err := persistReviewPlanOutcomeTx(ctx, tx, run, unqualifiedPlanOutcome(status)); err != nil {
+			return err
+		}
 		return recordAutomaticReviewVerdictTx(ctx, tx, run, status, verdict)
 	})
 	return updated, err
@@ -398,6 +401,9 @@ func (s *Store) UpdateReviewRunOutcome(ctx context.Context, id string, status do
 		}
 		updated = true
 		run.Status, run.Verdict = status, verdict
+		if err := persistReviewPlanOutcomeTx(ctx, tx, run, unqualifiedPlanOutcome(status)); err != nil {
+			return err
+		}
 		return recordAutomaticReviewVerdictTx(ctx, tx, run, status, verdict)
 	})
 	return updated, err
@@ -410,11 +416,17 @@ func (s *Store) SupersedeStaleRunningReviewRuns(ctx context.Context, sessionID d
 	defer s.writeMu.Unlock()
 	var count int64
 	err := s.reviewBudgetTx(ctx, "supersede stale review runs", func(tx *sql.Tx, q *gen.Queries) error {
-		var err error
+		ids, err := reviewRunIDsTx(ctx, tx, `SELECT id FROM review_run WHERE session_id = ? AND pr_url = ? AND target_sha != ? AND status = 'running' AND verdict = '' AND github_review_request_fingerprint = ''`, sessionID, prURL, targetSHA)
+		if err != nil {
+			return fmt.Errorf("find superseded review runs: %w", err)
+		}
 		count, err = q.SupersedeStaleRunningReviewRuns(ctx, gen.SupersedeStaleRunningReviewRunsParams{
 			Body: body, SessionID: sessionID, PRURL: prURL, TargetSha: targetSHA,
 		})
 		if err != nil || count == 0 {
+			return err
+		}
+		if err := persistReviewPlanOutcomesForRunsTx(ctx, tx, q, ids, domain.ReviewRunFailed); err != nil {
 			return err
 		}
 		return clearInactiveAutomaticReviewReservationsTx(ctx, tx)
@@ -429,11 +441,17 @@ func (s *Store) CancelRunningReviewRunsBySession(ctx context.Context, sessionID 
 	defer s.writeMu.Unlock()
 	var count int64
 	err := s.reviewBudgetTx(ctx, "cancel running review runs", func(tx *sql.Tx, q *gen.Queries) error {
-		var err error
+		ids, err := reviewRunIDsTx(ctx, tx, `SELECT id FROM review_run WHERE session_id = ? AND status = 'running' AND verdict = '' AND github_review_request_fingerprint = ''`, sessionID)
+		if err != nil {
+			return fmt.Errorf("find cancelled review runs: %w", err)
+		}
 		count, err = q.CancelRunningReviewRunsBySession(ctx, gen.CancelRunningReviewRunsBySessionParams{
 			Body: body, SessionID: sessionID,
 		})
 		if err != nil || count == 0 {
+			return err
+		}
+		if err := persistReviewPlanOutcomesForRunsTx(ctx, tx, q, ids, domain.ReviewRunCancelled); err != nil {
 			return err
 		}
 		return clearInactiveAutomaticReviewReservationsTx(ctx, tx)
@@ -448,11 +466,17 @@ func (s *Store) CancelRunningReviewRunsBySessionAndHarness(ctx context.Context, 
 	defer s.writeMu.Unlock()
 	var count int64
 	err := s.reviewBudgetTx(ctx, "cancel running review runs by harness", func(tx *sql.Tx, q *gen.Queries) error {
-		var err error
+		ids, err := reviewRunIDsTx(ctx, tx, `SELECT id FROM review_run WHERE session_id = ? AND harness = ? AND status = 'running' AND verdict = '' AND github_review_request_fingerprint = ''`, sessionID, harness)
+		if err != nil {
+			return fmt.Errorf("find cancelled review runs: %w", err)
+		}
 		count, err = q.CancelRunningReviewRunsBySessionAndHarness(ctx, gen.CancelRunningReviewRunsBySessionAndHarnessParams{
 			Body: body, SessionID: sessionID, Harness: harness,
 		})
 		if err != nil || count == 0 {
+			return err
+		}
+		if err := persistReviewPlanOutcomesForRunsTx(ctx, tx, q, ids, domain.ReviewRunCancelled); err != nil {
 			return err
 		}
 		return clearInactiveAutomaticReviewReservationsTx(ctx, tx)
@@ -671,8 +695,9 @@ func reviewRunFromRow(r gen.ReviewRun) domain.ReviewRun {
 		var envelope strictEvidence
 		raw := []byte(r.ReviewEvidenceJson)
 		if json.Unmarshal(raw, &envelope) == nil {
-			if envelope.StrictPlanDigest != "" {
-				run.StrictPlanDigest, run.EvidencePlan = envelope.StrictPlanDigest, envelope.Plan
+			if envelope.Plan != nil || envelope.ReviewPlan != nil || envelope.StrictPlanDigest != "" {
+				run.EvidencePlan, run.ReviewPlan = envelope.Plan, envelope.ReviewPlan
+				run.StrictPlanDigest = envelope.StrictPlanDigest
 				run.AssessmentAuthority = envelope.Authority
 			} else {
 				var plan domain.ReviewEvidencePlan

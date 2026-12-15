@@ -2,6 +2,7 @@ package review
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -63,6 +64,30 @@ func TestGitReviewEvidencePinsObjectsAcrossWorkerAndBaseMovement(t *testing.T) {
 	}
 	if plan.BaseSHA != repo.base || plan.MergeBaseSHA != repo.base || plan.TargetSHA != repo.target {
 		t.Fatalf("persisted plan changed after refs moved: %+v", plan)
+	}
+}
+
+func TestGitReviewEvidenceChecksBaselineAncestryAndMissingObjects(t *testing.T) {
+	repo := createEvidenceRepo(t, filepath.Join(t.TempDir(), "repo"), "https://github.com/acme/widget.git", "src.go")
+	store := newTestGitReviewEvidenceStore(t)
+	request := evidenceRequest(repo, "run-ancestry", "https://github.com/acme/widget/pull/41", "acme/widget")
+	plan, err := store.Capture(context.Background(), request)
+	if err != nil {
+		t.Fatalf("Capture: %v", err)
+	}
+	if ancestor, err := store.IsAncestor(context.Background(), repo.path, plan, repo.base); err != nil || !ancestor {
+		t.Fatalf("base ancestry = %v err=%v; want true", ancestor, err)
+	}
+
+	gitEvidence(t, repo.path, "switch", "-c", "unrelated", repo.base)
+	writeEvidenceFile(t, repo.path, "unrelated.go", "unrelated history\n")
+	unrelated := commitEvidenceTree(t, repo.path, "unrelated commit")
+	gitEvidence(t, repo.path, "switch", "feature")
+	if ancestor, err := store.IsAncestor(context.Background(), repo.path, plan, unrelated); err != nil || ancestor {
+		t.Fatalf("unrelated ancestry = %v err=%v; want false", ancestor, err)
+	}
+	if _, err := store.IsAncestor(context.Background(), repo.path, plan, strings.Repeat("f", 40)); !errors.Is(err, errReviewEvidenceObjectUnavailable) {
+		t.Fatalf("missing baseline object error = %v; want missing-object failure", err)
 	}
 }
 

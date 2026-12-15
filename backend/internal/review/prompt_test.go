@@ -110,6 +110,28 @@ func TestNativeReviewPromptRoutesOnlyStructuredAOResult(t *testing.T) {
 	}
 }
 
+func TestReviewPromptIncludesDurableFullFallbackPlan(t *testing.T) {
+	task := reviewTaskFixture("fallback-run", "https://github.com/o/r/pull/1", "head-2", 1)
+	task.ReviewPlan = &domain.ReviewPlan{
+		Version: 1, Mode: domain.ReviewPlanModeFullFallback, BaselineRunID: "baseline-run", BaselineSHA: "head-1",
+		BaseSHA: "base", MergeBaseSHA: "merge-base", TargetSHA: "head-2", PolicyHash: "policy-1",
+		FallbackReason: "incremental_selection_disabled", CoverageOutcome: domain.ReviewPlanCoveragePending,
+	}
+	launch := launchSpec()
+	launch.NativeReviewSubmission = true
+	launch.ReviewQueue = []ports.ReviewTask{task}
+	prompt, _ := reviewTexts(launch)
+	for _, want := range []string{
+		"AO review plan: mode full_fallback; fallback reason incremental_selection_disabled; baseline run baseline-run at head-1; policy hash policy-1; coverage outcome pending.",
+		"Inspect the complete pinned merge-base-to-target diff.",
+		"thread resolution or absence is not proof of repair",
+	} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("prompt missing %q:\n%s", want, prompt)
+		}
+	}
+}
+
 func TestStrictAssessmentContextUsesStructuredTransportAndIsIncludedInPrompt(t *testing.T) {
 	task := reviewTaskFixture("strict-run", "https://github.com/o/r/pull/1", "sha1", 1)
 	task.AssessmentContext = &reviewcontract.AssessmentContext{

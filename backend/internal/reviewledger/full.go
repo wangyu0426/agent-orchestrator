@@ -87,10 +87,23 @@ type FullDecision struct {
 	InitialIDs []string
 }
 
-// FullPlanDigest binds the server-issued full coverage plan before launch.
+// FullPlanDigest binds the server-issued full coverage plan before launch. The
+// plan's eventual coverage outcome is excluded because it is an atomic result
+// recorded after this immutable launch authority has been used.
 func FullPlanDigest(in CommitInput) string {
 	authority := in.Authority
 	authority.PlanDigest = ""
+	if in.Run.ReviewPlan != nil {
+		plan := *in.Run.ReviewPlan
+		plan.CoverageOutcome = ""
+		return c.TextDigest(marshalString(struct {
+			Scope              string
+			Evidence           *domain.ReviewEvidencePlan
+			ReviewPlan         domain.ReviewPlan
+			Authority          c.RunAuthority
+			Revision, Coverage int64
+		}{"full", in.Run.EvidencePlan, plan, authority, in.ExpectedRevision, in.CoverageRevision}))
+	}
 	return c.TextDigest(marshalString(struct {
 		Scope              string
 		Evidence           *domain.ReviewEvidencePlan

@@ -174,9 +174,10 @@ type ReviewInvocation struct {
 
 // ReviewTask is one PR/run in a multi-PR review trigger queue.
 type ReviewTask struct {
-	RunID     string
-	PRURL     string
-	TargetSHA string
+	RunID      string
+	PRURL      string
+	TargetSHA  string
+	ReviewPlan *domain.ReviewPlan
 	// Evidence carries the immutable source snapshot selected for this run.
 	Evidence domain.ReviewEvidencePlan
 	// AssessmentContext is present only when the server selected strict mode for

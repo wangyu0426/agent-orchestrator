@@ -12,6 +12,7 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path"
 	"path/filepath"
 	"sort"
@@ -23,6 +24,8 @@ import (
 )
 
 const reviewEvidenceVersion = 1
+
+var errReviewEvidenceObjectUnavailable = errors.New("review evidence: ancestry commit object unavailable")
 
 // GitReviewEvidenceStore captures Git objects into AO-owned, content-addressed
 // files and exposes a separate read-only directory to each reviewer. It never
@@ -199,6 +202,68 @@ func (s *GitReviewEvidenceStore) Resolve(ctx context.Context, plan domain.Review
 		return EvidenceView{}, err
 	}
 	return EvidenceView{WorkspacePath: snapshotPath, PatchPath: patchPath}, nil
+}
+
+// IsAncestor checks commit reachability in the registered repository that
+// produced the current evidence plan. Unknown paths or unavailable objects are
+// errors so callers can choose a full review.
+func (s *GitReviewEvidenceStore) IsAncestor(ctx context.Context, workspaceRoot string, plan domain.ReviewEvidencePlan, ancestorSHA string) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if strings.TrimSpace(workspaceRoot) == "" || !validGitOID(ancestorSHA) || !validGitOID(plan.TargetSHA) {
+		return false, errors.New("review evidence: ancestry check requires a workspace and full commit ids")
+	}
+	relative := filepath.Clean(filepath.FromSlash(plan.WorkspaceRepositoryPath))
+	if relative != "." && (filepath.IsAbs(relative) || relative == ".." || strings.HasPrefix(relative, ".."+string(filepath.Separator))) {
+		return false, errors.New("review evidence: ancestry repository path escapes the workspace")
+	}
+	workspace, err := filepath.Abs(workspaceRoot)
+	if err != nil {
+		return false, fmt.Errorf("review evidence: resolve ancestry workspace: %w", err)
+	}
+	repository := workspace
+	if relative != "." {
+		repository = filepath.Join(workspace, relative)
+	}
+	actualRoot, err := gitText(ctx, repository, "rev-parse", "--show-toplevel")
+	if err != nil {
+		return false, fmt.Errorf("review evidence: resolve ancestry repository: %w", err)
+	}
+	actualRoot, err = filepath.Abs(actualRoot)
+	if err != nil {
+		return false, fmt.Errorf("review evidence: resolve ancestry repository path: %w", err)
+	}
+	expectedRoot, err := filepath.Abs(repository)
+	if err != nil {
+		return false, fmt.Errorf("review evidence: resolve expected ancestry repository path: %w", err)
+	}
+	if resolved, resolveErr := filepath.EvalSymlinks(actualRoot); resolveErr == nil {
+		actualRoot = resolved
+	}
+	if resolved, resolveErr := filepath.EvalSymlinks(expectedRoot); resolveErr == nil {
+		expectedRoot = resolved
+	}
+	if !sameReviewPath(actualRoot, expectedRoot) {
+		return false, errors.New("review evidence: ancestry repository does not match the pinned workspace path")
+	}
+	for _, oid := range []string{ancestorSHA, plan.TargetSHA} {
+		if _, err := gitText(ctx, actualRoot, "cat-file", "-e", oid+"^{commit}"); err != nil {
+			return false, fmt.Errorf("%w: %s: %w", errReviewEvidenceObjectUnavailable, oid, err)
+		}
+	}
+	cmd := aoprocess.CommandContext(ctx, "git", "-C", actualRoot, "merge-base", "--is-ancestor", ancestorSHA, plan.TargetSHA)
+	cmd.Env = reviewGitEnv()
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
+			return false, nil
+		}
+		return false, fmt.Errorf("review evidence: verify baseline ancestry: %w", errors.Join(err, gitStderr(stderr)))
+	}
+	return true, nil
 }
 
 func (s *GitReviewEvidenceStore) evidenceDir(id string) string {

@@ -19,15 +19,21 @@ type strictEvidence struct {
 	StrictPlanDigest         string                       `json:"strictPlanDigest"`
 	StrictAuthorityPinDigest string                       `json:"strictAuthorityPinDigest,omitempty"`
 	Plan                     *domain.ReviewEvidencePlan   `json:"fullEvidence"`
+	ReviewPlan               *domain.ReviewPlan           `json:"reviewPlan,omitempty"`
 	Authority                *reviewcontract.RunAuthority `json:"assessmentAuthority,omitempty"`
 }
 
 func reviewEvidenceJSON(run domain.ReviewRun) (string, error) {
 	if run.EvidencePlan == nil {
-		if run.StrictPlanDigest != "" || run.AssessmentAuthority != nil {
+		if run.StrictPlanDigest != "" || run.AssessmentAuthority != nil || run.ReviewPlan != nil {
 			return "", fmt.Errorf("strict review run %s has no immutable evidence plan", run.ID)
 		}
 		return "", nil
+	}
+	if run.ReviewPlan != nil {
+		if err := validateReviewPlan(run); err != nil {
+			return "", err
+		}
 	}
 	var value any = run.EvidencePlan
 	if authority := run.AssessmentAuthority; authority != nil {
@@ -38,18 +44,135 @@ func reviewEvidenceJSON(run domain.ReviewRun) (string, error) {
 		if !run.EvidencePlan.MatchesRun(run) {
 			return "", fmt.Errorf("strict review run %s has a mismatched immutable evidence plan", run.ID)
 		}
-		value = strictEvidence{StrictPlanDigest: run.StrictPlanDigest, Plan: run.EvidencePlan, Authority: authority}
+		value = strictEvidence{StrictPlanDigest: run.StrictPlanDigest, Plan: run.EvidencePlan, ReviewPlan: run.ReviewPlan, Authority: authority}
 	} else if run.StrictPlanDigest != "" {
 		// Keep the pre-assessment strict evidence envelope readable for
 		// existing qualifier flows. New typed ingress requires persisted
 		// AssessmentAuthority and fails closed when it is absent.
-		value = strictEvidence{StrictPlanDigest: run.StrictPlanDigest, Plan: run.EvidencePlan}
+		value = strictEvidence{StrictPlanDigest: run.StrictPlanDigest, Plan: run.EvidencePlan, ReviewPlan: run.ReviewPlan}
+	} else if run.ReviewPlan != nil {
+		value = strictEvidence{Plan: run.EvidencePlan, ReviewPlan: run.ReviewPlan}
 	}
 	encoded, err := json.Marshal(value)
 	if err != nil {
 		return "", fmt.Errorf("encode review evidence for run %s: %w", run.ID, err)
 	}
 	return string(encoded), nil
+}
+
+func validateReviewPlan(run domain.ReviewRun) error {
+	plan, evidence := run.ReviewPlan, run.EvidencePlan
+	if plan == nil || evidence == nil || plan.Version != 1 || plan.Mode == "" ||
+		plan.BaseSHA != evidence.BaseSHA || plan.MergeBaseSHA != evidence.MergeBaseSHA || plan.TargetSHA != evidence.TargetSHA ||
+		plan.CoverageOutcome == "" || !evidence.MatchesRun(run) ||
+		(plan.BaselineRunID == "") != (plan.BaselineSHA == "") {
+		return fmt.Errorf("review run %s has an incomplete review plan", run.ID)
+	}
+	switch plan.Mode {
+	case domain.ReviewPlanModeFull:
+		if plan.FallbackReason != "" {
+			return fmt.Errorf("review run %s has a fallback reason for a full plan", run.ID)
+		}
+	case domain.ReviewPlanModeIncremental:
+		if plan.BaselineRunID == "" || plan.BaselineSHA == "" || plan.FallbackReason != "" {
+			return fmt.Errorf("review run %s has an incomplete incremental plan", run.ID)
+		}
+	case domain.ReviewPlanModeFullFallback:
+		if plan.FallbackReason == "" {
+			return fmt.Errorf("review run %s has no full-fallback reason", run.ID)
+		}
+	default:
+		return fmt.Errorf("review run %s has an unknown review-plan mode", run.ID)
+	}
+	switch plan.CoverageOutcome {
+	case domain.ReviewPlanCoveragePending, domain.ReviewPlanCoverageComplete, domain.ReviewPlanCoverageHeld,
+		domain.ReviewPlanCoverageUnqualified, domain.ReviewPlanCoverageFailed, domain.ReviewPlanCoverageCancelled:
+	default:
+		return fmt.Errorf("review run %s has an unknown coverage outcome", run.ID)
+	}
+	if run.StrictPlanDigest != "" {
+		if run.AssessmentAuthority == nil || plan.PolicyHash == "" {
+			return fmt.Errorf("strict review run %s has no review-plan policy authority", run.ID)
+		}
+		pin, err := run.AssessmentAuthority.Policy.Pin()
+		if err != nil || pin.Digest != plan.PolicyHash {
+			return fmt.Errorf("strict review run %s has a mismatched review-plan policy hash", run.ID)
+		}
+	}
+	return nil
+}
+
+func persistReviewPlanOutcomeTx(ctx context.Context, tx *sql.Tx, run domain.ReviewRun, outcome domain.ReviewPlanCoverageOutcome) error {
+	if run.ReviewPlan == nil {
+		return nil
+	}
+	run.ReviewPlan.CoverageOutcome = outcome
+	evidenceJSON, err := reviewEvidenceJSON(run)
+	if err != nil {
+		return err
+	}
+	result, err := tx.ExecContext(ctx, `UPDATE review_run SET review_evidence_json = ? WHERE id = ?`, evidenceJSON, run.ID)
+	if err != nil {
+		return fmt.Errorf("persist review plan outcome: %w", err)
+	}
+	updated, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("check persisted review plan outcome: %w", err)
+	}
+	if updated != 1 {
+		return fmt.Errorf("review run %s disappeared while recording plan outcome", run.ID)
+	}
+	return nil
+}
+
+func unqualifiedPlanOutcome(status domain.ReviewRunStatus) domain.ReviewPlanCoverageOutcome {
+	switch status {
+	case domain.ReviewRunFailed:
+		return domain.ReviewPlanCoverageFailed
+	case domain.ReviewRunCancelled:
+		return domain.ReviewPlanCoverageCancelled
+	case domain.ReviewRunComplete, domain.ReviewRunDelivered:
+		return domain.ReviewPlanCoverageUnqualified
+	default:
+		return domain.ReviewPlanCoveragePending
+	}
+}
+
+func persistReviewPlanOutcomesForRunsTx(ctx context.Context, tx *sql.Tx, q *gen.Queries, ids []string, status domain.ReviewRunStatus) error {
+	for _, id := range ids {
+		row, err := q.GetReviewRun(ctx, id)
+		if err != nil {
+			return fmt.Errorf("load terminated review run %s: %w", id, err)
+		}
+		run := reviewRunFromRow(row)
+		if run.ReviewPlan == nil {
+			continue
+		}
+		if err := persistReviewPlanOutcomeTx(ctx, tx, run, unqualifiedPlanOutcome(status)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func reviewRunIDsTx(ctx context.Context, tx *sql.Tx, query string, args ...any) ([]string, error) {
+	rows, err := tx.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return ids, nil
 }
 
 func fullUsage(ctx context.Context, tx *sql.Tx, run domain.ReviewRun, k reviewledger.Key) (reviewledger.Usage, error) {
@@ -122,7 +245,7 @@ func commitFull(ctx context.Context, tx *sql.Tx, q *gen.Queries, run domain.Revi
 			}
 		}
 	}
-	return nil
+	return persistReviewPlanOutcomeTx(ctx, tx, run, domain.ReviewPlanCoverageComplete)
 }
 
 // FullReviewFeedback checks the durable decision is still current before either effect.
