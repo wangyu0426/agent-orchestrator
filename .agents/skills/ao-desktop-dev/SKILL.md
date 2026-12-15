@@ -40,11 +40,11 @@ AO data. Do not use the invoking worktree, which may contain unrelated edits,
 or the user's real AO database. From the repository root:
 
 ```bash
-git worktree add /tmp/ao-lab <branch>
-cd /tmp/ao-lab/frontend
+git worktree add "$HOME/.ao/dev/ao-lab/worktree" <branch>
+cd "$HOME/.ao/dev/ao-lab/worktree/frontend"
 npm ci
 npm run build:daemon -- --dev
-ELECTRON_ENABLE_LOGGING=1 AO_DATA_DIR=/tmp/ao-lab-data ./node_modules/.bin/electron-forge start
+ELECTRON_ENABLE_LOGGING=1 AO_DATA_DIR="$HOME/.ao/dev/ao-lab/data" ./node_modules/.bin/electron-forge start
 ```
 
 Run a real `npm ci`; do not symlink another checkout's `node_modules`. React
