@@ -177,30 +177,6 @@ Do not start an orchestrator, dispatch a worker, edit the root body, approve a m
 | Push/PR/auth failures | Durable repo binding, Worker App installation permissions, broker and provider login |
 | Config lost or degraded | Stop further writes, inspect current state and last known-good backup; owner decides recovery |
 
-## 10. Experimental Muse remote worker (default off, no live dispatch)
-
-The remote Muse worker experiment is daemon-scope and default off. It is
-not a selectable harness, chat driver, reviewer, or routing target, and
-enabling it today only validates configuration at daemon load; no work
-is dispatched. See [muse-remote-worker.md](muse-remote-worker.md) for
-the design, invariants, and acceptance gates.
-
-```sh
-AO_MUSE_REMOTE_ENABLED=on
-AO_MUSE_REMOTE_ADAPTER_COMMAND=/absolute/path/to/muse-acp-adapter
-AO_MUSE_REMOTE_WORKER_LOGIN=<dedicated-worker-github-login>
-AO_MUSE_REMOTE_REPOSITORIES=owner/repo[,owner/other-repo]
-```
-
-All four variables are required together when the toggle is `on`;
-incomplete or malformed values fail daemon load rather than silently
-enabling or disabling the experiment. The adapter command must be an
-absolute path. The worker login is the dedicated GitHub identity that
-authors remote branches and PRs; never substitute the operator, Worker
-App, or reviewer identity, and never place credentials in project
-configuration. Rollback is setting `AO_MUSE_REMOTE_ENABLED=off` (or
-removing the variables) and restarting the daemon deliberately.
-
 ## Maintaining this handbook
 
 Update this index, relevant command skill and detailed runbook in the same change when configuration semantics change. Use CLI flags/types, domain types, daemon configuration loading, generated OpenAPI and tests as implementation authority; consult [documentation map](documentation-map.md). Do not confuse an illustrative configuration with a deployed one. Keep secrets and host-specific configuration outside the repository.

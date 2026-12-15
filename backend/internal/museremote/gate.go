@@ -6,65 +6,112 @@ import (
 	"sync"
 )
 
-// Gate enforces concurrency one for the single remote worker account:
-// at most one submission may be active, awaiting approval, or held
-// unknown at a time. The slot is released only by a terminal state.
+// Snapshot is an immutable value copy of one dispatch record. Callers
+// never receive a mutable pointer into pool state, so state and its
+// observation are always published atomically together.
+type Snapshot struct {
+	Envelope   Envelope
+	Turn       TurnState
+	Milestone  Milestone
+	Observed   *ObservedPR
+	Resolution *OwnerResolution
+}
+
+// Occupied reports whether this dispatch still holds the external pool
+// slot. Only verified merge or audited owner resolution releases it.
+func (s Snapshot) Occupied() bool {
+	return !s.Milestone.ReleasesOccupancy()
+}
+
+type record struct {
+	envelope   Envelope
+	turn       TurnState
+	milestone  Milestone
+	observed   *ObservedPR
+	resolution *OwnerResolution
+}
+
+func (r *record) snapshot() Snapshot {
+	snap := Snapshot{Envelope: r.envelope, Turn: r.turn, Milestone: r.milestone}
+	if r.observed != nil {
+		observed := *r.observed
+		snap.Observed = &observed
+	}
+	if r.resolution != nil {
+		resolution := *r.resolution
+		snap.Resolution = &resolution
+	}
+	return snap
+}
+
+// Pool enforces concurrency one for the single remote worker account
+// and owns every dispatch transition under one mutex. Ownership,
+// transition validation, and evidence publication are atomic: a
+// snapshot can never observe a terminal milestone without the
+// observation or resolution that produced it.
 //
-// This in-memory gate defines the semantics; live dispatch must back it
-// with the durable submission ledger so a daemon restart still sees the
-// in-flight or held submission and refuses a second dispatch.
-type Gate struct {
-	mu     sync.Mutex
-	active *Submission
+// This in-memory pool defines semantics only. Live dispatch must back
+// occupancy with the durable delegated journal (#153) so daemon restart
+// still sees the in-flight or held dispatch and refuses a second one.
+type Pool struct {
+	mu      sync.Mutex
+	cfg     Config
+	records map[string]*record
+	active  string
 }
 
-// Acquire claims the single slot for sub. It fails while another
-// submission is active or held, including unknown-held: ambiguity keeps
-// the slot until reconciliation or operator resolution.
-func (g *Gate) Acquire(sub *Submission) error {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	if g.active != nil && !g.active.State.Terminal() {
-		return fmt.Errorf(
-			"muse remote worker busy: submission %s is %s (concurrency is one; reconcile or resolve it before dispatching another)",
-			g.active.Envelope.TaskID, g.active.State)
+// NewPool returns an empty pool for the contract configuration.
+func NewPool(cfg Config) *Pool {
+	return &Pool{cfg: cfg, records: make(map[string]*record)}
+}
+
+// Begin validates the envelope, claims occupancy, and records dispatch
+// intent atomically. It fails while another dispatch occupies the pool,
+// including turn-ended, awaiting-approval, unknown, draft-ACK,
+// reviewable, approved, and closed-unmerged dispatches. Duplicate
+// idempotency keys are rejected rather than dispatched twice.
+func (p *Pool) Begin(env Envelope) (Snapshot, error) {
+	if err := env.Validate(p.cfg); err != nil {
+		return Snapshot{}, err
 	}
-	g.active = sub
-	return nil
-}
-
-// Release frees the slot if sub is the holder and has reached a terminal
-// state. Releasing a non-terminal submission is refused so a held or
-// active submission can never be silently dropped.
-func (g *Gate) Release(sub *Submission) error {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	if g.active != sub {
-		return fmt.Errorf("muse remote worker: submission %s does not hold the slot", sub.Envelope.TaskID)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if _, exists := p.records[env.IdempotencyKey]; exists {
+		return Snapshot{}, fmt.Errorf("muse remote dispatch %q already recorded; reconcile instead of redispatching", env.IdempotencyKey)
 	}
-	if !sub.State.Terminal() {
-		return fmt.Errorf(
-			"muse remote worker: submission %s is %s, not terminal; slot stays held",
-			sub.Envelope.TaskID, sub.State)
+	if p.active != "" {
+		holder := p.records[p.active]
+		return Snapshot{}, fmt.Errorf(
+			"muse remote worker occupied by dispatch %s (turn %s, milestone %s); occupancy releases only on verified merge or audited owner resolution",
+			holder.envelope.TaskID, holder.turn, holder.milestone)
 	}
-	g.active = nil
-	return nil
+	rec := &record{envelope: env, turn: TurnSubmitted, milestone: MilestoneNone}
+	p.records[env.IdempotencyKey] = rec
+	p.active = env.IdempotencyKey
+	return rec.snapshot(), nil
 }
 
-// Active returns the current slot holder, or nil.
-func (g *Gate) Active() *Submission {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	return g.active
+// Snapshot returns a value copy of one dispatch record.
+func (p *Pool) Snapshot(idempotencyKey string) (Snapshot, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	rec, ok := p.records[idempotencyKey]
+	if !ok {
+		return Snapshot{}, false
+	}
+	return rec.snapshot(), true
 }
 
-// OutcomeKind classifies one transport prompt result.
+// OutcomeKind classifies one ACP transport prompt result. Transport
+// outcomes carry no delivery evidence by construction: evidence comes
+// only from independently observed SCM facts via Observe.
 type OutcomeKind string
 
 const (
-	// OutcomeCompleted: the remote agent claims completion. The claim
-	// completes the submission only with verified Evidence.
-	OutcomeCompleted OutcomeKind = "completed"
+	// OutcomeTurnEnded: ACP end_turn. Asynchronous background messages
+	// or human decision widgets may still follow; this is not delivery,
+	// liveness, completion, or occupancy release.
+	OutcomeTurnEnded OutcomeKind = "turn_ended"
 	// OutcomeAwaitingApproval: blocked on human approval remotely.
 	OutcomeAwaitingApproval OutcomeKind = "awaiting_approval"
 	// OutcomeNotSubmitted: proof the prompt never reached the worker.
@@ -73,11 +120,11 @@ const (
 	OutcomeUnknown OutcomeKind = "unknown"
 )
 
-// Outcome is one transport result. Evidence is set only when delivery
-// facts were independently observed, never copied from agent prose.
+// Outcome is one transport result. There is deliberately no evidence
+// field: the ACP transport must not supply authoritative delivery
+// evidence.
 type Outcome struct {
-	Kind     OutcomeKind
-	Evidence *Evidence
+	Kind OutcomeKind
 }
 
 // Transport is the communication-only ACP seam. Implementations speak
@@ -92,63 +139,170 @@ type Transport interface {
 type FakeTransport struct {
 	Outcome Outcome
 	Err     error
-	Calls   int
+
+	mu    sync.Mutex
+	calls int
 }
 
 // Prompt returns the configured outcome.
 func (f *FakeTransport) Prompt(_ context.Context, _ Envelope) (Outcome, error) {
-	f.Calls++
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls++
 	return f.Outcome, f.Err
 }
 
-// Submit validates, claims the single-flight slot, dispatches through
-// the transport, and classifies the result into the state machine:
-//
-//   - completed with verified evidence -> completed, slot released
-//   - completed without valid evidence -> unknown-held, slot retained
-//   - awaiting approval -> awaiting-approval, slot retained
-//   - not submitted (proven) -> failed-not-submitted, slot released
-//   - transport error or unknown -> unknown-held, slot retained
-//
-// Submit never retries. Callers must persist the submission before
-// calling Submit and after it returns.
-func Submit(ctx context.Context, cfg Config, gate *Gate, transport Transport, sub *Submission) error {
-	if err := sub.Envelope.Validate(cfg); err != nil {
-		return err
+// Calls reports how many prompts were attempted.
+func (f *FakeTransport) Calls() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.calls
+}
+
+// Dispatch begins a dispatch, prompts through the transport outside the
+// pool lock, then records the outcome atomically. It never retries and
+// never releases occupancy: every outcome, including turn-ended and
+// proven-not-submitted, retains the slot until verified merge or
+// audited owner resolution reconciles the dispatch.
+func (p *Pool) Dispatch(ctx context.Context, transport Transport, env Envelope) (Snapshot, error) {
+	if _, err := p.Begin(env); err != nil {
+		return Snapshot{}, err
 	}
-	if err := gate.Acquire(sub); err != nil {
-		return err
-	}
-	if err := sub.MarkSubmitted(); err != nil {
-		return err
-	}
-	outcome, err := transport.Prompt(ctx, sub.Envelope)
+	outcome, err := transport.Prompt(ctx, env)
 	if err != nil {
-		// The prompt may have reached the remote worker. Hold for
-		// reconciliation; do not retry and do not release the slot.
-		_ = sub.MarkUnknownHeld()
-		return fmt.Errorf("muse remote transport outcome unknown, held for reconciliation: %w", err)
+		snap, recordErr := p.recordOutcome(env.IdempotencyKey, Outcome{Kind: OutcomeUnknown})
+		if recordErr != nil {
+			return snap, recordErr
+		}
+		return snap, fmt.Errorf("muse remote transport outcome unknown, held for reconciliation: %w", err)
 	}
+	return p.recordOutcome(env.IdempotencyKey, outcome)
+}
+
+func (p *Pool) recordOutcome(idempotencyKey string, outcome Outcome) (Snapshot, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	rec, ok := p.records[idempotencyKey]
+	if !ok {
+		return Snapshot{}, fmt.Errorf("muse remote dispatch %q not recorded", idempotencyKey)
+	}
+	var next TurnState
 	switch outcome.Kind {
-	case OutcomeCompleted:
-		if outcome.Evidence == nil {
-			_ = sub.MarkUnknownHeld()
-			return fmt.Errorf("muse remote completion claimed without evidence, held for reconciliation")
-		}
-		if err := sub.MarkCompleted(cfg, *outcome.Evidence); err != nil {
-			_ = sub.MarkUnknownHeld()
-			return fmt.Errorf("muse remote completion evidence rejected, held for reconciliation: %w", err)
-		}
-		return gate.Release(sub)
+	case OutcomeTurnEnded:
+		next = TurnEnded
 	case OutcomeAwaitingApproval:
-		return sub.MarkAwaitingApproval()
+		next = TurnAwaitingApproval
 	case OutcomeNotSubmitted:
-		if err := sub.MarkFailedNotSubmitted(); err != nil {
-			return err
-		}
-		return gate.Release(sub)
+		next = TurnNotSubmitted
+	case OutcomeUnknown:
+		next = TurnUnknown
 	default:
-		_ = sub.MarkUnknownHeld()
-		return fmt.Errorf("muse remote outcome %q is ambiguous, held for reconciliation", outcome.Kind)
+		return rec.snapshot(), fmt.Errorf("unknown muse remote outcome kind %q", outcome.Kind)
 	}
+	if rec.turn != TurnSubmitted && rec.turn != TurnAwaitingApproval {
+		return rec.snapshot(), fmt.Errorf(
+			"muse remote dispatch %s: invalid turn transition %s -> %s",
+			rec.envelope.TaskID, rec.turn, next)
+	}
+	rec.turn = next
+	if next == TurnUnknown && !rec.milestone.ReleasesOccupancy() {
+		rec.milestone = MilestoneUnknownHeld
+	}
+	return rec.snapshot(), nil
+}
+
+// Observe reconciles one dispatch against independently observed SCM
+// facts. Classification, milestone, and observation are published in
+// one critical section. A mismatched observation holds the dispatch as
+// unknown and returns an error; it never completes or releases it.
+// Approval is pinned to the observed head: a later observation at a
+// different head without fresh approval downgrades back to reviewable.
+func (p *Pool) Observe(idempotencyKey string, obs ObservedPR) (Snapshot, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	rec, ok := p.records[idempotencyKey]
+	if !ok {
+		return Snapshot{}, fmt.Errorf("muse remote dispatch %q not recorded", idempotencyKey)
+	}
+	if rec.milestone.ReleasesOccupancy() {
+		return rec.snapshot(), fmt.Errorf(
+			"muse remote dispatch %s already %s; observation cannot reopen it",
+			rec.envelope.TaskID, rec.milestone)
+	}
+	milestone, err := ClassifyObservation(p.cfg, rec.envelope, obs)
+	if err != nil {
+		rec.milestone = MilestoneUnknownHeld
+		return rec.snapshot(), err
+	}
+	observed := obs
+	rec.observed = &observed
+	rec.milestone = milestone
+	if milestone.ReleasesOccupancy() && p.active == idempotencyKey {
+		p.active = ""
+	}
+	return rec.snapshot(), nil
+}
+
+// ObserveCandidates reconciles against every candidate PR the observer
+// found. Zero candidates leaves the dispatch held with no milestone
+// change; more than one matching candidate is ambiguous and holds it.
+// Ambiguity never binds a PR by guessing.
+func (p *Pool) ObserveCandidates(idempotencyKey string, candidates []ObservedPR) (Snapshot, error) {
+	p.mu.Lock()
+	rec, ok := p.records[idempotencyKey]
+	if !ok {
+		p.mu.Unlock()
+		return Snapshot{}, fmt.Errorf("muse remote dispatch %q not recorded", idempotencyKey)
+	}
+	env := rec.envelope
+	p.mu.Unlock()
+
+	var matching []ObservedPR
+	for _, candidate := range candidates {
+		if _, err := ClassifyObservation(p.cfg, env, candidate); err == nil {
+			matching = append(matching, candidate)
+		}
+	}
+	switch len(matching) {
+	case 0:
+		snap, _ := p.Snapshot(idempotencyKey)
+		return snap, fmt.Errorf("no observed PR matches dispatch %s; held for reconciliation", env.TaskID)
+	case 1:
+		return p.Observe(idempotencyKey, matching[0])
+	default:
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		rec = p.records[idempotencyKey]
+		if !rec.milestone.ReleasesOccupancy() {
+			rec.milestone = MilestoneUnknownHeld
+		}
+		return rec.snapshot(), fmt.Errorf(
+			"%d observed PRs match dispatch %s; ambiguous, held for operator decision",
+			len(matching), env.TaskID)
+	}
+}
+
+// ResolveByOwner ends occupancy by explicit audited owner resolution.
+// It is the only non-merge release path.
+func (p *Pool) ResolveByOwner(idempotencyKey string, resolution OwnerResolution) (Snapshot, error) {
+	if err := resolution.validate(); err != nil {
+		return Snapshot{}, err
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	rec, ok := p.records[idempotencyKey]
+	if !ok {
+		return Snapshot{}, fmt.Errorf("muse remote dispatch %q not recorded", idempotencyKey)
+	}
+	if rec.milestone.ReleasesOccupancy() {
+		return rec.snapshot(), fmt.Errorf(
+			"muse remote dispatch %s already %s", rec.envelope.TaskID, rec.milestone)
+	}
+	resolved := resolution
+	rec.resolution = &resolved
+	rec.milestone = MilestoneOwnerResolved
+	if p.active == idempotencyKey {
+		p.active = ""
+	}
+	return rec.snapshot(), nil
 }

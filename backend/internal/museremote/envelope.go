@@ -39,6 +39,10 @@ type Envelope struct {
 	// Branch is the AO-generated branch the remote worker must push.
 	// Branch ownership is what SCM PR discovery keys on.
 	Branch string
+	// IssueNumber optionally links the originating issue. When set,
+	// SCM reconciliation requires the observed PR to link the same
+	// issue; correlation metadata alone never authorizes binding.
+	IssueNumber int
 	// IssueURL optionally links the originating issue for context.
 	IssueURL string
 	// Instructions is the task text. It must not assume any local path
@@ -46,12 +50,10 @@ type Envelope struct {
 	Instructions string
 }
 
-// Validate checks the envelope against the gate configuration. A disabled
-// gate rejects every envelope: opt-in is required before any dispatch
-// path may exist.
+// Validate checks the envelope against the contract configuration.
 func (e Envelope) Validate(cfg Config) error {
-	if !cfg.Enabled {
-		return fmt.Errorf("muse remote worker is disabled (%s is off)", EnabledEnv)
+	if err := cfg.Validate(); err != nil {
+		return err
 	}
 	if strings.TrimSpace(e.TaskID) == "" {
 		return fmt.Errorf("task ID is required")
@@ -63,7 +65,7 @@ func (e Envelope) Validate(cfg Config) error {
 		return fmt.Errorf("invalid repository %q: want owner/repo", e.Repository)
 	}
 	if !cfg.AllowsRepository(e.Repository) {
-		return fmt.Errorf("repository %q is not in %s", e.Repository, RepositoriesEnv)
+		return fmt.Errorf("repository %q is not in the allowlist", e.Repository)
 	}
 	if strings.TrimSpace(e.BaseRef) == "" {
 		return fmt.Errorf("base ref is required")
@@ -76,6 +78,9 @@ func (e Envelope) Validate(cfg Config) error {
 	}
 	if e.Branch == e.BaseRef {
 		return fmt.Errorf("branch must differ from base ref %q", e.BaseRef)
+	}
+	if e.IssueNumber < 0 {
+		return fmt.Errorf("issue number must not be negative")
 	}
 	if strings.TrimSpace(e.Instructions) == "" {
 		return fmt.Errorf("instructions are required")

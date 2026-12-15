@@ -1,10 +1,10 @@
 # Muse remote worker (experimental, default off)
 
-Status: design plus an unwired contract slice. No live dispatch exists.
-Enabling the configuration below validates settings only; it registers no
-harness, chat driver, reviewer, or routing target and starts no work.
-Do not merge or deploy this as a live integration without the follow-up
-slices and acceptance gates in this document.
+Status: design plus an unwired contract slice. No live dispatch exists
+and no daemon configuration enables it: nothing registers a harness,
+chat driver, reviewer, or routing target, and no environment variable
+turns it on. Do not merge or deploy this as a live integration without
+the follow-up slices and acceptance gates in this document.
 
 ## Summary
 
@@ -99,41 +99,62 @@ harness would be unsafe without larger changes:
 ## What this slice implements
 
 `backend/internal/museremote` is an isolated contract package with no
-dispatch wiring:
+dispatch wiring and no daemon configuration. It defines how a Muse ACP
+transport and independently observed GitHub facts map onto the existing
+delegated contract (#151/#153/#155); it is not a second lifecycle,
+journal, dispatcher, or SCM observer.
 
-- **Daemon-scope config gate** (`config.go`), loaded by
-  `backend/internal/config` into `Config.MuseRemote`. Default off.
-  When on, adapter command (absolute path), expected worker login, and
-  a repository allowlist are all required; incomplete configuration
-  fails daemon load. Enablement never comes from project config.
+- **Contract inputs** (`config.go`): expected worker login and
+  repository allowlist as plain values a future owner-approved opt-in
+  route would supply. Nothing loads them from the environment.
 - **Task envelope** (`envelope.go`): task ID, idempotency key,
   repository (allowlisted), base ref, pinned base SHA, AO-generated
-  branch, optional issue URL, bounded instructions. Structured fields
-  that look like local paths are rejected. No local worktree path, MCP
-  server, or credential is representable in the envelope.
-- **Outcome state machine** (`state.go`): `created -> submitted ->
-  awaiting_approval | completed | failed_not_submitted |
-  unknown_held`, with `unknown_held` resolvable only by verified
-  evidence or confirmed cancellation. There is no transition from
-  unknown-held back to submitted: ambiguous outcomes are held for
-  reconciliation, never retried. Completion requires provider-observed
-  evidence (repository, branch, PR URL, head SHA, author) and the
-  author must be the configured worker identity; agent claims are not
-  evidence.
-- **Single-flight gate and submit classification** (`gate.go`):
-  concurrency one. The slot is held through active, awaiting-approval,
-  and unknown-held states and released only by a terminal state.
-  Transport errors and evidence-less completion claims hold the slot.
-  A deterministic `FakeTransport` supports contract tests only.
+  branch, optional issue linkage, bounded instructions. Structured
+  fields that look like local paths are rejected. No local worktree
+  path, MCP server, or credential is representable in the envelope.
+- **Separate turn and delivery dimensions** (`state.go`): ACP turn
+  state (`submitted`, `awaiting_approval`, `turn_ended`,
+  `not_submitted`, `unknown`) is distinct from delegated milestones
+  classified only from independently observed SCM facts
+  (`ack_observed` for a matching draft PR, `reviewable` for ready,
+  `approved_awaiting_human`, `blocked_closed_unmerged`,
+  `unknown_held`, `completed_verified_merge`, `owner_resolved`).
+  Transport outcomes carry no evidence field by construction.
+- **Occupancy** (`gate.go`): concurrency one, retained through turn
+  end, draft ACK, ready/review handoff, approval, timeout, unknown
+  outcomes, proven-not-submitted, and closed-unmerged. Occupancy
+  releases only on verified merge into the expected base or explicit
+  audited owner resolution, per #153/#155. All transitions and evidence
+  publication are atomic under one pool mutex; callers receive value
+  snapshots, never mutable pointers into pool state.
+- **Observation classification**: repo, same-repo head, expected
+  branch/base, issue linkage, actual worker identity, current exact
+  head, and draft/ready/closed/merged state are validated before a PR
+  binds to a dispatch. Approval is pinned to the observed head; a new
+  head without fresh approval downgrades to reviewable. Zero or
+  multiple matching candidates hold for reconciliation/operator
+  decision; ambiguity never binds by guessing.
 
-Focused tests cover default-off, fail-closed enablement, envelope
-rejection cases (including local paths), evidence attribution,
-unknown-hold with no retry and no second dispatch, approval holding,
-and proven-not-submitted release.
+Observed Muse behavior: an ACP `end_turn` may precede asynchronous
+background messages or human decision widgets. Turn end therefore
+proves neither delivery nor liveness nor completion, and unknown
+outcomes stay held. A deterministic `FakeTransport` supports contract
+tests only.
 
-## Configuration
+Focused tests cover envelope rejection (including local paths),
+occupancy retention across every non-release milestone, evidence
+attribution and mismatch holding, ambiguous candidates, exact-head
+approval invalidation, invalid transitions, and genuinely concurrent
+dispatch/outcome/observation/snapshot traffic under the race detector.
 
-Daemon environment only (see `docs/configuration.md` section 10):
+## Configuration (proposed, not implemented)
+
+No configuration exists yet; the unused live daemon gate from the first
+revision of this PR was removed in review. A future opt-in route should
+be daemon-scope, default off, and fail-closed, mirroring the GitHub App
+identity block, with per-project tri-state opt-in on top: daemon
+enablement alone must never route a project's work remotely. Proposed
+shape, for the follow-up slice that actually consumes it:
 
 ```sh
 AO_MUSE_REMOTE_ENABLED=on
@@ -142,19 +163,14 @@ AO_MUSE_REMOTE_WORKER_LOGIN=<dedicated-worker-github-login>
 AO_MUSE_REMOTE_REPOSITORIES=owner/repo[,owner/other-repo]
 ```
 
-All four are required together when enabled. Today this only validates
-configuration at daemon load; it does not make remote execution
-selectable. Per-project opt-in (tri-state, default inherit-off) is a
-follow-up slice: daemon enablement alone must never route a project's
-work remotely.
-
 ## Follow-up slices (dependency order)
 
-1. **Durable submission ledger.** Persist intent, idempotency key,
-   branch, base SHA, and state before dispatch; back the single-flight
-   gate with it so daemon restart sees active/held submissions. Reuse
-   #151/#153 delegated-state semantics; do not create a second journal
-   authority.
+1. **Durable delegated journal integration.** Persist intent,
+   idempotency key, branch, base SHA, turn state, and milestone before
+   dispatch, in the #153 journal, so daemon restart sees the occupied
+   or held dispatch and refuses a second one. This package's in-memory
+   pool defines semantics only; it must not become a second journal or
+   lifecycle authority.
 2. **Execution-location session dimension.** Typed local/remote field
    with migration; remote spawn seeds branch ownership without a local
    worktree, provisioning, hooks, or runtime. Lifecycle, kill/restore,
@@ -171,11 +187,12 @@ work remotely.
    downgraded, and an unknown-outcome classification hook so ambiguous
    prompt results hold instead of failing. No `FreshIfMissing` fresh
    restart and no startup retry for remote sessions.
-4. **SCM attribution and claim.** Extend PR discovery author
-   eligibility to the configured worker login, scoped to the repository
-   allowlist, branch ownership, and same-repo head/base; allow explicit
-   claim without a local workspace only for remote-execution sessions.
-   Attribution remains provider-observed PR facts pinned to head SHA.
+4. **SCM attribution and claim.** Extend the existing SCM observer
+   (#155) author eligibility to the configured worker login, scoped to
+   the repository allowlist, branch ownership, and same-repo head/base;
+   allow explicit claim without a local workspace only for
+   remote-execution sessions. Attribution remains provider-observed PR
+   facts pinned to exact head; no second SCM observer or poller.
 5. **Approval contract decision.** Owner decision on how remote
    approvals surface: formal ACP permission requests forwarded to the
    operator, or an explicitly bounded experiment mode that does not
@@ -191,11 +208,14 @@ work remotely.
 
 | Failure | Required behavior |
 | --- | --- |
-| Disconnect/timeout/stall after submission | `unknown_held`; slot retained; reconcile from branch/PR facts or operator resolution; never auto-retry |
-| Completion claimed without PR evidence | `unknown_held`; claim is not evidence |
+| Disconnect/timeout/stall after submission | `unknown_held`; occupancy retained; reconcile from observed PR facts or audited owner resolution; never auto-retry |
+| ACP `end_turn` before async background messages/widgets | Turn dimension only; no milestone, no release; later messages/approvals and SCM observation still reconcile the same dispatch |
+| Draft ACK, ready PR, or current-head approval | `ack_observed` / `reviewable` / `approved_awaiting_human`; occupancy retained; approval never merges |
+| PR closed without merge | `blocked_closed_unmerged`; occupancy retained pending audited owner resolution |
+| Completion claimed by transport without PR evidence | No milestone change; transport claims are not evidence |
 | PR authored by non-worker identity | Evidence rejected; held; attribution is not reassigned |
 | Remote approval pending | `awaiting_approval`; slot retained; human acts in remote UI; AO never auto-approves or injects input |
-| Cancel requested, no terminal result | `unknown_held` until cancellation is confirmed by evidence |
+| Cancel requested, no terminal result | `unknown_held`; occupancy retained until verified merge or audited owner resolution |
 | Remote publishes after cancel/held | Reconcile by observed PR; do not dispatch replacement work until resolved |
 | Daemon restart with active/held submission | Ledger restores the held slot; second dispatch refused |
 | Worker credential expiry/revocation | Fail closed; no fallback to operator, Worker App, or personal credentials |
