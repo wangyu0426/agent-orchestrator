@@ -124,13 +124,15 @@ handles the case where an earlier connection dropped after committing the result
 
 Strict assessment mode is selected by the daemon and cannot be requested in the
 submission JSON. A strict run requires its typed assessment; an older verdict-only
-client is rejected. An accepted assessment is stored as a pending candidate and
-`ao review submit` reports `validated assessment` without treating the proposed
-verdict, summary, provider event, or comments as authoritative. Until the later
-qualifier and commit integration is connected, the candidate causes no provider
-review, worker notification, or approval effect. For `--reviews`, include an
-`assessment` object on each strict run item; do not pass the single-run
-`--assessment` flag with `--reviews`.
+client is rejected. The daemon validates and stores the assessment, qualifies it
+against the pinned plan, owner policy, current PR head, prior obligations, and
+trusted evidence, then uses the existing full-review reducer and atomic verdict
+writer. It may return a committed verdict, a no-verdict hold, or a pending
+assessment when native reviewer credentials are unavailable. The submitted
+verdict, summary, provider event, review id, and comments do not decide a strict
+result. `ao review submit` reports the outcome from the returned run. For
+`--reviews`, include an `assessment` object on each strict run item; do not pass
+the single-run `--assessment` flag with `--reviews`.
 
 **Examples:**
 
@@ -145,7 +147,8 @@ echo "Please fix the null check on line 42." | ao review submit --session mer-3 
 ```
 
 ```bash
-# Submit one typed candidate from a file. The daemon reports it as pending.
+# Submit one typed assessment from a file. The daemon qualifies and commits it
+# when the required authority and evidence are available.
 ao review submit mer-3 --run review-run-2 --verdict changes_requested \
   --body review-summary.md --assessment assessment.json
 ```

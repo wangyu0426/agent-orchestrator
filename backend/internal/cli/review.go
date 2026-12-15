@@ -396,14 +396,13 @@ func (c *commandContext) submitReview(cmd *cobra.Command, args []string, opts re
 	if err := c.postReviewJSON(cmd.Context(), path, submitReviewRequest{RunID: runID, Verdict: verdict, Event: strings.TrimSpace(opts.event), Body: body, GithubReviewID: reviewID, Assessment: assessment}, &res); err != nil {
 		return err
 	}
-	// An accepted strict packet remains pending and therefore carries no
-	// authoritative verdict. Legacy submissions still require a populated result.
+	// Strict assessment submissions may have committed a verdict, recorded a
+	// hold, or remain pending when native credentials are unavailable.
 	if strings.TrimSpace(res.Review.ID) == "" || (res.AssessmentAccepted && assessment == nil) || (!res.AssessmentAccepted && strings.TrimSpace(res.Review.Verdict) == "") {
 		return fmt.Errorf("daemon returned empty review result for %s", session)
 	}
 	if res.AssessmentAccepted {
-		_, err := fmt.Fprintf(cmd.OutOrStdout(), "validated assessment for run %s; strict verdict and effects remain pending\n", res.Review.ID)
-		return err
+		return writeStrictAssessmentOutcome(cmd.OutOrStdout(), res.Review)
 	}
 	_, err := fmt.Fprintf(cmd.OutOrStdout(), "recorded %s review for %s%s\n", res.Review.Verdict, session, providerReviewSuffix(res.Review))
 	return err
@@ -422,10 +421,9 @@ func (c *commandContext) submitReviewBatch(cmd *cobra.Command, session string, o
 	if err := c.postReviewJSON(cmd.Context(), path, submitReviewRequest{Reviews: reviews}, &res); err != nil {
 		return err
 	}
-	// Batch success is the recorded runs array: every returned entry must
-	// carry its run ID and verdict. An empty array falls back to requiring
-	// a fully-populated single review. Anything less is a broken contract,
-	// not a success to print.
+	// Batch success is the recorded runs array. Strict assessments can return a
+	// committed verdict, a no-verdict hold, or a pending candidate; legacy
+	// results still require a verdict.
 	assessmentRuns := make(map[string]bool, len(reviews))
 	for _, item := range reviews {
 		assessmentRuns[item.RunID] = item.Assessment != nil
@@ -441,9 +439,6 @@ func (c *commandContext) submitReviewBatch(cmd *cobra.Command, session string, o
 				return fmt.Errorf("daemon returned empty review result for %s", session)
 			}
 			if assessmentRuns[run.ID] {
-				if run.Status != "running" || strings.TrimSpace(run.Verdict) != "" {
-					return fmt.Errorf("daemon returned an authoritative result for pending assessment %s", run.ID)
-				}
 				acceptedAssessments++
 			} else if strings.TrimSpace(run.Verdict) == "" {
 				return fmt.Errorf("daemon returned empty review result for %s", session)
@@ -460,21 +455,29 @@ func (c *commandContext) submitReviewBatch(cmd *cobra.Command, session string, o
 		if !res.AssessmentAccepted {
 			return fmt.Errorf("daemon did not confirm assessment acceptance for %s", session)
 		}
-		if acceptedAssessments == count {
-			_, err := fmt.Fprintf(cmd.OutOrStdout(), "validated %d assessment(s) for %s; strict verdicts and effects remain pending\n", acceptedAssessments, session)
+		if _, err := fmt.Fprintf(cmd.OutOrStdout(), "recorded %d review(s) for %s\n", count, session); err != nil {
 			return err
 		}
+		for _, run := range returned {
+			if assessmentRuns[run.ID] {
+				if err := writeStrictAssessmentOutcome(cmd.OutOrStdout(), run); err != nil {
+					return err
+				}
+				continue
+			}
+			if run.GithubReviewState != "" {
+				if _, err := fmt.Fprintf(cmd.OutOrStdout(), "  run %s%s%s\n", run.ID, providerReviewSuffix(run), workerReviewSuffix(run)); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
 	} else if res.AssessmentAccepted {
 		return fmt.Errorf("daemon confirmed an assessment that was not returned for %s", session)
 	}
 	_, err = fmt.Fprintf(cmd.OutOrStdout(), "recorded %d review(s) for %s\n", count, session)
 	if err != nil {
 		return err
-	}
-	if acceptedAssessments > 0 {
-		if _, err := fmt.Fprintf(cmd.OutOrStdout(), "validated %d assessment(s); strict verdicts and effects remain pending\n", acceptedAssessments); err != nil {
-			return err
-		}
 	}
 	for _, run := range res.Reviews {
 		if run.GithubReviewState == "" {
@@ -485,6 +488,22 @@ func (c *commandContext) submitReviewBatch(cmd *cobra.Command, session string, o
 		}
 	}
 	return nil
+}
+
+func writeStrictAssessmentOutcome(out io.Writer, run reviewRun) error {
+	switch {
+	case strings.TrimSpace(run.Verdict) != "":
+		_, err := fmt.Fprintf(out, "recorded %s strict assessment for run %s%s%s\n",
+			run.Verdict, run.ID, providerReviewSuffix(run), workerReviewSuffix(run))
+		return err
+	case run.Status == "complete" || run.Status == "delivered":
+		_, err := fmt.Fprintf(out, "recorded strict assessment hold for run %s%s%s\n",
+			run.ID, providerReviewSuffix(run), workerReviewSuffix(run))
+		return err
+	default:
+		_, err := fmt.Fprintf(out, "accepted strict assessment for run %s; qualification pending\n", run.ID)
+		return err
+	}
 }
 
 func providerReviewSuffix(run reviewRun) string {

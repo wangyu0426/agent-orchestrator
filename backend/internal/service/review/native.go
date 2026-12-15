@@ -11,6 +11,10 @@ import (
 	"time"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+	reviewcore "github.com/aoagents/agent-orchestrator/backend/internal/review"
+	"github.com/aoagents/agent-orchestrator/backend/internal/reviewauthority"
+	"github.com/aoagents/agent-orchestrator/backend/internal/reviewcontract"
+	"github.com/aoagents/agent-orchestrator/backend/internal/reviewledger"
 	"github.com/aoagents/agent-orchestrator/backend/internal/service/githubreview"
 )
 
@@ -34,14 +38,15 @@ func WithNativeReviewHandoff(deliver NativeReviewHandoff) Option {
 }
 
 const (
-	handoffPending        = "pending"
-	handoffDisabled       = "disabled"
-	handoffNotRequired    = "not_required"
-	handoffDelivered      = "delivered"
-	handoffUnconfirmed    = "terminal_delivery_unconfirmed"
-	handoffTargetChanged  = "target_changed"
-	handoffInvalidTarget  = "invalid_target"
-	handoffRoundExhausted = "round_limit_exhausted"
+	handoffPending          = "pending"
+	handoffDisabled         = "disabled"
+	handoffNotRequired      = "not_required"
+	handoffDelivered        = "delivered"
+	handoffUnconfirmed      = "terminal_delivery_unconfirmed"
+	handoffTargetChanged    = "target_changed"
+	handoffInvalidTarget    = "invalid_target"
+	handoffAuthorityChanged = "authority_changed"
+	handoffRoundExhausted   = "round_limit_exhausted"
 )
 
 var (
@@ -164,6 +169,26 @@ func nativeTargetInvalid(err error) bool {
 }
 
 func (s *Service) strictFeedback(ctx context.Context, run domain.ReviewRun) (string, error) {
+	if run.AssessmentAuthority == nil || s.policyAuthority == nil {
+		return "", reviewauthority.ErrMissing
+	}
+	pin, err := s.policyAuthority.RevalidateRun(ctx, run.ID)
+	if err != nil {
+		return "", err
+	}
+	policyPin, err := run.AssessmentAuthority.Policy.Pin()
+	if err != nil {
+		return "", err
+	}
+	acceptanceDigest, err := reviewcontract.SnapshotDigest(run.AssessmentAuthority.Acceptance)
+	if err != nil {
+		return "", err
+	}
+	if run.StrictPlanDigest == "" || run.AssessmentAuthority.PlanDigest != run.StrictPlanDigest ||
+		pin.RunID != run.ID || pin.PRURL != run.PRURL || pin.TargetSHA != run.TargetSHA ||
+		pin.PolicyDigest != policyPin.Digest || pin.AcceptanceDigest != acceptanceDigest {
+		return "", reviewauthority.ErrStale
+	}
 	reader, ok := s.store.(interface {
 		FullReviewFeedback(context.Context, domain.ReviewRun) (string, error)
 	})
@@ -171,6 +196,35 @@ func (s *Service) strictFeedback(ctx context.Context, run domain.ReviewRun) (str
 		return "", ErrInvalid
 	}
 	return reader.FullReviewFeedback(ctx, run)
+}
+
+// completeStrictReviewIdentity resolves the provider actor identities before
+// the atomic reducer commit. Validate is read-only; the sealed record carries
+// those verified identities into the same transaction as the verdict/debit.
+func (s *Service) completeStrictReviewIdentity(ctx context.Context, qualification *reviewcore.FullQualification) error {
+	if qualification == nil || s.nativeReviewer == nil {
+		return fmt.Errorf("%w: native review authority is unavailable", ErrInvalid)
+	}
+	pr, err := s.nativeTarget(ctx, qualification.Run)
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrConflict, err)
+	}
+	request := githubreview.Request{RunID: qualification.Run.ID, PRURL: qualification.Run.PRURL,
+		PRAuthor: pr.Author, ExpectedHeadSHA: qualification.Run.TargetSHA, Event: githubreview.EventApprove}
+	target, err := s.nativeReviewer.Validate(ctx, request)
+	if err != nil {
+		if nativeTargetInvalid(err) {
+			return fmt.Errorf("%w: validate strict review target: %w", ErrInvalid, err)
+		}
+		return fmt.Errorf("validate strict review target: %w", err)
+	}
+	if strings.TrimSpace(target.Author) == "" || strings.TrimSpace(target.Reviewer) == "" {
+		return fmt.Errorf("%w: provider returned incomplete strict review actor identities", ErrInvalid)
+	}
+	qualification.Record.Author = target.Author
+	qualification.Record.Reviewer = target.Reviewer
+	qualification.Record = reviewledger.SealFullRecord(qualification.Record)
+	return nil
 }
 
 func (s *Service) publicationRequest(ctx context.Context, run domain.ReviewRun, pr domain.PullRequest) (githubreview.Request, error) {
@@ -236,6 +290,9 @@ func (s *Service) reconcilePublication(ctx context.Context, store nativeReviewSt
 		case errors.Is(err, errReviewTargetChanged), nativeTargetInvalid(err):
 			next.GithubReviewState = domain.GithubReviewStateBlocked
 			next.GithubReviewError = "GitHub review publication blocked by PR identity, ownership, or head verification."
+		case strictAuthorityInvalid(err):
+			next.GithubReviewState = domain.GithubReviewStateBlocked
+			next.GithubReviewError = "GitHub review publication blocked because the owner policy authority changed."
 		case errors.Is(err, githubreview.ErrConflictingRetry):
 			next.GithubReviewState = domain.GithubReviewStateBlocked
 			next.GithubReviewError = "GitHub already has a conflicting review for this run."
@@ -263,7 +320,7 @@ func (s *Service) reconcileHandoff(ctx context.Context, store nativeReviewStore,
 		return nil
 	}
 	switch run.WorkerHandoff {
-	case handoffDelivered, handoffUnconfirmed, handoffTargetChanged, handoffInvalidTarget, handoffDisabled:
+	case handoffDelivered, handoffUnconfirmed, handoffTargetChanged, handoffInvalidTarget, handoffAuthorityChanged, handoffDisabled:
 		return nil
 	}
 	setState := func(ctx context.Context, next string, requireCurrentHead bool) (bool, error) {
@@ -311,6 +368,8 @@ func (s *Service) reconcileHandoff(ctx context.Context, store nativeReviewStore,
 		state := "target_unverified"
 		if nativeTargetInvalid(err) {
 			state = handoffInvalidTarget
+		} else if strictAuthorityInvalid(err) {
+			state = handoffAuthorityChanged
 		}
 		_, err = setState(ctx, state, false)
 		return err
@@ -356,6 +415,11 @@ func (s *Service) reconcileHandoff(ctx context.Context, store nativeReviewStore,
 	}
 	_, saveErr := setState(ctx, state, false)
 	return errors.Join(err, saveErr)
+}
+
+func strictAuthorityInvalid(err error) bool {
+	return errors.Is(err, reviewauthority.ErrInvalid) || errors.Is(err, reviewauthority.ErrMissing) ||
+		errors.Is(err, reviewauthority.ErrRevoked) || errors.Is(err, reviewauthority.ErrStale)
 }
 
 // ReconcileNativeReviews replays only persisted side effects. It never starts a

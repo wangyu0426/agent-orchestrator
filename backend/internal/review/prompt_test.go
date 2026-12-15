@@ -127,8 +127,9 @@ func TestStrictAssessmentContextUsesStructuredTransportAndIsIncludedInPrompt(t *
 	for _, want := range []string{
 		"Strict assessment context (AO-issued; echo identity values exactly)",
 		`"runId":"strict-run"`, `"targetSha":"sha1"`, `"planDigest":"sha256:plan"`,
-		"Semantic claims and evidence references are reviewer assertions and coordinates for later server verification, not proof",
-		"stored only as a pending candidate",
+		"Semantic claims and evidence references are reviewer judgments and coordinates for server verification, not proof",
+		"server qualification and the full-review reducer commit",
+		"incomplete or unverifiable coverage",
 		"For every task without strict assessment context, post a separate review",
 		"For each task with a strict assessment context, do not call gh or post a provider review",
 		"https://github.com/o/r/pull/2",

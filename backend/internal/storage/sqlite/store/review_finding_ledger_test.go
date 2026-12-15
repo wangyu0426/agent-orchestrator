@@ -17,6 +17,7 @@ import (
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
+	"github.com/aoagents/agent-orchestrator/backend/internal/reviewauthority"
 	"github.com/aoagents/agent-orchestrator/backend/internal/reviewcontract"
 	"github.com/aoagents/agent-orchestrator/backend/internal/reviewledger"
 	"github.com/aoagents/agent-orchestrator/backend/internal/service/githubreview"
@@ -853,8 +854,18 @@ func TestFullAdmissionCommitsNativeEffectsOnce(t *testing.T) {
 			}
 			in := ledgerCommitInput(t, fixture, "", true)
 			in.Body = "raw summary"
+			owner := reviewauthority.NewProvider(s, nil)
+			session, found, err := s.GetSession(ctx, run.SessionID)
+			if err != nil || !found {
+				t.Fatalf("read full review session: found=%v err=%v", found, err)
+			}
+			if _, err := owner.RegisterOwnerPolicy(ctx, string(session.ProjectID), in.Authority.Policy.SourceID, in.Authority.Policy, "", "owner approved full review test policy"); err != nil {
+				t.Fatalf("register full review owner policy: %v", err)
+			}
 			in.Run.StrictPlanDigest = reviewledger.FullPlanDigest(in)
 			in.Authority.PlanDigest, in.Assessment.PlanDigest = in.Run.StrictPlanDigest, in.Run.StrictPlanDigest
+			in.Run.AssessmentAuthority = &in.Authority
+			in.CurrentPolicyRevision = in.Authority.Policy.Revision
 			f := storageTestFinding()
 			f.RepairAuthorization, f.RepairBoundaryID = reviewcontract.RepairBounded, "local"
 			f.RepairScope = &reviewcontract.RepairScope{Files: []string{repair.Path}, ChangedLines: 1}
@@ -886,6 +897,9 @@ func TestFullAdmissionCommitsNativeEffectsOnce(t *testing.T) {
 			if _, ok, reason, err := s.TryInsertAutomaticReviewRun(ctx, in.Run, limit, "project"); err != nil || !ok {
 				t.Fatalf("reserve %s %v", reason, err)
 			}
+			if _, err := owner.PinRun(ctx, in.Run.ID, string(session.ProjectID), in.Authority.Policy.SourceID); err != nil {
+				t.Fatalf("pin full review owner authority: %v", err)
+			}
 			if _, err := s.CommitNativeReviewVerdict(ctx, in.Run); err == nil {
 				t.Fatal("legacy bypass")
 			}
@@ -902,8 +916,13 @@ func TestFullAdmissionCommitsNativeEffectsOnce(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			db := openRawDB(t, dir)
+			if count := countRows(t, db, "SELECT count(*) FROM review_run_shadow_evaluation"); count != 0 {
+				t.Fatalf("strict full verdict recorded a legacy shadow missingness row: %d", count)
+			}
 			legacy := in.Run
 			legacy.StrictPlanDigest = ""
+			legacy.AssessmentAuthority = nil
 			legacy.ID = "legacy"
 			if _, ok, _, err := s.TryInsertAutomaticReviewRun(ctx, legacy, 3, "project"); ok || !errors.Is(err, reviewledger.ErrConflict) {
 				t.Fatalf("unsafe rollback %v", err)
@@ -922,7 +941,6 @@ func TestFullAdmissionCommitsNativeEffectsOnce(t *testing.T) {
 			if !saved.AutoInjectReview || saved.WorkerHandoff != tc.handoff {
 				t.Errorf("auto-inject=%v handoff=%q, want true and %q", saved.AutoInjectReview, saved.WorkerHandoff, tc.handoff)
 			}
-			db := openRawDB(t, dir)
 			if tc.handoff == "not_required" {
 				if saved.GithubReviewEvent != "APPROVE" || countRows(t, db, "SELECT count(*) FROM pr_review_finding_admission WHERE run_id=?", run.ID) != 0 {
 					t.Fatal("expected approval without reservations")
@@ -946,7 +964,7 @@ func TestFullAdmissionCommitsNativeEffectsOnce(t *testing.T) {
 				}
 			}
 			for range 2 {
-				svc := reviewsvc.New(nil, s, reviewsvc.WithNativeReviewSubmitter(provider), reviewsvc.WithNativeReviewHandoff(func(ctx context.Context, r domain.ReviewRun, msg string, admit func(context.Context, bool) error) (string, error) {
+				svc := reviewsvc.New(nil, s, reviewsvc.WithNativeReviewSubmitter(provider), reviewsvc.WithReviewPolicyRunProvider(owner), reviewsvc.WithNativeReviewHandoff(func(ctx context.Context, r domain.ReviewRun, msg string, admit func(context.Context, bool) error) (string, error) {
 					if err := admit(ctx, false); err != nil {
 						return "", err
 					}
@@ -971,9 +989,32 @@ func TestFullAdmissionCommitsNativeEffectsOnce(t *testing.T) {
 				t.Fatalf("budget %+v %v", budget, err)
 			}
 			if limit == 3 {
-				checkLateFallback(t, s, in, db)
+				checkLateFallback(t, s, in, db, owner, string(session.ProjectID))
 			}
 		})
+	}
+}
+
+func TestLegacyAutomaticVerdictRecordsExplicitShadowMissingness(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	s := sqlitetest.MustOpenAt(t, dir)
+	fixture := seedLedgerRun(t, s, "shadow-missing", "https://github.com/acme/shadow-repo/pull/41", strings.Repeat("a", 40), true)
+	if updated, err := s.UpdateReviewRunResult(ctx, fixture.run.ID, domain.ReviewRunComplete, domain.VerdictApproved,
+		"legacy review result", "", false); err != nil || !updated {
+		t.Fatalf("record legacy automatic result: updated=%v err=%v", updated, err)
+	}
+	db := openRawDB(t, dir)
+	if count := countRows(t, db, "SELECT count(*) FROM review_run_shadow_evaluation WHERE run_id=?", fixture.run.ID); count != 1 {
+		t.Fatalf("legacy run shadow rows=%d, want one explicit missingness record", count)
+	}
+	var version int
+	var kind, reason string
+	if err := db.QueryRow(`SELECT version,kind,missing_reason FROM review_run_shadow_evaluation WHERE run_id=?`, fixture.run.ID).Scan(&version, &kind, &reason); err != nil {
+		t.Fatal(err)
+	}
+	if version != 1 || kind != "missing" || reason != "no_server_selected_full_plan" {
+		t.Fatalf("legacy shadow record version=%d kind=%q reason=%q", version, kind, reason)
 	}
 }
 
@@ -1013,16 +1054,26 @@ func checkRepairReservations(t *testing.T, db *sql.DB, runID, group string) {
 	}
 }
 
-func checkLateFallback(t *testing.T, s *sqlite.Store, in reviewledger.CommitInput, db *sql.DB) {
+func checkLateFallback(t *testing.T, s *sqlite.Store, in reviewledger.CommitInput, db *sql.DB, owner *reviewauthority.Provider, projectID string) {
 	t.Helper()
 	ctx := context.Background()
 	one := 1
 	in.Authority.Policy.PerPRAllowances = reviewcontract.Allowances{LateRepairPackets: &one, LateRepairFindingIDs: &one}
+	currentPolicy, err := owner.Resolve(ctx, projectID, in.Authority.Policy.SourceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	previousPolicyDigest := currentPolicy.PolicyPin.Digest
+	in.Authority.Policy.Revision = "late-policy-1"
+	if _, err := owner.RegisterOwnerPolicy(ctx, projectID, in.Authority.Policy.SourceID, in.Authority.Policy, previousPolicyDigest, "owner approved late repair allowance test"); err != nil {
+		t.Fatal(err)
+	}
 	pin, err := in.Authority.Policy.Pin()
 	if err != nil {
 		t.Fatal(err)
 	}
 	in.Assessment.Policy, in.CurrentPolicyDigest = pin, pin.Digest
+	in.CurrentPolicyRevision = in.Authority.Policy.Revision
 	in.Assessment.Findings[0].RepairAuthorization = reviewcontract.RepairLateBounded
 	for i, next := range []string{"c", "d"} {
 		// A published repair spends the allowance even with worker injection off.
@@ -1049,8 +1100,11 @@ func checkLateFallback(t *testing.T, s *sqlite.Store, in reviewledger.CommitInpu
 		}
 		in.Full.Witnesses[0].Key = next
 		in.ExpectedRevision, in.CoverageRevision = l.Revision, l.CoverageRevision+1
+		in.Authority.PlanDigest = ""
+		in.Run.StrictPlanDigest = ""
 		in.Run.StrictPlanDigest = reviewledger.FullPlanDigest(in)
 		in.Authority.PlanDigest, in.Assessment.PlanDigest = in.Run.StrictPlanDigest, in.Run.StrictPlanDigest
+		in.Run.AssessmentAuthority = &in.Authority
 		data, _ := json.Marshal(in.Assessment)
 		in.Full.VerifiedAssessment = reviewcontract.TextDigest(string(data))
 		in.Full.PolicyDigest = in.Assessment.Policy.Digest
@@ -1064,8 +1118,36 @@ func checkLateFallback(t *testing.T, s *sqlite.Store, in reviewledger.CommitInpu
 		if err := s.WriteSCMObservation(ctx, domain.PullRequest{URL: in.Run.PRURL, SessionID: in.Run.SessionID, Number: 41, HeadSHA: head}, nil, nil, nil, nil, ports.ReviewWritePreserve); err != nil {
 			t.Fatal(err)
 		}
+		currentPolicy, err := owner.Resolve(ctx, projectID, in.Authority.Policy.SourceID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if i > 0 {
+			in.Authority.Policy.Revision = fmt.Sprintf("late-policy-%d", i+1)
+			if _, err := owner.RegisterOwnerPolicy(ctx, projectID, in.Authority.Policy.SourceID, in.Authority.Policy, currentPolicy.PolicyPin.Digest, "owner approved next allowance review"); err != nil {
+				t.Fatal(err)
+			}
+			pin, err := in.Authority.Policy.Pin()
+			if err != nil {
+				t.Fatal(err)
+			}
+			in.Assessment.Policy, in.CurrentPolicyDigest, in.CurrentPolicyRevision = pin, pin.Digest, in.Authority.Policy.Revision
+			in.Authority.PlanDigest = ""
+			in.Run.StrictPlanDigest = ""
+			in.Run.StrictPlanDigest = reviewledger.FullPlanDigest(in)
+			in.Authority.PlanDigest, in.Assessment.PlanDigest = in.Run.StrictPlanDigest, in.Run.StrictPlanDigest
+			in.Run.AssessmentAuthority = &in.Authority
+			data, _ = json.Marshal(in.Assessment)
+			in.Full.VerifiedAssessment = reviewcontract.TextDigest(string(data))
+			in.Full.PolicyDigest = pin.Digest
+			sealed := reviewledger.SealFullRecord(*in.Full)
+			in.Full = &sealed
+		}
 		if _, ok, reason, err := s.TryInsertAutomaticReviewRun(ctx, in.Run, 3, "project"); err != nil || !ok {
 			t.Fatalf("admission %v %v", reason, err)
+		}
+		if _, err := owner.PinRun(ctx, in.Run.ID, projectID, in.Authority.Policy.SourceID); err != nil {
+			t.Fatalf("pin late review run: %v", err)
 		}
 		for attempt := range 2 {
 			if _, replayed, err := s.CommitReviewFindingAssessment(ctx, in); err != nil || replayed != (attempt == 1) {

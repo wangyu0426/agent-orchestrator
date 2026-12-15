@@ -6,9 +6,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+	"github.com/aoagents/agent-orchestrator/backend/internal/reviewauthority"
+	"github.com/aoagents/agent-orchestrator/backend/internal/reviewcontract"
 	"github.com/aoagents/agent-orchestrator/backend/internal/reviewledger"
 	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite/gen"
 )
@@ -54,6 +57,15 @@ func (s *Store) CommitReviewFindingAssessment(ctx context.Context, in reviewledg
 		}
 		if !errors.Is(err, sql.ErrNoRows) {
 			return fmt.Errorf("read finding submission: %w", err)
+		}
+		if run.StrictPlanDigest != "" || run.AssessmentAuthority != nil {
+			if run.StrictPlanDigest == "" || run.AssessmentAuthority == nil ||
+				!reflect.DeepEqual(*run.AssessmentAuthority, in.Authority) || in.Authority.PlanDigest != run.StrictPlanDigest {
+				return fmt.Errorf("%w: strict run authority differs from the persisted full plan", reviewledger.ErrStale)
+			}
+			if err := validateCurrentReviewAuthorityTx(ctx, tx, run, in.Authority); err != nil {
+				return err
+			}
 		}
 
 		if run.Status != domain.ReviewRunRunning {
@@ -131,6 +143,49 @@ func (s *Store) CommitReviewFindingAssessment(ctx context.Context, in reviewledg
 		return "", false, err
 	}
 	return committedReceipt, committedReplay, nil
+}
+
+func validateCurrentReviewAuthorityTx(ctx context.Context, tx *sql.Tx, run domain.ReviewRun, authority reviewcontract.RunAuthority) error {
+	policyPin, err := authority.Policy.Pin()
+	if err != nil {
+		return fmt.Errorf("%w: invalid owner policy in strict run authority: %w", reviewledger.ErrInvalid, err)
+	}
+	acceptanceDigest, err := reviewcontract.SnapshotDigest(authority.Acceptance)
+	if err != nil {
+		return fmt.Errorf("%w: invalid strict acceptance snapshot: %w", reviewledger.ErrInvalid, err)
+	}
+	var snapshotJSON string
+	var projectID, sourceID, currentPolicyDigest, currentStatus string
+	var currentSequence int64
+	err = tx.QueryRowContext(ctx, `SELECT p.snapshot_json,p.project_id,p.source_id,c.sequence,c.policy_digest,c.status
+		FROM owner_review_run_authority_pin p
+		JOIN owner_review_policy_current c ON c.project_id=p.project_id AND c.source_id=p.source_id
+		WHERE p.run_id=?`, run.ID).Scan(&snapshotJSON, &projectID, &sourceID, &currentSequence, &currentPolicyDigest, &currentStatus)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("%w: strict run has no persisted owner policy pin", reviewledger.ErrStale)
+		}
+		return fmt.Errorf("read current owner review authority: %w", err)
+	}
+	var pin reviewauthority.RunPin
+	if err := json.Unmarshal([]byte(snapshotJSON), &pin); err != nil {
+		return fmt.Errorf("%w: decode persisted owner policy pin: %w", reviewledger.ErrStale, err)
+	}
+	if err := reviewauthority.ValidateRunPin(pin); err != nil {
+		return fmt.Errorf("%w: invalid persisted owner policy pin: %w", reviewledger.ErrStale, err)
+	}
+	var sessionProjectID string
+	if err := tx.QueryRowContext(ctx, `SELECT project_id FROM sessions WHERE id=?`, run.SessionID).Scan(&sessionProjectID); err != nil {
+		return fmt.Errorf("read strict review project: %w", err)
+	}
+	if projectID != sessionProjectID || sourceID != authority.Policy.SourceID || pin.RunID != run.ID || pin.PRURL != run.PRURL ||
+		pin.TargetSHA != run.TargetSHA || pin.PolicyDigest != policyPin.Digest || pin.AcceptanceDigest != acceptanceDigest ||
+		pin.Snapshot.PolicyPin != policyPin || !reflect.DeepEqual(pin.Snapshot.Policy, authority.Policy) ||
+		pin.Snapshot.AcceptanceDigest != acceptanceDigest || currentSequence != pin.Sequence ||
+		currentPolicyDigest != pin.PolicyDigest || currentStatus != "active" {
+		return fmt.Errorf("%w: owner policy revision or run pin is stale", reviewledger.ErrStale)
+	}
+	return nil
 }
 
 // GetReviewFindingLedger returns the current read-only PR ledger. found=false

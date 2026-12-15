@@ -390,10 +390,17 @@ func prepare(current Ledger, in CommitInput, usage Usage) (Prepared, error) {
 			continue
 		}
 		if finding.ID != "" {
-			if _, exists := current.Findings[finding.ID]; exists {
-				return Prepared{}, fmt.Errorf("%w: existing finding %q requires an explicit prior reference", ErrConflict, finding.ID)
+			if in.Full != nil {
+				// Typed full assessments require an ID for packet-local references,
+				// but that reviewer-authored label is not a durable ledger identity.
+				// Replace it below with the deterministic ID issued by the daemon.
+				finding.ID = ""
+			} else {
+				if _, exists := current.Findings[finding.ID]; exists {
+					return Prepared{}, fmt.Errorf("%w: existing finding %q requires an explicit prior reference", ErrConflict, finding.ID)
+				}
+				return Prepared{}, fmt.Errorf("%w: reviewer supplied an ID that was not issued by the daemon", ErrInvalid)
 			}
-			return Prepared{}, fmt.Errorf("%w: reviewer supplied an ID that was not issued by the daemon", ErrInvalid)
 		}
 		var id string
 		if in.Full != nil {
@@ -650,6 +657,23 @@ func ValidatePriorAuthority(current Ledger, prior []reviewcontract.PriorFindingA
 		}
 	}
 	return nil
+}
+
+// PriorAuthority returns every currently outstanding finding in stable order.
+// The result is suitable for a server-issued full plan; reviewers must still
+// return an explicit transition for every ID.
+func PriorAuthority(current Ledger) []reviewcontract.PriorFindingAuthority {
+	prior := make([]reviewcontract.PriorFindingAuthority, 0, len(current.Findings))
+	for _, finding := range current.Findings {
+		switch finding.State {
+		case StateOpen, StateHeld, StateConfirmed, StateDeferred:
+			prior = append(prior, reviewcontract.PriorFindingAuthority{
+				ID: finding.ID, Disposition: finding.Disposition, RuleID: finding.RuleID,
+			})
+		}
+	}
+	sort.Slice(prior, func(i, j int) bool { return prior[i].ID < prior[j].ID })
+	return prior
 }
 
 func matchPriorAuthority(current Ledger, prior []reviewcontract.PriorFindingAuthority) error {

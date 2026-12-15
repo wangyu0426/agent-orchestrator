@@ -113,8 +113,34 @@ func TestReviewSubmitSingleAssessmentUsesTypedRequestAndPendingResponse(t *testi
 	if req.RunID != "run-1" || req.Assessment == nil || req.Assessment.RunID != "run-1" {
 		t.Fatalf("request = %+v", req)
 	}
-	if strings.Contains(out, "approved") || !strings.Contains(out, "strict verdict and effects remain pending") {
+	if strings.Contains(out, "recorded approved") || !strings.Contains(out, "qualification pending") {
 		t.Fatalf("output presented reviewer proposal as a verdict: %q", out)
+	}
+}
+
+func TestReviewSubmitSingleAssessmentReportsCommittedVerdictAndHold(t *testing.T) {
+	for _, tc := range []struct {
+		name, response, want string
+	}{
+		{name: "committed verdict", response: `{"review":{"id":"run-1","status":"complete","verdict":"approved","githubReviewState":"APPROVED"},"assessmentAccepted":true}`, want: "recorded approved strict assessment"},
+		{name: "hold", response: `{"review":{"id":"run-1","status":"complete","githubReviewState":"NOT_POSTED"},"assessmentAccepted":true}`, want: "recorded strict assessment hold"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := setReviewEnv(t)
+			srv, _ := reviewServer(t, http.StatusOK, tc.response)
+			writeRunFileFor(t, cfg, srv)
+			assessment := filepath.Join(t.TempDir(), "assessment.json")
+			if err := os.WriteFile(assessment, []byte(cliAssessmentJSON), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			out, errOut, err := executeCLI(t, aliveDeps(), "review", "submit", "mer-1", "--run", "run-1", "--verdict", "changes_requested", "--assessment", assessment)
+			if err != nil {
+				t.Fatalf("strict assessment submit: %v\nstderr=%s", err, errOut)
+			}
+			if !strings.Contains(out, tc.want) {
+				t.Fatalf("output = %q, want %q", out, tc.want)
+			}
+		})
 	}
 }
 
@@ -135,7 +161,7 @@ func TestReviewSubmitBatchRoundTripsTypedAssessment(t *testing.T) {
 	if len(req.Reviews) != 1 || req.Reviews[0].Assessment == nil || req.Reviews[0].Assessment.RunID != "run-1" {
 		t.Fatalf("request = %+v", req)
 	}
-	if !strings.Contains(out, "validated 1 assessment(s)") || strings.Contains(out, "approved") {
+	if !strings.Contains(out, "accepted strict assessment") || strings.Contains(out, "recorded approved") {
 		t.Fatalf("output = %q", out)
 	}
 }
@@ -158,8 +184,23 @@ func TestReviewSubmitMixedBatchReportsPendingAssessmentsSeparately(t *testing.T)
 	if len(req.Reviews) != 2 || req.Reviews[0].Assessment == nil || req.Reviews[0].Assessment.RunID != "strict-run" || req.Reviews[1].Assessment != nil || req.Reviews[1].GithubReviewID != "gh-1" {
 		t.Fatalf("request = %+v", req)
 	}
-	if !strings.Contains(out, "recorded 2 review(s)") || !strings.Contains(out, "validated 1 assessment(s)") || strings.Contains(out, "approved") {
+	if !strings.Contains(out, "recorded 2 review(s)") || !strings.Contains(out, "accepted strict assessment") || strings.Contains(out, "recorded approved") {
 		t.Fatalf("output = %q", out)
+	}
+}
+
+func TestReviewSubmitBatchReportsCommittedAssessmentVerdict(t *testing.T) {
+	cfg := setReviewEnv(t)
+	srv, _ := reviewServer(t, http.StatusOK, `{"review":{"id":"run-1","status":"complete","verdict":"changes_requested","githubReviewState":"CHANGES_REQUESTED"},"reviews":[{"id":"run-1","status":"complete","verdict":"changes_requested","githubReviewState":"CHANGES_REQUESTED"}],"assessmentAccepted":true}`)
+	writeRunFileFor(t, cfg, srv)
+	deps := aliveDeps()
+	deps.In = strings.NewReader(`{"reviews":[{"runId":"run-1","verdict":"approved","assessment":` + cliAssessmentJSON + `}]}`)
+	out, errOut, err := executeCLI(t, deps, "review", "submit", "mer-1", "--reviews", "-")
+	if err != nil {
+		t.Fatalf("batch assessment submit: %v\nstderr=%s", err, errOut)
+	}
+	if !strings.Contains(out, "recorded changes_requested strict assessment") {
+		t.Fatalf("output = %q, want committed assessment verdict", out)
 	}
 }
 

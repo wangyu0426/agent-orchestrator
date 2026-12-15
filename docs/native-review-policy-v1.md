@@ -1,20 +1,21 @@
 # Native review policy and finding contract v1
 
-This is the design contract for a future native-review assessment extension.
+This is the contract for typed native-review assessments.
 The Go types and structural validator live in
 [`backend/internal/reviewcontract/v1.go`](../backend/internal/reviewcontract/v1.go).
 Daemon-owned policy registration and immutable policy/run snapshots are now
 provided separately by [owner review policy authority](owner-review-policy-authority.md).
-The live review submit endpoint and automatic launcher still use the existing
-protocol. Applying an assessment to verdicts requires a separate
-owner-authorized runtime change.
+Issue #227 wires full-only admission into the automatic launcher and assessment
+qualification into the existing submit and ledger commit paths. Production
+daemon wiring leaves the server-controlled selector unset, so this integration
+does not enroll work or change default automatic reviews.
 
-The contract preserves the current single and batched review-submit shape as
-the intended integration point. It adds a versioned `assessment` alongside a
-single result or on each batch item. This slice deliberately does not advertise
-that field in OpenAPI or the frontend client: the live endpoint does not yet
-store or validate assessments. The Go contract has JSON round-trip tests for
-both shapes so the wire form is reviewable before activation.
+The contract preserves the current single and batched review-submit shape. It
+adds a versioned `assessment` alongside a single result or on each batch item;
+the live endpoint validates and stores it against server-issued run authority.
+The field is present in OpenAPI and the generated frontend client. The daemon
+qualifies strict packets and sends them through the existing atomic full-review
+reducer and verdict commit.
 
 The reference envelope preserves the current optional `event`, `body`,
 `githubReviewId`, and `comments` fields on single submissions and batch items.
@@ -302,22 +303,34 @@ projection goes through the existing Chat or terminal guard. GitHub receives
 a summary with advisories and no inline threads, since a pinned source span
 alone does not establish a valid diff anchor.
 
-There is no live planner, enrollment setting or rollout in this change.
-Before enabling a cohort, wire authenticated evidence qualification, current
-owner-policy checks at execution and recovery, explicit hold adjudication,
-and the authorized attention surface. Coordinate ordered effect recovery
-with #204. Preserve the ledger and pending receipts during rollback. An older
-binary cannot safely take over strict work. Human approval and merge remain
-independent.
+The launcher has a server-controlled full-only selector and the daemon wires
+the trusted owner policy provider, but production leaves the selector unset.
+There is no live enrollment setting or rollout. The trusted receipt provider
+is not yet wired; selected assessments without verifiable receipts hold
+without a verdict or debit. Before enabling a cohort, provide authenticated
+receipt resolution, explicit hold adjudication, and the authorized attention
+surface. #181 owner rollout approval remains required. Preserve the ledger and
+pending receipts during rollback. An older binary cannot safely take over
+strict work. Human approval and merge remain independent.
 
-The live submit route, generated OpenAPI schema, frontend client, verdict
-selection, automatic dispatch, routing, and external human feedback behavior
-are unchanged. A follow-up activation must add the optional assessment to both
-single and batch items at the current submit API, validate it against the
-server-issued run authority, persist the effective mode and pins on the run,
-and regenerate `backend/internal/httpd/apispec/openapi.yaml` and
-`frontend/src/api/schema.ts` together. Strict enforcement must not fall back to
-legacy if the capability or evidence is missing.
+Issue #227 qualifies the existing ordered-effect recovery boundary against
+#180 and #204 safety requirements without pulling the full V2 DAG in. The
+existing SQLite transaction atomically records the finding ledger, verdict,
+automatic round debit, and pending effect authority. Existing durable
+publication and handoff reconciliation rechecks target head and ownership;
+restart/retry tests cover failed publication, a crash with pending effects,
+duplicate delivery, target changes, manual takeover, and final-round handoff
+suppression. This is scoped qualification of the current recovery path, not a
+claim that the full #204 DAG or every future recovery permutation is complete.
+
+Legacy automatic verdicts record typed shadow missingness in the same
+transaction as existing verdict/round accounting when no full plan was
+server-selected. This is diagnostic only and adds no provider writes, worker
+sends, notification, dispatch, model call, verdict, or allowance debit. Strict
+submissions go through the existing verdict writer; there is no parallel
+verdict path. Existing dispatch, routing, human feedback, #57 cap, and manual
+merge behavior are preserved. Strict mode must not fall back to legacy when
+capability, owner authority, evidence, or receipts are missing.
 
 Conformance tests cover unknown and missing rule IDs, missing blocker evidence,
 invalid classification, stale policy/acceptance/plan/run identities,

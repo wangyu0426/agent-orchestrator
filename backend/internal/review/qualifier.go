@@ -94,7 +94,13 @@ type FullQualificationInput struct {
 // provider responses. A hold reason means the reducer must not grant a verdict
 // from this record.
 type FullQualification struct {
-	Record reviewledger.FullRecord
+	Record     reviewledger.FullRecord
+	Run        domain.ReviewRun
+	Authority  reviewcontract.RunAuthority
+	Assessment reviewcontract.Assessment
+	PolicyPin  reviewauthority.RunPin
+	Ledger     reviewledger.Ledger
+	CurrentPR  domain.PullRequest
 }
 
 // QualifyFullAssessment verifies run and policy identity, the current provider
@@ -295,7 +301,7 @@ func QualifyFullAssessment(ctx context.Context, in FullQualificationInput) (Full
 		HoldReasons: sortedKeys(reasons), Witnesses: witnesses, At: in.Run.CreatedAt.UTC(),
 	}
 	record = reviewledger.SealFullRecord(record)
-	return FullQualification{Record: record}, nil
+	return fullQualification(in, record), nil
 }
 
 func validateQualificationIdentity(in FullQualificationInput) error {
@@ -336,7 +342,14 @@ func unqualifiedRecord(in FullQualificationInput, encoded []byte, reasons []stri
 	record := reviewledger.FullRecord{Scope: "full", VerifiedAssessment: reviewcontract.TextDigest(string(encoded)),
 		QualificationVersion: 1, EvidencePlanID: in.Run.EvidencePlan.EvidenceID, PolicyDigest: in.Assessment.Policy.Digest,
 		HoldReasons: reasons, Witnesses: witnesses, At: in.Run.CreatedAt.UTC()}
-	return FullQualification{Record: reviewledger.SealFullRecord(record)}
+	return fullQualification(in, reviewledger.SealFullRecord(record))
+}
+
+func fullQualification(in FullQualificationInput, record reviewledger.FullRecord) FullQualification {
+	return FullQualification{
+		Record: record, Run: in.Run, Authority: in.Authority, Assessment: in.Assessment,
+		PolicyPin: in.PolicyPin, Ledger: in.Ledger, CurrentPR: in.CurrentPR,
+	}
 }
 
 func verifyPinnedSpan(root, targetSHA string, ref reviewcontract.EvidenceReference) bool {

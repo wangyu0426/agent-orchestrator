@@ -324,6 +324,9 @@ func recordAutomaticReviewVerdictTx(ctx context.Context, tx *sql.Tx, run domain.
 		(verdict != domain.VerdictApproved && verdict != domain.VerdictChangesRequested) {
 		return nil
 	}
+	if err := recordShadowMissingnessTx(ctx, tx, run); err != nil {
+		return err
+	}
 	var currentHead string
 	if err := tx.QueryRowContext(ctx, `SELECT head_sha FROM pr WHERE url = ?`, run.PRURL).Scan(&currentHead); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -380,6 +383,19 @@ func recordAutomaticReviewVerdictTx(ctx context.Context, tx *sql.Tx, run domain.
 	_, err = tx.ExecContext(ctx, `UPDATE pr_review_round_budget
 		SET active_run_id = '', active_head_sha = '', active_round_number = 0, updated_at = CURRENT_TIMESTAMP
 		WHERE pr_url = ? AND active_run_id = ?`, run.PRURL, run.ID)
+	return err
+}
+
+func recordShadowMissingnessTx(ctx context.Context, tx *sql.Tx, run domain.ReviewRun) error {
+	if run.StrictPlanDigest != "" {
+		return nil
+	}
+	_, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO review_run_shadow_evaluation
+		(run_id,version,kind,missing_reason,recorded_at)
+		SELECT id,1,'missing','no_server_selected_full_plan',CURRENT_TIMESTAMP
+		FROM review_run
+		WHERE id=? AND trigger_source='auto' AND review_evidence_json<>''
+		AND json_valid(review_evidence_json)=1 AND json_type(review_evidence_json,'$.strictPlanDigest') IS NULL`, run.ID)
 	return err
 }
 

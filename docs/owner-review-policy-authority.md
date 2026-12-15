@@ -82,9 +82,11 @@ revalidation while leaving the historical snapshot readable for audit.
 Pinning marks the run in its existing evidence envelope. Legacy verdict write
 paths then refuse a verdict for that run, and older strict-aware readers see a
 strict marker without an accepted full-evidence plan and hold it. The pin API is
-not called by the current review scheduler, and no project is enrolled by
-registering a policy. Missing, invalid, revoked, or drifted authority therefore
-cannot silently fall back to an invented policy or a legacy verdict.
+called by the current lifecycle only after a server-controlled selector has
+prepared a full plan. Production daemon wiring leaves that selector unset, so
+no automatic run is currently pinned and no project is enrolled by registering
+a policy. Missing, invalid, revoked, or drifted authority therefore cannot
+silently fall back to an invented policy or a legacy verdict.
 
 ## Owner decisions still required
 

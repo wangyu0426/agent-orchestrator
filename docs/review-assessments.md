@@ -1,9 +1,11 @@
 # Typed review assessments
 
 The existing review submission route accepts a version 1 typed assessment for
-server-selected strict runs. The daemon can mechanically qualify a persisted
-candidate for the full-review reducer. This does not add a scheduler, select
-strict mode, write a verdict, or authorize a provider or worker effect.
+server-selected strict runs. The native lifecycle can prepare and pin a full
+plan before launch, qualify the persisted assessment, and commit its decision
+through the existing full-review ledger transaction. Production daemon wiring
+leaves the server-controlled strict selector unset, so default automatic
+reviews remain legacy and no live work is enrolled by this integration.
 
 ## Transport
 
@@ -11,10 +13,14 @@ strict mode, write a verdict, or authorize a provider or worker effect.
 single result, or on each item in `reviews`. The generated OpenAPI and frontend
 TypeScript contract include the versioned assessment, coverage units, evidence
 references, prior finding IDs/transitions, findings, completion, and consistency.
-An accepted strict result responds with `assessmentAccepted: true` and the run
-still `running` with an empty verdict. The packet is persisted separately by
-run ID and an identical retry is idempotent; a different packet cannot replace
-the accepted candidate.
+For a strict submission, the server ignores submitted verdict, body, provider
+event, review ID and comments as decision authority. It persists the validated
+assessment by run ID, then requalifies it against the current run, owner pin,
+target head, prior ledger, evidence and receipts. A qualifiable assessment
+reaches `CommitReviewFindingAssessment`, which atomically commits the ledger
+decision, verdict, round debit and pending effect authority. Missing or
+unresolved evidence commits a non-verdict hold. Identical retries replay the
+stored result; a different packet cannot replace an accepted candidate.
 
 The CLI accepts `--assessment <path|->` for a single result. Batch submissions
 put `assessment` inside each item passed through `--reviews <path|->`. The
@@ -33,7 +39,7 @@ task uses AO assessment submission even when that setting is off; in a mixed
 queue, sibling tasks without strict context keep the existing legacy provider
 flow. Runs without strict server authority otherwise keep legacy behavior.
 
-## Pending candidate boundary
+## Admission, qualification and effects
 
 The server determines strict mode from the persisted run and its authority. It
 checks the assessment's closed schema, run ID, exact target SHA, immutable plan
@@ -42,22 +48,34 @@ evidence reference shape, and prior finding IDs. Submitted semantic claims and
 declared evidence references remain reviewer-authored assertions and
 coordinates until the separate qualification step verifies evidence for them.
 
-For strict submissions, the submitted verdict, body, provider event, review ID,
-and comments do not update the authoritative run result. The run remains pending;
-the daemon does not post a provider review, notify the worker, or authorize
-approval or merge. Verdict-only legacy clients cannot downgrade a strict run.
-Legacy runs without server-selected strict authority preserve their existing
-behavior.
+The submitted verdict, body, provider event, review ID and comments do not
+decide the authoritative result. Only the server-qualified assessment and
+existing ledger reducer do. Verdict-only legacy clients cannot downgrade a
+strict run. Legacy runs without server-selected strict authority preserve their
+existing behavior.
 
-`service/review.Service.LoadValidatedAssessmentIngress(ctx, workerID, runID)`
-loads the stored candidate and revalidates it against the run's persisted
-authority. `QualifyFullAssessment(ctx, workerID, runID)` then revalidates the
-current owner policy pin, current provider PR identity, authoritative prior
-ledger obligations, retained evidence and producer receipts before constructing
-a bounded `reviewledger.FullRecord`. `ValidateAssessmentIngress` provides the
-ingress checks for a newly received packet without persisting it. These methods
-do not write a verdict, schedule another review, post to a provider, notify a
-worker or authorize repair.
+The production call sites are:
+
+- `daemon/lifecycle_wiring.go` provides the trusted owner policy and full-plan
+  admission providers to `review.Engine`; the selector remains unset.
+- `review.Engine.TriggerWithOptions` prepares a plan for an automatic native
+  run, persists its full-plan digest and authority before launch, pins the owner
+  snapshot, and revalidates it before launch and restart.
+- `service/review.Service.submitStrictAssessment` validates and durably records
+  ingress, qualifies the stored packet, and calls the existing
+  `CommitReviewFindingAssessment` storage boundary.
+- `storage/sqlite/store.CommitReviewFindingAssessment` checks strict run and
+  owner-pin state in the same transaction that applies the reducer, ledger,
+  verdict, round debit and pending native effects.
+
+`LoadValidatedAssessmentIngress(ctx, workerID, runID)` reloads and revalidates
+the stored candidate. `QualifyFullAssessment(ctx, workerID, runID)` revalidates
+the current owner policy pin, provider PR identity, authoritative prior ledger
+obligations, retained evidence and producer receipts before constructing a
+bounded `reviewledger.FullRecord`. A missing native publisher leaves the
+candidate pending. Missing or invalid receipts become explicit qualifier
+missingness and cannot produce a verdict. Native handoff and publication use
+the existing durable reconciliation path after commit.
 
 The qualifier checks source-span bytes, Git blob IDs, repository paths and line
 ranges against the immutable target snapshot. This proves the referenced bytes
@@ -74,6 +92,29 @@ producer integration supplies that authenticated source. Historical source
 spans outside the retained target tree also remain unqualified unless a trusted
 comparison receipt supports the relevant witness. The record seal supports
 deterministic replay; it is not evidence of correctness by itself.
+
+The native path validates the exact provider target and actor identity
+read-only before commit. After commit, the existing recovery path stores pending
+publication and handoff state and rechecks the exact PR head and ownership
+before effects. Tests cover failed publication across restart, replay of pending
+effects after a crash, duplicate submission, target changes, manual takeover,
+and final-round handoff suppression. This qualifies the current recovery
+boundary; it does not implement the full #204 DAG or every future strict-mode
+recovery scenario. Independent human GitHub feedback remains on its existing
+provider path. Approval and merge remain manual.
+
+The legacy automatic verdict transaction records a typed shadow evaluation
+row with `kind=missing` and `reason=no_server_selected_full_plan` when no strict
+plan was admitted. It is tied to the actual completed automatic run and causes
+no extra provider write, worker send, notification, dispatch, model call,
+verdict, or allowance debit. Strict runs do not write this legacy missingness
+row.
+
+Strict source selection is server-controlled and full-only. The production
+selector remains unset, and no live cohort is enrolled. The trusted receipt
+provider is also not wired, so selected assessments without verifiable receipts
+hold without a verdict or debit. Enabling strict work still requires the
+separate #181 owner rollout approval.
 
 ## Contract source
 

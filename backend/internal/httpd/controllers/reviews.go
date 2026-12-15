@@ -50,9 +50,9 @@ type ReviewRunResponse struct {
 	Review           domain.ReviewRun   `json:"review"`
 	Reviews          []domain.ReviewRun `json:"reviews"`
 	ReviewerHandleID string             `json:"reviewerHandleId"`
-	// AssessmentAccepted means a typed packet passed run binding and schema
-	// checks. Strict runs remain pending; this does not report a verdict.
-	AssessmentAccepted bool `json:"assessmentAccepted,omitempty" description:"True when one or more strict assessment packets were accepted as pending candidates without authorizing a verdict or effects."`
+	// AssessmentAccepted means one or more typed packets passed strict ingress.
+	// The Review fields carry the committed result or a non-verdict hold.
+	AssessmentAccepted bool `json:"assessmentAccepted,omitempty" description:"True when one or more strict assessment packets passed schema and run binding; inspect the review result for a verdict or non-verdict hold."`
 }
 
 // TriggerReviewResponse is the body of trigger (200/201). reviews carries the

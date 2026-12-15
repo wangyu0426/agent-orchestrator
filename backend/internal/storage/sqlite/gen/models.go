@@ -1062,6 +1062,14 @@ type ReviewRunAssessment struct {
 	CreatedAt      string
 }
 
+type ReviewRunShadowEvaluation struct {
+	RunID         string
+	Version       int64
+	Kind          string
+	MissingReason string
+	RecordedAt    time.Time
+}
+
 type ReviewerQuotaDeferral struct {
 	SessionID string
 	PRURL     string
