@@ -11,58 +11,15 @@ Follow [CONTRIBUTING.md](CONTRIBUTING.md) before choosing an issue or starting w
 - `docs/`: Current architecture and status notes. Start here before changing lifecycle, CLI, agents, storage, or daemon behavior.
 - `test/`: External smoke/e2e assets, including the CLI fresh-install container check.
 - `contracts/cloud/` and `packages/cloud-client/`: the AO Cloud API contract and its typed client. The AO Cloud control plane is not in this repository: it lives in the private `OrchestratorInc/ao-control-plane`, and code here reaches it only through this contract (`scripts/check-public-boundary.sh` enforces it).
-- `.github/workflows/`: CI definitions. Mirror these commands locally when possible.
+- `.github/workflows/`: CI definitions. See [CONTRIBUTING.md](CONTRIBUTING.md) for lane selection and verification guidance.
 
-## Commands
+## Development and verification
 
-From the repo root unless noted:
-
-```bash
-npm run lint                         # backend go test ./... + golangci-lint v2.14.0
-npm run frontend:typecheck           # frontend TypeScript check
-npm run sqlc                         # regenerate backend/internal/storage/sqlite/gen from queries/schema
-npm run api                          # regenerate OpenAPI spec + frontend TS types (see API contract changes below)
-npm run local-ci -- run --all       # local workflow validation (isolated workspaces, bounded caches, cleanup); requires Docker socket
-```
-
-Backend-specific checks:
-
-```bash
-cd backend
-go build ./...
-go test ./...
-go test -race ./...
-go vet ./...
-go run ./cmd/ao start
-```
-
-Frontend-specific checks:
-
-```bash
-cd frontend
-npm run typecheck
-npm run build
-```
-
-When showing or demoing frontend changes, run `ao preview [url]` from inside the session so the change renders in the desktop browser panel (the inspector rail's Browser tab); do not just describe it.
-
-### Desktop lab (running the real Electron app for UI review)
-
-For visual verification that needs the real app rather than `ao preview` or `dev:web`, run the checkout in an isolated worktree against scratch data. Never use the invoking working tree (it may hold unrelated uncommitted work) and never touch the user's real `~/.ao` data.
-
-```bash
-git worktree add /tmp/ao-lab <branch>   # the PR branch under review
-cd /tmp/ao-lab/frontend
-npm ci                                  # never symlink node_modules from another checkout (see below)
-npm run build:daemon -- --dev
-AO_DATA_DIR=/tmp/ao-lab-data ./node_modules/.bin/electron-forge start
-```
-
-- **Run a real `npm ci`.** Symlinking another checkout's `node_modules` makes React resolve from two physical paths and shares the Vite optimizer cache across checkouts: the symptom is a black window with `Invalid hook call` / `useSyncExternalStore` errors in the renderer console. It also writes `.vite/deps` output into the other checkout's tree.
-- **Isolate data with `AO_DATA_DIR`.** The lab starts with an empty board; create throwaway sessions inside it to exercise list/detail flows. The Electron `userData` dir already defaults to a dev path, not the production one.
-- **Diagnose with `ELECTRON_ENABLE_LOGGING=1`.** Renderer console errors (the cause of most blank windows) land in the launcher's stdout.
-- **Killing the forge wrapper is not enough.** The Electron main process cmdline is just `Electron .`, so `pkill -f electron-forge` leaves the app running and the next launch exits silently. Kill the `Electron.app/.../MacOS/Electron` main process explicitly before relaunching.
-- A missing-dependency warning for a lazily imported module (for example `mermaid`, which is dynamically imported on first use) does not blank the window; treat it as informational.
+Use [docs/development.md](docs/development.md) for setup and commands. Use
+`ao preview [url]` for the session browser; for real Electron review, follow the
+[ao-desktop-dev skill](.agents/skills/ao-desktop-dev/SKILL.md), which requires a
+separate worktree and scratch data. See [CONTRIBUTING.md](CONTRIBUTING.md) for
+scoped local verification and remote required-check evidence.
 
 ## Where to look first
 
@@ -96,13 +53,14 @@ For code entry points:
 
 - Keep every change surgical and directly tied to the task. Avoid drive-by cleanup, broad renames, formatting churn, speculative abstractions, and architectural refactors unless the task explicitly asks for them.
 - Follow existing Go package boundaries. CLI code should call daemon HTTP routes through shared CLI client helpers; it should not open SQLite, spawn runtimes, or call adapters directly.
+- Keep provider capabilities and lifecycle adapters behind existing ports; do not move orchestration or review policy into the frontend.
 - Keep Cobra commands in the relevant command file and table-test them in the style of `backend/internal/cli/*_test.go`.
 - Mirror existing response/request DTOs in the CLI instead of importing HTTP controller packages into CLI code, unless the package already establishes that dependency.
 - Return usage errors as `usageError` so CLI misuse exits 2; runtime/daemon failures should exit 1.
 - Preserve API error envelopes and request IDs when surfacing daemon errors.
 - Use `context.Context` as the first argument for functions that do I/O or blocking work.
 - Do not add abstractions for one-off use cases. Add helpers only when they remove duplication across real call sites.
-- Tests should cover the user-visible behavior and boundary being changed: happy path, validation/missing args, daemon error envelopes, and any destructive confirmation path.
+- Tests should cover changed behavior and relevant validation or failure paths, following the existing package patterns.
 
 ## Hard rules and boundaries
 
@@ -113,7 +71,7 @@ For code entry points:
 - Offline exception: `ao triage` reads bounded diagnostics and resolves/launches a coding agent directly so reporting works with the daemon down. It never starts the daemon or opens SQLite.
 - The CLI is a thin client. Do not port old in-process TypeScript CLI behavior that bypasses daemon HTTP routes.
 - Do not store derived/display session status. Status is derived from durable facts (`activity_state`, `is_terminated`, PR/check/comment facts) at service read time.
-- Do not treat failed/unknown runtime probes as proof a session is dead.
+- Failed or unknown runtime probes do not prove a session is dead. Distinguish idle, waiting, probe unavailable, and confirmed exit with durable lifecycle evidence; do not reap on inference alone, and add a regression for a newly identified false-death path.
 - Do not force-delete dirty registered worktrees.
 - Do not modify already-merged SQLite migrations. Add a new migration instead.
 - Create new SQLite migrations with `npm run migration:create -- <snake_case_name>` (UTC `YYYYMMDDHHMMSSsss` IDs); append the generated ID and filename to `shippedMigrations` in `migrate_burned_versions_test.go`.
@@ -126,65 +84,16 @@ For code entry points:
 
 ## API contract changes
 
-The daemon API is code-first. The OpenAPI spec and frontend TypeScript types are generated artifacts. Edit the source, then regenerate.
-
-**Source files to edit:**
-
-- `backend/internal/httpd/controllers/dto.go`: request/response shapes.
-- `backend/internal/httpd/apispec/specgen/build.go`: operation registry. Add a `schemaNames` entry for any new named type.
-
-**Regenerate after editing:**
-
-```bash
-npm run api          # runs api:spec then api:ts in sequence
-```
-
-This is equivalent to running:
-
-```bash
-npm run api:spec     # cd backend && go generate ./internal/httpd/apispec/...
-npm run api:ts       # npx openapi-typescript@7.4.4 backend/internal/httpd/apispec/openapi.yaml -o frontend/src/api/schema.ts
-```
-
-**Verify:**
-
-```bash
-cd backend && go test ./internal/httpd/...    # spec drift + route/spec parity tests (does not cover schema.ts; the codegen-drift CI job checks it)
-```
-
-Commit `openapi.yaml` and `frontend/src/api/schema.ts` together with the Go changes. CI will regenerate both files and fail if the committed versions are out of date. The CLI hand-mirrored DTOs remain a deliberate manual boundary and are not generated.
+The API is code-first. Edit its Go DTO and operation registry, run `npm run api`,
+verify the HTTP spec tests, and commit generated OpenAPI and TypeScript files with
+the Go change. See [docs/documentation-map.md](docs/documentation-map.md#http-api-contract)
+for source files, parity checks, and artifact details. CLI DTOs remain a manual
+boundary.
 
 ## PR hygiene
 
-- When creating or updating a PR, follow `.agents/skills/pr-description/SKILL.md` so the published description starts with verified category change counts and shows before-and-after evidence, with screenshots or recordings for UI changes.
-
-- Before creating or handing over a PR, run all CI validation jobs locally using the workflow commands, pinned runtimes, and CI environment (including complete suites, not only focused tests). Fix failures and rerun the affected full suites before sharing the PR. A local pass is not a guarantee: verify the remote checks too. If a job cannot run locally (for example, an unavailable native OS runner, Docker, or required credentials), explicitly report the exact gap and verify that job in CI; never label it locally passed. Do not execute publishing or production deployment as a validation step.
-
-- Branch from `main` unless explicitly continuing an existing PR.
-- Keep one issue per PR. If asked for separate work, create a separate branch and PR.
-- Use conventional commit messages (`feat:`, `fix:`, `docs:`, `test:`, `chore:`).
-- Explain intentional omissions in the PR body, especially when the TypeScript original had more behavior than the Go rewrite domain currently supports.
-- Run the narrowest relevant tests first, then the repo/CI commands that match the touched area.
-
-## Engineering memory and review scope
-
-- Read the root instructions and any applicable nested AGENTS.md before changing a module; explicitly read them if the worker provider does not discover nested guidance.
-- Preserve existing contracts, mandatory checks, and security/approval boundaries. A review finding is blocking only when it identifies a material defect, an explicit acceptance criterion violation, or a required failing check, with concrete evidence. Keep ordinary cleanup, preferences, optional additional coverage, and proposed engineering-memory rules advisory; do not hold a PR in Draft or stop unrelated queued work solely for them.
-- When a failure is recurring or high impact, propose a short scoped rule with its rationale, issue/PR/test/contract evidence (or explicit owner decision), and verification method. Prefer executable regressions where feasible. Submit memory changes separately for owner review; do not automatically modify instructions, merge, or expand the feature's scope.
-- Keep instructions compact and remove obsolete rules when the source contract changes. No credentials or private context in instructions; do not unintentionally package developer-only files in releases.
-
-### Orchestrator-specific guidance
-
-- Respect the existing lifecycle rule: failed or unknown runtime probes are not proof of death. Distinguish idle, waiting, probe unavailable, and confirmed exit using durable lifecycle evidence; do not reap on inference alone. Exercise a regression for any newly identified false-death path.
-- Keep provider capabilities and lifecycle adapters behind existing ports. Do not move orchestration or review policy into the frontend, or refactor provider interfaces merely to adopt engineering-memory guidance.
-- Record advisory findings without changing runtime review gates, dispatch authority, or session state. Changes to automated review behavior require a separately scoped implementation task and verification.
-
-## Independent issue delivery
-
-- Plan one independently reviewable and mergeable slice per issue, based on main, with explicit core acceptance and necessary tests. Do not introduce cross-PR blockers for unrelated work or product-wide completeness; sequence or redesign genuine technical dependencies instead of merging broken code.
-- Once core implementation and applicable local tests pass, mark the PR Ready for Review without waiting for unrelated PRs, optional screenshots, extra verification, or non-core polish. Required remote checks still gate merge; Ready does not mean merged or all CI passed.
-- Record deferred non-core work and environment-limited optional validation as linked follow-ups; report actual test results and gaps. Never defer essential correctness/security or explicit core acceptance evidence to claim completion.
-- If genuinely blocked, hand off the concrete blocker and reproducible state rather than waiting indefinitely in Draft. Report PR URL, head SHA, delivered scope, tests, gaps and follow-ups; preserve existing worker lifecycle and owner approval/merge authority.
-- Review the delivered slice, not the entire product. Require rework only for evidenced material defects within scope or failed required checks; advisory work remains separate.
-
-- For AO-managed issue authoring and worker/reviewer handoffs, apply this policy to the target repository's scoped task contract. Do not change automated lifecycle or dispatch logic merely to document this policy; implement and test runtime changes separately if requested.
+Follow [CONTRIBUTING.md](CONTRIBUTING.md) for issue intake, scoped local
+verification, remote required-check evidence, PR descriptions, review severity,
+independent delivery, and engineering-memory proposals. Read this file and any
+applicable nested `AGENTS.md` before changing a module. Project contracts and
+security boundaries below remain authoritative for implementation.

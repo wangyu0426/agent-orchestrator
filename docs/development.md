@@ -124,6 +124,7 @@ cd backend
 go test ./...              # all tests
 go test -race ./...        # with race detection
 go test -v ./internal/cli/ # a specific package
+go vet ./...
 ```
 
 ### Lint
@@ -148,10 +149,10 @@ Keep existing migration IDs, filenames, and SQL unchanged.
 ```bash
 # Regenerate sqlc code after editing queries or schema
 npm run sqlc
-
-# Regenerate OpenAPI spec and frontend TypeScript types
-npm run api
 ```
+
+For API source files, generation, and parity checks, see
+[documentation-map.md](documentation-map.md#http-api-contract).
 
 ## Frontend
 
@@ -240,6 +241,13 @@ go run ./cmd/ao status
 go run ./cmd/ao --help
 ```
 
+## Local CI workflow validation
+
+When an explicit contract or risk calls for full workflow execution, run
+`npx @redwoodjs/agent-ci run --all` from the repository root. It requires a
+Docker socket. For normal PRs, follow [CONTRIBUTING.md](../CONTRIBUTING.md) to
+scope local checks and verify required jobs remotely.
+
 ## Testing tips
 
 ### Backend
@@ -254,8 +262,6 @@ go run ./cmd/ao --help
 - Unit tests use Vitest and run in a simulated renderer environment.
 - E2E tests use Playwright against the web renderer started by `npm run dev:web`;
   they do not launch the full Electron app.
-- After changing API types, run `npm run api` from root to regenerate
-  `frontend/src/api/schema.ts`.
 
 ## Troubleshooting
 
@@ -265,7 +271,7 @@ go run ./cmd/ao --help
 | ------------------------------------ | ------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `go: go.mod requires go >= 1.27`     | Wrong Go version                           | `go version`; install Go 1.27.4+ from [go.dev](https://go.dev/dl/)                                                                                                                                                                                                                                    |
 | `sqlc generate` produces errors      | Query SQL syntax or schema migration issue | Check `backend/internal/storage/sqlite/queries/` for SQL syntax, placeholder counts, and referenced columns/tables; if you changed the schema, add a new migration in `backend/internal/storage/sqlite/migrations/` instead of editing an existing one, then rerun `npm run sqlc` |
-| `openapi.yaml` is stale              | Changed DTOs without regenerating          | Run `npm run api` from repo root                                                                                                                                                                                                                                                  |
+| `openapi.yaml` is stale              | Changed DTOs without regenerating          | Follow [the API contract steps](documentation-map.md#http-api-contract)                                                                                                                                                                                                           |
 | `golangci-lint` failures             | Linter version mismatch                    | Install v2.14.0 or use `npm run lint` from root                                                                                                                                                                                                                                   |
 | Tests fail with "connection refused" | Test tries real daemon                     | Tests should use `httptest`; check for `go test ./...` without a live daemon                                                                                                                                                                                                      |
 
@@ -273,7 +279,7 @@ go run ./cmd/ao --help
 
 | Symptom                               | Likely cause            | Fix                                                          |
 | ------------------------------------- | ----------------------- | ------------------------------------------------------------ |
-| `npm run typecheck` has type errors   | API types out of sync   | Run `npm run api` from repo root to regenerate               |
+| `npm run typecheck` has type errors   | API types out of sync   | Follow [the API contract steps](documentation-map.md#http-api-contract) |
 | `npm run dev` fails on native modules | Missing build tools     | Install Python + C++ build tools for `node-gyp`              |
 | `npm install` or `npm ci` fails       | Node.js version too old | `node --version`; must be 24+ (see prerequisites above) |
 | Blank window or crash on Linux        | Broken GPU driver stack | Start with `AO_DISABLE_GPU=1` to skip hardware acceleration  |
@@ -294,27 +300,13 @@ authoritative. Review any unexpected query or generated type changes before
 committing. The storage tests also check that the config is valid YAML and keeps
 the boolean override for `app_settings.cloud_offering`.
 
-If CI fails on the schema.ts drift step of `codegen-drift`, the OpenAPI-generated files are out of sync with source. Regenerate them locally and commit the updated files:
-
-```bash
-npm run api
-```
+If CI fails on the schema.ts drift step of `codegen-drift`, follow the
+[API contract steps](documentation-map.md#http-api-contract) to regenerate and
+commit the generated files.
 
 If regeneration introduces unexpected diffs beyond your changes, check that your local tool versions match CI (Go 1.27.4+, Node 24, npm 10+).
 
 ## OpenAPI spec and generated types
 
-The API is defined in Go controller DTOs and operation registrations. Edit
-these source files, then regenerate:
-
-```bash
-npm run api
-```
-
-The generated artifacts are:
-
-- `backend/internal/httpd/apispec/openapi.yaml`
-- `frontend/src/api/schema.ts`
-
-Both must be committed together with the Go changes. CI verifies they are
-in sync.
+The API source files, generated artifacts, parity tests, and regeneration steps
+are documented in [documentation-map.md](documentation-map.md#http-api-contract).

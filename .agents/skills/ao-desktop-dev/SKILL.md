@@ -33,6 +33,32 @@ lsof -nP -iTCP:3002 -sTCP:LISTEN
 
 Use the full command paths and start times to distinguish this checkout from other AO worktrees. On Windows, use `Get-CimInstance Win32_Process` and `Get-NetTCPConnection`; preserve the same exact-target rule.
 
+## Isolated worktree for PR visual review
+
+When checking a PR in the real Electron app, use a separate worktree and scratch
+AO data. Do not use the invoking worktree, which may contain unrelated edits,
+or the user's real AO database. From the repository root:
+
+```bash
+git worktree add /tmp/ao-lab <branch>
+cd /tmp/ao-lab/frontend
+npm ci
+npm run build:daemon -- --dev
+ELECTRON_ENABLE_LOGGING=1 AO_DATA_DIR=/tmp/ao-lab-data ./node_modules/.bin/electron-forge start
+```
+
+Run a real `npm ci`; do not symlink another checkout's `node_modules`. React
+can resolve from two physical paths, and Vite can write its optimizer cache into
+the other checkout, producing a blank window with `Invalid hook call` or
+`useSyncExternalStore` errors. `AO_DATA_DIR` gives the lab an empty board; use
+throwaway sessions for list/detail flows. Electron's development `userData`
+remains in its AO dev profile under `~/.ao`.
+
+For a second concurrent lab, give it a unique dev profile, run file, and data
+directory as described under [Common mistakes](#common-mistakes). A missing
+dependency warning for a lazily imported module (such as `mermaid`) is
+informational unless the module is used and fails to load.
+
 ## Launch the app
 
 Run Electron Forge in a foreground interactive process so its output and restart input remain available. Do not append `&`, use a detached shell, or start a browser preview instead.
@@ -130,7 +156,9 @@ Once one PR merges, prefer rebasing the remaining PR onto current `main`; the no
 - Renderer URLs can move from `5173` when a port is occupied. Trust Forge's printed URL rather than assuming one.
 - Multiple dev instances share `~/.ao/dev/electron` by default, and Chromium's
   singleton lock lives in the profile, so a second checkout's `npm run dev`
-  loses `requestSingleInstanceLock()` and exits immediately with code 0. To run
+  loses `requestSingleInstanceLock()` and exits immediately with code 0. Killing
+  only the Forge wrapper can also leave its `Electron.app/.../MacOS/Electron`
+  process running; identify and stop the exact process from this checkout. To run
   two worktrees at once, give each its own profile, run file, and data dir:
 
   ```bash
