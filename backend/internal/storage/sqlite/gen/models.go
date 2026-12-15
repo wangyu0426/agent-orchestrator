@@ -904,6 +904,32 @@ type PRReviewFindingTransition struct {
 	CreatedAt                 time.Time
 }
 
+type PRReviewHoldAdjudication struct {
+	AdjudicationID      string
+	Provider            string
+	Host                string
+	Repository          string
+	PRNumber            int64
+	ExpectedRevision    int64
+	LedgerRevision      int64
+	TargetSha           string
+	CurrentHeadSha      string
+	PreviousHoldReason  string
+	PolicyOwnerID       string
+	PolicyRevision      string
+	PolicyDigest        string
+	CoverageRevision    int64
+	PlanDigest          string
+	Action              string
+	EvidenceJson        string
+	DecisionBasisJson   string
+	Reason              string
+	Actor               string
+	AcknowledgeExposure int64
+	RequestDigest       string
+	CreatedAt           time.Time
+}
+
 type PRReviewRound struct {
 	PRURL       string
 	RoundNumber int64
@@ -950,6 +976,37 @@ type PRReviewThread struct {
 	IsBot        int64
 	SemanticHash string
 	UpdatedAt    time.Time
+}
+
+type PRReviewTrustedReceipt struct {
+	RunID                string
+	Provider             string
+	Host                 string
+	Repository           string
+	PRNumber             int64
+	PRURL                string
+	BaseSha              string
+	TargetSha            string
+	PlanDigest           string
+	PolicyDigest         string
+	EvidencePlanID       string
+	ProducerID           string
+	ProducerKind         string
+	KeyID                string
+	ReceiptSha256        string
+	SubjectSha256        string
+	FindingDigest        string
+	ComparisonDigest     string
+	CoverageUnitIdsJson  string
+	VerifiedEvidenceJson string
+	EvidenceIdsJson      string
+	ActiveExposure       int64
+	Contained            int64
+	SignatureAlg         string
+	SignatureBase64      string
+	PayloadJson          string
+	SourceKind           string
+	CreatedAt            time.Time
 }
 
 type PRURLAlias struct {

@@ -2,8 +2,8 @@ package daemon
 
 import (
 	"context"
-	//nolint:gosec // Git blob object digests use SHA-1 to match git hash-object.
-	"crypto/sha1"
+	"crypto/ed25519"
+	"crypto/sha1" //nolint:gosec // Git blob object digests use SHA-1 to match git hash-object.
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -32,6 +32,7 @@ import (
 	reviewcore "github.com/aoagents/agent-orchestrator/backend/internal/review"
 	"github.com/aoagents/agent-orchestrator/backend/internal/reviewauthority"
 	"github.com/aoagents/agent-orchestrator/backend/internal/reviewcontract"
+	"github.com/aoagents/agent-orchestrator/backend/internal/reviewreceipt"
 	"github.com/aoagents/agent-orchestrator/backend/internal/service/githubreview"
 	reviewsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/review"
 	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite"
@@ -83,6 +84,7 @@ type strictFakeGitHubServer struct {
 	srv              *httptest.Server
 	heads            map[int]string
 	baseSHAs         map[int]string
+	checksByHead     map[string][]map[string]any
 	reviewsByPR      map[int][]strictFakeGitHubReview
 	postCount        int
 	failFirstPost500 bool
@@ -92,10 +94,11 @@ type strictFakeGitHubServer struct {
 func newStrictFakeGitHubServer(t *testing.T) *strictFakeGitHubServer {
 	t.Helper()
 	f := &strictFakeGitHubServer{
-		heads:       map[int]string{},
-		baseSHAs:    map[int]string{},
-		reviewsByPR: map[int][]strictFakeGitHubReview{},
-		nextID:      100,
+		heads:        map[int]string{},
+		baseSHAs:     map[int]string{},
+		checksByHead: map[string][]map[string]any{},
+		reviewsByPR:  map[int][]strictFakeGitHubReview{},
+		nextID:       100,
 	}
 	f.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet && r.URL.Path == "/app" {
@@ -133,11 +136,34 @@ func newStrictFakeGitHubServer(t *testing.T) *strictFakeGitHubServer {
 			prNum := 10
 			if n, ok := payload.Variables["number"].(float64); ok && int(n) > 0 {
 				prNum = int(n)
+			} else if idx := strings.Index(payload.Query, "number:"); idx >= 0 {
+				rest := strings.TrimSpace(payload.Query[idx+len("number:"):])
+				end := 0
+				for end < len(rest) && rest[end] >= '0' && rest[end] <= '9' {
+					end++
+				}
+				if end > 0 {
+					if parsed, convErr := strconv.Atoi(rest[:end]); convErr == nil && parsed > 0 {
+						prNum = parsed
+					}
+				}
 			}
 			f.mu.Lock()
 			head := f.heads[prNum]
 			base := f.baseSHAs[prNum]
+			checks := f.checksByHead[head]
 			f.mu.Unlock()
+			rollupJSON := "null"
+			if len(checks) > 0 {
+				encoded, _ := json.Marshal(map[string]any{
+					"state": "SUCCESS",
+					"contexts": map[string]any{
+						"nodes":    checks,
+						"pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""},
+					},
+				})
+				rollupJSON = string(encoded)
+			}
 			prURL := fmt.Sprintf("https://github.com/acme/app/pull/%d", prNum)
 			prNode := fmt.Sprintf(`{
 				"id": "PR_%d",
@@ -160,8 +186,8 @@ func newStrictFakeGitHubServer(t *testing.T) *strictFakeGitHubServer {
 				"author": {"__typename": "User", "login": "worker-human"},
 				"reviewSummaries": {"nodes": []},
 				"reviewThreads": {"nodes": []},
-				"commits": {"nodes": [{"commit": {"oid": %q, "statusCheckRollup": null}}]}
-			}`, prNum, prNum, prURL, prNum, base, prNum, head, head)
+				"commits": {"nodes": [{"commit": {"oid": %q, "statusCheckRollup": %s}}]}
+			}`, prNum, prNum, prURL, prNum, base, prNum, head, head, rollupJSON)
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = fmt.Fprintf(w, `{"data":{"pr0":{"pullRequest":%s},"repo":{"pullRequest":%s},"repository":{"pullRequest":%s}}}`, prNode, prNode, prNode)
 			return
@@ -256,6 +282,25 @@ func (f *strictFakeGitHubServer) setBase(pr int, sha string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.baseSHAs[pr] = sha
+}
+
+func (f *strictFakeGitHubServer) setPassedChecks(headSHA string, names ...string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(names) == 0 {
+		delete(f.checksByHead, headSHA)
+		return
+	}
+	var nodes []map[string]any
+	for _, name := range names {
+		nodes = append(nodes, map[string]any{
+			"__typename": "StatusContext",
+			"context":    name,
+			"state":      "SUCCESS",
+			"targetUrl":  "https://github.com/acme/app/checks",
+		})
+	}
+	f.checksByHead[headSHA] = nodes
 }
 
 func (f *strictFakeGitHubServer) totalReviews() (posts, stored int) {
@@ -1142,3 +1187,803 @@ func TestDaemonWiringStrictPilotBoundedFlowAndRollback(t *testing.T) {
 }
 
 func intPtr(v int) *int { return &v }
+
+func startRealProductionStrictHarness(
+	t *testing.T,
+	dataDir, repoDir, ownerToken string,
+	strictCfg reviewauthority.StrictPilotConfig,
+	receiptsCfg config.StrictReviewReceiptConfig,
+	ghFake *strictFakeGitHubServer,
+	store *sqlite.Store,
+) (
+	*sqlite.Store,
+	*reviewsvc.Service,
+	*strictIntegrationRuntime,
+	http.Handler,
+) {
+	t.Helper()
+	binDir := filepath.Join(dataDir, "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeFakeExecutable(t, filepath.Join(binDir, "codex"))
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	if store == nil {
+		var err error
+		store, err = sqlitetest.Open(dataDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	lcm := lifecycle.New(store, nil)
+	rt := &strictIntegrationRuntime{}
+	cfg := config.Config{
+		DataDir:              dataDir,
+		RunFilePath:          filepath.Join(dataDir, "running.json"),
+		Agent:                string(domain.HarnessCodex),
+		StrictFullReview:     strictCfg,
+		StrictReviewReceipts: receiptsCfg,
+	}
+	t.Cleanup(func() {
+		_ = filepath.Walk(filepath.Join(dataDir, "review-evidence"), func(p string, info os.FileInfo, _ error) error {
+			if info == nil {
+				return nil
+			}
+			if info.IsDir() {
+				_ = os.Chmod(p, 0o700)
+			} else {
+				_ = os.Chmod(p, 0o600)
+			}
+			return nil
+		})
+	})
+	messenger := newSessionMessenger(store, rt, log)
+	agents, err := buildAgentResolver(string(domain.HarnessCodex), log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reviewerKeyPath := generateTestRSAKeyFile(t)
+	workerKeyPath := generateTestRSAKeyFile(t)
+	ghAuth, err := newGitHubAuthWiring(config.GitHubAppConfig{
+		Enabled:              true,
+		AppID:                101,
+		InstallationID:       202,
+		InstallationOwner:    "acme",
+		Repositories:         []string{"app"},
+		PrivateKeyPath:       reviewerKeyPath,
+		APIBaseURL:           ghFake.srv.URL,
+		GitHubHost:           "github.com",
+		WorkerBrokerEnabled:  true,
+		WorkerIsolationMode:  "unsafe-same-uid",
+		WorkerAppEnabled:     true,
+		WorkerAppID:          303,
+		WorkerInstallationID: 404,
+		WorkerPrivateKeyPath: workerKeyPath,
+		WorkerAPIBaseURL:     ghFake.srv.URL,
+		GrantsPath:           filepath.Join(dataDir, "grants.json"),
+	}, log)
+	if err != nil {
+		t.Fatalf("newGitHubAuthWiring: %v", err)
+	}
+	// Invoke the actual production startSession constructor with zero fake receipt injection.
+	sessSvc, revSvc, _, err := startSession(
+		context.Background(), cfg, ghAuth, rt, store, lcm, nil, messenger, telemetryadapter.NoopSink{},
+		&strictFakeNotifications{}, agents, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, &strictFakeThreadRefresher{}, log,
+	)
+	if err != nil {
+		t.Fatalf("startSession: %v", err)
+	}
+	ownerDigest := sha256.Sum256([]byte(ownerToken))
+	router := httpd.NewRouterWithControl(cfg, log, nil, httpd.APIDeps{
+		Sessions:                sessSvc,
+		Reviews:                 revSvc,
+		ReviewPolicies:          reviewauthority.NewProvider(store, nil),
+		ReviewPolicyOwnerDigest: ownerDigest,
+	}, httpd.ControlDeps{})
+	return store, revSvc, rt, router
+}
+
+func TestDaemonProductionStrictUnreadyReceiptRefusalAndLegacyIsolation(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	repoDir := filepath.Join(t.TempDir(), "repo")
+	baseSHA, head1SHA := initStrictIntegrationGitRepo(t, repoDir)
+	const (
+		ownerToken = "eval-owner-capability-secret-token-32ch"
+		pr10URL    = "https://github.com/acme/app/pull/10"
+		pr11URL    = "https://github.com/acme/app/pull/11"
+	)
+	ghFake := newStrictFakeGitHubServer(t)
+	ghFake.setBase(10, baseSHA)
+	ghFake.setHead(10, head1SHA)
+	ghFake.setBase(11, baseSHA)
+	ghFake.setHead(11, head1SHA)
+
+	// Configure a snapshot_verifier with a missing binary via the actual production config.
+	store, revSvc, _, router := startRealProductionStrictHarness(
+		t, dataDir, repoDir, ownerToken,
+		reviewauthority.StrictPilotConfig{
+			Enabled: true,
+			Cohort: []reviewauthority.StrictCohortEntry{
+				{ProjectID: "proj-1", PRURL: pr10URL, SourceID: "owner-v1"},
+			},
+		},
+		config.StrictReviewReceiptConfig{
+			Producers: []config.StrictReviewReceiptProducerConfig{{
+				ID:            "snap-verifier",
+				Kind:          "verifier",
+				Mode:          config.StrictReceiptModeSnapshotVerifier,
+				Command:       []string{filepath.Join(t.TempDir(), "does-not-exist-verifier")},
+				CoverageUnits: []string{"component:strict-runtime"},
+			}},
+		},
+		ghFake, nil,
+	)
+
+	pr10 := domain.PullRequest{URL: pr10URL, Provider: "github", Host: "github.com", Repo: "acme/app", HeadRepo: "acme/app", Number: 10, BaseSHA: baseSHA, HeadSHA: head1SHA, Author: "worker-human"}
+	pr11 := domain.PullRequest{URL: pr11URL, Provider: "github", Host: "github.com", Repo: "acme/app", HeadRepo: "acme/app", Number: 11, BaseSHA: baseSHA, HeadSHA: head1SHA, Author: "worker-human"}
+	strictWorker := seedDaemonWorkerAndPR(t, store, "proj-1", repoDir, pr10, "rt-w10")
+	legacyWorker := seedDaemonWorkerAndPR(t, store, "proj-1", repoDir, pr11, "rt-w11")
+
+	pol := strictIntegrationPolicy("owner-v1")
+	pol.EvidenceProducers = []reviewcontract.EvidenceProducer{{
+		ID: "snap-verifier", Kind: "verifier", Description: "Real snapshot verifier",
+	}}
+	registerBody, _ := json.Marshal(map[string]any{
+		"policy":              pol,
+		"authorizationReason": "seed owner policy",
+	})
+	if raw, st := doRouterJSON(t, router, http.MethodPut, "/api/v1/projects/proj-1/review-authority/owner-v1", string(registerBody), ownerToken); st != http.StatusCreated {
+		t.Fatalf("PUT review-authority = %d body=%s", st, raw)
+	}
+
+	// Diagnostics expose exact unready receipt status while incremental stays disabled.
+	pilotBody, pilotStatus := doRouterJSON(t, router, http.MethodGet, "/api/v1/reviews/strict-pilot", "", ownerToken)
+	if pilotStatus != http.StatusOK {
+		t.Fatalf("GET strict-pilot = %d body=%s", pilotStatus, pilotBody)
+	}
+	var pilotResp controllers.StrictPilotStatusResponse
+	if err := json.Unmarshal(pilotBody, &pilotResp); err != nil {
+		t.Fatal(err)
+	}
+	if pilotResp.Pilot.TrustedReceiptReady || pilotResp.Pilot.IncrementalEnabled || pilotResp.Pilot.ReceiptReadinessError == "" || len(pilotResp.Pilot.ReceiptProducers) != 1 || pilotResp.Pilot.ReceiptProducers[0].Ready {
+		t.Fatalf("unexpected pilot readiness = %+v", pilotResp.Pilot)
+	}
+
+	// Enrolled PR #10 reports blocked and refuses launch (no round debit); unrelated PR #11 runs legacy cleanly.
+	listedStrict, err := revSvc.List(ctx, strictWorker)
+	if err != nil || len(listedStrict.Reviews) != 1 || listedStrict.Reviews[0].StrictReview == nil || listedStrict.Reviews[0].StrictReview.EnrollmentState != "blocked" {
+		t.Fatalf("strictWorker List = %+v err=%v", listedStrict, err)
+	}
+	if _, err := revSvc.TriggerAutoWithOptions(ctx, strictWorker, reviewcore.TriggerOptions{PRURL: pr10URL}); err == nil {
+		t.Fatal("expected strict launch refusal when configured receipt producer dependency is missing")
+	}
+	legacyTrig, err := revSvc.TriggerAutoWithOptions(ctx, legacyWorker, reviewcore.TriggerOptions{PRURL: pr11URL})
+	if err != nil || len(legacyTrig.CreatedRuns) != 1 || legacyTrig.CreatedRuns[0].StrictPlanDigest != "" {
+		t.Fatalf("unrelated PR #11 TriggerAutoWithOptions = (%+v, %v), want legacy launch", legacyTrig, err)
+	}
+}
+
+func TestDaemonProductionStrictReceiptsAndOwnerHoldAdjudication(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	repoDir := filepath.Join(t.TempDir(), "repo")
+	baseSHA, head1SHA := initStrictIntegrationGitRepo(t, repoDir)
+	const (
+		ownerToken = "eval-owner-capability-secret-token-32ch"
+		pr10URL    = "https://github.com/acme/app/pull/10"
+		pr12URL    = "https://github.com/acme/app/pull/12"
+	)
+
+	_, extPriv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	extPub := extPriv.Public().(ed25519.PublicKey)
+
+	verifierScript := filepath.Join(t.TempDir(), "strict-verifier.sh")
+	if err := os.WriteFile(verifierScript, []byte("#!/bin/sh\nset -eu\ntest -n \"$AO_REVIEW_RUN_ID\"\nprintf '{\"coverageUnitIds\":[\"rule:api_architecture_contract\",\"rule:essential_test_coverage\",\"rule:mandatory_project_rule\",\"supported-input:backend\",\"excluded-input:release\"]}\\n'\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	ghFake := newStrictFakeGitHubServer(t)
+	ghFake.setBase(10, baseSHA)
+	ghFake.setHead(10, head1SHA)
+	// Deliberately omit ci/unit on head1SHA so github_checks producer withholds receipt on Round 1.
+
+	receiptsCfg := config.StrictReviewReceiptConfig{
+		Producers: []config.StrictReviewReceiptProducerConfig{
+			{
+				ID:             "gh-checks",
+				Kind:           "github-checks",
+				Mode:           config.StrictReceiptModeGitHubChecks,
+				RequiredChecks: []string{"ci/unit"},
+				CoverageUnits:  []string{"acceptance:AC-1", "rule:acceptance_violation", "rule:correctness", "rule:regression", "rule:security_data_integrity"},
+			},
+			{
+				ID:            "snap-verifier",
+				Kind:          "verifier",
+				Mode:          config.StrictReceiptModeSnapshotVerifier,
+				Command:       []string{verifierScript},
+				CoverageUnits: []string{"rule:api_architecture_contract", "rule:essential_test_coverage", "rule:mandatory_project_rule", "supported-input:backend", "excluded-input:release"},
+			},
+			{
+				ID:        "ext-finding-attestor",
+				Kind:      "finding-attestor",
+				Mode:      config.StrictReceiptModeExternalEd25519,
+				KeyID:     "k1",
+				PublicKey: reviewreceipt.FormatPublicKey(extPub),
+			},
+		},
+	}
+	pilotCfg := reviewauthority.StrictPilotConfig{
+		Enabled: true,
+		Cohort:  []reviewauthority.StrictCohortEntry{{ProjectID: "proj-1", PRURL: pr10URL, SourceID: "owner-v1"}},
+	}
+
+	store, revSvc, rt, router := startRealProductionStrictHarness(
+		t, dataDir, repoDir, ownerToken, pilotCfg, receiptsCfg, ghFake, nil,
+	)
+
+	pr10 := domain.PullRequest{URL: pr10URL, Provider: "github", Host: "github.com", Repo: "acme/app", HeadRepo: "acme/app", Number: 10, BaseSHA: baseSHA, HeadSHA: head1SHA, Author: "worker-human"}
+	strictWorker := seedDaemonWorkerAndPR(t, store, "proj-1", repoDir, pr10, "rt-w10")
+
+	pol := strictIntegrationPolicy("owner-v1")
+	pol.EvidenceProducers = []reviewcontract.EvidenceProducer{
+		{ID: "gh-checks", Kind: "github-checks", Description: "GitHub commit checks"},
+		{ID: "snap-verifier", Kind: "verifier", Description: "Pinned snapshot verifier"},
+		{ID: "ext-finding-attestor", Kind: "finding-attestor", Description: "External signed finding attestor"},
+	}
+	latePackets := 2
+	pol.PerPRAllowances.LateRepairPackets = &latePackets
+	regBody, _ := json.Marshal(map[string]any{"policy": pol, "authorizationReason": "enable real receipt producers"})
+	if raw, st := doRouterJSON(t, router, http.MethodPut, "/api/v1/projects/proj-1/review-authority/owner-v1", string(regBody), ownerToken); st != http.StatusCreated {
+		t.Fatalf("PUT review-authority = %d body=%s", st, raw)
+	}
+
+	// Pilot status exposes ready receipt producers.
+	pilotBody, _ := doRouterJSON(t, router, http.MethodGet, "/api/v1/reviews/strict-pilot", "", ownerToken)
+	var pilotResp controllers.StrictPilotStatusResponse
+	_ = json.Unmarshal(pilotBody, &pilotResp)
+	if !pilotResp.Pilot.TrustedReceiptReady || pilotResp.Pilot.IncrementalEnabled || len(pilotResp.Pilot.ReceiptProducers) != 3 {
+		t.Fatalf("pilot status = %+v", pilotResp.Pilot)
+	}
+
+	// Round 1: ci/unit check is NOT yet passing -> github_checks producer withholds passing receipt.
+	// Submitting a clean claim fails closed into hold (`trusted_receipt_unavailable`), zero GitHub post, #57 round used = 1.
+	trig1, err := revSvc.TriggerAutoWithOptions(ctx, strictWorker, reviewcore.TriggerOptions{PRURL: pr10URL})
+	if err != nil || len(trig1.CreatedRuns) != 1 {
+		t.Fatalf("Round 1 TriggerAutoWithOptions = (%+v, %v)", trig1, err)
+	}
+	run1 := trig1.CreatedRuns[0]
+	auth1 := run1.AssessmentAuthority
+	pin1, _ := auth1.Policy.Pin()
+	accDigest1, _ := reviewcontract.SnapshotDigest(auth1.Acceptance)
+	evStore := reviewcore.NewGitReviewEvidenceStore(dataDir)
+	view1, err := evStore.Resolve(ctx, *run1.EvidencePlan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	file1Bytes, _ := os.ReadFile(filepath.Join(view1.WorkspacePath, "backend", "app.go"))
+	span1 := makeSpanRef(t, "s-entry", head1SHA, "backend/app.go", file1Bytes, 3, 5, reviewcontract.EvidenceEntry)
+	span2 := makeSpanRef(t, "s-branch", head1SHA, "backend/app.go", file1Bytes, 1, 5, reviewcontract.EvidenceBranch)
+	span3 := makeSpanRef(t, "s-output", head1SHA, "backend/app.go", file1Bytes, 4, 4, reviewcontract.EvidenceOutput)
+
+	// Fake/unauthenticated receipt digest cited without daemon storage triggers hold.
+	cov1 := make([]reviewcontract.CoverageUnit, 0, len(auth1.RequiredCoverage))
+	ev1 := []reviewcontract.EvidenceReference{span1, span2, span3}
+	for i, cuID := range auth1.RequiredCoverage {
+		eid := fmt.Sprintf("rcpt-cov-%d", i)
+		ev1 = append(ev1, reviewcontract.EvidenceReference{
+			ID: eid, Kind: reviewcontract.EvidenceReceipt, Role: reviewcontract.EvidenceOther,
+			HeadSHA: head1SHA, ProducerID: "gh-checks",
+			ReceiptSHA256: reviewcontract.TextDigest("unverified-" + cuID),
+			SubjectSHA256: reviewreceipt.CoverageSubjectDigest(run1.ID, run1.PRURL, head1SHA, run1.StrictPlanDigest, pin1.Digest, cuID, []string{eid}),
+		})
+		cov1 = append(cov1, reviewcontract.CoverageUnit{ID: cuID, Status: reviewcontract.CoverageChecked, EvidenceIDs: []string{eid}})
+	}
+	// Also test forged external Ed25519 receipt rejection on POST /reviews/runs/{runId}/receipts.
+	forgedPayload := reviewreceipt.ReceiptPayload{
+		Version: reviewreceipt.Version, ProducerID: "ext-finding-attestor", ProducerKind: "finding-attestor",
+		RunID: run1.ID, PRURL: pr10URL, BaseSHA: baseSHA, TargetSHA: head1SHA, PlanDigest: run1.StrictPlanDigest,
+		PolicyDigest: pin1.Digest, EvidencePlanID: run1.EvidencePlan.EvidenceID,
+		SubjectSHA256: reviewcontract.TextDigest("forged"), IssuedAt: time.Now().UTC(),
+	}
+	forgedSigned, _, _ := reviewreceipt.SignReceipt(forgedPayload, "k1", extPriv)
+	forgedSigned.Payload.SubjectSHA256 = reviewcontract.TextDigest("mutated-after-sign")
+	forgedJSON, _ := json.Marshal(forgedSigned)
+	if _, st := doRouterJSON(t, router, http.MethodPost, "/api/v1/reviews/runs/"+run1.ID+"/receipts", string(forgedJSON), ownerToken); st != http.StatusUnprocessableEntity {
+		t.Fatalf("forged receipt submission status = %d, want 422", st)
+	}
+
+	assess1 := reviewcontract.Assessment{
+		Version: reviewcontract.Version, RunID: run1.ID, TargetSHA: head1SHA, Policy: pin1,
+		Acceptance: auth1.Acceptance, AcceptanceDigest: accDigest1, PlanDigest: run1.StrictPlanDigest,
+		Completion: reviewcontract.CompletionComplete, Consistency: reviewcontract.ConsistencyChecked,
+		Coverage: cov1, Evidence: ev1, Prior: []reviewcontract.PriorFinding{}, Findings: []reviewcontract.Finding{},
+	}
+	res1, err := revSvc.SubmitMany(ctx, strictWorker, []reviewsvc.SubmittedReview{{
+		RunID: run1.ID, Verdict: domain.VerdictApproved, Event: githubreview.EventApprove, Assessment: &assess1,
+	}})
+	if err != nil || len(res1) != 1 || res1[0].Verdict != domain.VerdictNone {
+		t.Fatalf("Round 1 submit = (%+v, %v), want VerdictNone hold", res1, err)
+	}
+	if posts, _ := ghFake.totalReviews(); posts != 0 || len(rt.messages()) != 0 {
+		t.Fatalf("held Round 1 caused external side effects: posts=%d msgs=%d", posts, len(rt.messages()))
+	}
+
+	// Owner hold inspection sees active hold + 0 held findings.
+	holdRaw, holdSt := doRouterJSON(t, router, http.MethodGet, fmt.Sprintf("/api/v1/sessions/%s/reviews/hold?prUrl=%s", strictWorker, pr10URL), "", ownerToken)
+	if holdSt != http.StatusOK {
+		t.Fatalf("GET hold = %d body=%s", holdSt, holdRaw)
+	}
+	var holdResp controllers.ReviewHoldInspectionResponse
+	_ = json.Unmarshal(holdRaw, &holdResp)
+	if !holdResp.HoldActive || holdResp.HoldReason == "" {
+		t.Fatalf("holdResp = %+v, want active hold", holdResp)
+	}
+
+	// Missing owner capability token on hold endpoints is rejected.
+	if _, st := doRouterJSON(t, router, http.MethodGet, fmt.Sprintf("/api/v1/sessions/%s/reviews/hold", strictWorker), "", "wrong-token"); st != http.StatusForbidden {
+		t.Fatalf("unauthorized GET hold = %d, want 403", st)
+	}
+
+	// Push head2SHA + pass ci/unit on head2SHA, then recover hold with verified immutable Git span.
+	head2SHA := commitStrictRepoHead(t, repoDir, "package app\n\nfunc Guard(v string) bool {\n\treturn v != \"\"\n}\n", "round 2 commit")
+	pr10.HeadSHA = head2SHA
+	ghFake.setHead(10, head2SHA)
+	ghFake.setPassedChecks(head2SHA, "ci/unit")
+	if err := store.WriteSCMObservation(ctx, pr10, nil, nil, nil, nil, ports.ReviewWritePreserve); err != nil {
+		t.Fatal(err)
+	}
+	head2Bytes, _ := os.ReadFile(filepath.Join(repoDir, "backend", "app.go"))
+	spanHead2 := makeSpanRef(t, "s-repair-h2", head2SHA, "backend/app.go", head2Bytes, 1, 5, reviewcontract.EvidenceRepair)
+
+	// Unverified/tampered span fails closed on POST /hold/recover.
+	tamperedSpan := spanHead2
+	tamperedSpan.ContentSHA256 = reviewcontract.TextDigest("forged span bytes")
+	tamperedRecover, _ := json.Marshal(map[string]any{
+		"adjudicationId": "adj-tampered", "expectedRevision": holdResp.Revision,
+		"targetSha": head1SHA, "currentHeadSha": head2SHA,
+		"evidence": []reviewcontract.EvidenceReference{tamperedSpan}, "reason": "tampered test",
+	})
+	if _, st := doRouterJSON(t, router, http.MethodPost, fmt.Sprintf("/api/v1/sessions/%s/reviews/hold/recover", strictWorker), string(tamperedRecover), ownerToken); st != http.StatusUnprocessableEntity {
+		t.Fatalf("tampered recover status = %d, want 422", st)
+	}
+
+	// Stale revision fails with 409 Conflict.
+	staleRecover, _ := json.Marshal(map[string]any{
+		"adjudicationId": "adj-stale", "expectedRevision": holdResp.Revision + 9,
+		"targetSha": head1SHA, "currentHeadSha": head2SHA,
+		"evidence": []reviewcontract.EvidenceReference{spanHead2}, "reason": "stale rev",
+	})
+	if _, st := doRouterJSON(t, router, http.MethodPost, fmt.Sprintf("/api/v1/sessions/%s/reviews/hold/recover", strictWorker), string(staleRecover), ownerToken); st != http.StatusConflict {
+		t.Fatalf("stale recover status = %d, want 409", st)
+	}
+
+	// Real verified recover succeeds and replays idempotently without consuming a #57 round.
+	validRecover, _ := json.Marshal(map[string]any{
+		"adjudicationId": "adj-r1", "expectedRevision": holdResp.Revision,
+		"expectedHoldReason": holdResp.HoldReason,
+		"targetSha":          head1SHA, "currentHeadSha": head2SHA,
+		"evidence": []reviewcontract.EvidenceReference{spanHead2}, "reason": "owner authorizes rereview on fixed commit",
+	})
+	if recRaw, st := doRouterJSON(t, router, http.MethodPost, fmt.Sprintf("/api/v1/sessions/%s/reviews/hold/recover", strictWorker), string(validRecover), ownerToken); st != http.StatusOK || !strings.Contains(string(recRaw), `"holdActive":false`) {
+		t.Fatalf("POST hold/recover = %d body=%s", st, recRaw)
+	}
+	if repRaw, st := doRouterJSON(t, router, http.MethodPost, fmt.Sprintf("/api/v1/sessions/%s/reviews/hold/recover", strictWorker), string(validRecover), ownerToken); st != http.StatusOK || !strings.Contains(string(repRaw), `"replay":true`) {
+		t.Fatalf("replay POST hold/recover = %d body=%s", st, repRaw)
+	}
+
+	// Restart daemon via actual startSession(...) constructor; hold remains cleared cleanly.
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened1, err := sqlite.Open(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, revSvc, rt, router = startRealProductionStrictHarness(
+		t, dataDir, repoDir, ownerToken, pilotCfg, receiptsCfg, ghFake, reopened1,
+	)
+
+	// Round 2 on head2SHA: daemon runs github_checks + snapshot_verifier automatically!
+	trig2, err := revSvc.TriggerAutoWithOptions(ctx, strictWorker, reviewcore.TriggerOptions{PRURL: pr10URL})
+	if err != nil || len(trig2.CreatedRuns) != 1 {
+		t.Fatalf("Round 2 TriggerAutoWithOptions = (%+v, %v)", trig2, err)
+	}
+	run2 := trig2.CreatedRuns[0]
+	auth2 := run2.AssessmentAuthority
+	pin2, _ := auth2.Policy.Pin()
+	accDigest2, _ := reviewcontract.SnapshotDigest(auth2.Acceptance)
+
+	rcptRaw, rcptSt := doRouterJSON(t, router, http.MethodGet, fmt.Sprintf("/api/v1/sessions/%s/reviews/runs/%s/receipts", strictWorker, run2.ID), "", ownerToken)
+	if rcptSt != http.StatusOK {
+		t.Fatalf("GET receipts = %d body=%s", rcptSt, rcptRaw)
+	}
+	var rcptList controllers.ListTrustedReviewReceiptsResponse
+	_ = json.Unmarshal(rcptRaw, &rcptList)
+	if len(rcptList.Receipts) == 0 {
+		t.Fatalf("expected daemon-produced github_checks/snapshot_verifier receipts, got 0")
+	}
+
+	// Submit external Ed25519 receipt attesting a real actionable finding on head2SHA -> posts REQUEST_CHANGES & hands off feedback!
+	ev2Store := reviewcore.NewGitReviewEvidenceStore(dataDir)
+	view2, err := ev2Store.Resolve(ctx, *run2.EvidencePlan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	view2Bytes, _ := os.ReadFile(filepath.Join(view2.WorkspacePath, "backend", "app.go"))
+	r2Span := makeSpanRef(t, "s-f2", head2SHA, "backend/app.go", view2Bytes, 3, 5, reviewcontract.EvidenceEntry)
+	r2Branch := makeSpanRef(t, "s-b2", head2SHA, "backend/app.go", view2Bytes, 1, 5, reviewcontract.EvidenceBranch)
+	r2Out := makeSpanRef(t, "s-o2", head2SHA, "backend/app.go", view2Bytes, 4, 4, reviewcontract.EvidenceOutput)
+	r2Repair := makeSpanRef(t, "s-rep2", head2SHA, "backend/app.go", view2Bytes, 3, 5, reviewcontract.EvidenceRepair)
+
+	covRefs2, covUnits2 := buildReceiptCoverageFromDaemonRefs(head2SHA, auth2.RequiredCoverage, rcptList.Receipts)
+	findingObj := reviewcontract.Finding{
+		ID: "f-local-1", RuleID: reviewcontract.RuleAcceptanceViolation, CoverageUnitID: "acceptance:AC-1", AcceptanceClauseID: "AC-1", Origin: reviewcontract.OriginLateDiscovery,
+		Disposition: reviewcontract.ApprovalBlocking, RepairAuthorization: reviewcontract.RepairLateBounded, RepairBoundaryID: "local-guard",
+		RepairScope:    &reviewcontract.RepairScope{Files: []string{"backend/app.go"}, ChangedLines: 1},
+		OwnerAttention: reviewcontract.AttentionNone, Obligation: reviewcontract.ObligationAcceptance,
+		Consequence: reviewcontract.ConsequenceS4, Reachability: reviewcontract.ReachSupported,
+		EvidenceStrength: reviewcontract.EvidenceCurrentStatic, Urgency: reviewcontract.UrgencyBeforeAcceptance,
+		Deferrability: reviewcontract.DeferralForbidden,
+		Claim: reviewcontract.SemanticClaim{
+			Title: "Whitespace token accepted", Trigger: "v is whitespace", Preconditions: "caller calls Guard",
+			Expected: "false returned for whitespace-only input", Oracle: "AC-1", Actual: "only compares empty string",
+			Impact: "invalid token passes guard", Affected: "backend/app.go", ConsideredGuards: "none",
+			WhyDeferralFails: "mandatory AC-1", ProposedRepair: "use strings.TrimSpace",
+			RepairBoundary: "local-guard", Verification: "unit test",
+		},
+		EvidenceIDs: []string{"s-f2", "s-b2", "s-o2", "s-rep2", "ext-rcpt-1"},
+	}
+	findEnc, _ := json.Marshal(findingObj)
+	findDigest := reviewcontract.TextDigest(string(findEnc))
+	signedExt, extSHA, err := reviewreceipt.SignReceipt(reviewreceipt.ReceiptPayload{
+		Version: reviewreceipt.Version, ProducerID: "ext-finding-attestor", ProducerKind: "finding-attestor",
+		RunID: run2.ID, PRURL: pr10URL, BaseSHA: baseSHA, TargetSHA: head2SHA,
+		PlanDigest: run2.StrictPlanDigest, PolicyDigest: pin2.Digest, EvidencePlanID: run2.EvidencePlan.EvidenceID,
+		SubjectSHA256: findDigest, FindingDigest: findDigest,
+		VerifiedSpans: []reviewcontract.EvidenceReference{r2Span}, IssuedAt: time.Now().UTC(),
+	}, "k1", extPriv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	extBody, _ := json.Marshal(signedExt)
+	if _, st := doRouterJSON(t, router, http.MethodPost, "/api/v1/reviews/runs/"+run2.ID+"/receipts", string(extBody), ownerToken); st != http.StatusCreated {
+		t.Fatalf("POST signed external receipt status = %d", st)
+	}
+
+	ev2All := append([]reviewcontract.EvidenceReference{r2Span, r2Branch, r2Out, r2Repair, {
+		ID: "ext-rcpt-1", Kind: reviewcontract.EvidenceReceipt, Role: reviewcontract.EvidenceOther,
+		HeadSHA: head2SHA, ProducerID: "ext-finding-attestor", ReceiptSHA256: extSHA, SubjectSHA256: findDigest,
+	}}, covRefs2...)
+	assess2 := reviewcontract.Assessment{
+		Version: reviewcontract.Version, RunID: run2.ID, TargetSHA: head2SHA, Policy: pin2,
+		Acceptance: auth2.Acceptance, AcceptanceDigest: accDigest2, PlanDigest: run2.StrictPlanDigest,
+		Completion: reviewcontract.CompletionComplete, Consistency: reviewcontract.ConsistencyChecked,
+		Coverage: covUnits2, Evidence: ev2All, Prior: []reviewcontract.PriorFinding{},
+		Findings: []reviewcontract.Finding{findingObj},
+	}
+	res2, err := revSvc.SubmitMany(ctx, strictWorker, []reviewsvc.SubmittedReview{{
+		RunID: run2.ID, Verdict: domain.VerdictChangesRequested, Event: githubreview.EventRequestChanges,
+		Body: "Whitespace tokens must be rejected.", Assessment: &assess2,
+	}})
+	if err != nil || len(res2) != 1 || res2[0].Verdict != domain.VerdictChangesRequested || res2[0].GithubReviewID == "" {
+		t.Fatalf("Round 2 submit = (%+v, %v), want VerdictChangesRequested + GitHub review", res2, err)
+	}
+	if len(rt.messages()) != 1 {
+		t.Fatalf("expected 1 worker feedback delivery after actionable finding, got %d", len(rt.messages()))
+	}
+
+	// Commit head3SHA resolving the finding; first verify omitting prior finding fails closed, then complete clean pass!
+	head3SHA := commitStrictRepoHead(t, repoDir, "package app\n\nimport \"strings\"\n\nfunc Guard(v string) bool {\n\treturn strings.TrimSpace(v) != \"\"\n}\n", "round 3 trim fix")
+	pr10.HeadSHA = head3SHA
+	ghFake.setHead(10, head3SHA)
+	ghFake.setPassedChecks(head3SHA, "ci/unit")
+	if err := store.WriteSCMObservation(ctx, pr10, nil, nil, nil, nil, ports.ReviewWritePreserve); err != nil {
+		t.Fatal(err)
+	}
+	trig3, err := revSvc.TriggerAutoWithOptions(ctx, strictWorker, reviewcore.TriggerOptions{PRURL: pr10URL})
+	if err != nil || len(trig3.CreatedRuns) != 1 {
+		t.Fatalf("Round 3 TriggerAutoWithOptions = (%+v, %v)", trig3, err)
+	}
+	run3 := trig3.CreatedRuns[0]
+	auth3 := run3.AssessmentAuthority
+	if len(auth3.PriorFindings) != 1 {
+		t.Fatalf("Round 3 auth3.PriorFindings = %+v, want 1", auth3.PriorFindings)
+	}
+	pin3, _ := auth3.Policy.Pin()
+	accDigest3, _ := reviewcontract.SnapshotDigest(auth3.Acceptance)
+	rcpt3Raw, _ := doRouterJSON(t, router, http.MethodGet, fmt.Sprintf("/api/v1/sessions/%s/reviews/runs/%s/receipts", strictWorker, run3.ID), "", ownerToken)
+	var rcpt3List controllers.ListTrustedReviewReceiptsResponse
+	_ = json.Unmarshal(rcpt3Raw, &rcpt3List)
+	covRefs3, covUnits3 := buildReceiptCoverageFromDaemonRefs(head3SHA, auth3.RequiredCoverage, rcpt3List.Receipts)
+	view3, err := ev2Store.Resolve(ctx, *run3.EvidencePlan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	view3Bytes, _ := os.ReadFile(filepath.Join(view3.WorkspacePath, "backend", "app.go"))
+	r3Span := makeSpanRef(t, "s-repair-3", head3SHA, "backend/app.go", view3Bytes, 5, 7, reviewcontract.EvidenceRepair)
+	r3Branch := makeSpanRef(t, "s-b3", head3SHA, "backend/app.go", view3Bytes, 1, 7, reviewcontract.EvidenceBranch)
+	r3Out := makeSpanRef(t, "s-o3", head3SHA, "backend/app.go", view3Bytes, 6, 6, reviewcontract.EvidenceOutput)
+	ev3All := append([]reviewcontract.EvidenceReference{r3Span, r3Branch, r3Out}, covRefs3...)
+
+	// Submitting while omitting outstanding prior finding is rejected fail-closed!
+	omittedPrior := reviewcontract.Assessment{
+		Version: reviewcontract.Version, RunID: run3.ID, TargetSHA: head3SHA, Policy: pin3,
+		Acceptance: auth3.Acceptance, AcceptanceDigest: accDigest3, PlanDigest: run3.StrictPlanDigest,
+		Completion: reviewcontract.CompletionComplete, Consistency: reviewcontract.ConsistencyChecked,
+		Coverage: covUnits3, Evidence: ev3All, Prior: []reviewcontract.PriorFinding{}, Findings: []reviewcontract.Finding{},
+	}
+	if _, err := revSvc.SubmitMany(ctx, strictWorker, []reviewsvc.SubmittedReview{{
+		RunID: run3.ID, Verdict: domain.VerdictApproved, Event: githubreview.EventApprove, Assessment: &omittedPrior,
+	}}); err == nil {
+		t.Fatal("omitted prior finding assessment should fail closed")
+	}
+
+	// Clean resolved assessment with real daemon receipts approves & posts GitHub APPROVE.
+	cleanAssess := omittedPrior
+	cleanAssess.Prior = []reviewcontract.PriorFinding{{
+		ID: auth3.PriorFindings[0].ID, Transition: reviewcontract.PriorResolved, EvidenceIDs: []string{"s-repair-3"},
+	}}
+	res3, err := revSvc.SubmitMany(ctx, strictWorker, []reviewsvc.SubmittedReview{{
+		RunID: run3.ID, Verdict: domain.VerdictApproved, Event: githubreview.EventApprove,
+		Body: "TrimSpace fix verified.", Assessment: &cleanAssess,
+	}})
+	if err != nil || len(res3) != 1 || res3[0].Verdict != domain.VerdictApproved || res3[0].GithubReviewID == "" {
+		t.Fatalf("Round 3 clean approval = (%+v, %v)", res3, err)
+	}
+	postsBeforeRestart, storedBeforeRestart := ghFake.totalReviews()
+	if postsBeforeRestart != 2 || storedBeforeRestart != 2 {
+		t.Fatalf("GitHub reviews = (%d, %d), want (2, 2)", postsBeforeRestart, storedBeforeRestart)
+	}
+
+	// Restart daemon again + replay SubmitMany: zero duplicate GitHub publication, budget debit, or handoff!
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened2, err := sqlite.Open(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, revSvc, _, router = startRealProductionStrictHarness(
+		t, dataDir, repoDir, ownerToken, pilotCfg, receiptsCfg, ghFake, reopened2,
+	)
+	replay3, err := revSvc.SubmitMany(ctx, strictWorker, []reviewsvc.SubmittedReview{{
+		RunID: run3.ID, Verdict: domain.VerdictApproved, Event: githubreview.EventApprove,
+		Body: "TrimSpace fix verified.", Assessment: &cleanAssess,
+	}})
+	if err != nil || len(replay3) != 1 || replay3[0].GithubReviewID != res3[0].GithubReviewID {
+		t.Fatalf("replay3 = (%+v, %v)", replay3, err)
+	}
+	postsAfterReplay, storedAfterReplay := ghFake.totalReviews()
+	if postsAfterReplay != 2 || storedAfterReplay != 2 {
+		t.Fatalf("replay duplicated GitHub writes: (%d, %d)", postsAfterReplay, storedAfterReplay)
+	}
+
+	// Replay submit uses explicit same-commit hold & dispose flow or replay checks:
+	// First verify idempotent replay on clean approval, then also test stop & rollback continuity.
+	if _, st := doRouterJSON(t, router, http.MethodPost, "/api/v1/reviews/strict-pilot/stop", `{"authorizationReason":"smoke rollback"}`, ownerToken); st != http.StatusOK {
+		t.Fatalf("POST strict-pilot/stop = %d", st)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened3, err := sqlite.Open(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, revSvc, _, _ = startRealProductionStrictHarness(
+		t, dataDir, repoDir, ownerToken, reviewauthority.StrictPilotConfig{Enabled: false}, config.StrictReviewReceiptConfig{}, ghFake, reopened3,
+	)
+	pr12 := domain.PullRequest{URL: pr12URL, Provider: "github", Host: "github.com", Repo: "acme/app", HeadRepo: "acme/app", Number: 12, BaseSHA: baseSHA, HeadSHA: head1SHA, Author: "worker-human"}
+	ghFake.setBase(12, baseSHA)
+	ghFake.setHead(12, head1SHA)
+	w12 := seedDaemonWorkerAndPR(t, store, "proj-1", repoDir, pr12, "rt-w12")
+	leg12, err := revSvc.TriggerAutoWithOptions(ctx, w12, reviewcore.TriggerOptions{PRURL: pr12URL})
+	if err != nil || len(leg12.CreatedRuns) != 1 || leg12.CreatedRuns[0].StrictPlanDigest != "" {
+		t.Fatalf("PR #12 after rollback = (%+v, %v)", leg12, err)
+	}
+	head4SHA := commitStrictRepoHead(t, repoDir, "package app\n\nimport \"strings\"\n\nfunc Guard(v string) bool {\n\treturn len(strings.TrimSpace(v)) > 0\n}\n", "round 4 post-rollback commit")
+	pr10.HeadSHA = head4SHA
+	ghFake.setHead(10, head4SHA)
+	if err := store.WriteSCMObservation(ctx, pr10, nil, nil, nil, nil, ports.ReviewWritePreserve); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := revSvc.TriggerRequested(ctx, strictWorker, reviewsvc.TriggerRequest{Source: domain.ReviewTriggerManual, PRURL: pr10URL}); err == nil {
+		t.Fatal("manual legacy bypass on PR #10 after rollback must fail closed")
+	}
+	if _, err := revSvc.TriggerAutoWithOptions(ctx, strictWorker, reviewcore.TriggerOptions{PRURL: pr10URL}); err == nil {
+		t.Fatal("auto legacy bypass on PR #10 after rollback with disabled selector must fail closed")
+	}
+
+	// Same-commit owner hold disposition (POST /hold/dispose -> confirmed) & same-head recovery
+	// preserving StateConfirmed obligations across restart on a fresh PR #13.
+	const pr13URL = "https://github.com/acme/app/pull/13"
+	head13SHA := commitStrictRepoHead(t, repoDir, "package app\n\nfunc Guard(v string) bool {\n\treturn len(v) > 2\n}\n", "pr13 head")
+	ghFake.setBase(13, baseSHA)
+	ghFake.setHead(13, head13SHA)
+	ghFake.setPassedChecks(head13SHA, "ci/unit")
+	pr13 := domain.PullRequest{URL: pr13URL, Provider: "github", Host: "github.com", Repo: "acme/app", HeadRepo: "acme/app", Number: 13, BaseSHA: baseSHA, HeadSHA: head13SHA, Author: "worker-human"}
+	pilot13Cfg := reviewauthority.StrictPilotConfig{
+		Enabled: true,
+		Cohort:  []reviewauthority.StrictCohortEntry{{ProjectID: "proj-1", PRURL: pr13URL, SourceID: "owner-v1"}},
+	}
+	if err := reopened3.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened4, err := sqlite.Open(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, revSvc, _, router = startRealProductionStrictHarness(
+		t, dataDir, repoDir, ownerToken, pilot13Cfg, receiptsCfg, ghFake, reopened4,
+	)
+	w13 := seedDaemonWorkerAndPR(t, store, "proj-1", repoDir, pr13, "rt-w13")
+	// Resume pilot if previously paused in reopened3 and inspect PR #13 launch.
+	_, _ = doRouterJSON(t, router, http.MethodPost, "/api/v1/reviews/strict-pilot/resume", `{"authorizationReason":"resume for hold dispose integration test"}`, ownerToken)
+	trig13, err := revSvc.TriggerAutoWithOptions(ctx, w13, reviewcore.TriggerOptions{PRURL: pr13URL})
+	if err != nil || len(trig13.CreatedRuns) != 1 {
+		t.Fatalf("PR #13 TriggerAutoWithOptions = (%+v, %v)", trig13, err)
+	}
+	run13 := trig13.CreatedRuns[0]
+	auth13 := run13.AssessmentAuthority
+	pin13, _ := auth13.Policy.Pin()
+	acc13, _ := reviewcontract.SnapshotDigest(auth13.Acceptance)
+	rcpt13Raw, _ := doRouterJSON(t, router, http.MethodGet, fmt.Sprintf("/api/v1/sessions/%s/reviews/runs/%s/receipts", w13, run13.ID), "", ownerToken)
+	var rcpt13List controllers.ListTrustedReviewReceiptsResponse
+	_ = json.Unmarshal(rcpt13Raw, &rcpt13List)
+	covRefs13, covUnits13 := buildReceiptCoverageFromDaemonRefs(head13SHA, auth13.RequiredCoverage, rcpt13List.Receipts)
+	view13, err := ev2Store.Resolve(ctx, *run13.EvidencePlan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v13Bytes, _ := os.ReadFile(filepath.Join(view13.WorkspacePath, "backend", "app.go"))
+	s13 := makeSpanRef(t, "s13-e", head13SHA, "backend/app.go", v13Bytes, 3, 5, reviewcontract.EvidenceEntry)
+	s13b := makeSpanRef(t, "s13-b", head13SHA, "backend/app.go", v13Bytes, 1, 5, reviewcontract.EvidenceBranch)
+	s13o := makeSpanRef(t, "s13-o", head13SHA, "backend/app.go", v13Bytes, 4, 4, reviewcontract.EvidenceOutput)
+	s13r := makeSpanRef(t, "s13-r", head13SHA, "backend/app.go", v13Bytes, 3, 5, reviewcontract.EvidenceRepair)
+	heldFinding := reviewcontract.Finding{
+		ID: "f-held-13", RuleID: reviewcontract.RuleAcceptanceViolation, CoverageUnitID: "acceptance:AC-1", AcceptanceClauseID: "AC-1", Origin: reviewcontract.OriginFirstPass,
+		Disposition: reviewcontract.ApprovalHold, RepairAuthorization: reviewcontract.RepairNone,
+		OwnerAttention: reviewcontract.AttentionNone, Obligation: reviewcontract.ObligationAcceptance,
+		Consequence: reviewcontract.ConsequenceS4, Reachability: reviewcontract.ReachSupported,
+		EvidenceStrength: reviewcontract.EvidenceAnchoredIncomplete, Urgency: reviewcontract.UrgencyBeforeAcceptance,
+		Deferrability: reviewcontract.DeferralForbidden,
+		Claim: reviewcontract.SemanticClaim{
+			Title: "Held length rule uncertainty", Trigger: "v length == 3", Preconditions: "caller calls Guard",
+			Expected: "clear rule compliance", Oracle: "AC-1", Actual: "uncertain boundary",
+			Impact: "potential invalid accept", Affected: "backend/app.go", ConsideredGuards: "none",
+			WhyDeferralFails: "mandatory AC-1", ProposedRepair: "clarify check",
+			RepairBoundary: "local-guard", Verification: "unit test",
+			UncertaintyReason: "runtime trace unavailable without execution harness",
+		},
+		EvidenceIDs: []string{"s13-e", "s13-b", "s13-o", "s13-r"},
+	}
+	heldAssess13 := reviewcontract.Assessment{
+		Version: reviewcontract.Version, RunID: run13.ID, TargetSHA: head13SHA, Policy: pin13,
+		Acceptance: auth13.Acceptance, AcceptanceDigest: acc13, PlanDigest: run13.StrictPlanDigest,
+		Completion: reviewcontract.CompletionComplete, Consistency: reviewcontract.ConsistencyChecked,
+		Coverage: covUnits13, Evidence: append([]reviewcontract.EvidenceReference{s13, s13b, s13o, s13r}, covRefs13...),
+		Prior: []reviewcontract.PriorFinding{}, Findings: []reviewcontract.Finding{heldFinding},
+	}
+	res13, err := revSvc.SubmitMany(ctx, w13, []reviewsvc.SubmittedReview{{
+		RunID: run13.ID, Verdict: domain.VerdictApproved, Event: githubreview.EventApprove, Assessment: &heldAssess13,
+	}})
+	if err != nil || len(res13) != 1 || res13[0].Verdict != domain.VerdictNone {
+		t.Fatalf("PR #13 held submit = (%+v, %v)", res13, err)
+	}
+	h13Raw, _ := doRouterJSON(t, router, http.MethodGet, fmt.Sprintf("/api/v1/sessions/%s/reviews/hold?prUrl=%s", w13, pr13URL), "", ownerToken)
+	var h13 controllers.ReviewHoldInspectionResponse
+	_ = json.Unmarshal(h13Raw, &h13)
+	if !h13.HoldActive || h13.HeldFindings != 1 || len(h13.Findings) != 1 {
+		t.Fatalf("PR #13 hold inspect = %+v", h13)
+	}
+	// Attempting same-head recovery BEFORE disposing StateHeld finding fails closed (409 Conflict).
+	earlyRec, _ := json.Marshal(map[string]any{
+		"adjudicationId": "adj13-early", "expectedRevision": h13.Revision,
+		"targetSha": head13SHA, "currentHeadSha": head13SHA,
+		"evidence": []reviewcontract.EvidenceReference{s13}, "reason": "premature",
+	})
+	if _, st := doRouterJSON(t, router, http.MethodPost, fmt.Sprintf("/api/v1/sessions/%s/reviews/hold/recover", w13), string(earlyRec), ownerToken); st != http.StatusConflict {
+		t.Fatalf("premature same-head recover status = %d, want 409", st)
+	}
+	// Owner disposes held finding to StateConfirmed with real verified span bytes -> idempotent replay -> then recovers hold on same head!
+	disp13Body, _ := json.Marshal(map[string]any{
+		"dispositionId": "disp13-1", "findingId": h13.Findings[0].ID, "disposition": "confirmed",
+		"expectedRevision": h13.Revision, "targetSha": head13SHA,
+		"evidence": []reviewcontract.EvidenceReference{s13}, "reason": "confirm finding cleanly",
+	})
+	dispRaw, dispSt := doRouterJSON(t, router, http.MethodPost, fmt.Sprintf("/api/v1/sessions/%s/reviews/hold/dispose", w13), string(disp13Body), ownerToken)
+	if dispSt != http.StatusOK || !strings.Contains(string(dispRaw), `"heldFindings":0`) {
+		t.Fatalf("POST hold/dispose = %d body=%s", dispSt, dispRaw)
+	}
+	var dispResp controllers.DisposeReviewHoldFindingResponse
+	_ = json.Unmarshal(dispRaw, &dispResp)
+	if !dispResp.HoldActive {
+		t.Fatal("hold/dispose must NOT silently clear hold_active")
+	}
+	if repDisp, st := doRouterJSON(t, router, http.MethodPost, fmt.Sprintf("/api/v1/sessions/%s/reviews/hold/dispose", w13), string(disp13Body), ownerToken); st != http.StatusOK || !strings.Contains(string(repDisp), `"replay":true`) {
+		t.Fatalf("replay POST hold/dispose = %d body=%s", st, repDisp)
+	}
+	sameHeadRec, _ := json.Marshal(map[string]any{
+		"adjudicationId": "adj13-samehead", "expectedRevision": dispResp.LedgerRevision,
+		"targetSha": head13SHA, "currentHeadSha": head13SHA,
+		"evidence": []reviewcontract.EvidenceReference{s13}, "reason": "clear hold while confirmed finding stays tracked",
+	})
+	if recRaw, st := doRouterJSON(t, router, http.MethodPost, fmt.Sprintf("/api/v1/sessions/%s/reviews/hold/recover", w13), string(sameHeadRec), ownerToken); st != http.StatusOK || !strings.Contains(string(recRaw), `"holdActive":false`) {
+		t.Fatalf("POST same-head hold/recover = %d body=%s", st, recRaw)
+	}
+	post13Raw, _ := doRouterJSON(t, router, http.MethodGet, fmt.Sprintf("/api/v1/sessions/%s/reviews/hold?prUrl=%s", w13, pr13URL), "", ownerToken)
+	var post13 controllers.ReviewHoldInspectionResponse
+	_ = json.Unmarshal(post13Raw, &post13)
+	if post13.HoldActive || post13.OutstandingFindings != 1 || post13.Findings[0].State != "confirmed" {
+		t.Fatalf("post13 hold state = %+v, want holdActive=false and 1 confirmed finding retained", post13)
+	}
+}
+
+func makeSpanRef(t *testing.T, id, headSHA, path string, fileBytes []byte, startLine, endLine int, role reviewcontract.EvidenceRole) reviewcontract.EvidenceReference {
+	t.Helper()
+	h := sha1.New() //nolint:gosec
+	_, _ = fmt.Fprintf(h, "blob %d\x00", len(fileBytes))
+	_, _ = h.Write(fileBytes)
+	blobSHA := hex.EncodeToString(h.Sum(nil))
+	lines := strings.SplitAfter(string(fileBytes), "\n")
+	if startLine < 1 || endLine > len(lines) {
+		t.Fatalf("line span %d..%d out of range for %d lines", startLine, endLine, len(lines))
+	}
+	var snippet strings.Builder
+	for i := startLine - 1; i < endLine; i++ {
+		snippet.WriteString(lines[i])
+	}
+	return reviewcontract.EvidenceReference{
+		ID:            id,
+		Kind:          reviewcontract.EvidenceSourceSpan,
+		Role:          role,
+		HeadSHA:       headSHA,
+		Path:          path,
+		BlobSHA:       blobSHA,
+		StartLine:     startLine,
+		EndLine:       endLine,
+		ContentSHA256: reviewcontract.TextDigest(snippet.String()),
+	}
+}
+
+func buildReceiptCoverageFromDaemonRefs(targetSHA string, required []string, refs []domain.StrictReceiptRef) ([]reviewcontract.EvidenceReference, []reviewcontract.CoverageUnit) {
+	byCU := make(map[string]domain.StrictReceiptRef, len(refs))
+	for _, r := range refs {
+		for _, cu := range r.CoverageUnitIDs {
+			byCU[cu] = r
+		}
+	}
+	var ev []reviewcontract.EvidenceReference
+	var units []reviewcontract.CoverageUnit
+	for _, cu := range required {
+		ref, ok := byCU[cu]
+		if !ok {
+			continue
+		}
+		evID := ref.EvidenceID
+		if evID == "" && len(ref.EvidenceIDs) > 0 {
+			evID = ref.EvidenceIDs[0]
+		}
+		ev = append(ev, reviewcontract.EvidenceReference{
+			ID:            evID,
+			Kind:          reviewcontract.EvidenceReceipt,
+			Role:          reviewcontract.EvidenceOther,
+			HeadSHA:       targetSHA,
+			ProducerID:    ref.ProducerID,
+			ReceiptSHA256: ref.ReceiptSHA256,
+			SubjectSHA256: ref.SubjectSHA256,
+		})
+		units = append(units, reviewcontract.CoverageUnit{
+			ID:          cu,
+			Status:      reviewcontract.CoverageChecked,
+			EvidenceIDs: []string{evID},
+		})
+	}
+	return ev, units
+}

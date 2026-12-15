@@ -119,10 +119,22 @@ func (c StrictPilotConfig) Match(projectID, prURL string) (StrictCohortEntry, bo
 		if entry.ProjectID != projectID {
 			continue
 		}
-		if entry.PRKey != "" && prKey != "" && entry.PRKey == prKey {
-			return entry, true, nil
+		entryPRKey := entry.PRKey
+		if entryPRKey == "" && strings.TrimSpace(entry.PRURL) != "" {
+			ref, err := domain.ParseChangeRequestURL(entry.PRURL)
+			if err != nil || ref.Provider != "github" || ref.Number <= 0 {
+				return StrictCohortEntry{}, true, fmt.Errorf("%w: strict cohort entry has invalid PR URL %q", ErrInvalid, entry.PRURL)
+			}
+			entryPRKey = ref.Key()
+			entry.PRKey = entryPRKey
 		}
-		if entry.PRKey == "" && projectEntry == nil {
+		if entryPRKey != "" {
+			if prKey != "" && entryPRKey == prKey {
+				return entry, true, nil
+			}
+			continue
+		}
+		if projectEntry == nil {
 			copyEntry := entry
 			projectEntry = &copyEntry
 		}
@@ -139,12 +151,14 @@ func (c StrictPilotConfig) Match(projectID, prURL string) (StrictCohortEntry, bo
 // Pilot coordinates daemon-owned bounded cohort selection, runtime inspection,
 // and durable owner stop/rollback for Strict Full Review.
 type Pilot struct {
-	Owner                *Provider
-	Config               StrictPilotConfig
-	Control              StrictPilotControlStore
-	NativeTransportReady bool
-	TrustedReceiptReady  bool
-	now                  func() time.Time
+	Owner                 *Provider
+	Config                StrictPilotConfig
+	Control               StrictPilotControlStore
+	NativeTransportReady  bool
+	TrustedReceiptReady   bool
+	ReceiptReadinessError string
+	ReceiptProducers      []domain.StrictReceiptProducerStatus
+	now                   func() time.Time
 }
 
 // NewPilot constructs a strict full-review pilot coordinator.
@@ -157,6 +171,35 @@ func NewPilot(owner *Provider, cfg StrictPilotConfig, control StrictPilotControl
 		TrustedReceiptReady:  receiptReady,
 		now:                  time.Now,
 	}
+}
+
+// WithReceiptReadiness attaches daemon receipt-producer readiness diagnostics to
+// the strict pilot coordinator so enrollment and summaries fail closed cleanly
+// when configured receipt dependencies are unavailable.
+func (p *Pilot) WithReceiptReadiness(ready bool, errMsg string, producers []domain.StrictReceiptProducerStatus) *Pilot {
+	if p == nil {
+		return nil
+	}
+	p.TrustedReceiptReady = ready
+	p.ReceiptReadinessError = strings.TrimSpace(errMsg)
+	if len(producers) > 0 {
+		p.ReceiptProducers = append([]domain.StrictReceiptProducerStatus(nil), producers...)
+	} else {
+		p.ReceiptProducers = nil
+	}
+	return p
+}
+
+// ValidateLaunchReadiness verifies that configured trusted receipt dependencies
+// are ready before launching a strict full review.
+func (p *Pilot) ValidateLaunchReadiness() error {
+	if p == nil {
+		return nil
+	}
+	if msg := strings.TrimSpace(p.ReceiptReadinessError); msg != "" {
+		return fmt.Errorf("%w: trusted receipt source is not ready: %s", ErrInvalid, msg)
+	}
+	return nil
 }
 
 // Selector returns the daemon-owned FullReviewSourceSelector wired into
@@ -223,7 +266,14 @@ func (p *Pilot) Summary(ctx context.Context) (domain.StrictPilotSummary, error) 
 	out.Enabled = p.Config.Enabled
 	out.NativeTransportReady = p.NativeTransportReady
 	out.TrustedReceiptReady = p.TrustedReceiptReady
-	if !p.TrustedReceiptReady {
+	out.ReceiptReadinessError = p.ReceiptReadinessError
+	if len(p.ReceiptProducers) > 0 {
+		out.ReceiptProducers = append([]domain.StrictReceiptProducerStatus(nil), p.ReceiptProducers...)
+	}
+	switch {
+	case p.ReceiptReadinessError != "":
+		out.QualificationNote = "configured trusted receipt producer is not ready: " + p.ReceiptReadinessError
+	case !p.TrustedReceiptReady:
 		out.QualificationNote = strictNoReceiptQualificationNote
 	}
 	if p.Control != nil {
@@ -292,7 +342,10 @@ func (p *Pilot) InspectPR(
 	}
 	if p != nil {
 		status.TrustedReceiptSourceReady = p.TrustedReceiptReady
-		if !p.TrustedReceiptReady {
+		switch {
+		case p.ReceiptReadinessError != "":
+			status.QualificationNote = "configured trusted receipt producer is not ready: " + p.ReceiptReadinessError
+		case !p.TrustedReceiptReady:
 			status.QualificationNote = strictNoReceiptQualificationNote
 		}
 	}
@@ -373,6 +426,12 @@ func (p *Pilot) InspectPR(
 		status.EnrollmentState = "blocked"
 		status.EffectiveMode = "blocked"
 		status.RefusalReason = transportErr.Error()
+		return status
+	}
+	if msg := strings.TrimSpace(p.ReceiptReadinessError); msg != "" {
+		status.EnrollmentState = "blocked"
+		status.EffectiveMode = "blocked"
+		status.RefusalReason = "trusted receipt source is not ready: " + msg
 		return status
 	}
 	if p.Owner == nil {

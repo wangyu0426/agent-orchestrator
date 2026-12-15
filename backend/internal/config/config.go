@@ -284,6 +284,9 @@ type Config struct {
 	// StrictFullReview controls bounded, default-off owner-selected pilot
 	// activation for strict full-input automatic review.
 	StrictFullReview reviewauthority.StrictPilotConfig
+	// StrictReviewReceipts configures authenticated trusted receipt producers
+	// wired into strict full-review qualification. Defaults to empty/off.
+	StrictReviewReceipts StrictReviewReceiptConfig
 	// ProjectDefaults holds daemon-wide default settings inherited by projects
 	// when per-project config leaves the corresponding field unset.
 	ProjectDefaults domain.ProjectDefaults
@@ -756,6 +759,12 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 	cfg.StrictFullReview = strictPilot
+
+	strictReceipts, err := loadStrictReviewReceipts()
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.StrictReviewReceipts = strictReceipts
 
 	projectDefaults, err := loadProjectDefaults()
 	if err != nil {

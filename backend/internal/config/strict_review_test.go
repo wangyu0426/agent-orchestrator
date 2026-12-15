@@ -1,6 +1,10 @@
 package config
 
 import (
+	"crypto/ed25519"
+	"encoding/base64"
+	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -60,6 +64,60 @@ func TestStrictFullReviewPilotConfigLoadsValidCohortAndRejectsInvalid(t *testing
 			t.Setenv(StrictFullReviewCohortEnv, invalid.cohort)
 			if _, err := Load(); err == nil {
 				t.Fatalf("Load() succeeded for invalid config %+v", invalid)
+			}
+		})
+	}
+}
+
+func TestStrictReviewReceiptsConfigParsesAndRejectsInvalid(t *testing.T) {
+	pub, _, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubSpec := "ed25519:" + base64.StdEncoding.EncodeToString(pub)
+
+	cfgPath := filepath.Join(t.TempDir(), "receipts.json")
+	if err := os.WriteFile(cfgPath, []byte(`{
+  "producers": [
+    {"id": "gh-checks", "kind": "github-checks", "mode": "github_checks", "requiredChecks": ["ci/test"], "coverageUnits": ["cu-unit"]},
+    {"id": "snap-check", "kind": "verifier", "mode": "snapshot_verifier", "command": ["/bin/true"], "coverageUnits": ["cu-snap"]}
+  ]
+}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("AO_DATA_DIR", t.TempDir())
+	t.Setenv(StrictReviewReceiptConfigPathEnv, cfgPath)
+	t.Setenv(StrictReviewReceiptConfigEnv, "")
+	t.Setenv(StrictReviewReceiptProducersEnv, "ext-1:attestor:key-1="+pubSpec)
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if len(cfg.StrictReviewReceipts.Producers) != 3 {
+		t.Fatalf("len(Producers) = %d, want 3", len(cfg.StrictReviewReceipts.Producers))
+	}
+
+	for _, bad := range []struct {
+		name string
+		json string
+		env  string
+	}{
+		{name: "unknown field", json: `{"producers":[],"extra":true}`},
+		{name: "wildcard check", json: `{"producers":[{"id":"p","kind":"k","mode":"github_checks","requiredChecks":["*"],"coverageUnits":["cu"]}]}`},
+		{name: "duplicate id", json: `{"producers":[{"id":"dup","kind":"k","mode":"external_ed25519","keyId":"k1","publicKey":"` + pubSpec + `"},{"id":"dup","kind":"k","mode":"external_ed25519","keyId":"k2","publicKey":"` + pubSpec + `"}]}`},
+		{name: "bad mode", json: `{"producers":[{"id":"p","kind":"k","mode":"fake_pass"}]}`},
+		{name: "bad pubkey env", env: "ext:attestor:k1=ed25519:not-valid"},
+		{name: "empty verifier cmd", json: `{"producers":[{"id":"v","kind":"k","mode":"snapshot_verifier","command":[""],"coverageUnits":["cu"]}]}`},
+	} {
+		t.Run(bad.name, func(t *testing.T) {
+			t.Setenv("AO_DATA_DIR", t.TempDir())
+			t.Setenv(StrictReviewReceiptConfigPathEnv, "")
+			t.Setenv(StrictReviewReceiptConfigEnv, bad.json)
+			t.Setenv(StrictReviewReceiptProducersEnv, bad.env)
+			if _, err := Load(); err == nil {
+				t.Fatalf("Load() unexpectedly succeeded for invalid receipt config %s", bad.name)
 			}
 		})
 	}

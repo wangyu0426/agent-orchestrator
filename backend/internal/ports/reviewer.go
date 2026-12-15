@@ -183,6 +183,9 @@ type ReviewTask struct {
 	// AssessmentContext is present only when the server selected strict mode for
 	// this run. It gives the reviewer the identities that a submission must echo.
 	AssessmentContext *reviewcontract.AssessmentContext
+	// AvailableReceipts carries read-only reference coordinates of already-verified
+	// trusted producer receipts persisted for this run.
+	AvailableReceipts []domain.StrictReceiptRef
 	// SnapshotPath and PatchPath point into the AO-owned content-addressed
 	// evidence store. They are resolved from EvidenceID before each launch.
 	SnapshotPath         string

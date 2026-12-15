@@ -13,6 +13,8 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 	"github.com/aoagents/agent-orchestrator/backend/internal/reviewauthority"
 	"github.com/aoagents/agent-orchestrator/backend/internal/reviewcontract"
+	"github.com/aoagents/agent-orchestrator/backend/internal/reviewledger"
+	"github.com/aoagents/agent-orchestrator/backend/internal/reviewreceipt"
 	agentsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/agent"
 	"github.com/aoagents/agent-orchestrator/backend/internal/service/agentaccounts"
 	"github.com/aoagents/agent-orchestrator/backend/internal/service/agentauth"
@@ -4598,6 +4600,170 @@ type StrictPilotStatusResponse struct {
 // enrollment stop/resume state.
 type StrictPilotControlResponse struct {
 	Control reviewauthority.StrictPilotControl `json:"control"`
+}
+
+// ReviewRunIDParam binds the {runId} path parameter on review run endpoints.
+type ReviewRunIDParam struct {
+	RunID string `path:"runId" description:"Review run identifier."`
+}
+
+// ReviewHoldQuery selects one pull request's strict review hold record.
+type ReviewHoldQuery struct {
+	PRURL string `query:"prUrl,omitempty" description:"Canonical pull request URL; optional when the session tracks exactly one PR."`
+}
+
+// SubmitTrustedReviewReceiptRequest supplies an external Ed25519 signed receipt.
+type SubmitTrustedReviewReceiptRequest = reviewreceipt.SignedReceipt
+
+// SubmitTrustedReviewReceiptResponse reports the recorded receipt coordinates.
+type SubmitTrustedReviewReceiptResponse struct {
+	Receipt domain.StrictReceiptRef `json:"receipt"`
+	Replay  bool                    `json:"replay"`
+}
+
+// ListTrustedReviewReceiptsResponse lists verified receipts recorded for a run.
+type ListTrustedReviewReceiptsResponse struct {
+	RunID    string                    `json:"runId"`
+	Receipts []domain.StrictReceiptRef `json:"receipts"`
+}
+
+// ReviewHoldFindingSummary summarizes one finding stored in a PR's ledger.
+type ReviewHoldFindingSummary struct {
+	ID              string                             `json:"id"`
+	RuleID          reviewcontract.RuleID              `json:"ruleId"`
+	Origin          reviewcontract.FindingOrigin       `json:"origin"`
+	State           string                             `json:"state"`
+	Disposition     reviewcontract.ApprovalDisposition `json:"disposition"`
+	RecurrenceCount int                                `json:"recurrenceCount"`
+	OriginRunID     string                             `json:"originRunId"`
+	OriginHeadSHA   string                             `json:"originHeadSha"`
+	LatestRunID     string                             `json:"latestRunId"`
+	LatestHeadSHA   string                             `json:"latestHeadSha"`
+}
+
+// ReviewHoldDecisionRequestSummary summarizes an active grouped owner request.
+type ReviewHoldDecisionRequestSummary struct {
+	Revision         int64    `json:"revision"`
+	ExpectedRevision int64    `json:"expectedRevision"`
+	LedgerRevision   int64    `json:"ledgerRevision"`
+	FindingIDs       []string `json:"findingIds"`
+	TargetSHA        string   `json:"targetSha"`
+	PolicyOwnerID    string   `json:"policyOwnerId"`
+	PolicyRevision   string   `json:"policyRevision"`
+	PolicyDigest     string   `json:"policyDigest"`
+	CoverageRevision int64    `json:"coverageRevision"`
+	PlanDigest       string   `json:"planDigest"`
+	PayloadDigest    string   `json:"payloadDigest"`
+}
+
+// ReviewHoldTransitionSummary summarizes an immutable finding ledger transition.
+type ReviewHoldTransitionSummary struct {
+	ID             string `json:"id"`
+	LedgerRevision int64  `json:"ledgerRevision"`
+	Ordinal        int    `json:"ordinal"`
+	FindingID      string `json:"findingId,omitempty"`
+	Kind           string `json:"kind"`
+	RunID          string `json:"runId,omitempty"`
+	Actor          string `json:"actor,omitempty"`
+	HeadSHA        string `json:"headSha,omitempty"`
+	FromState      string `json:"fromState,omitempty"`
+	ToState        string `json:"toState,omitempty"`
+	Reason         string `json:"reason,omitempty"`
+	CreatedAt      string `json:"createdAt,omitempty"`
+}
+
+// ReviewHoldInspectionResponse reports durable strict hold state for one PR.
+type ReviewHoldInspectionResponse struct {
+	PullRequestURL      string                            `json:"pullRequestUrl"`
+	CurrentHeadSHA      string                            `json:"currentHeadSha,omitempty"`
+	LedgerExists        bool                              `json:"ledgerExists"`
+	HoldActive          bool                              `json:"holdActive"`
+	HoldReason          string                            `json:"holdReason,omitempty"`
+	Revision            int64                             `json:"revision"`
+	TargetSHA           string                            `json:"targetSha,omitempty"`
+	CoverageRevision    int64                             `json:"coverageRevision"`
+	PlanDigest          string                            `json:"planDigest,omitempty"`
+	PolicyOwnerID       string                            `json:"policyOwnerId,omitempty"`
+	PolicyRevision      string                            `json:"policyRevision,omitempty"`
+	PolicyDigest        string                            `json:"policyDigest,omitempty"`
+	FindingCount        int                               `json:"findingCount"`
+	HeldFindings        int                               `json:"heldFindings"`
+	OutstandingFindings int                               `json:"outstandingFindings"`
+	Findings            []ReviewHoldFindingSummary        `json:"findings"`
+	DecisionRequest     *ReviewHoldDecisionRequestSummary `json:"decisionRequest,omitempty"`
+	Transitions         []ReviewHoldTransitionSummary     `json:"transitions,omitempty"`
+	Adjudications       []reviewledger.HoldAdjudication   `json:"adjudications,omitempty"`
+	StrictStatus        *domain.StrictReviewStatus        `json:"strictStatus,omitempty"`
+	Receipts            []domain.StrictReceiptRef         `json:"receipts,omitempty"`
+	RoundBudget         *domain.AutoReviewRoundBudget     `json:"roundBudget,omitempty"`
+}
+
+// DisposeReviewHoldFindingRequest carries an evidence-backed owner finding
+// disposition bound to a held PR's exact commit, policy, and ledger revision.
+type DisposeReviewHoldFindingRequest struct {
+	PRURL             string                             `json:"prUrl,omitempty"`
+	DispositionID     string                             `json:"dispositionId" required:"true"`
+	FindingID         string                             `json:"findingId" required:"true"`
+	Disposition       string                             `json:"disposition" required:"true" enum:"confirmed,rejected,resolved,deferred"`
+	ExpectedRevision  int64                              `json:"expectedRevision" required:"true"`
+	RequestRevision   int64                              `json:"requestRevision,omitempty"`
+	TargetSHA         string                             `json:"targetSha" required:"true"`
+	Evidence          []reviewcontract.EvidenceReference `json:"evidence" required:"true"`
+	DecisionBasisJSON string                             `json:"decisionBasisJson,omitempty"`
+	Reason            string                             `json:"reason" required:"true"`
+	DeferralPolicyID  string                             `json:"deferralPolicyId,omitempty"`
+	DeferralPredicate string                             `json:"deferralPredicate,omitempty"`
+	Containment       string                             `json:"containment,omitempty"`
+	DeferralExpiry    string                             `json:"deferralExpiry,omitempty"`
+	AccountableRole   string                             `json:"accountableRole,omitempty"`
+	ExpiresAt         *time.Time                         `json:"expiresAt,omitempty"`
+}
+
+// ReviewHoldDispositionSummary summarizes a recorded owner finding disposition.
+type ReviewHoldDispositionSummary struct {
+	ID               string `json:"dispositionId"`
+	FindingID        string `json:"findingId"`
+	RequestRevision  int64  `json:"requestRevision"`
+	ExpectedRevision int64  `json:"expectedRevision"`
+	LedgerRevision   int64  `json:"ledgerRevision"`
+	TargetSHA        string `json:"targetSha"`
+	Disposition      string `json:"disposition"`
+	Reason           string `json:"reason"`
+	Actor            string `json:"actor"`
+	RequestDigest    string `json:"requestDigest"`
+}
+
+// DisposeReviewHoldFindingResponse returns the persisted owner finding disposition.
+type DisposeReviewHoldFindingResponse struct {
+	PullRequestURL string                       `json:"pullRequestUrl"`
+	Disposition    ReviewHoldDispositionSummary `json:"disposition"`
+	Replay         bool                         `json:"replay"`
+	LedgerRevision int64                        `json:"ledgerRevision"`
+	HoldActive     bool                         `json:"holdActive"`
+	HeldFindings   int                          `json:"heldFindings"`
+}
+
+// RecoverReviewHoldRequest carries an owner-authorized hold recovery action
+// clearing hold_active strictly for a fresh strict full re-review.
+type RecoverReviewHoldRequest struct {
+	PRURL                     string                             `json:"prUrl,omitempty"`
+	AdjudicationID            string                             `json:"adjudicationId" required:"true"`
+	ExpectedRevision          int64                              `json:"expectedRevision" required:"true"`
+	ExpectedHoldReason        string                             `json:"expectedHoldReason,omitempty"`
+	TargetSHA                 string                             `json:"targetSha" required:"true"`
+	CurrentHeadSHA            string                             `json:"currentHeadSha" required:"true"`
+	Evidence                  []reviewcontract.EvidenceReference `json:"evidence" required:"true"`
+	DecisionBasisJSON         string                             `json:"decisionBasisJson,omitempty"`
+	Reason                    string                             `json:"reason" required:"true"`
+	AcknowledgeActiveExposure bool                               `json:"acknowledgeActiveExposure,omitempty"`
+}
+
+// RecoverReviewHoldResponse reports the immutable hold recovery audit record.
+type RecoverReviewHoldResponse struct {
+	PullRequestURL string                        `json:"pullRequestUrl"`
+	Adjudication   reviewledger.HoldAdjudication `json:"adjudication"`
+	Replay         bool                          `json:"replay"`
+	HoldActive     bool                          `json:"holdActive"`
 }
 
 // MobileDeviceResponse is one row of the device list: a device with its own token,

@@ -2885,6 +2885,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/reviews/runs/{runId}/receipts": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Authenticate and store an external signed Ed25519 producer receipt for a strict review run */
+        post: operations["submitTrustedReviewReceipt"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/reviews/strict-pilot": {
         parameters: {
             query?: never;
@@ -4626,6 +4643,57 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/sessions/{sessionId}/reviews/hold": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Inspect durable strict full-review hold state, findings, transitions, and adjudication audit history */
+        get: operations["inspectReviewHold"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/sessions/{sessionId}/reviews/hold/dispose": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Record an evidence-verified owner finding disposition while a strict review hold is active */
+        post: operations["disposeReviewHoldFinding"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/sessions/{sessionId}/reviews/hold/recover": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Clear an active strict review hold strictly for a fresh re-review once all contract conditions hold */
+        post: operations["recoverReviewHold"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/sessions/{sessionId}/reviews/kill": {
         parameters: {
             query?: never;
@@ -4687,6 +4755,23 @@ export interface paths {
         get?: never;
         /** Set or inherit a pull request's automatic review round limit */
         put: operations["authorizePRReviewRounds"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/sessions/{sessionId}/reviews/runs/{runId}/receipts": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List verified trusted producer receipt coordinates stored for a review run */
+        get: operations["listTrustedReviewReceipts"];
+        put?: never;
         post?: never;
         delete?: never;
         options?: never;
@@ -7729,6 +7814,37 @@ export interface components {
         DevImportProjectsResponse: {
             report: components["schemas"]["DevImportProjectsReport"];
         };
+        DisposeReviewHoldFindingRequest: {
+            accountableRole?: string;
+            containment?: string;
+            decisionBasisJson?: string;
+            deferralExpiry?: string;
+            deferralPolicyId?: string;
+            deferralPredicate?: string;
+            /** @enum {string} */
+            disposition: "confirmed" | "rejected" | "resolved" | "deferred";
+            dispositionId: string;
+            evidence: components["schemas"]["ReviewEvidenceReference"][];
+            /** Format: int64 */
+            expectedRevision: number;
+            /** Format: date-time */
+            expiresAt?: null | string;
+            findingId: string;
+            prUrl?: string;
+            reason: string;
+            /** Format: int64 */
+            requestRevision?: number;
+            targetSha: string;
+        };
+        DisposeReviewHoldFindingResponse: {
+            disposition: components["schemas"]["ReviewHoldDispositionSummary"];
+            heldFindings: number;
+            holdActive: boolean;
+            /** Format: int64 */
+            ledgerRevision: number;
+            pullRequestUrl: string;
+            replay: boolean;
+        };
         DomainActivity: {
             /** Format: date-time */
             lastActivityAt: string;
@@ -8199,6 +8315,10 @@ export interface components {
         };
         ListShellTerminalsResponse: {
             shellTerminals: components["schemas"]["ShellTerminalResponse"][];
+        };
+        ListTrustedReviewReceiptsResponse: {
+            receipts: components["schemas"]["StrictReceiptRef"][];
+            runId: string;
         };
         ListWorkspaceFilesResponse: {
             ahead?: null | number;
@@ -8705,6 +8825,25 @@ export interface components {
         RecordAgentSignInResponse: {
             releasedKey?: string;
         };
+        RecoverReviewHoldRequest: {
+            acknowledgeActiveExposure?: boolean;
+            adjudicationId: string;
+            currentHeadSha: string;
+            decisionBasisJson?: string;
+            evidence: components["schemas"]["ReviewEvidenceReference"][];
+            expectedHoldReason?: string;
+            /** Format: int64 */
+            expectedRevision: number;
+            prUrl?: string;
+            reason: string;
+            targetSha: string;
+        };
+        RecoverReviewHoldResponse: {
+            adjudication: components["schemas"]["ReviewHoldAdjudication"];
+            holdActive: boolean;
+            pullRequestUrl: string;
+            replay: boolean;
+        };
         RegisterArtifactsRequest: {
             /** @description Files or bundle directories in the session's artifact directory: absolute paths, or paths relative to it. */
             paths: string[];
@@ -8929,6 +9068,10 @@ export interface components {
             /** @enum {string} */
             status: "checked" | "gap" | "unknown";
         };
+        ReviewEvidenceAttestation: {
+            digest: string;
+            id: string;
+        };
         ReviewEvidenceReference: {
             blobSha?: string;
             contentSha256?: string;
@@ -8998,6 +9141,116 @@ export interface components {
             new: number;
             reopened: number;
             resolved: number;
+        };
+        ReviewHoldAdjudication: {
+            acknowledgeActiveExposure?: boolean;
+            action: string;
+            actor: string;
+            adjudicationId: string;
+            /** Format: int64 */
+            coverageRevision: number;
+            createdAt?: string;
+            currentHeadSha: string;
+            decisionBasisJson: string;
+            evidence?: components["schemas"]["ReviewEvidenceReference"][];
+            evidenceJson: string;
+            /** Format: int64 */
+            expectedRevision: number;
+            /** Format: int64 */
+            ledgerRevision: number;
+            planDigest: string;
+            policyDigest: string;
+            policyOwnerId: string;
+            policyRevision: string;
+            previousHoldReason: string;
+            reason: string;
+            requestDigest: string;
+            targetSha: string;
+        };
+        ReviewHoldDecisionRequestSummary: {
+            /** Format: int64 */
+            coverageRevision: number;
+            /** Format: int64 */
+            expectedRevision: number;
+            findingIds: string[];
+            /** Format: int64 */
+            ledgerRevision: number;
+            payloadDigest: string;
+            planDigest: string;
+            policyDigest: string;
+            policyOwnerId: string;
+            policyRevision: string;
+            /** Format: int64 */
+            revision: number;
+            targetSha: string;
+        };
+        ReviewHoldDispositionSummary: {
+            actor: string;
+            disposition: string;
+            dispositionId: string;
+            /** Format: int64 */
+            expectedRevision: number;
+            findingId: string;
+            /** Format: int64 */
+            ledgerRevision: number;
+            reason: string;
+            requestDigest: string;
+            /** Format: int64 */
+            requestRevision: number;
+            targetSha: string;
+        };
+        ReviewHoldFindingSummary: {
+            disposition: string;
+            id: string;
+            latestHeadSha: string;
+            latestRunId: string;
+            origin: string;
+            originHeadSha: string;
+            originRunId: string;
+            recurrenceCount: number;
+            ruleId: string;
+            state: string;
+        };
+        ReviewHoldInspectionResponse: {
+            adjudications?: components["schemas"]["ReviewHoldAdjudication"][];
+            /** Format: int64 */
+            coverageRevision: number;
+            currentHeadSha?: string;
+            decisionRequest?: components["schemas"]["ReviewHoldDecisionRequestSummary"];
+            findingCount: number;
+            findings: components["schemas"]["ReviewHoldFindingSummary"][];
+            heldFindings: number;
+            holdActive: boolean;
+            holdReason?: string;
+            ledgerExists: boolean;
+            outstandingFindings: number;
+            planDigest?: string;
+            policyDigest?: string;
+            policyOwnerId?: string;
+            policyRevision?: string;
+            pullRequestUrl: string;
+            receipts?: components["schemas"]["StrictReceiptRef"][];
+            /** Format: int64 */
+            revision: number;
+            roundBudget?: components["schemas"]["AutoReviewRoundBudget"];
+            strictStatus?: components["schemas"]["StrictReviewStatus"];
+            targetSha?: string;
+            transitions?: components["schemas"]["ReviewHoldTransitionSummary"][];
+        };
+        ReviewHoldTransitionSummary: {
+            actor?: string;
+            createdAt?: string;
+            findingId?: string;
+            fromState?: string;
+            headSha?: string;
+            id: string;
+            kind: string;
+            /** Format: int64 */
+            ledgerRevision: number;
+            ordinal: number;
+            reason?: string;
+            runId?: string;
+            toState?: string;
         };
         ReviewImpactPlan: {
             algorithm: string;
@@ -10436,9 +10689,33 @@ export interface components {
             pauseActor?: string;
             pauseReason?: string;
             qualificationNote?: string;
+            receiptProducers?: components["schemas"]["StrictReceiptProducerStatus"][];
+            receiptReadinessError?: string;
             trustedReceiptReady: boolean;
             /** Format: date-time */
             updatedAt?: null | string;
+        };
+        StrictReceiptProducerStatus: {
+            coverageUnits?: string[];
+            error?: string;
+            id: string;
+            kind: string;
+            mode: string;
+            ready: boolean;
+            requiredChecks?: string[];
+        };
+        StrictReceiptRef: {
+            comparisonDigest?: string;
+            coverageUnitIds?: string[];
+            createdAt?: string;
+            evidenceId?: string;
+            evidenceIds?: string[];
+            findingDigest?: string;
+            producerId: string;
+            producerKind: string;
+            receiptSha256: string;
+            sourceKind?: string;
+            subjectSha256: string;
         };
         StrictReviewStatus: {
             /** @enum {string} */
@@ -10492,6 +10769,10 @@ export interface components {
             runId: string;
             /** @description AO review verdict: approved or changes_requested. */
             verdict: string;
+        };
+        SubmitTrustedReviewReceiptResponse: {
+            receipt: components["schemas"]["StrictReceiptRef"];
+            replay: boolean;
         };
         SwitchSessionAgentAccountRequest: {
             accountId: string;
@@ -10969,6 +11250,35 @@ export interface components {
             reviewerSurface?: components["schemas"]["DomainReviewerSurface"];
             reviews: components["schemas"]["PRReviewState"][];
             runs: components["schemas"]["ReviewRun"][];
+        };
+        TrustedReviewReceiptPayload: {
+            activeExposure?: boolean;
+            baseSha: string;
+            comparisonDigest?: string;
+            contained?: boolean;
+            coverageUnitIds?: string[];
+            evidenceIds?: string[];
+            evidencePlanId: string;
+            findingDigest?: string;
+            /** Format: date-time */
+            issuedAt: string;
+            planDigest: string;
+            policyDigest: string;
+            prUrl: string;
+            producerId: string;
+            producerKind: string;
+            runId: string;
+            subjectSha256: string;
+            targetSha: string;
+            verifiedEvidence?: components["schemas"]["ReviewEvidenceAttestation"][];
+            verifiedSpans?: components["schemas"]["ReviewEvidenceReference"][];
+            version: number;
+        };
+        TrustedReviewSignedReceipt: {
+            keyId: string;
+            payload: components["schemas"]["TrustedReviewReceiptPayload"];
+            signature: string;
+            signatureAlg: string;
         };
         UnavailableChatAgent: {
             agent: string;
@@ -21636,6 +21946,99 @@ export interface operations {
             };
         };
     };
+    submitTrustedReviewReceipt: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Bearer token configured by the daemon owner. */
+                Authorization: string;
+            };
+            path: {
+                /** @description Review run identifier. */
+                runId: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TrustedReviewSignedReceipt"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SubmitTrustedReviewReceiptResponse"];
+                };
+            };
+            /** @description Created */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SubmitTrustedReviewReceiptResponse"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Not Implemented */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+        };
+    };
     getStrictReviewPilotStatus: {
         parameters: {
             query?: never;
@@ -28886,6 +29289,239 @@ export interface operations {
             };
         };
     };
+    inspectReviewHold: {
+        parameters: {
+            query?: {
+                /** @description Canonical pull request URL; optional when the session tracks exactly one PR. */
+                prUrl?: string;
+            };
+            header: {
+                /** @description Bearer token configured by the daemon owner. */
+                Authorization: string;
+            };
+            path: {
+                /** @description Session identifier, e.g. project-1. */
+                sessionId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReviewHoldInspectionResponse"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Not Implemented */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+        };
+    };
+    disposeReviewHoldFinding: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Bearer token configured by the daemon owner. */
+                Authorization: string;
+            };
+            path: {
+                /** @description Session identifier, e.g. project-1. */
+                sessionId: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DisposeReviewHoldFindingRequest"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DisposeReviewHoldFindingResponse"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Not Implemented */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+        };
+    };
+    recoverReviewHold: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Bearer token configured by the daemon owner. */
+                Authorization: string;
+            };
+            path: {
+                /** @description Session identifier, e.g. project-1. */
+                sessionId: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RecoverReviewHoldRequest"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RecoverReviewHoldResponse"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Not Implemented */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+        };
+    };
     killReviewSession: {
         parameters: {
             query?: never;
@@ -29076,6 +29712,70 @@ export interface operations {
             };
             /** @description Bad Request */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Not Implemented */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+        };
+    };
+    listTrustedReviewReceipts: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Bearer token configured by the daemon owner. */
+                Authorization: string;
+            };
+            path: {
+                /** @description Session identifier, e.g. project-1. */
+                sessionId: string;
+                /** @description Review run identifier. */
+                runId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ListTrustedReviewReceiptsResponse"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
                 headers: {
                     [name: string]: unknown;
                 };

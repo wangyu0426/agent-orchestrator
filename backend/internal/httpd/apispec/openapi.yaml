@@ -7898,6 +7898,83 @@ paths:
       summary: Report a reviewer-owned hook signal
       tags:
       - reviews
+  /api/v1/reviews/runs/{runId}/receipts:
+    post:
+      operationId: submitTrustedReviewReceipt
+      parameters:
+      - description: Bearer token configured by the daemon owner.
+        in: header
+        name: Authorization
+        required: true
+        schema:
+          description: Bearer token configured by the daemon owner.
+          type: string
+      - description: Review run identifier.
+        in: path
+        name: runId
+        required: true
+        schema:
+          description: Review run identifier.
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TrustedReviewSignedReceipt'
+        required: true
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SubmitTrustedReviewReceiptResponse'
+          description: OK
+        "201":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SubmitTrustedReviewReceiptResponse'
+          description: Created
+        "400":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Bad Request
+        "403":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Forbidden
+        "404":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Found
+        "409":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Conflict
+        "422":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Unprocessable Entity
+        "501":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Implemented
+      summary: Authenticate and store an external signed Ed25519 producer receipt
+        for a strict review run
+      tags:
+      - reviews
   /api/v1/reviews/strict-pilot:
     get:
       operationId: getStrictReviewPilotStatus
@@ -14147,6 +14224,209 @@ paths:
         request
       tags:
       - reviews
+  /api/v1/sessions/{sessionId}/reviews/hold:
+    get:
+      operationId: inspectReviewHold
+      parameters:
+      - description: Bearer token configured by the daemon owner.
+        in: header
+        name: Authorization
+        required: true
+        schema:
+          description: Bearer token configured by the daemon owner.
+          type: string
+      - description: Session identifier, e.g. project-1.
+        in: path
+        name: sessionId
+        required: true
+        schema:
+          description: Session identifier, e.g. project-1.
+          type: string
+      - description: Canonical pull request URL; optional when the session tracks
+          exactly one PR.
+        in: query
+        name: prUrl
+        schema:
+          description: Canonical pull request URL; optional when the session tracks
+            exactly one PR.
+          type: string
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReviewHoldInspectionResponse'
+          description: OK
+        "403":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Forbidden
+        "404":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Found
+        "422":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Unprocessable Entity
+        "501":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Implemented
+      summary: Inspect durable strict full-review hold state, findings, transitions,
+        and adjudication audit history
+      tags:
+      - reviews
+  /api/v1/sessions/{sessionId}/reviews/hold/dispose:
+    post:
+      operationId: disposeReviewHoldFinding
+      parameters:
+      - description: Bearer token configured by the daemon owner.
+        in: header
+        name: Authorization
+        required: true
+        schema:
+          description: Bearer token configured by the daemon owner.
+          type: string
+      - description: Session identifier, e.g. project-1.
+        in: path
+        name: sessionId
+        required: true
+        schema:
+          description: Session identifier, e.g. project-1.
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DisposeReviewHoldFindingRequest'
+        required: true
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DisposeReviewHoldFindingResponse'
+          description: OK
+        "400":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Bad Request
+        "403":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Forbidden
+        "404":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Found
+        "409":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Conflict
+        "422":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Unprocessable Entity
+        "501":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Implemented
+      summary: Record an evidence-verified owner finding disposition while a strict
+        review hold is active
+      tags:
+      - reviews
+  /api/v1/sessions/{sessionId}/reviews/hold/recover:
+    post:
+      operationId: recoverReviewHold
+      parameters:
+      - description: Bearer token configured by the daemon owner.
+        in: header
+        name: Authorization
+        required: true
+        schema:
+          description: Bearer token configured by the daemon owner.
+          type: string
+      - description: Session identifier, e.g. project-1.
+        in: path
+        name: sessionId
+        required: true
+        schema:
+          description: Session identifier, e.g. project-1.
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RecoverReviewHoldRequest'
+        required: true
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RecoverReviewHoldResponse'
+          description: OK
+        "400":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Bad Request
+        "403":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Forbidden
+        "404":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Found
+        "409":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Conflict
+        "422":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Unprocessable Entity
+        "501":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Implemented
+      summary: Clear an active strict review hold strictly for a fresh re-review once
+        all contract conditions hold
+      tags:
+      - reviews
   /api/v1/sessions/{sessionId}/reviews/kill:
     post:
       operationId: killReviewSession
@@ -14325,6 +14605,66 @@ paths:
                 $ref: '#/components/schemas/APIError'
           description: Not Implemented
       summary: Set or inherit a pull request's automatic review round limit
+      tags:
+      - reviews
+  /api/v1/sessions/{sessionId}/reviews/runs/{runId}/receipts:
+    get:
+      operationId: listTrustedReviewReceipts
+      parameters:
+      - description: Bearer token configured by the daemon owner.
+        in: header
+        name: Authorization
+        required: true
+        schema:
+          description: Bearer token configured by the daemon owner.
+          type: string
+      - description: Session identifier, e.g. project-1.
+        in: path
+        name: sessionId
+        required: true
+        schema:
+          description: Session identifier, e.g. project-1.
+          type: string
+      - description: Review run identifier.
+        in: path
+        name: runId
+        required: true
+        schema:
+          description: Review run identifier.
+          type: string
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ListTrustedReviewReceiptsResponse'
+          description: OK
+        "403":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Forbidden
+        "404":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Found
+        "422":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Unprocessable Entity
+        "501":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Implemented
+      summary: List verified trusted producer receipt coordinates stored for a review
+        run
       tags:
       - reviews
   /api/v1/sessions/{sessionId}/reviews/submit:
@@ -22608,6 +22948,84 @@ components:
       required:
       - report
       type: object
+    DisposeReviewHoldFindingRequest:
+      properties:
+        accountableRole:
+          type: string
+        containment:
+          type: string
+        decisionBasisJson:
+          type: string
+        deferralExpiry:
+          type: string
+        deferralPolicyId:
+          type: string
+        deferralPredicate:
+          type: string
+        disposition:
+          enum:
+          - confirmed
+          - rejected
+          - resolved
+          - deferred
+          type: string
+        dispositionId:
+          type: string
+        evidence:
+          items:
+            $ref: '#/components/schemas/ReviewEvidenceReference'
+          type: array
+        expectedRevision:
+          format: int64
+          type: integer
+        expiresAt:
+          format: date-time
+          type:
+          - "null"
+          - string
+        findingId:
+          type: string
+        prUrl:
+          type: string
+        reason:
+          type: string
+        requestRevision:
+          format: int64
+          type: integer
+        targetSha:
+          type: string
+      required:
+      - dispositionId
+      - findingId
+      - disposition
+      - expectedRevision
+      - targetSha
+      - evidence
+      - reason
+      type: object
+    DisposeReviewHoldFindingResponse:
+      properties:
+        disposition:
+          $ref: '#/components/schemas/ReviewHoldDispositionSummary'
+        heldFindings:
+          type: integer
+        holdActive:
+          type: boolean
+        ledgerRevision:
+          format: int64
+          type: integer
+        pullRequestUrl:
+          type: string
+        replay:
+          type: boolean
+      required:
+      - pullRequestUrl
+      - disposition
+      - replay
+      - ledgerRevision
+      - holdActive
+      - heldFindings
+      type: object
     DomainActivity:
       properties:
         lastActivityAt:
@@ -23861,6 +24279,18 @@ components:
           type: array
       required:
       - shellTerminals
+      type: object
+    ListTrustedReviewReceiptsResponse:
+      properties:
+        receipts:
+          items:
+            $ref: '#/components/schemas/StrictReceiptRef'
+          type: array
+        runId:
+          type: string
+      required:
+      - runId
+      - receipts
       type: object
     ListWorkspaceFilesResponse:
       properties:
@@ -25171,6 +25601,55 @@ components:
         releasedKey:
           type: string
       type: object
+    RecoverReviewHoldRequest:
+      properties:
+        acknowledgeActiveExposure:
+          type: boolean
+        adjudicationId:
+          type: string
+        currentHeadSha:
+          type: string
+        decisionBasisJson:
+          type: string
+        evidence:
+          items:
+            $ref: '#/components/schemas/ReviewEvidenceReference'
+          type: array
+        expectedHoldReason:
+          type: string
+        expectedRevision:
+          format: int64
+          type: integer
+        prUrl:
+          type: string
+        reason:
+          type: string
+        targetSha:
+          type: string
+      required:
+      - adjudicationId
+      - expectedRevision
+      - targetSha
+      - currentHeadSha
+      - evidence
+      - reason
+      type: object
+    RecoverReviewHoldResponse:
+      properties:
+        adjudication:
+          $ref: '#/components/schemas/ReviewHoldAdjudication'
+        holdActive:
+          type: boolean
+        pullRequestUrl:
+          type: string
+        replay:
+          type: boolean
+      required:
+      - pullRequestUrl
+      - adjudication
+      - replay
+      - holdActive
+      type: object
     RegisterArtifactsRequest:
       properties:
         paths:
@@ -25742,6 +26221,16 @@ components:
       - id
       - status
       type: object
+    ReviewEvidenceAttestation:
+      properties:
+        digest:
+          type: string
+        id:
+          type: string
+      required:
+      - id
+      - digest
+      type: object
     ReviewEvidenceReference:
       properties:
         blobSha:
@@ -25956,6 +26445,286 @@ components:
       - new
       - resolved
       - reopened
+      type: object
+    ReviewHoldAdjudication:
+      properties:
+        acknowledgeActiveExposure:
+          type: boolean
+        action:
+          type: string
+        actor:
+          type: string
+        adjudicationId:
+          type: string
+        coverageRevision:
+          format: int64
+          type: integer
+        createdAt:
+          type: string
+        currentHeadSha:
+          type: string
+        decisionBasisJson:
+          type: string
+        evidence:
+          items:
+            $ref: '#/components/schemas/ReviewEvidenceReference'
+          type: array
+        evidenceJson:
+          type: string
+        expectedRevision:
+          format: int64
+          type: integer
+        ledgerRevision:
+          format: int64
+          type: integer
+        planDigest:
+          type: string
+        policyDigest:
+          type: string
+        policyOwnerId:
+          type: string
+        policyRevision:
+          type: string
+        previousHoldReason:
+          type: string
+        reason:
+          type: string
+        requestDigest:
+          type: string
+        targetSha:
+          type: string
+      required:
+      - adjudicationId
+      - expectedRevision
+      - ledgerRevision
+      - targetSha
+      - currentHeadSha
+      - previousHoldReason
+      - policyOwnerId
+      - policyRevision
+      - policyDigest
+      - coverageRevision
+      - planDigest
+      - action
+      - evidenceJson
+      - decisionBasisJson
+      - reason
+      - actor
+      - requestDigest
+      type: object
+    ReviewHoldDecisionRequestSummary:
+      properties:
+        coverageRevision:
+          format: int64
+          type: integer
+        expectedRevision:
+          format: int64
+          type: integer
+        findingIds:
+          items:
+            type: string
+          type: array
+        ledgerRevision:
+          format: int64
+          type: integer
+        payloadDigest:
+          type: string
+        planDigest:
+          type: string
+        policyDigest:
+          type: string
+        policyOwnerId:
+          type: string
+        policyRevision:
+          type: string
+        revision:
+          format: int64
+          type: integer
+        targetSha:
+          type: string
+      required:
+      - revision
+      - expectedRevision
+      - ledgerRevision
+      - findingIds
+      - targetSha
+      - policyOwnerId
+      - policyRevision
+      - policyDigest
+      - coverageRevision
+      - planDigest
+      - payloadDigest
+      type: object
+    ReviewHoldDispositionSummary:
+      properties:
+        actor:
+          type: string
+        disposition:
+          type: string
+        dispositionId:
+          type: string
+        expectedRevision:
+          format: int64
+          type: integer
+        findingId:
+          type: string
+        ledgerRevision:
+          format: int64
+          type: integer
+        reason:
+          type: string
+        requestDigest:
+          type: string
+        requestRevision:
+          format: int64
+          type: integer
+        targetSha:
+          type: string
+      required:
+      - dispositionId
+      - findingId
+      - requestRevision
+      - expectedRevision
+      - ledgerRevision
+      - targetSha
+      - disposition
+      - reason
+      - actor
+      - requestDigest
+      type: object
+    ReviewHoldFindingSummary:
+      properties:
+        disposition:
+          type: string
+        id:
+          type: string
+        latestHeadSha:
+          type: string
+        latestRunId:
+          type: string
+        origin:
+          type: string
+        originHeadSha:
+          type: string
+        originRunId:
+          type: string
+        recurrenceCount:
+          type: integer
+        ruleId:
+          type: string
+        state:
+          type: string
+      required:
+      - id
+      - ruleId
+      - origin
+      - state
+      - disposition
+      - recurrenceCount
+      - originRunId
+      - originHeadSha
+      - latestRunId
+      - latestHeadSha
+      type: object
+    ReviewHoldInspectionResponse:
+      properties:
+        adjudications:
+          items:
+            $ref: '#/components/schemas/ReviewHoldAdjudication'
+          type: array
+        coverageRevision:
+          format: int64
+          type: integer
+        currentHeadSha:
+          type: string
+        decisionRequest:
+          $ref: '#/components/schemas/ReviewHoldDecisionRequestSummary'
+        findingCount:
+          type: integer
+        findings:
+          items:
+            $ref: '#/components/schemas/ReviewHoldFindingSummary'
+          type: array
+        heldFindings:
+          type: integer
+        holdActive:
+          type: boolean
+        holdReason:
+          type: string
+        ledgerExists:
+          type: boolean
+        outstandingFindings:
+          type: integer
+        planDigest:
+          type: string
+        policyDigest:
+          type: string
+        policyOwnerId:
+          type: string
+        policyRevision:
+          type: string
+        pullRequestUrl:
+          type: string
+        receipts:
+          items:
+            $ref: '#/components/schemas/StrictReceiptRef'
+          type: array
+        revision:
+          format: int64
+          type: integer
+        roundBudget:
+          $ref: '#/components/schemas/AutoReviewRoundBudget'
+        strictStatus:
+          $ref: '#/components/schemas/StrictReviewStatus'
+        targetSha:
+          type: string
+        transitions:
+          items:
+            $ref: '#/components/schemas/ReviewHoldTransitionSummary'
+          type: array
+      required:
+      - pullRequestUrl
+      - ledgerExists
+      - holdActive
+      - revision
+      - coverageRevision
+      - findingCount
+      - heldFindings
+      - outstandingFindings
+      - findings
+      type: object
+    ReviewHoldTransitionSummary:
+      properties:
+        actor:
+          type: string
+        createdAt:
+          type: string
+        findingId:
+          type: string
+        fromState:
+          type: string
+        headSha:
+          type: string
+        id:
+          type: string
+        kind:
+          type: string
+        ledgerRevision:
+          format: int64
+          type: integer
+        ordinal:
+          type: integer
+        reason:
+          type: string
+        runId:
+          type: string
+        toState:
+          type: string
+      required:
+      - id
+      - ledgerRevision
+      - ordinal
+      - kind
       type: object
     ReviewImpactPlan:
       properties:
@@ -29755,6 +30524,12 @@ components:
           type: string
         qualificationNote:
           type: string
+        receiptProducers:
+          items:
+            $ref: '#/components/schemas/StrictReceiptProducerStatus'
+          type: array
+        receiptReadinessError:
+          type: string
         trustedReceiptReady:
           type: boolean
         updatedAt:
@@ -29769,6 +30544,66 @@ components:
       - nativeTransportReady
       - trustedReceiptReady
       - cohort
+      type: object
+    StrictReceiptProducerStatus:
+      properties:
+        coverageUnits:
+          items:
+            type: string
+          type: array
+        error:
+          type: string
+        id:
+          type: string
+        kind:
+          type: string
+        mode:
+          type: string
+        ready:
+          type: boolean
+        requiredChecks:
+          items:
+            type: string
+          type: array
+      required:
+      - id
+      - kind
+      - mode
+      - ready
+      type: object
+    StrictReceiptRef:
+      properties:
+        comparisonDigest:
+          type: string
+        coverageUnitIds:
+          items:
+            type: string
+          type: array
+        createdAt:
+          type: string
+        evidenceId:
+          type: string
+        evidenceIds:
+          items:
+            type: string
+          type: array
+        findingDigest:
+          type: string
+        producerId:
+          type: string
+        producerKind:
+          type: string
+        receiptSha256:
+          type: string
+        sourceKind:
+          type: string
+        subjectSha256:
+          type: string
+      required:
+      - producerId
+      - producerKind
+      - receiptSha256
+      - subjectSha256
       type: object
     StrictReviewStatus:
       properties:
@@ -29883,6 +30718,16 @@ components:
       required:
       - runId
       - verdict
+      type: object
+    SubmitTrustedReviewReceiptResponse:
+      properties:
+        receipt:
+          $ref: '#/components/schemas/StrictReceiptRef'
+        replay:
+          type: boolean
+      required:
+      - receipt
+      - replay
       type: object
     SwitchSessionAgentAccountRequest:
       properties:
@@ -31197,6 +32042,87 @@ components:
       - runs
       - created
       - autoInjectEnabled
+      type: object
+    TrustedReviewReceiptPayload:
+      properties:
+        activeExposure:
+          type: boolean
+        baseSha:
+          type: string
+        comparisonDigest:
+          type: string
+        contained:
+          type: boolean
+        coverageUnitIds:
+          items:
+            type: string
+          type: array
+        evidenceIds:
+          items:
+            type: string
+          type: array
+        evidencePlanId:
+          type: string
+        findingDigest:
+          type: string
+        issuedAt:
+          format: date-time
+          type: string
+        planDigest:
+          type: string
+        policyDigest:
+          type: string
+        prUrl:
+          type: string
+        producerId:
+          type: string
+        producerKind:
+          type: string
+        runId:
+          type: string
+        subjectSha256:
+          type: string
+        targetSha:
+          type: string
+        verifiedEvidence:
+          items:
+            $ref: '#/components/schemas/ReviewEvidenceAttestation'
+          type: array
+        verifiedSpans:
+          items:
+            $ref: '#/components/schemas/ReviewEvidenceReference'
+          type: array
+        version:
+          type: integer
+      required:
+      - version
+      - producerId
+      - producerKind
+      - runId
+      - prUrl
+      - baseSha
+      - targetSha
+      - planDigest
+      - policyDigest
+      - evidencePlanId
+      - subjectSha256
+      - issuedAt
+      type: object
+    TrustedReviewSignedReceipt:
+      properties:
+        keyId:
+          type: string
+        payload:
+          $ref: '#/components/schemas/TrustedReviewReceiptPayload'
+        signature:
+          type: string
+        signatureAlg:
+          type: string
+      required:
+      - payload
+      - keyId
+      - signatureAlg
+      - signature
       type: object
     UnavailableChatAgent:
       properties:
