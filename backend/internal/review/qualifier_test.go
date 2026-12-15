@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/reviewcontract"
 )
 
@@ -50,5 +51,25 @@ func TestQualifyCoverageRequiresEveryEvidenceReference(t *testing.T) {
 	verified["receipt-two"] = false
 	if got := qualifyCoverage(in, refs, verified, receipts); len(got) != 0 {
 		t.Fatalf("partially attested coverage was qualified: %v", got)
+	}
+}
+
+func TestImpactScopeUnavailableHoldRecordsOutOfScopeEvidence(t *testing.T) {
+	baselineSHA, targetSHA := strings.Repeat("b", 40), strings.Repeat("a", 40)
+	in := FullQualificationInput{
+		Run: domain.ReviewRun{TargetSHA: targetSHA, ReviewPlan: &domain.ReviewPlan{
+			Mode: domain.ReviewPlanModeIncremental, TargetSHA: targetSHA,
+			Impact: &domain.ReviewImpactPlan{BaselineSHA: baselineSHA, SelectedPaths: []string{"pkg/selected.go"}},
+		}},
+	}
+	in.Assessment.Evidence = []reviewcontract.EvidenceReference{{
+		Kind: reviewcontract.EvidenceSourceSpan, Path: "pkg/outside.go", HeadSHA: targetSHA,
+	}}
+	if got := impactScopeHoldReasons(in, "impact_scope_unavailable"); !reflect.DeepEqual(got, []string{"impact_scope_unavailable", "impact_scope_violation"}) {
+		t.Fatalf("out-of-scope hold reasons = %v", got)
+	}
+	in.Assessment.Evidence[0].Path, in.Assessment.Evidence[0].HeadSHA = "pkg/selected.go", baselineSHA
+	if got := impactScopeHoldReasons(in, "impact_scope_unavailable"); !reflect.DeepEqual(got, []string{"impact_scope_unavailable"}) {
+		t.Fatalf("allowed baseline hold reasons = %v", got)
 	}
 }

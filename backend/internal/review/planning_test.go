@@ -1,6 +1,7 @@
 package review
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
@@ -23,8 +24,9 @@ func TestSelectReviewPlanUsesFullForFirstRunAndGatedFallbackForRework(t *testing
 	}
 
 	input.IncrementalEnabled = true
+	input.ImpactPlan = testImpactPlan(current, baseline)
 	selected := SelectReviewPlan(input)
-	if selected.Mode != domain.ReviewPlanModeIncremental || selected.FallbackReason != "" {
+	if selected.Mode != domain.ReviewPlanModeIncremental || selected.FallbackReason != "" || selected.Impact == nil || !domain.ValidReviewImpactPlan(*selected.Impact) {
 		t.Fatalf("eligible plan = %+v; want incremental", selected)
 	}
 }
@@ -41,6 +43,7 @@ func TestSelectReviewPlanFailsClosedForUntrustedOrDriftingInputs(t *testing.T) {
 		{name: "missing previous baseline", mutate: func(in *PlanSelectionInput) { in.Baseline = nil; in.BaselineExpected = true }, want: "baseline_unavailable"},
 		{name: "failed previous run", mutate: func(in *PlanSelectionInput) { in.Baseline.Status = domain.ReviewRunFailed }, want: "baseline_run_incomplete"},
 		{name: "coverage was held", mutate: func(in *PlanSelectionInput) { in.Baseline.ReviewPlan.CoverageOutcome = domain.ReviewPlanCoverageHeld }, want: "baseline_coverage_untrusted"},
+		{name: "baseline review plan target drift", mutate: func(in *PlanSelectionInput) { in.Baseline.ReviewPlan.TargetSHA = "stale-target" }, want: "baseline_coverage_untrusted"},
 		{name: "missing immutable evidence", mutate: func(in *PlanSelectionInput) { in.Baseline.EvidencePlan = nil }, want: "baseline_coverage_untrusted"},
 		{name: "policy drift", mutate: func(in *PlanSelectionInput) { in.PolicyHash = "policy-2" }, want: "policy_changed"},
 		{name: "base drift", mutate: func(in *PlanSelectionInput) {
@@ -111,7 +114,23 @@ func eligiblePlanInput(current, baseline domain.ReviewRun) PlanSelectionInput {
 	return PlanSelectionInput{
 		Run: current, Evidence: current.EvidencePlan, PolicyHash: "policy-1", Baseline: &baselineCopy,
 		BaselineExpected: true, BaselineIsAncestor: true,
+		ImpactPlan: testImpactPlan(current, baselineCopy),
 	}
+}
+
+func testImpactPlan(current, baseline domain.ReviewRun) *domain.ReviewImpactPlan {
+	plan := domain.ReviewImpactPlan{
+		Version: 1, Algorithm: "go-impact-v1", BaselineRunID: baseline.ID,
+		BaselineEvidenceID: baseline.EvidencePlan.EvidenceID, BaselineSHA: baseline.TargetSHA,
+		TargetSHA: current.TargetSHA, CurrentEvidenceID: current.EvidencePlan.EvidenceID,
+		ChangedPaths: []string{"pkg/changed.go"}, ChangedSymbols: []string{"Changed"},
+		ImpactedPaths: []string{}, ContractPaths: []string{}, TestPaths: []string{}, InvariantPaths: []string{},
+		SelectedPaths: []string{"pkg/changed.go"}, OutstandingFindingIDs: []string{}, RelevantResolvedIDs: []string{},
+		SelectedFileCount: 1, SelectedBytes: 10,
+		DeltaPatchSHA256: "sha256:" + strings.Repeat("a", 64), ScopeDigest: "sha256:" + strings.Repeat("b", 64),
+	}
+	plan.Digest, _ = domain.ReviewImpactPlanDigest(plan)
+	return &plan
 }
 
 func plannedRun(id, head, base, mergeBase, policy string) domain.ReviewRun {

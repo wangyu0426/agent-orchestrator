@@ -25710,6 +25710,92 @@ components:
       - claim
       - evidenceIds
       type: object
+    ReviewImpactPlan:
+      properties:
+        algorithm:
+          type: string
+        baselineEvidenceId:
+          type: string
+        baselineRunId:
+          type: string
+        baselineSha:
+          type: string
+        changedPaths:
+          items:
+            type: string
+          type: array
+        changedSymbols:
+          items:
+            type: string
+          type: array
+        contractPaths:
+          items:
+            type: string
+          type: array
+        currentEvidenceId:
+          type: string
+        deltaPatchSha256:
+          type: string
+        digest:
+          type: string
+        impactedPaths:
+          items:
+            type: string
+          type: array
+        invariantPaths:
+          items:
+            type: string
+          type: array
+        outstandingFindingIds:
+          items:
+            type: string
+          type: array
+        relevantResolvedFindingIds:
+          items:
+            type: string
+          type: array
+        scopeDigest:
+          type: string
+        selectedBytes:
+          format: int64
+          type: integer
+        selectedFileCount:
+          type: integer
+        selectedPaths:
+          items:
+            type: string
+          type: array
+        targetSha:
+          type: string
+        testPaths:
+          items:
+            type: string
+          type: array
+        version:
+          type: integer
+      required:
+      - version
+      - algorithm
+      - baselineRunId
+      - baselineEvidenceId
+      - baselineSha
+      - targetSha
+      - currentEvidenceId
+      - changedPaths
+      - changedSymbols
+      - impactedPaths
+      - contractPaths
+      - testPaths
+      - invariantPaths
+      - selectedPaths
+      - outstandingFindingIds
+      - relevantResolvedFindingIds
+      - selectedFileCount
+      - selectedBytes
+      - deltaPatchSha256
+      - scopeDigest
+      - digest
+      type: object
     ReviewPlan:
       properties:
         baseSha:
@@ -25729,6 +25815,8 @@ components:
           type: string
         fallbackReason:
           type: string
+        impact:
+          $ref: '#/components/schemas/ReviewImpactPlan'
         mergeBaseSha:
           type: string
         mode:

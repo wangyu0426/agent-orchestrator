@@ -21,9 +21,20 @@ import (
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	aoprocess "github.com/aoagents/agent-orchestrator/backend/internal/process"
+	"github.com/aoagents/agent-orchestrator/backend/internal/reviewledger"
 )
 
 const reviewEvidenceVersion = 1
+
+type impactEvidenceManifest struct {
+	ImpactDigest       string `json:"impactDigest"`
+	ScopeDigest        string `json:"scopeDigest"`
+	CurrentEvidenceID  string `json:"currentEvidenceId"`
+	BaselineEvidenceID string `json:"baselineEvidenceId"`
+	CurrentTreeSHA256  string `json:"currentTreeSha256"`
+	BaselineTreeSHA256 string `json:"baselineTreeSha256"`
+	DeltaPatchSHA256   string `json:"deltaPatchSha256"`
+}
 
 var errReviewEvidenceObjectUnavailable = errors.New("review evidence: ancestry commit object unavailable")
 
@@ -264,6 +275,386 @@ func (s *GitReviewEvidenceStore) IsAncestor(ctx context.Context, workspaceRoot s
 		return false, fmt.Errorf("review evidence: verify baseline ancestry: %w", errors.Join(err, gitStderr(stderr)))
 	}
 	return true, nil
+}
+
+// BuildImpactPlan derives a bounded selection only from the pinned target
+// snapshots, the exact baseline-to-target Git delta, and the durable finding
+// ledger. Any unsupported or ambiguous source shape returns a fallback reason.
+func (s *GitReviewEvidenceStore) BuildImpactPlan(ctx context.Context, workspaceRoot string, current, baseline domain.ReviewRun, ledger reviewledger.Ledger) (domain.ReviewImpactPlan, string, error) {
+	if err := ctx.Err(); err != nil {
+		return domain.ReviewImpactPlan{}, "", err
+	}
+	if current.EvidencePlan == nil || baseline.EvidencePlan == nil || !current.EvidencePlan.MatchesRun(current) || !baseline.EvidencePlan.MatchesRun(baseline) {
+		return domain.ReviewImpactPlan{}, "baseline_coverage_untrusted", nil
+	}
+	currentPlan, baselinePlan := *current.EvidencePlan, *baseline.EvidencePlan
+	if currentPlan.WorkspaceRepositoryPath != baselinePlan.WorkspaceRepositoryPath ||
+		!strings.EqualFold(currentPlan.Repository, baselinePlan.Repository) || !strings.EqualFold(currentPlan.HeadRepository, baselinePlan.HeadRepository) {
+		return domain.ReviewImpactPlan{}, "source_repository_changed", nil
+	}
+	repository, err := reviewRepositoryRoot(ctx, workspaceRoot, currentPlan)
+	if err != nil {
+		//nolint:nilerr // The caller records this reason and uses the existing full-input path.
+		return domain.ReviewImpactPlan{}, "impact_repository_unavailable", nil
+	}
+	for _, oid := range []string{baseline.TargetSHA, current.TargetSHA} {
+		if _, err := gitText(ctx, repository, "cat-file", "-e", oid+"^{commit}"); err != nil {
+			//nolint:nilerr // Missing Git objects make incremental reach untrustworthy; full input remains available.
+			return domain.ReviewImpactPlan{}, "missing_objects", nil
+		}
+	}
+	changedRaw, err := gitOutputBounded(ctx, repository, 128<<10, "diff", "--name-only", "-z", "--no-renames", baseline.TargetSHA, current.TargetSHA)
+	if err != nil {
+		if ctx.Err() != nil {
+			return domain.ReviewImpactPlan{}, "", ctx.Err()
+		}
+		return domain.ReviewImpactPlan{}, "missing_objects", nil
+	}
+	changedPaths := parseNULPaths(changedRaw)
+	currentView, err := s.Resolve(ctx, currentPlan)
+	if err != nil {
+		//nolint:nilerr // The caller records this reason and uses the existing full-input path.
+		return domain.ReviewImpactPlan{}, "current_evidence_untrusted", nil
+	}
+	baselineView, err := s.Resolve(ctx, baselinePlan)
+	if err != nil {
+		//nolint:nilerr // The caller records this reason and uses the existing full-input path.
+		return domain.ReviewImpactPlan{}, "baseline_coverage_untrusted", nil
+	}
+	selection, reason := selectImpactScope(currentView.WorkspacePath, baselineView.WorkspacePath, changedPaths, ledger)
+	if reason != "" {
+		return domain.ReviewImpactPlan{}, reason, nil
+	}
+	args := make([]string, 0, 11+len(selection.selectedPaths))
+	args = append(args, "--literal-pathspecs", "diff", "--binary", "--text", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", baseline.TargetSHA, current.TargetSHA, "--")
+	args = append(args, selection.selectedPaths...)
+	patch, err := gitOutputBounded(ctx, repository, maxImpactPatchSize, args...)
+	if err != nil {
+		if ctx.Err() != nil {
+			return domain.ReviewImpactPlan{}, "", ctx.Err()
+		}
+		return domain.ReviewImpactPlan{}, "impact_patch_overflow", nil
+	}
+	plan, reason := sealImpactPlan(selection, current, baseline, currentPlan, baselinePlan,
+		currentView.WorkspacePath, baselineView.WorkspacePath, patch)
+	if reason != "" {
+		return domain.ReviewImpactPlan{}, reason, nil
+	}
+	if err := s.materializeImpactScope(ctx, currentPlan, baselinePlan, plan, currentView, baselineView, patch); err != nil {
+		if ctx.Err() != nil {
+			return domain.ReviewImpactPlan{}, "", ctx.Err()
+		}
+		return domain.ReviewImpactPlan{}, "impact_scope_unavailable", nil
+	}
+	return plan, "", nil
+}
+
+// ResolveImpactScope verifies the durable, read-only packet that a selected
+// incremental plan sent to its reviewer. The sandbox receives this directory,
+// never the full source evidence directory.
+func (s *GitReviewEvidenceStore) ResolveImpactScope(ctx context.Context, current domain.ReviewEvidencePlan, impact domain.ReviewImpactPlan) (EvidenceView, error) {
+	if err := ctx.Err(); err != nil {
+		return EvidenceView{}, err
+	}
+	if !domain.ValidReviewImpactPlan(impact) || impact.CurrentEvidenceID != current.EvidenceID || impact.TargetSHA != current.TargetSHA {
+		return EvidenceView{}, errors.New("review impact scope: persisted impact plan is invalid or mismatched")
+	}
+	if _, err := s.Resolve(ctx, current); err != nil {
+		return EvidenceView{}, fmt.Errorf("resolve current impact evidence: %w", err)
+	}
+	baselinePlan, err := s.loadEvidencePlan(impact.BaselineEvidenceID)
+	if err != nil {
+		return EvidenceView{}, fmt.Errorf("resolve baseline impact manifest: %w", err)
+	}
+	baselineRun := domain.ReviewRun{ID: impact.BaselineRunID, PRURL: baselinePlan.RunPRURL, TargetSHA: impact.BaselineSHA}
+	if !baselinePlan.MatchesRun(baselineRun) || baselinePlan.EvidenceID != impact.BaselineEvidenceID ||
+		!sameCanonicalReviewPlanPR(&current, &baselinePlan) || baselinePlan.WorkspaceRepositoryPath != current.WorkspaceRepositoryPath {
+		return EvidenceView{}, errors.New("review impact scope: baseline evidence does not match the selected plan")
+	}
+	if _, err := s.Resolve(ctx, baselinePlan); err != nil {
+		return EvidenceView{}, fmt.Errorf("resolve baseline impact evidence: %w", err)
+	}
+	root := s.impactScopeDir(impact.Digest)
+	manifestBytes, err := os.ReadFile(filepath.Join(root, "manifest.json"))
+	if err != nil {
+		return EvidenceView{}, fmt.Errorf("read impact scope manifest: %w", err)
+	}
+	var manifest impactEvidenceManifest
+	if err := json.Unmarshal(manifestBytes, &manifest); err != nil || manifest.ImpactDigest != impact.Digest ||
+		manifest.ScopeDigest != impact.ScopeDigest || manifest.CurrentEvidenceID != current.EvidenceID ||
+		manifest.BaselineEvidenceID != baselinePlan.EvidenceID || manifest.DeltaPatchSHA256 != impact.DeltaPatchSHA256 {
+		return EvidenceView{}, errors.New("review impact scope: manifest does not match the durable plan")
+	}
+	currentPath, baselinePath, patchPath := filepath.Join(root, "target"), filepath.Join(root, "baseline"), filepath.Join(root, "delta.patch")
+	currentHash, err := hashReviewTree(currentPath)
+	if err != nil || currentHash != manifest.CurrentTreeSHA256 {
+		return EvidenceView{}, errors.New("review impact scope: selected target tree is missing or changed")
+	}
+	baselineHash, err := hashReviewTree(baselinePath)
+	if err != nil || baselineHash != manifest.BaselineTreeSHA256 {
+		return EvidenceView{}, errors.New("review impact scope: selected baseline tree is missing or changed")
+	}
+	patchHash, err := hashFile(patchPath)
+	if err != nil || "sha256:"+patchHash != manifest.DeltaPatchSHA256 {
+		return EvidenceView{}, errors.New("review impact scope: selected delta is missing or changed")
+	}
+	patch, err := os.ReadFile(patchPath)
+	if err != nil {
+		return EvidenceView{}, errors.New("review impact scope: selected delta is unavailable")
+	}
+	scopeDigest, reason := impactScopeFingerprint(impact, currentPath, baselinePath, patch)
+	if reason != "" || scopeDigest != impact.ScopeDigest {
+		return EvidenceView{}, errors.New("review impact scope: selected files do not match the durable digest")
+	}
+	if err := verifyImpactTreePaths(currentPath, impact.SelectedPaths); err != nil {
+		return EvidenceView{}, err
+	}
+	if err := verifyImpactTreePaths(baselinePath, impact.SelectedPaths); err != nil {
+		return EvidenceView{}, err
+	}
+	if err := checkReviewEvidenceReadOnly(root); err != nil {
+		return EvidenceView{}, err
+	}
+	return EvidenceView{WorkspacePath: currentPath, PatchPath: patchPath, BaselineWorkspacePath: baselinePath, ScopeRoot: root}, nil
+}
+
+func (s *GitReviewEvidenceStore) materializeImpactScope(ctx context.Context, current, baseline domain.ReviewEvidencePlan,
+	impact domain.ReviewImpactPlan, currentView, baselineView EvidenceView, patch []byte,
+) error {
+	if !domain.ValidReviewImpactPlan(impact) || impact.CurrentEvidenceID != current.EvidenceID || impact.BaselineEvidenceID != baseline.EvidenceID {
+		return errors.New("review impact scope: cannot materialize an invalid impact plan")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if scope, err := s.ResolveImpactScope(ctx, current, impact); err == nil {
+		_ = scope
+		return nil
+	}
+	if len(patch) > maxImpactPatchSize || "sha256:"+digestHex(patch) != impact.DeltaPatchSHA256 {
+		return errors.New("review impact scope: delta patch does not match the durable plan")
+	}
+	scopeDigest, reason := impactScopeFingerprint(impact, currentView.WorkspacePath, baselineView.WorkspacePath, patch)
+	if reason != "" || scopeDigest != impact.ScopeDigest {
+		return errors.New("review impact scope: source objects do not match the durable plan")
+	}
+	parent := filepath.Join(s.root, "impact-scopes")
+	if err := os.MkdirAll(parent, 0o700); err != nil {
+		return err
+	}
+	stage, err := os.MkdirTemp(parent, ".scope-")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = os.RemoveAll(stage) }()
+	targetRoot, baselineRoot := filepath.Join(stage, "target"), filepath.Join(stage, "baseline")
+	if err := os.Mkdir(targetRoot, 0o700); err != nil {
+		return err
+	}
+	if err := os.Mkdir(baselineRoot, 0o700); err != nil {
+		return err
+	}
+	for _, file := range impact.SelectedPaths {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := copyImpactFile(currentView.WorkspacePath, targetRoot, file); err != nil {
+			return err
+		}
+		if err := copyImpactFile(baselineView.WorkspacePath, baselineRoot, file); err != nil {
+			return err
+		}
+	}
+	patchPath := filepath.Join(stage, "delta.patch")
+	if err := os.WriteFile(patchPath, patch, 0o600); err != nil {
+		return err
+	}
+	targetHash, err := hashReviewTree(targetRoot)
+	if err != nil {
+		return err
+	}
+	baselineHash, err := hashReviewTree(baselineRoot)
+	if err != nil {
+		return err
+	}
+	manifest := impactEvidenceManifest{
+		ImpactDigest: impact.Digest, ScopeDigest: impact.ScopeDigest, CurrentEvidenceID: current.EvidenceID,
+		BaselineEvidenceID: baseline.EvidenceID, CurrentTreeSHA256: targetHash,
+		BaselineTreeSHA256: baselineHash, DeltaPatchSHA256: impact.DeltaPatchSHA256,
+	}
+	encoded, err := json.Marshal(manifest)
+	if err != nil {
+		return err
+	}
+	if err := os.WriteFile(filepath.Join(stage, "manifest.json"), encoded, 0o600); err != nil {
+		return err
+	}
+	if err := makeReviewEvidenceReadOnly(stage); err != nil {
+		return err
+	}
+	destination := s.impactScopeDir(impact.Digest)
+	if err := os.Rename(stage, destination); err != nil {
+		if _, statErr := os.Stat(destination); statErr == nil {
+			_, resolveErr := s.ResolveImpactScope(ctx, current, impact)
+			return resolveErr
+		}
+		return err
+	}
+	_, err = s.ResolveImpactScope(ctx, current, impact)
+	return err
+}
+
+func (s *GitReviewEvidenceStore) loadEvidencePlan(id string) (domain.ReviewEvidencePlan, error) {
+	if id == "" || filepath.Base(id) != id {
+		return domain.ReviewEvidencePlan{}, errors.New("review evidence: invalid evidence id")
+	}
+	manifest, err := os.ReadFile(filepath.Join(s.evidenceDir(id), "manifest.json"))
+	if err != nil {
+		return domain.ReviewEvidencePlan{}, err
+	}
+	var plan domain.ReviewEvidencePlan
+	if err := json.Unmarshal(manifest, &plan); err != nil || plan.EvidenceID != id {
+		return domain.ReviewEvidencePlan{}, errors.New("review evidence: invalid stored evidence manifest")
+	}
+	want, err := reviewEvidenceID(plan)
+	if err != nil || want != id {
+		return domain.ReviewEvidencePlan{}, errors.New("review evidence: stored evidence identity is not content addressed")
+	}
+	return plan, nil
+}
+
+func (s *GitReviewEvidenceStore) impactScopeDir(digest string) string {
+	return filepath.Join(s.root, "impact-scopes", strings.TrimPrefix(digest, "sha256:"))
+}
+
+func reviewRepositoryRoot(ctx context.Context, workspaceRoot string, plan domain.ReviewEvidencePlan) (string, error) {
+	if strings.TrimSpace(workspaceRoot) == "" {
+		return "", errors.New("review evidence: workspace root is required")
+	}
+	relative := filepath.Clean(filepath.FromSlash(plan.WorkspaceRepositoryPath))
+	if relative != "." && (filepath.IsAbs(relative) || relative == ".." || strings.HasPrefix(relative, ".."+string(filepath.Separator))) {
+		return "", errors.New("review evidence: repository path escapes the workspace")
+	}
+	workspace, err := filepath.Abs(workspaceRoot)
+	if err != nil {
+		return "", err
+	}
+	repository := workspace
+	if relative != "." {
+		repository = filepath.Join(workspace, relative)
+	}
+	actual, err := gitText(ctx, repository, "rev-parse", "--show-toplevel")
+	if err != nil {
+		return "", err
+	}
+	actual, err = filepath.Abs(actual)
+	if err != nil {
+		return "", err
+	}
+	expected, err := filepath.Abs(repository)
+	if err != nil {
+		return "", err
+	}
+	if resolved, resolveErr := filepath.EvalSymlinks(actual); resolveErr == nil {
+		actual = resolved
+	}
+	if resolved, resolveErr := filepath.EvalSymlinks(expected); resolveErr == nil {
+		expected = resolved
+	}
+	if !sameReviewPath(actual, expected) {
+		return "", errors.New("review evidence: repository does not match the pinned workspace path")
+	}
+	return actual, nil
+}
+
+func gitOutputBounded(ctx context.Context, repoRoot string, limit int, args ...string) ([]byte, error) {
+	if limit <= 0 {
+		return nil, errors.New("review evidence: bounded Git output requires a positive limit")
+	}
+	cmd := aoprocess.CommandContext(ctx, "git", append([]string{"-C", repoRoot}, args...)...)
+	cmd.Env = reviewGitEnv()
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	var output bytes.Buffer
+	cmd.Stdout = &boundedReviewWriter{buffer: &output, limit: limit}
+	if err := cmd.Run(); err != nil {
+		return nil, errors.Join(err, gitStderr(stderr))
+	}
+	return output.Bytes(), nil
+}
+
+type boundedReviewWriter struct {
+	buffer *bytes.Buffer
+	limit  int
+}
+
+func (w *boundedReviewWriter) Write(value []byte) (int, error) {
+	if w.buffer.Len()+len(value) > w.limit {
+		return 0, errors.New("review evidence: Git output exceeded configured bound")
+	}
+	return w.buffer.Write(value)
+}
+
+func parseNULPaths(raw []byte) []string {
+	paths := make([]string, 0)
+	for _, path := range bytes.Split(raw, []byte{0}) {
+		if len(path) > 0 {
+			paths = append(paths, string(path))
+		}
+	}
+	return uniqueSortedPaths(paths)
+}
+
+func copyImpactFile(sourceRoot, destinationRoot, relative string) error {
+	if !safeImpactPath(relative) {
+		return errors.New("review impact scope: unsafe selected path")
+	}
+	source := filepath.Join(sourceRoot, filepath.FromSlash(relative))
+	info, err := os.Lstat(source)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil || !info.Mode().IsRegular() {
+		return errors.New("review impact scope: selected source is missing or is not a regular file")
+	}
+	content, err := os.ReadFile(source)
+	if err != nil {
+		return err
+	}
+	destination := filepath.Join(destinationRoot, filepath.FromSlash(relative))
+	if !pathWithin(destinationRoot, destination) {
+		return errors.New("review impact scope: selected path escapes its snapshot")
+	}
+	if err := os.MkdirAll(filepath.Dir(destination), 0o700); err != nil {
+		return err
+	}
+	if err := os.WriteFile(destination, content, 0o600); err != nil {
+		return err
+	}
+	return nil
+}
+
+func verifyImpactTreePaths(root string, allowed []string) error {
+	allowedSet := make(map[string]struct{}, len(allowed))
+	for _, path := range allowed {
+		allowedSet[path] = struct{}{}
+	}
+	return filepath.WalkDir(root, func(full string, entry fs.DirEntry, err error) error {
+		if err != nil || entry.IsDir() {
+			return err
+		}
+		if !entry.Type().IsRegular() {
+			return errors.New("review impact scope: selected tree contains an unsupported file")
+		}
+		relative, err := filepath.Rel(root, full)
+		if err != nil {
+			return err
+		}
+		if _, ok := allowedSet[filepath.ToSlash(relative)]; !ok {
+			return errors.New("review impact scope: selected tree contains a path outside the durable plan")
+		}
+		return nil
+	})
 }
 
 func (s *GitReviewEvidenceStore) evidenceDir(id string) string {

@@ -1,6 +1,7 @@
 package reviewledger
 
 import (
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -63,6 +64,146 @@ func pinFull(t *testing.T, in *CommitInput) {
 }
 
 func ptrFullRecord(record FullRecord) *FullRecord { return &record }
+
+func useIncrementalFixture(t *testing.T, in *CommitInput, ledger Ledger, resolvedIDs ...string) {
+	t.Helper()
+	active := make([]string, 0)
+	for id, finding := range ledger.Findings {
+		switch finding.State {
+		case StateOpen, StateHeld, StateConfirmed, StateDeferred:
+			active = append(active, id)
+		}
+	}
+	sort.Strings(active)
+	sort.Strings(resolvedIDs)
+	pin, err := in.Authority.Policy.Pin()
+	require.NoError(t, err)
+	impact := domain.ReviewImpactPlan{
+		Version: 1, Algorithm: "go-impact-v1", BaselineRunID: "covered-run", BaselineEvidenceID: "covered-evidence",
+		BaselineSHA: strings.Repeat("b", 40), TargetSHA: in.Run.TargetSHA, CurrentEvidenceID: in.Run.EvidencePlan.EvidenceID,
+		ChangedPaths: []string{"backend/internal/reviewledger/ledger.go"}, ChangedSymbols: []string{"Changed"},
+		ImpactedPaths: []string{}, ContractPaths: []string{}, TestPaths: []string{}, InvariantPaths: []string{},
+		SelectedPaths: []string{"backend/internal/reviewledger/ledger.go"}, OutstandingFindingIDs: active, RelevantResolvedIDs: resolvedIDs,
+		SelectedFileCount: 1, SelectedBytes: 100,
+		DeltaPatchSHA256: "sha256:" + strings.Repeat("a", 64), ScopeDigest: "sha256:" + strings.Repeat("b", 64),
+	}
+	impact.Digest, err = domain.ReviewImpactPlanDigest(impact)
+	require.NoError(t, err)
+	in.Run.ReviewPlan = &domain.ReviewPlan{
+		Version: 1, Mode: domain.ReviewPlanModeIncremental, BaselineRunID: impact.BaselineRunID,
+		BaselineSHA: impact.BaselineSHA, BaseSHA: in.Run.EvidencePlan.BaseSHA, MergeBaseSHA: in.Run.EvidencePlan.MergeBaseSHA,
+		TargetSHA: in.Run.TargetSHA, PolicyHash: pin.Digest, CoverageOutcome: domain.ReviewPlanCoveragePending, Impact: &impact,
+	}
+}
+
+func TestIncrementalUsesTheSameReducerObligationsAndBudget(t *testing.T) {
+	full := fullFixture(t, false)
+	pinFull(t, &full)
+	fullDecision, err := EvaluateFull(Ledger{}, full, Usage{RoundsLeft: 2})
+	require.NoError(t, err)
+
+	bounded := fullFixture(t, false)
+	useIncrementalFixture(t, &bounded, Ledger{})
+	pinFull(t, &bounded)
+	boundedDecision, err := EvaluateFull(Ledger{}, bounded, Usage{RoundsLeft: 2})
+	require.NoError(t, err)
+	require.Equal(t, fullDecision.Decision, boundedDecision.Decision)
+	require.Equal(t, fullDecision.Verdict, boundedDecision.Verdict)
+	require.Equal(t, fullDecision.HoldActive, boundedDecision.HoldActive)
+
+	fullSpent := fullFixture(t, true)
+	pinFull(t, &fullSpent)
+	fullHold, err := EvaluateFull(Ledger{Revision: 1}, fullSpent, Usage{RoundsLeft: 2, LatePackets: 1})
+	require.NoError(t, err)
+
+	boundedSpent := fullFixture(t, true)
+	useIncrementalFixture(t, &boundedSpent, Ledger{})
+	pinFull(t, &boundedSpent)
+	boundedHold, err := EvaluateFull(Ledger{Revision: 1}, boundedSpent, Usage{RoundsLeft: 2, LatePackets: 1})
+	require.NoError(t, err)
+	require.Equal(t, fullHold.Decision, boundedHold.Decision)
+	require.Equal(t, fullHold.Verdict, boundedHold.Verdict)
+	require.Equal(t, fullHold.HoldActive, boundedHold.HoldActive)
+	require.True(t, boundedHold.HoldActive)
+	require.Empty(t, boundedHold.Verdict)
+}
+
+func TestIncrementalReducerRejectsOmittedOutstandingFinding(t *testing.T) {
+	in := fullFixture(t, false)
+	oldAssessment := ledgerTestFinding()
+	old := Finding{ID: "stable", RuleID: oldAssessment.RuleID, Disposition: oldAssessment.Disposition,
+		State: StateOpen, FindingJSON: marshalString(oldAssessment), LatestHeadSHA: strings.Repeat("b", 40)}
+	ledger := Ledger{Revision: 1, Findings: map[string]Finding{old.ID: old}}
+	useIncrementalFixture(t, &in, ledger)
+	in.Run.ReviewPlan.Impact.OutstandingFindingIDs = []string{}
+	in.Run.ReviewPlan.Impact.Digest, _ = domain.ReviewImpactPlanDigest(*in.Run.ReviewPlan.Impact)
+	in.ExpectedRevision, in.CoverageRevision = 1, 2
+	pinFull(t, &in)
+	_, err := EvaluateFull(ledger, in, Usage{RoundsLeft: 2})
+	require.ErrorIs(t, err, ErrInvalid)
+}
+
+func TestIncrementalReducerRetainsAndReopensPriorFinding(t *testing.T) {
+	for _, transition := range []c.PriorTransition{c.PriorRetained, c.PriorReopened} {
+		t.Run(string(transition), func(t *testing.T) {
+			prepare := func(bounded bool) (CommitInput, Ledger) {
+				in := fullFixture(t, false)
+				in.ExpectedRevision, in.CoverageRevision = 1, 2
+				current := &in.Assessment.Findings[0]
+				current.PriorID = "stable"
+				oldState := StateOpen
+				if transition == c.PriorReopened {
+					oldState = StateResolved
+				}
+				oldHead := strings.Repeat("b", 40)
+				old := Finding{ID: "stable", RuleID: current.RuleID, Origin: c.OriginFirstPass,
+					Disposition: c.ApprovalBlocking, State: oldState, FindingJSON: marshalString(*current), LatestHeadSHA: oldHead}
+				if oldState == StateResolved {
+					old.ResolutionEvidenceJSON = marshalString(ledgerTestEvidence(oldHead, 10))
+				}
+				ledger := Ledger{Revision: 1, Findings: map[string]Finding{old.ID: old}}
+				in.Authority.PriorFindings = []c.PriorFindingAuthority{{ID: old.ID, RuleID: old.RuleID, Disposition: old.Disposition}}
+				in.Assessment.Prior = []c.PriorFinding{{ID: old.ID, Transition: transition, EvidenceIDs: []string{"output"}, Reason: "Current witness remains material"}}
+				if bounded {
+					resolved := []string(nil)
+					if transition == c.PriorReopened {
+						resolved = []string{old.ID}
+					}
+					useIncrementalFixture(t, &in, ledger, resolved...)
+				}
+				pinFull(t, &in)
+				return in, ledger
+			}
+			full, fullLedger := prepare(false)
+			fullDecision, err := EvaluateFull(fullLedger, full, Usage{RoundsLeft: 2})
+			require.NoError(t, err)
+			bounded, boundedLedger := prepare(true)
+			boundedDecision, err := EvaluateFull(boundedLedger, bounded, Usage{RoundsLeft: 2})
+			require.NoError(t, err)
+			require.Equal(t, fullDecision.Decision, boundedDecision.Decision)
+			require.Equal(t, []string{"stable"}, boundedDecision.Decision.IDs)
+		})
+	}
+}
+
+func TestIncrementalScopeViolationIsHeldByTheReducer(t *testing.T) {
+	in := fullFixture(t, false)
+	outside := ledgerTestSpan("outside", in.Run.TargetSHA, c.EvidenceBranch, 90)
+	outside.Path = "pkg/outside.go"
+	in.Assessment.Evidence = append(in.Assessment.Evidence, outside)
+	in.Full.HoldReasons = []string{"impact_scope_violation"}
+	useIncrementalFixture(t, &in, Ledger{})
+	pinFull(t, &in)
+	p, err := EvaluateFull(Ledger{}, in, Usage{RoundsLeft: 2})
+	require.NoError(t, err)
+	require.True(t, p.HoldActive)
+	require.Empty(t, p.Verdict)
+
+	in.Full.HoldReasons = nil
+	in.Full = ptrFullRecord(SealFullRecord(*in.Full))
+	_, err = EvaluateFull(Ledger{}, in, Usage{RoundsLeft: 2})
+	require.ErrorIs(t, err, ErrInvalid)
+}
 
 func TestFullAdmission(t *testing.T) {
 	for _, level := range []c.Consequence{"S0", "S1", "S2", "S3", "S4"} {
