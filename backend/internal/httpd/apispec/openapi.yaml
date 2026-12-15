@@ -7898,6 +7898,131 @@ paths:
       summary: Report a reviewer-owned hook signal
       tags:
       - reviews
+  /api/v1/reviews/strict-pilot:
+    get:
+      operationId: getStrictReviewPilotStatus
+      parameters:
+      - description: Bearer token configured by the daemon owner.
+        in: header
+        name: Authorization
+        required: true
+        schema:
+          description: Bearer token configured by the daemon owner.
+          type: string
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StrictPilotStatusResponse'
+          description: OK
+        "403":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Forbidden
+        "501":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Implemented
+      summary: Inspect daemon-owned strict full-review pilot activation and cohort
+        authority status
+      tags:
+      - reviews
+  /api/v1/reviews/strict-pilot/resume:
+    post:
+      operationId: resumeStrictReviewPilot
+      parameters:
+      - description: Bearer token configured by the daemon owner.
+        in: header
+        name: Authorization
+        required: true
+        schema:
+          description: Bearer token configured by the daemon owner.
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/StrictPilotControlRequest'
+        required: true
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StrictPilotControlResponse'
+          description: OK
+        "400":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Bad Request
+        "403":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Forbidden
+        "501":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Implemented
+      summary: Resume strict full-review pilot enrollment for configured cohort entries
+      tags:
+      - reviews
+  /api/v1/reviews/strict-pilot/stop:
+    post:
+      operationId: stopStrictReviewPilot
+      parameters:
+      - description: Bearer token configured by the daemon owner.
+        in: header
+        name: Authorization
+        required: true
+        schema:
+          description: Bearer token configured by the daemon owner.
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/StrictPilotControlRequest'
+        required: true
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StrictPilotControlResponse'
+          description: OK
+        "400":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Bad Request
+        "403":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Forbidden
+        "501":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Implemented
+      summary: Pause new strict full-review pilot enrollment while preserving in-flight
+        strict authority and obligations
+      tags:
+      - reviews
   /api/v1/scheduled-intakes:
     get:
       operationId: listScheduledIntakes
@@ -24487,6 +24612,8 @@ components:
           - changes_requested
           - ineligible
           type: string
+        strictReview:
+          $ref: '#/components/schemas/StrictReviewStatus'
         targetSha:
           type: string
         title:
@@ -26296,6 +26423,15 @@ components:
           type: string
         blockingFindings:
           type: integer
+        coverageOutcome:
+          enum:
+          - pending
+          - complete
+          - held
+          - unqualified
+          - failed
+          - cancelled
+          type: string
         escalationReason:
           type: string
         executionContextMissingReasons:
@@ -26316,6 +26452,8 @@ components:
           $ref: '#/components/schemas/ReviewFindingStateCounts'
         heldFindings:
           type: integer
+        holdReason:
+          type: string
         ledgerMissingReason:
           type: string
         ledgerRevision:
@@ -29532,6 +29670,148 @@ components:
       required:
       - outcome
       - duplicate
+      type: object
+    StrictPilotCohortStatus:
+      properties:
+        authorityState:
+          enum:
+          - active
+          - missing
+          - revoked
+          - invalid
+          - error
+          type: string
+        error:
+          type: string
+        policyDigest:
+          type: string
+        policyRevision:
+          type: string
+        prUrl:
+          type: string
+        projectId:
+          type: string
+        sourceId:
+          type: string
+      required:
+      - projectId
+      - sourceId
+      - authorityState
+      type: object
+    StrictPilotControl:
+      properties:
+        actor:
+          type: string
+        enrollmentPaused:
+          type: boolean
+        reason:
+          type: string
+        updatedAt:
+          format: date-time
+          type:
+          - "null"
+          - string
+      required:
+      - enrollmentPaused
+      type: object
+    StrictPilotControlRequest:
+      properties:
+        authorizationReason:
+          type: string
+      required:
+      - authorizationReason
+      type: object
+    StrictPilotControlResponse:
+      properties:
+        control:
+          $ref: '#/components/schemas/StrictPilotControl'
+      required:
+      - control
+      type: object
+    StrictPilotStatusResponse:
+      properties:
+        pilot:
+          $ref: '#/components/schemas/StrictPilotSummary'
+      required:
+      - pilot
+      type: object
+    StrictPilotSummary:
+      properties:
+        cohort:
+          items:
+            $ref: '#/components/schemas/StrictPilotCohortStatus'
+          type: array
+        enabled:
+          type: boolean
+        enrollmentPaused:
+          type: boolean
+        incrementalEnabled:
+          type: boolean
+        nativeTransportReady:
+          type: boolean
+        pauseActor:
+          type: string
+        pauseReason:
+          type: string
+        qualificationNote:
+          type: string
+        trustedReceiptReady:
+          type: boolean
+        updatedAt:
+          format: date-time
+          type:
+          - "null"
+          - string
+      required:
+      - enabled
+      - enrollmentPaused
+      - incrementalEnabled
+      - nativeTransportReady
+      - trustedReceiptReady
+      - cohort
+      type: object
+    StrictReviewStatus:
+      properties:
+        effectiveMode:
+          enum:
+          - legacy
+          - strict_full
+          - blocked
+          type: string
+        enrolled:
+          type: boolean
+        enrollmentState:
+          enum:
+          - disabled
+          - enrolled
+          - paused
+          - blocked
+          - continuity_locked
+          type: string
+        holdActive:
+          type: boolean
+        holdReason:
+          type: string
+        incrementalEnabled:
+          type: boolean
+        policyDigest:
+          type: string
+        policyRevision:
+          type: string
+        qualificationNote:
+          type: string
+        refusalReason:
+          type: string
+        sourceId:
+          type: string
+        trustedReceiptSourceReady:
+          type: boolean
+      required:
+      - enrolled
+      - enrollmentState
+      - effectiveMode
+      - trustedReceiptSourceReady
+      - incrementalEnabled
       type: object
     SubmitAgentUILoginCodeRequest:
       properties:

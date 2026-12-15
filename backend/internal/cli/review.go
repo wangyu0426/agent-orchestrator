@@ -47,15 +47,128 @@ type reviewRun struct {
 	DeliveredAt           *time.Time `json:"deliveredAt,omitempty"`
 }
 
+type strictReviewStatus struct {
+	Enrolled                  bool   `json:"enrolled"`
+	EnrollmentState           string `json:"enrollmentState"`
+	EffectiveMode             string `json:"effectiveMode"`
+	SourceID                  string `json:"sourceId,omitempty"`
+	PolicyRevision            string `json:"policyRevision,omitempty"`
+	PolicyDigest              string `json:"policyDigest,omitempty"`
+	HoldActive                bool   `json:"holdActive,omitempty"`
+	HoldReason                string `json:"holdReason,omitempty"`
+	RefusalReason             string `json:"refusalReason,omitempty"`
+	TrustedReceiptSourceReady bool   `json:"trustedReceiptSourceReady"`
+	QualificationNote         string `json:"qualificationNote,omitempty"`
+	IncrementalEnabled        bool   `json:"incrementalEnabled"`
+}
+
+type strictPilotCohortStatus struct {
+	ProjectID      string `json:"projectId"`
+	PRURL          string `json:"prUrl,omitempty"`
+	SourceID       string `json:"sourceId"`
+	AuthorityState string `json:"authorityState"`
+	PolicyRevision string `json:"policyRevision,omitempty"`
+	PolicyDigest   string `json:"policyDigest,omitempty"`
+	Error          string `json:"error,omitempty"`
+}
+
+type strictPilotSummary struct {
+	Enabled              bool                      `json:"enabled"`
+	EnrollmentPaused     bool                      `json:"enrollmentPaused"`
+	PauseReason          string                    `json:"pauseReason,omitempty"`
+	PauseActor           string                    `json:"pauseActor,omitempty"`
+	UpdatedAt            *time.Time                `json:"updatedAt,omitempty"`
+	IncrementalEnabled   bool                      `json:"incrementalEnabled"`
+	NativeTransportReady bool                      `json:"nativeTransportReady"`
+	TrustedReceiptReady  bool                      `json:"trustedReceiptReady"`
+	QualificationNote    string                    `json:"qualificationNote,omitempty"`
+	Cohort               []strictPilotCohortStatus `json:"cohort"`
+}
+
+type strictPilotStatusResponse struct {
+	Pilot strictPilotSummary `json:"pilot"`
+}
+
+type strictPilotControl struct {
+	EnrollmentPaused bool       `json:"enrollmentPaused"`
+	Reason           string     `json:"reason,omitempty"`
+	Actor            string     `json:"actor,omitempty"`
+	UpdatedAt        *time.Time `json:"updatedAt,omitempty"`
+}
+
+type strictPilotControlResponse struct {
+	Control strictPilotControl `json:"control"`
+}
+
+type ownerReviewPolicyAuthorization struct {
+	Method       string    `json:"method"`
+	Actor        string    `json:"actor"`
+	Reason       string    `json:"reason"`
+	AuthorizedAt time.Time `json:"authorizedAt"`
+}
+
+type ownerReviewPolicyRevision struct {
+	ProjectID        string                         `json:"projectId"`
+	SourceID         string                         `json:"sourceId"`
+	Sequence         int64                          `json:"sequence"`
+	Policy           json.RawMessage                `json:"policy"`
+	PolicyPin        reviewcontract.PolicyPin       `json:"policyPin"`
+	AcceptanceDigest string                         `json:"acceptanceDigest"`
+	PreviousDigest   string                         `json:"previousDigest,omitempty"`
+	LineageDigest    string                         `json:"lineageDigest"`
+	Authorization    ownerReviewPolicyAuthorization `json:"authorization"`
+	CreatedAt        time.Time                      `json:"createdAt"`
+	Active           bool                           `json:"active"`
+}
+
+type ownerReviewPolicyResponse struct {
+	Revision ownerReviewPolicyRevision `json:"revision"`
+}
+
+type reviewRunDiagnostics struct {
+	Version             int      `json:"version"`
+	RunID               string   `json:"runId"`
+	PlanState           string   `json:"planState"`
+	PlanMissingReason   string   `json:"planMissingReason,omitempty"`
+	PolicyDigest        string   `json:"policyDigest,omitempty"`
+	ReviewerHarness     string   `json:"reviewerHarness,omitempty"`
+	ReviewedHeadSHA     string   `json:"reviewedHeadSha"`
+	Mode                string   `json:"mode,omitempty"`
+	CoverageOutcome     string   `json:"coverageOutcome,omitempty"`
+	FallbackReason      string   `json:"fallbackReason,omitempty"`
+	Verdict             string   `json:"verdict,omitempty"`
+	AssessmentState     string   `json:"assessmentState"`
+	AssessmentReason    string   `json:"assessmentMissingReason,omitempty"`
+	LedgerState         string   `json:"ledgerState"`
+	OutstandingFindings int      `json:"outstandingFindings"`
+	ReviewHoldActive    bool     `json:"reviewHoldActive"`
+	HoldReason          string   `json:"holdReason,omitempty"`
+	BlockingFindings    int      `json:"blockingFindings"`
+	AdvisoryFindings    int      `json:"advisoryFindings"`
+	HeldFindings        int      `json:"heldFindings"`
+	RoundNumber         int      `json:"roundNumber"`
+	EscalationReason    string   `json:"escalationReason,omitempty"`
+	RuleIDs             []string `json:"ruleIds"`
+}
+
+type reviewConvergenceDiagnosticsResponse struct {
+	Version         int                    `json:"version"`
+	PullRequestURL  string                 `json:"pullRequestUrl"`
+	Items           []reviewRunDiagnostics `json:"items"`
+	HasMore         bool                   `json:"hasMore"`
+	NextBeforeRunID string                 `json:"nextBeforeRunId,omitempty"`
+}
+
 type reviewState struct {
-	PRURL       string             `json:"prUrl"`
-	PRNumber    int                `json:"prNumber"`
-	Title       string             `json:"title"`
-	TargetSHA   string             `json:"targetSha"`
-	Status      string             `json:"status"`
-	RoundBudget *reviewRoundBudget `json:"roundBudget,omitempty"`
-	LatestRun   *reviewRun         `json:"latestRun,omitempty"`
-	PreviousRun *reviewRun         `json:"previousRun,omitempty"`
+	PRURL        string              `json:"prUrl"`
+	PRNumber     int                 `json:"prNumber"`
+	Title        string              `json:"title"`
+	TargetSHA    string              `json:"targetSha"`
+	Status       string              `json:"status"`
+	RoundBudget  *reviewRoundBudget  `json:"roundBudget,omitempty"`
+	StrictReview *strictReviewStatus `json:"strictReview,omitempty"`
+	LatestRun    *reviewRun          `json:"latestRun,omitempty"`
+	PreviousRun  *reviewRun          `json:"previousRun,omitempty"`
 }
 
 type reviewRoundBudget struct {
@@ -210,6 +323,9 @@ func newReviewCommand(ctx *commandContext) *cobra.Command {
 	cmd.AddCommand(newReviewCancelCommand(ctx))
 	cmd.AddCommand(newReviewTriggerCommand(ctx))
 	cmd.AddCommand(newReviewBudgetCommand(ctx))
+	cmd.AddCommand(newReviewConvergenceCommand(ctx))
+	cmd.AddCommand(newReviewStrictPilotCommand(ctx))
+	cmd.AddCommand(newReviewAuthorityCommand(ctx))
 	return cmd
 }
 
@@ -732,13 +848,18 @@ func writeReviewList(cmd *cobra.Command, session string, res listReviewsResponse
 	}
 
 	tw := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
-	if _, err := fmt.Fprintln(tw, "PR\tSTATUS\tVERDICT\tROUNDS\tLIMIT SOURCE\tBUDGET STATUS\tTITLE"); err != nil {
+	if _, err := fmt.Fprintln(tw, "PR\tSTATUS\tVERDICT\tMODE\tROUNDS\tLIMIT SOURCE\tBUDGET STATUS\tTITLE"); err != nil {
 		return err
 	}
+	var strictNotes []string
 	for _, review := range res.Reviews {
 		verdict := "-"
 		if review.LatestRun != nil && review.LatestRun.Verdict != "" {
 			verdict = review.LatestRun.Verdict
+		}
+		mode := "legacy"
+		if review.StrictReview != nil && review.StrictReview.EffectiveMode != "" {
+			mode = review.StrictReview.EffectiveMode
 		}
 		rounds, limitSource, budgetStatus := "-", "-", ""
 		if review.RoundBudget != nil {
@@ -748,11 +869,390 @@ func writeReviewList(cmd *cobra.Command, session string, res listReviewsResponse
 				budgetStatus = review.RoundBudget.Reason
 			}
 		}
-		if _, err := fmt.Fprintf(tw, "#%d\t%s\t%s\t%s\t%s\t%s\t%s\n", review.PRNumber, review.Status, verdict, rounds, limitSource, budgetStatus, review.Title); err != nil {
+		if _, err := fmt.Fprintf(tw, "#%d\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", review.PRNumber, review.Status, verdict, mode, rounds, limitSource, budgetStatus, review.Title); err != nil {
+			return err
+		}
+		if s := review.StrictReview; s != nil && (s.Enrolled || s.EnrollmentState != "disabled" || s.HoldActive || s.RefusalReason != "") {
+			note := fmt.Sprintf("#%d strict: state=%s mode=%s receiptReady=%t incremental=%t",
+				review.PRNumber, s.EnrollmentState, mode, s.TrustedReceiptSourceReady, s.IncrementalEnabled)
+			if s.SourceID != "" {
+				note += " source=" + s.SourceID
+			}
+			if s.PolicyRevision != "" {
+				note += " revision=" + s.PolicyRevision
+			}
+			if s.HoldReason != "" {
+				note += " hold=" + s.HoldReason
+			}
+			if s.RefusalReason != "" {
+				note += " refusal=" + s.RefusalReason
+			}
+			strictNotes = append(strictNotes, note)
+		}
+	}
+	if err := tw.Flush(); err != nil {
+		return err
+	}
+	for _, note := range strictNotes {
+		if _, err := fmt.Fprintln(out, note); err != nil {
 			return err
 		}
 	}
-	return tw.Flush()
+	return nil
+}
+
+func requireReviewPolicyOwnerToken() (string, error) {
+	if callerSession() != "" {
+		return "", usageError{errors.New("strict review pilot and owner authority controls are owner-only; run them from a local operator shell")}
+	}
+	token, err := config.ReviewPolicyOwnerToken()
+	if err != nil {
+		return "", err
+	}
+	if token == "" {
+		return "", usageError{errors.New("configure AO_REVIEW_POLICY_OWNER_TOKEN in the daemon and local operator shell to authorize this action")}
+	}
+	return token, nil
+}
+
+func newReviewConvergenceCommand(ctx *commandContext) *cobra.Command {
+	var prURL string
+	var limit int
+	var before string
+	var asJSON bool
+	cmd := &cobra.Command{
+		Use:   "convergence [worker-session-id]",
+		Short: "Inspect persisted review convergence diagnostics for a PR",
+		Args:  atMostOneArg,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			session := reviewTargetSession(args, "")
+			if session == "" {
+				return usageError{errors.New("usage: worker session id is required outside an Orchestrator-managed session")}
+			}
+			trimmedPR := strings.TrimSpace(prURL)
+			if trimmedPR == "" {
+				return usageError{errors.New("--pr is required")}
+			}
+			query := url.Values{}
+			query.Set("prUrl", trimmedPR)
+			if limit > 0 {
+				query.Set("limit", fmt.Sprintf("%d", limit))
+			}
+			if trimmedBefore := strings.TrimSpace(before); trimmedBefore != "" {
+				query.Set("beforeRunId", trimmedBefore)
+			}
+			path := "sessions/" + url.PathEscape(session) + "/reviews/convergence?" + query.Encode()
+			var res reviewConvergenceDiagnosticsResponse
+			if err := ctx.getJSON(cmd.Context(), path, &res); err != nil {
+				return err
+			}
+			if asJSON {
+				return writeJSON(cmd.OutOrStdout(), res)
+			}
+			out := cmd.OutOrStdout()
+			if len(res.Items) == 0 {
+				_, err := fmt.Fprintf(out, "No convergence diagnostics found for %s.\n", res.PullRequestURL)
+				return err
+			}
+			tw := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
+			if _, err := fmt.Fprintln(tw, "RUN\tROUND\tMODE\tCOVERAGE\tVERDICT\tHOLD\tOUTSTANDING\tBLOCKING\tHEAD"); err != nil {
+				return err
+			}
+			for _, item := range res.Items {
+				verdict := item.Verdict
+				if verdict == "" {
+					verdict = "-"
+				}
+				mode := item.Mode
+				if mode == "" {
+					mode = "-"
+				}
+				coverage := item.CoverageOutcome
+				if coverage == "" {
+					coverage = "-"
+				}
+				hold := "no"
+				if item.ReviewHoldActive {
+					hold = "yes"
+					if item.HoldReason != "" {
+						hold = item.HoldReason
+					}
+				}
+				if _, err := fmt.Fprintf(tw, "%s\t%d\t%s\t%s\t%s\t%s\t%d\t%d\t%s\n",
+					item.RunID, item.RoundNumber, mode, coverage, verdict, hold, item.OutstandingFindings, item.BlockingFindings, item.ReviewedHeadSHA); err != nil {
+					return err
+				}
+			}
+			return tw.Flush()
+		},
+	}
+	cmd.Flags().StringVar(&prURL, "pr", "", "Tracked pull request URL (required)")
+	cmd.Flags().IntVar(&limit, "limit", 0, "Maximum diagnostic runs to return (1-50)")
+	cmd.Flags().StringVar(&before, "before", "", "Return runs before this run id")
+	cmd.Flags().BoolVar(&asJSON, "json", false, "Output diagnostics as JSON")
+	return cmd
+}
+
+func newReviewStrictPilotCommand(ctx *commandContext) *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "strict-pilot",
+		Short: "Inspect and control owner opt-in Strict Full Review pilot enrollment",
+	}
+	cmd.AddCommand(newReviewStrictPilotStatusCommand(ctx))
+	cmd.AddCommand(newReviewStrictPilotMutateCommand(ctx, "stop", "Pause new strict full review enrollment while preserving in-flight obligations", "/api/v1/reviews/strict-pilot/stop"))
+	cmd.AddCommand(newReviewStrictPilotMutateCommand(ctx, "resume", "Resume new strict full review enrollment for the configured cohort", "/api/v1/reviews/strict-pilot/resume"))
+	return cmd
+}
+
+func newReviewStrictPilotStatusCommand(ctx *commandContext) *cobra.Command {
+	var asJSON bool
+	cmd := &cobra.Command{
+		Use:   "status",
+		Short: "Show strict full-review pilot status, readiness, and cohort authority",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			token, err := requireReviewPolicyOwnerToken()
+			if err != nil {
+				return err
+			}
+			var res strictPilotStatusResponse
+			if err := ctx.doJSONPathWithHeadersAndTimeout(cmd.Context(), http.MethodGet, "/api/v1/reviews/strict-pilot", nil, &res,
+				map[string]string{"Authorization": "Bearer " + token}, commandTimeout, true); err != nil {
+				return err
+			}
+			if asJSON {
+				return writeJSON(cmd.OutOrStdout(), res)
+			}
+			p := res.Pilot
+			out := cmd.OutOrStdout()
+			if _, err := fmt.Fprintf(out, "Strict pilot enabled: %t\nEnrollment paused: %t\nIncremental selection: %t\nNative transport ready: %t\nTrusted receipt source ready: %t\n",
+				p.Enabled, p.EnrollmentPaused, p.IncrementalEnabled, p.NativeTransportReady, p.TrustedReceiptReady); err != nil {
+				return err
+			}
+			if p.PauseReason != "" {
+				if _, err := fmt.Fprintf(out, "Pause reason: %s (actor: %s)\n", p.PauseReason, p.PauseActor); err != nil {
+					return err
+				}
+			}
+			if p.QualificationNote != "" {
+				if _, err := fmt.Fprintf(out, "Qualification note: %s\n", p.QualificationNote); err != nil {
+					return err
+				}
+			}
+			if len(p.Cohort) == 0 {
+				_, err := fmt.Fprintln(out, "Cohort: empty (default off)")
+				return err
+			}
+			tw := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
+			if _, err := fmt.Fprintln(tw, "PROJECT\tPR\tSOURCE\tAUTHORITY\tREVISION\tERROR"); err != nil {
+				return err
+			}
+			for _, entry := range p.Cohort {
+				pr := entry.PRURL
+				if pr == "" {
+					pr = "(project cohort)"
+				}
+				rev := entry.PolicyRevision
+				if rev == "" {
+					rev = "-"
+				}
+				if _, err := fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n",
+					entry.ProjectID, pr, entry.SourceID, entry.AuthorityState, rev, entry.Error); err != nil {
+					return err
+				}
+			}
+			return tw.Flush()
+		},
+	}
+	cmd.Flags().BoolVar(&asJSON, "json", false, "Output status as JSON")
+	return cmd
+}
+
+func newReviewStrictPilotMutateCommand(ctx *commandContext, name, short, path string) *cobra.Command {
+	var reason string
+	var asJSON bool
+	cmd := &cobra.Command{
+		Use:   name,
+		Short: short,
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			token, err := requireReviewPolicyOwnerToken()
+			if err != nil {
+				return err
+			}
+			trimmedReason := strings.TrimSpace(reason)
+			if trimmedReason == "" {
+				return usageError{errors.New("--reason is required and is recorded in the strict pilot audit log")}
+			}
+			body := struct {
+				AuthorizationReason string `json:"authorizationReason"`
+			}{AuthorizationReason: trimmedReason}
+			var res strictPilotControlResponse
+			if err := ctx.doJSONPathWithHeadersAndTimeout(cmd.Context(), http.MethodPost, path, body, &res,
+				map[string]string{"Authorization": "Bearer " + token}, commandTimeout, true); err != nil {
+				return err
+			}
+			if asJSON {
+				return writeJSON(cmd.OutOrStdout(), res)
+			}
+			_, err = fmt.Fprintf(cmd.OutOrStdout(), "Strict pilot enrollment paused: %t (actor: %s, reason: %s)\n",
+				res.Control.EnrollmentPaused, res.Control.Actor, res.Control.Reason)
+			return err
+		},
+	}
+	cmd.Flags().StringVar(&reason, "reason", "", "Required owner authorization reason")
+	cmd.Flags().BoolVar(&asJSON, "json", false, "Output result as JSON")
+	return cmd
+}
+
+func newReviewAuthorityCommand(ctx *commandContext) *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "authority",
+		Short: "Inspect, register, or revoke owner-authorized strict review policy sources",
+	}
+	cmd.AddCommand(newReviewAuthorityInspectCommand(ctx))
+	cmd.AddCommand(newReviewAuthorityRegisterCommand(ctx))
+	cmd.AddCommand(newReviewAuthorityRevokeCommand(ctx))
+	return cmd
+}
+
+func newReviewAuthorityInspectCommand(ctx *commandContext) *cobra.Command {
+	var sourceID string
+	var asJSON bool
+	cmd := &cobra.Command{
+		Use:   "inspect <project-id>",
+		Short: "Inspect the current owner-authorized review policy revision for a source",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			token, err := requireReviewPolicyOwnerToken()
+			if err != nil {
+				return err
+			}
+			project := strings.TrimSpace(args[0])
+			source := strings.TrimSpace(sourceID)
+			if project == "" || source == "" {
+				return usageError{errors.New("project id and --source are required")}
+			}
+			path := "/api/v1/projects/" + url.PathEscape(project) + "/review-authority/" + url.PathEscape(source)
+			var res ownerReviewPolicyResponse
+			if err := ctx.doJSONPathWithHeadersAndTimeout(cmd.Context(), http.MethodGet, path, nil, &res,
+				map[string]string{"Authorization": "Bearer " + token}, commandTimeout, true); err != nil {
+				return err
+			}
+			if asJSON {
+				return writeJSON(cmd.OutOrStdout(), res)
+			}
+			r := res.Revision
+			_, err = fmt.Fprintf(cmd.OutOrStdout(), "Project: %s\nSource: %s\nSequence: %d\nActive: %t\nPolicy digest: %s\nAcceptance digest: %s\nLineage digest: %s\nReason: %s\n",
+				r.ProjectID, r.SourceID, r.Sequence, r.Active, r.PolicyPin.Digest, r.AcceptanceDigest, r.LineageDigest, r.Authorization.Reason)
+			return err
+		},
+	}
+	cmd.Flags().StringVar(&sourceID, "source", "", "Owner review policy source id (required)")
+	cmd.Flags().BoolVar(&asJSON, "json", false, "Output revision as JSON")
+	return cmd
+}
+
+func newReviewAuthorityRegisterCommand(ctx *commandContext) *cobra.Command {
+	var sourceID string
+	var policyPath string
+	var expectedDigest string
+	var reason string
+	var asJSON bool
+	cmd := &cobra.Command{
+		Use:   "register <project-id>",
+		Short: "Register or update an owner-authorized review policy revision",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			token, err := requireReviewPolicyOwnerToken()
+			if err != nil {
+				return err
+			}
+			project := strings.TrimSpace(args[0])
+			source := strings.TrimSpace(sourceID)
+			trimmedReason := strings.TrimSpace(reason)
+			if project == "" || source == "" || strings.TrimSpace(policyPath) == "" || trimmedReason == "" {
+				return usageError{errors.New("project id, --source, --policy, and --reason are required")}
+			}
+			raw, err := readReviewInput(cmd, policyPath, "owner review policy JSON")
+			if err != nil {
+				return err
+			}
+			if !json.Valid(raw) {
+				return usageError{errors.New("decode owner review policy JSON: invalid JSON")}
+			}
+			body := struct {
+				Policy                 json.RawMessage `json:"policy"`
+				ExpectedPreviousDigest string          `json:"expectedPreviousDigest,omitempty"`
+				AuthorizationReason    string          `json:"authorizationReason"`
+			}{
+				Policy:                 json.RawMessage(raw),
+				ExpectedPreviousDigest: strings.TrimSpace(expectedDigest),
+				AuthorizationReason:    trimmedReason,
+			}
+			path := "/api/v1/projects/" + url.PathEscape(project) + "/review-authority/" + url.PathEscape(source)
+			var res ownerReviewPolicyResponse
+			if err := ctx.doJSONPathWithHeadersAndTimeout(cmd.Context(), http.MethodPut, path, body, &res,
+				map[string]string{"Authorization": "Bearer " + token}, commandTimeout, true); err != nil {
+				return err
+			}
+			if asJSON {
+				return writeJSON(cmd.OutOrStdout(), res)
+			}
+			r := res.Revision
+			_, err = fmt.Fprintf(cmd.OutOrStdout(), "Registered policy %s/%s sequence=%d active=%t policyDigest=%s acceptanceDigest=%s\n",
+				r.ProjectID, r.SourceID, r.Sequence, r.Active, r.PolicyPin.Digest, r.AcceptanceDigest)
+			return err
+		},
+	}
+	cmd.Flags().StringVar(&sourceID, "source", "", "Owner review policy source id (required)")
+	cmd.Flags().StringVar(&policyPath, "policy", "", "Path to reviewcontract.Policy JSON file, or - for stdin (required)")
+	cmd.Flags().StringVar(&expectedDigest, "expected-digest", "", "Expected current policy digest for compare-and-set updates")
+	cmd.Flags().StringVar(&reason, "reason", "", "Required owner authorization reason")
+	cmd.Flags().BoolVar(&asJSON, "json", false, "Output revision as JSON")
+	return cmd
+}
+
+func newReviewAuthorityRevokeCommand(ctx *commandContext) *cobra.Command {
+	var sourceID string
+	var reason string
+	var asJSON bool
+	cmd := &cobra.Command{
+		Use:   "revoke <project-id>",
+		Short: "Revoke an owner-authorized review policy source",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			token, err := requireReviewPolicyOwnerToken()
+			if err != nil {
+				return err
+			}
+			project := strings.TrimSpace(args[0])
+			source := strings.TrimSpace(sourceID)
+			trimmedReason := strings.TrimSpace(reason)
+			if project == "" || source == "" || trimmedReason == "" {
+				return usageError{errors.New("project id, --source, and --reason are required")}
+			}
+			body := struct {
+				AuthorizationReason string `json:"authorizationReason"`
+			}{AuthorizationReason: trimmedReason}
+			path := "/api/v1/projects/" + url.PathEscape(project) + "/review-authority/" + url.PathEscape(source) + "/revoke"
+			var res ownerReviewPolicyResponse
+			if err := ctx.doJSONPathWithHeadersAndTimeout(cmd.Context(), http.MethodPost, path, body, &res,
+				map[string]string{"Authorization": "Bearer " + token}, commandTimeout, true); err != nil {
+				return err
+			}
+			if asJSON {
+				return writeJSON(cmd.OutOrStdout(), res)
+			}
+			r := res.Revision
+			_, err = fmt.Fprintf(cmd.OutOrStdout(), "Revoked policy %s/%s sequence=%d active=%t\n", r.ProjectID, r.SourceID, r.Sequence, r.Active)
+			return err
+		},
+	}
+	cmd.Flags().StringVar(&sourceID, "source", "", "Owner review policy source id (required)")
+	cmd.Flags().StringVar(&reason, "reason", "", "Required owner authorization reason")
+	cmd.Flags().BoolVar(&asJSON, "json", false, "Output revision as JSON")
+	return cmd
 }
 
 func readReviewItems(cmd *cobra.Command, path string) ([]submitReviewItem, error) {

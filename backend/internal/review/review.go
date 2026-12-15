@@ -162,6 +162,24 @@ type reviewImpactScopeStore interface {
 	ResolveImpactScope(ctx stdctx.Context, current domain.ReviewEvidencePlan, impact domain.ReviewImpactPlan) (EvidenceView, error)
 }
 
+// StrictReviewInspector computes read-only strict pilot enrollment and
+// refusal/hold readiness for inspection surfaces.
+type StrictReviewInspector interface {
+	InspectPR(ctx stdctx.Context, projectID, prURL string, holdActive bool, holdReason string, hasContinuity bool, transportErr error) domain.StrictReviewStatus
+}
+
+type strictSourceSelector interface {
+	SelectedSource(stdctx.Context, string, string) (string, bool, error)
+}
+
+type strictContinuityStore interface {
+	HasStrictReviewContinuity(stdctx.Context, string) (bool, error)
+}
+
+type strictReviewSupportChecker interface {
+	SupportsStrictReview(domain.ReviewerHarness, domain.ReviewerInterfaceMode) error
+}
+
 // Deps wires the engine.
 type Deps struct {
 	// HarnessUse, when set, is held across each reviewer launch.
@@ -186,6 +204,9 @@ type Deps struct {
 	// FullReviewAdmission is the server-controlled, full-only strict plan seam.
 	// A nil or unselected provider preserves legacy auto-review behavior.
 	FullReviewAdmission reviewadmission.Provider
+	// StrictReviewInspector exposes read-only enrollment, effective mode, and
+	// refusal/hold status through review inspection APIs.
+	StrictReviewInspector StrictReviewInspector
 	// AllowIncrementalReviewSelection is a test/qualification capability fence.
 	// Production wiring leaves it false until a separate owner-approved rollout.
 	AllowIncrementalReviewSelection bool
@@ -211,6 +232,7 @@ type Engine struct {
 	reviewerQuotaPrimary   domain.ReviewerHarness
 	nativeReviewSubmission bool
 	fullReviewAdmission    reviewadmission.Provider
+	strictInspector        StrictReviewInspector
 	allowIncrementalReview bool
 
 	chatRecoveryDone <-chan struct{}
@@ -250,6 +272,7 @@ func New(d Deps) *Engine {
 		reviewerQuotaPrimary:   d.ReviewerQuotaPrimary,
 		nativeReviewSubmission: d.NativeReviewSubmissions,
 		fullReviewAdmission:    d.FullReviewAdmission,
+		strictInspector:        d.StrictReviewInspector,
 		allowIncrementalReview: d.AllowIncrementalReviewSelection,
 	}
 }
@@ -657,19 +680,23 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 			return TriggerResult{}, errors.Join(evidenceErr, failErr)
 		}
 		run.EvidencePlan = &evidencePlan
-		if source == domain.ReviewTriggerAuto && e.nativeReviewSubmission && e.fullReviewAdmission != nil {
-			ledgerStore, ok := e.store.(interface {
+		if source != domain.ReviewTriggerAuto {
+			if bypassErr := e.ensureNoStrictLegacyBypass(ctx, worker.ProjectID, run.PRURL, runs); bypassErr != nil {
+				failErr := e.failRunningRestoredRuns(ctx, append(append([]domain.ReviewRun{}, restarted...), created...), bypassErr.Error())
+				return TriggerResult{}, errors.Join(bypassErr, failErr)
+			}
+		} else if e.fullReviewAdmission != nil {
+			ledgerStore, ledgerStoreOK := e.store.(interface {
 				GetReviewFindingLedger(stdctx.Context, string) (reviewledger.Ledger, bool, error)
 			})
-			if !ok {
-				err := fmt.Errorf("%w: full review finding ledger is unavailable", ErrInvalid)
-				failErr := e.failRunningRestoredRuns(ctx, append(append([]domain.ReviewRun{}, restarted...), created...), err.Error())
-				return TriggerResult{}, errors.Join(err, failErr)
-			}
-			ledger, _, err := ledgerStore.GetReviewFindingLedger(ctx, run.PRURL)
-			if err != nil {
-				failErr := e.failRunningRestoredRuns(ctx, append(append([]domain.ReviewRun{}, restarted...), created...), err.Error())
-				return TriggerResult{}, errors.Join(err, failErr)
+			var ledger reviewledger.Ledger
+			if ledgerStoreOK {
+				var err error
+				ledger, _, err = ledgerStore.GetReviewFindingLedger(ctx, run.PRURL)
+				if err != nil {
+					failErr := e.failRunningRestoredRuns(ctx, append(append([]domain.ReviewRun{}, restarted...), created...), err.Error())
+					return TriggerResult{}, errors.Join(err, failErr)
+				}
 			}
 			authority, selected, err := e.fullReviewAdmission.Prepare(ctx, string(worker.ProjectID), run, ledger)
 			if err != nil {
@@ -677,6 +704,28 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 				return TriggerResult{}, errors.Join(err, failErr)
 			}
 			if selected {
+				if !e.nativeReviewSubmission {
+					err := fmt.Errorf("%w: strict full review requires daemon-owned GitHub App native review transport", ErrInvalid)
+					failErr := e.failRunningRestoredRuns(ctx, append(append([]domain.ReviewRun{}, restarted...), created...), err.Error())
+					return TriggerResult{}, errors.Join(err, failErr)
+				}
+				if checker, ok := e.launcher.(strictReviewSupportChecker); ok {
+					if supportErr := checker.SupportsStrictReview(harness, selectedMode); supportErr != nil {
+						err := fmt.Errorf("%w: %w", ErrInvalid, supportErr)
+						failErr := e.failRunningRestoredRuns(ctx, append(append([]domain.ReviewRun{}, restarted...), created...), err.Error())
+						return TriggerResult{}, errors.Join(err, failErr)
+					}
+				}
+				if !ledgerStoreOK {
+					err := fmt.Errorf("%w: full review finding ledger is unavailable", ErrInvalid)
+					failErr := e.failRunningRestoredRuns(ctx, append(append([]domain.ReviewRun{}, restarted...), created...), err.Error())
+					return TriggerResult{}, errors.Join(err, failErr)
+				}
+				if ledger.HoldActive {
+					err := fmt.Errorf("%w: strict review held on %s: %s", ErrConflict, run.PRURL, ledger.HoldReason)
+					failErr := e.failRunningRestoredRuns(ctx, append(append([]domain.ReviewRun{}, restarted...), created...), err.Error())
+					return TriggerResult{}, errors.Join(err, failErr)
+				}
 				if authority.Mode != reviewcontract.RunModeStrict || authority.RunID != run.ID || authority.TargetSHA != run.TargetSHA || authority.PlanDigest != "" {
 					err := fmt.Errorf("%w: full review provider returned mismatched run authority", ErrInvalid)
 					failErr := e.failRunningRestoredRuns(ctx, append(append([]domain.ReviewRun{}, restarted...), created...), err.Error())
@@ -762,6 +811,16 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 					failErr := e.failRunningRestoredRuns(ctx, append(append([]domain.ReviewRun{}, restarted...), created...), err.Error())
 					return TriggerResult{}, errors.Join(err, failErr)
 				}
+			} else {
+				if bypassErr := e.ensureNoStrictLegacyBypass(ctx, worker.ProjectID, run.PRURL, runs); bypassErr != nil {
+					failErr := e.failRunningRestoredRuns(ctx, append(append([]domain.ReviewRun{}, restarted...), created...), bypassErr.Error())
+					return TriggerResult{}, errors.Join(bypassErr, failErr)
+				}
+			}
+		} else {
+			if bypassErr := e.ensureNoStrictLegacyBypass(ctx, worker.ProjectID, run.PRURL, runs); bypassErr != nil {
+				failErr := e.failRunningRestoredRuns(ctx, append(append([]domain.ReviewRun{}, restarted...), created...), bypassErr.Error())
+				return TriggerResult{}, errors.Join(bypassErr, failErr)
 			}
 		}
 		var insertErr error
@@ -1414,9 +1473,18 @@ func (e *Engine) restorePersistedChatReviewerLocked(ctx stdctx.Context, worker d
 		return RestoreReviewerResult{}, err
 	}
 	defer releaseHarness()
-	launch, err := e.launcher.RestoreTerminal(ctx, LaunchSpec{ReviewSessionID: review.ID, LaunchID: launchID, PreviousReviewerHandleID: review.ReviewerHandleID, WorkerID: worker.ID, ProjectID: worker.ProjectID, ProjectEnv: projectEnv, Harness: review.Harness, WorkspacePath: workspacePath, AgentSessionID: review.AgentSessionID, ProviderConversationID: review.ProviderConversationID, PreviousRuns: previousRuns, InterfaceMode: review.InterfaceMode})
+	launch, err := e.launcher.RestoreTerminal(ctx, LaunchSpec{ReviewSessionID: review.ID, LaunchID: launchID, PreviousReviewerHandleID: review.ReviewerHandleID, WorkerID: worker.ID, ProjectID: worker.ProjectID, ProjectEnv: projectEnv, Harness: review.Harness, WorkspacePath: workspacePath, AgentSessionID: review.AgentSessionID, ProviderConversationID: review.ProviderConversationID, PreviousRuns: previousRuns, InterfaceMode: review.InterfaceMode, NativeReviewSubmission: e.nativeReviewSubmission})
 	if err != nil {
 		return RestoreReviewerResult{}, fmt.Errorf("restore reviewer: %w", err)
+	}
+	if hasRunningStrictRun(previousRuns) && !launch.NativeResumed && strings.TrimSpace(review.ProviderConversationID) == "" && strings.TrimSpace(review.AgentSessionID) == "" {
+		const reason = "strict reviewer native conversation was unavailable during recovery; retry the review"
+		if failErr := e.failRunningRestoredRuns(ctx, previousRuns, reason); failErr != nil {
+			_ = e.launcher.Destroy(ctx, launch.HandleID)
+			return RestoreReviewerResult{}, failErr
+		}
+		_ = e.launcher.Destroy(ctx, launch.HandleID)
+		return RestoreReviewerResult{}, fmt.Errorf("%w: %s", ErrConflict, reason)
 	}
 	agentSessionID := review.AgentSessionID
 	if launch.AgentSessionID != "" {
@@ -1573,6 +1641,7 @@ func (e *Engine) restoreReviewerLocked(
 		RequireNativeHistory:     harness == domain.ReviewerCodex && strings.TrimSpace(agentSessionID) != "",
 		PreviousRuns:             previousRuns,
 		InterfaceMode:            reviewRow.InterfaceMode,
+		NativeReviewSubmission:   e.nativeReviewSubmission,
 	})
 	if err != nil {
 		restoreErr := fmt.Errorf("restore reviewer: %w", err)
@@ -2021,7 +2090,121 @@ func (e *Engine) List(ctx stdctx.Context, workerID domain.SessionID) (SessionRev
 			listed.Reviews[i].RoundBudget = &budget
 		}
 	}
+	e.populateStrictReviewStatus(ctx, worker, selectedHarness, &listed)
 	return listed, nil
+}
+
+func (e *Engine) ensureNoStrictLegacyBypass(ctx stdctx.Context, projectID domain.ProjectID, prURL string, runs []domain.ReviewRun) error {
+	if sel, ok := e.fullReviewAdmission.(strictSourceSelector); ok {
+		_, selected, err := sel.SelectedSource(ctx, string(projectID), prURL)
+		if err != nil {
+			return fmt.Errorf("%w: %w", ErrConflict, err)
+		}
+		if selected {
+			return fmt.Errorf("%w: pull request %s is enrolled in strict full review; manual or agent legacy triggers cannot bypass automatic strict admission", ErrConflict, prURL)
+		}
+	}
+	hasContinuity, holdActive, holdReason, err := e.readStrictPRState(ctx, prURL, runs)
+	if err != nil {
+		return err
+	}
+	if holdActive {
+		return fmt.Errorf("%w: strict review held on %s: %s", ErrConflict, prURL, holdReason)
+	}
+	if hasContinuity {
+		return fmt.Errorf("%w: pull request %s retains strict full review continuity; legacy review cannot bypass strict obligations", ErrConflict, prURL)
+	}
+	return nil
+}
+
+func (e *Engine) readStrictPRState(ctx stdctx.Context, prURL string, runs []domain.ReviewRun) (hasContinuity, holdActive bool, holdReason string, err error) {
+	for _, run := range runs {
+		if run.PRURL == prURL && (run.StrictPlanDigest != "" || run.AssessmentAuthority != nil) {
+			hasContinuity = true
+			break
+		}
+	}
+	if cs, ok := e.store.(strictContinuityStore); ok {
+		prior, err := cs.HasStrictReviewContinuity(ctx, prURL)
+		if err != nil {
+			return false, false, "", err
+		}
+		hasContinuity = hasContinuity || prior
+	}
+	if ls, ok := e.store.(interface {
+		GetReviewFindingLedger(stdctx.Context, string) (reviewledger.Ledger, bool, error)
+	}); ok {
+		ledger, found, err := ls.GetReviewFindingLedger(ctx, prURL)
+		if err != nil {
+			return false, false, "", err
+		}
+		if found {
+			if ledger.HoldActive {
+				holdActive = true
+				holdReason = ledger.HoldReason
+			}
+			if ledger.HoldActive || ledger.Revision > 0 || ledger.CoverageRevision > 0 || ledger.FindingCount > 0 {
+				hasContinuity = true
+			}
+		}
+	}
+	return hasContinuity, holdActive, holdReason, nil
+}
+
+func (e *Engine) populateStrictReviewStatus(ctx stdctx.Context, worker domain.SessionRecord, selectedHarness domain.ReviewerHarness, listed *SessionReviews) {
+	if listed == nil {
+		return
+	}
+	var transportErr error
+	if checker, ok := e.launcher.(strictReviewSupportChecker); ok {
+		mode := e.launcher.InterfaceMode(selectedHarness)
+		transportErr = checker.SupportsStrictReview(selectedHarness, mode)
+	}
+	for i := range listed.Reviews {
+		prURL := listed.Reviews[i].PRURL
+		if prURL == "" {
+			continue
+		}
+		hasContinuity, holdActive, holdReason, err := e.readStrictPRState(ctx, prURL, listed.Runs)
+		if err != nil {
+			listed.Reviews[i].StrictReview = &domain.StrictReviewStatus{
+				EnrollmentState:    "blocked",
+				EffectiveMode:      "blocked",
+				RefusalReason:      err.Error(),
+				IncrementalEnabled: false,
+			}
+			continue
+		}
+		if e.strictInspector != nil {
+			st := e.strictInspector.InspectPR(ctx, string(worker.ProjectID), prURL, holdActive, holdReason, hasContinuity, transportErr)
+			listed.Reviews[i].StrictReview = &st
+			continue
+		}
+		if holdActive || hasContinuity {
+			st := domain.StrictReviewStatus{
+				EnrollmentState:    "continuity_locked",
+				EffectiveMode:      "blocked",
+				HoldActive:         holdActive,
+				HoldReason:         holdReason,
+				RefusalReason:      "PR retains strict review continuity while pilot inspector is unconfigured",
+				IncrementalEnabled: false,
+			}
+			if holdActive {
+				st.EnrollmentState = "blocked"
+				st.RefusalReason = "strict review held: " + holdReason
+			}
+			listed.Reviews[i].StrictReview = &st
+		}
+	}
+}
+
+func hasRunningStrictRun(runs []domain.ReviewRun) bool {
+	for _, run := range runs {
+		if run.Status == domain.ReviewRunRunning && (run.StrictPlanDigest != "" || run.AssessmentAuthority != nil) {
+			return true
+		}
+	}
+	return false
 }
 
 func (e *Engine) listLocked(ctx stdctx.Context, workerID domain.SessionID, selectedHarness domain.ReviewerHarness) (SessionReviews, error) {

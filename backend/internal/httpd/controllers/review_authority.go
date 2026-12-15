@@ -20,19 +20,23 @@ import (
 const maxOwnerReviewPolicyBytes = 1 << 20
 
 func (c *ProjectsController) authorizeReviewPolicyOwner(w http.ResponseWriter, r *http.Request) bool {
+	return authorizeReviewOwnerCapability(w, r, c.ReviewPolicyOwnerDigest, "review policy configuration")
+}
+
+func authorizeReviewOwnerCapability(w http.ResponseWriter, r *http.Request, expectedDigest [32]byte, scope string) bool {
 	if requestscope.IsLAN(r.Context()) {
-		envelope.WriteError(w, r, apierr.Forbidden("LOOPBACK_ONLY", "review policy configuration is loopback-only"))
+		envelope.WriteError(w, r, apierr.Forbidden("LOOPBACK_ONLY", scope+" is loopback-only"))
 		return false
 	}
 	if caller.From(r.Context()) != "" {
-		envelope.WriteError(w, r, apierr.Forbidden("REVIEW_POLICY_OWNER_REQUIRED", "review policy configuration requires a local owner shell"))
+		envelope.WriteError(w, r, apierr.Forbidden("REVIEW_POLICY_OWNER_REQUIRED", scope+" requires a local owner shell"))
 		return false
 	}
 	token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
 	digest := sha256.Sum256([]byte(token))
-	if !ok || token == "" || c.ReviewPolicyOwnerDigest == ([32]byte{}) ||
-		subtle.ConstantTimeCompare(digest[:], c.ReviewPolicyOwnerDigest[:]) != 1 {
-		envelope.WriteError(w, r, apierr.Forbidden("REVIEW_POLICY_OWNER_REQUIRED", "review policy configuration requires the configured owner capability"))
+	if !ok || token == "" || expectedDigest == ([32]byte{}) ||
+		subtle.ConstantTimeCompare(digest[:], expectedDigest[:]) != 1 {
+		envelope.WriteError(w, r, apierr.Forbidden("REVIEW_POLICY_OWNER_REQUIRED", scope+" requires the configured owner capability"))
 		return false
 	}
 	return true

@@ -2885,6 +2885,57 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/reviews/strict-pilot": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Inspect daemon-owned strict full-review pilot activation and cohort authority status */
+        get: operations["getStrictReviewPilotStatus"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/reviews/strict-pilot/resume": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Resume strict full-review pilot enrollment for configured cohort entries */
+        post: operations["resumeStrictReviewPilot"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/reviews/strict-pilot/stop": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Pause new strict full-review pilot enrollment while preserving in-flight strict authority and obligations */
+        post: operations["stopStrictReviewPilot"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/scheduled-intakes": {
         parameters: {
             query?: never;
@@ -8435,6 +8486,7 @@ export interface components {
             roundBudget?: components["schemas"]["AutoReviewRoundBudget"];
             /** @enum {string} */
             status: "needs_review" | "running" | "up_to_date" | "changes_requested" | "ineligible";
+            strictReview?: components["schemas"]["StrictReviewStatus"];
             targetSha: string;
             title: string;
         };
@@ -9107,6 +9159,8 @@ export interface components {
             baselineRunId?: string;
             baselineSha?: string;
             blockingFindings: number;
+            /** @enum {string} */
+            coverageOutcome?: "pending" | "complete" | "held" | "unqualified" | "failed" | "cancelled";
             escalationReason?: string;
             executionContextMissingReasons: string[];
             /** @enum {string} */
@@ -9115,6 +9169,7 @@ export interface components {
             findingHistoryTruncated: boolean;
             findingStates: components["schemas"]["ReviewFindingStateCounts"];
             heldFindings: number;
+            holdReason?: string;
             ledgerMissingReason?: string;
             /** Format: int64 */
             ledgerRevision: number;
@@ -10345,6 +10400,61 @@ export interface components {
             /** @enum {string} */
             state?: "queued" | "running" | "completed" | "recovered" | "interrupted" | "failed";
             turnId?: string;
+        };
+        StrictPilotCohortStatus: {
+            /** @enum {string} */
+            authorityState: "active" | "missing" | "revoked" | "invalid" | "error";
+            error?: string;
+            policyDigest?: string;
+            policyRevision?: string;
+            prUrl?: string;
+            projectId: string;
+            sourceId: string;
+        };
+        StrictPilotControl: {
+            actor?: string;
+            enrollmentPaused: boolean;
+            reason?: string;
+            /** Format: date-time */
+            updatedAt?: null | string;
+        };
+        StrictPilotControlRequest: {
+            authorizationReason: string;
+        };
+        StrictPilotControlResponse: {
+            control: components["schemas"]["StrictPilotControl"];
+        };
+        StrictPilotStatusResponse: {
+            pilot: components["schemas"]["StrictPilotSummary"];
+        };
+        StrictPilotSummary: {
+            cohort: components["schemas"]["StrictPilotCohortStatus"][];
+            enabled: boolean;
+            enrollmentPaused: boolean;
+            incrementalEnabled: boolean;
+            nativeTransportReady: boolean;
+            pauseActor?: string;
+            pauseReason?: string;
+            qualificationNote?: string;
+            trustedReceiptReady: boolean;
+            /** Format: date-time */
+            updatedAt?: null | string;
+        };
+        StrictReviewStatus: {
+            /** @enum {string} */
+            effectiveMode: "legacy" | "strict_full" | "blocked";
+            enrolled: boolean;
+            /** @enum {string} */
+            enrollmentState: "disabled" | "enrolled" | "paused" | "blocked" | "continuity_locked";
+            holdActive?: boolean;
+            holdReason?: string;
+            incrementalEnabled: boolean;
+            policyDigest?: string;
+            policyRevision?: string;
+            qualificationNote?: string;
+            refusalReason?: string;
+            sourceId?: string;
+            trustedReceiptSourceReady: boolean;
         };
         SubmitAgentUILoginCodeRequest: {
             code: string;
@@ -21508,6 +21618,155 @@ export interface operations {
             };
             /** @description Internal Server Error */
             500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Not Implemented */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+        };
+    };
+    getStrictReviewPilotStatus: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Bearer token configured by the daemon owner. */
+                Authorization: string;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StrictPilotStatusResponse"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Not Implemented */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+        };
+    };
+    resumeStrictReviewPilot: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Bearer token configured by the daemon owner. */
+                Authorization: string;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["StrictPilotControlRequest"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StrictPilotControlResponse"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Not Implemented */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+        };
+    };
+    stopStrictReviewPilot: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Bearer token configured by the daemon owner. */
+                Authorization: string;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["StrictPilotControlRequest"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StrictPilotControlResponse"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
                 headers: {
                     [name: string]: unknown;
                 };

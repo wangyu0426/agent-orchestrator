@@ -21,6 +21,7 @@ import (
 type reviewCapture struct {
 	method        string
 	path          string
+	rawQuery      string
 	body          string
 	authorization string
 }
@@ -41,6 +42,7 @@ func reviewServer(t *testing.T, status int, respBody string) (*httptest.Server, 
 		if strings.HasPrefix(r.URL.Path, "/api/v1/") {
 			capture.method = r.Method
 			capture.path = r.URL.Path
+			capture.rawQuery = r.URL.RawQuery
 			capture.body = string(body)
 			capture.authorization = r.Header.Get("Authorization")
 		}
@@ -64,6 +66,7 @@ func setReviewEnv(t *testing.T) testConfig {
 	t.Setenv("AO_REVIEW_SESSION_ID", "")
 	t.Setenv("AO_SHELL_TERMINAL", "")
 	t.Setenv("AO_AUTO_REVIEW_ROUND_OWNER_TOKEN", "")
+	t.Setenv("AO_REVIEW_POLICY_OWNER_TOKEN", "")
 	return cfg
 }
 
@@ -966,4 +969,172 @@ func TestReviewListDefaultsToCallingSession(t *testing.T) {
 	if capture.path != "/api/v1/sessions/mer-3/reviews" {
 		t.Fatalf("path = %q, want the calling session", capture.path)
 	}
+}
+
+func TestReviewListRendersStrictReviewStatusAndReasons(t *testing.T) {
+	cfg := setReviewEnv(t)
+	srv, _ := reviewServer(t, http.StatusOK, `{
+		"reviews":[{
+			"prUrl":"https://github.com/acme/app/pull/10",
+			"prNumber":10,
+			"title":"Strict pilot PR",
+			"targetSha":"abc",
+			"status":"needs_review",
+			"strictReview":{
+				"enrolled":true,
+				"enrollmentState":"blocked",
+				"effectiveMode":"blocked",
+				"sourceId":"owner-v1",
+				"policyRevision":"rev-1",
+				"holdActive":true,
+				"holdReason":"trusted_receipt_unavailable",
+				"refusalReason":"strict review held: trusted_receipt_unavailable",
+				"trustedReceiptSourceReady":false,
+				"incrementalEnabled":false
+			}
+		}]
+	}`)
+	writeRunFileFor(t, cfg, srv)
+
+	out, errOut, err := executeCLI(t, aliveDeps(), "review", "ls", "mer-1")
+	if err != nil {
+		t.Fatalf("unexpected error: %v\nstderr=%s", err, errOut)
+	}
+	for _, want := range []string{"MODE", "blocked", "source=owner-v1", "hold=trusted_receipt_unavailable", "refusal=strict review held"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("stdout = %q, want %q", out, want)
+		}
+	}
+}
+
+func TestReviewConvergenceFetchesAndFormatsDiagnostics(t *testing.T) {
+	cfg := setReviewEnv(t)
+	srv, capture := reviewServer(t, http.StatusOK, `{
+		"version":1,
+		"pullRequestUrl":"https://github.com/acme/app/pull/10",
+		"items":[{
+			"version":1,
+			"runId":"run-strict-1",
+			"planState":"recorded",
+			"reviewedHeadSha":"abc123",
+			"mode":"full",
+			"coverageOutcome":"held",
+			"reviewHoldActive":true,
+			"holdReason":"trusted_receipt_unavailable",
+			"outstandingFindings":0,
+			"blockingFindings":0,
+			"roundNumber":1
+		}],
+		"hasMore":false
+	}`)
+	writeRunFileFor(t, cfg, srv)
+
+	out, errOut, err := executeCLI(t, aliveDeps(), "review", "convergence", "mer-1", "--pr", "https://github.com/acme/app/pull/10", "--limit", "5")
+	if err != nil {
+		t.Fatalf("unexpected error: %v\nstderr=%s", err, errOut)
+	}
+	if capture.method != http.MethodGet || capture.path != "/api/v1/sessions/mer-1/reviews/convergence" {
+		t.Fatalf("request = %s %s", capture.method, capture.path)
+	}
+	if !strings.Contains(capture.rawQuery, "limit=5") || !strings.Contains(capture.rawQuery, "pull%2F10") {
+		t.Fatalf("query = %q", capture.rawQuery)
+	}
+	for _, want := range []string{"run-strict-1", "full", "held", "trusted_receipt_unavailable"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("stdout = %q, want %q", out, want)
+		}
+	}
+}
+
+func TestReviewStrictPilotAndAuthorityCommandsEnforceOwnerTokenAndForwardRequests(t *testing.T) {
+	const ownerToken = "strict-pilot-owner-capability-token-32ch"
+
+	t.Run("rejects managed caller without daemon request", func(t *testing.T) {
+		cfg := setReviewEnv(t)
+		t.Setenv("AO_REVIEW_POLICY_OWNER_TOKEN", ownerToken)
+		t.Setenv("AO_SESSION_ID", "worker-1")
+		srv, capture := reviewServer(t, http.StatusOK, `{}`)
+		writeRunFileFor(t, cfg, srv)
+		for _, args := range [][]string{
+			{"review", "strict-pilot", "status"},
+			{"review", "strict-pilot", "stop", "--reason", "pause"},
+			{"review", "authority", "inspect", "proj-1", "--source", "src-1"},
+		} {
+			_, _, err := executeCLI(t, aliveDeps(), args...)
+			if err == nil || ExitCode(err) != 2 {
+				t.Fatalf("args %v err=%v, want usage error", args, err)
+			}
+			if capture.method != "" {
+				t.Fatalf("managed caller reached daemon: %+v", capture)
+			}
+		}
+	})
+
+	t.Run("strict-pilot status stop and resume", func(t *testing.T) {
+		cfg := setReviewEnv(t)
+		t.Setenv("AO_REVIEW_POLICY_OWNER_TOKEN", ownerToken)
+
+		srv, capture := reviewServer(t, http.StatusOK, `{"pilot":{"enabled":true,"enrollmentPaused":false,"incrementalEnabled":false,"nativeTransportReady":true,"trustedReceiptReady":false,"cohort":[{"projectId":"proj-1","sourceId":"owner-v1","authorityState":"active","policyRevision":"rev-1"}]}}`)
+		writeRunFileFor(t, cfg, srv)
+		out, errOut, err := executeCLI(t, aliveDeps(), "review", "strict-pilot", "status")
+		if err != nil {
+			t.Fatalf("status error: %v\nstderr=%s", err, errOut)
+		}
+		if capture.path != "/api/v1/reviews/strict-pilot" || capture.authorization != "Bearer "+ownerToken {
+			t.Fatalf("status capture = %+v", capture)
+		}
+		for _, want := range []string{"Strict pilot enabled: true", "Incremental selection: false", "owner-v1", "active"} {
+			if !strings.Contains(out, want) {
+				t.Fatalf("status out = %q, want %q", out, want)
+			}
+		}
+
+		stopSrv, stopCap := reviewServer(t, http.StatusOK, `{"control":{"enrollmentPaused":true,"actor":"owner_capability","reason":"eval stop"}}`)
+		writeRunFileFor(t, cfg, stopSrv)
+		out, errOut, err = executeCLI(t, aliveDeps(), "review", "strict-pilot", "stop", "--reason", "eval stop")
+		if err != nil {
+			t.Fatalf("stop error: %v\nstderr=%s", err, errOut)
+		}
+		if stopCap.method != http.MethodPost || stopCap.path != "/api/v1/reviews/strict-pilot/stop" || !strings.Contains(stopCap.body, `"eval stop"`) {
+			t.Fatalf("stop capture = %+v", stopCap)
+		}
+		if !strings.Contains(out, "paused: true") {
+			t.Fatalf("stop out = %q", out)
+		}
+	})
+
+	t.Run("authority register inspect and revoke", func(t *testing.T) {
+		cfg := setReviewEnv(t)
+		t.Setenv("AO_REVIEW_POLICY_OWNER_TOKEN", ownerToken)
+		policyFile := filepath.Join(t.TempDir(), "policy.json")
+		if err := os.WriteFile(policyFile, []byte(`{"version":"v1","sourceId":"owner-v1"}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		regSrv, regCap := reviewServer(t, http.StatusCreated, `{"revision":{"projectId":"proj-1","sourceId":"owner-v1","sequence":1,"policy":{},"policyPin":{"digest":"sha256:abc"},"acceptanceDigest":"sha256:def","lineageDigest":"sha256:ghi","authorization":{"reason":"seed policy"},"active":true}}`)
+		writeRunFileFor(t, cfg, regSrv)
+		out, errOut, err := executeCLI(t, aliveDeps(), "review", "authority", "register", "proj-1", "--source", "owner-v1", "--policy", policyFile, "--reason", "seed policy")
+		if err != nil {
+			t.Fatalf("register error: %v\nstderr=%s", err, errOut)
+		}
+		if regCap.method != http.MethodPut || regCap.path != "/api/v1/projects/proj-1/review-authority/owner-v1" || regCap.authorization != "Bearer "+ownerToken {
+			t.Fatalf("register capture = %+v", regCap)
+		}
+		if !strings.Contains(out, "sequence=1 active=true policyDigest=sha256:abc") {
+			t.Fatalf("register out = %q", out)
+		}
+
+		revSrv, revCap := reviewServer(t, http.StatusOK, `{"revision":{"projectId":"proj-1","sourceId":"owner-v1","sequence":1,"policy":{},"policyPin":{"digest":"sha256:abc"},"authorization":{"reason":"revoke source"},"active":false}}`)
+		writeRunFileFor(t, cfg, revSrv)
+		out, errOut, err = executeCLI(t, aliveDeps(), "review", "authority", "revoke", "proj-1", "--source", "owner-v1", "--reason", "revoke source")
+		if err != nil {
+			t.Fatalf("revoke error: %v\nstderr=%s", err, errOut)
+		}
+		if revCap.method != http.MethodPost || revCap.path != "/api/v1/projects/proj-1/review-authority/owner-v1/revoke" {
+			t.Fatalf("revoke capture = %+v", revCap)
+		}
+		if !strings.Contains(out, "active=false") {
+			t.Fatalf("revoke out = %q", out)
+		}
+	})
 }

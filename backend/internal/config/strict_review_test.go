@@ -1,0 +1,66 @@
+package config
+
+import (
+	"testing"
+)
+
+func TestStrictFullReviewPilotConfigDefaultsOff(t *testing.T) {
+	t.Setenv("AO_DATA_DIR", t.TempDir())
+	t.Setenv(StrictFullReviewEnabledEnv, "")
+	t.Setenv(StrictFullReviewCohortEnv, "")
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if cfg.StrictFullReview.Enabled {
+		t.Fatal("StrictFullReview.Enabled = true, want default off")
+	}
+	if len(cfg.StrictFullReview.Cohort) != 0 {
+		t.Fatalf("StrictFullReview.Cohort = %+v, want empty", cfg.StrictFullReview.Cohort)
+	}
+}
+
+func TestStrictFullReviewPilotConfigLoadsValidCohortAndRejectsInvalid(t *testing.T) {
+	t.Setenv("AO_DATA_DIR", t.TempDir())
+	t.Setenv(StrictFullReviewEnabledEnv, "on")
+	t.Setenv(StrictFullReviewCohortEnv, "proj-1@https://github.com/acme/app/pull/42=owner-v1, proj-2=shared-policy")
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if !cfg.StrictFullReview.Enabled {
+		t.Fatal("StrictFullReview.Enabled = false, want true")
+	}
+	if len(cfg.StrictFullReview.Cohort) != 2 {
+		t.Fatalf("len(Cohort) = %d, want 2", len(cfg.StrictFullReview.Cohort))
+	}
+	if cfg.StrictFullReview.Cohort[0].ProjectID != "proj-1" || cfg.StrictFullReview.Cohort[0].PRURL != "https://github.com/acme/app/pull/42" || cfg.StrictFullReview.Cohort[0].SourceID != "owner-v1" {
+		t.Fatalf("first cohort entry = %+v", cfg.StrictFullReview.Cohort[0])
+	}
+	if cfg.StrictFullReview.Cohort[1].ProjectID != "proj-2" || cfg.StrictFullReview.Cohort[1].PRURL != "" || cfg.StrictFullReview.Cohort[1].SourceID != "shared-policy" {
+		t.Fatalf("second cohort entry = %+v", cfg.StrictFullReview.Cohort[1])
+	}
+
+	for _, invalid := range []struct {
+		name    string
+		enabled string
+		cohort  string
+	}{
+		{name: "invalid toggle", enabled: "maybe", cohort: ""},
+		{name: "wildcard project", enabled: "on", cohort: "*=owner-v1"},
+		{name: "wildcard source", enabled: "on", cohort: "proj-1=owner-*"},
+		{name: "non github pr", enabled: "on", cohort: "proj-1@https://gitlab.com/acme/app/-/merge_requests/1=owner-v1"},
+		{name: "duplicate scope", enabled: "on", cohort: "proj-1=a,proj-1=b"},
+		{name: "empty item", enabled: "on", cohort: "proj-1=a,"},
+	} {
+		t.Run(invalid.name, func(t *testing.T) {
+			t.Setenv(StrictFullReviewEnabledEnv, invalid.enabled)
+			t.Setenv(StrictFullReviewCohortEnv, invalid.cohort)
+			if _, err := Load(); err == nil {
+				t.Fatalf("Load() succeeded for invalid config %+v", invalid)
+			}
+		})
+	}
+}

@@ -64,6 +64,7 @@ func BuildDiagnostics(in DiagnosticsInput) domain.ReviewRunDiagnostics {
 		out.BaseSHA = plan.BaseSHA
 		out.MergeBaseSHA = plan.MergeBaseSHA
 		out.Mode = plan.Mode
+		out.CoverageOutcome = plan.CoverageOutcome
 		out.FallbackReason = plan.FallbackReason
 	}
 	if in.Run.Verdict != "" {
@@ -81,6 +82,9 @@ func BuildDiagnostics(in DiagnosticsInput) domain.ReviewRunDiagnostics {
 		out.FindingHistoryTruncated = in.Ledger.FindingsTruncated
 		out.LegacyHistoryUnknown = out.LegacyHistoryUnknown || in.Ledger.LegacyHistoryUnknown
 		out.ReviewHoldActive = in.Ledger.HoldActive
+		if in.Ledger.HoldActive {
+			out.HoldReason = in.Ledger.HoldReason
+		}
 		if in.LedgerFindingStates != nil {
 			out.FindingStates = *in.LedgerFindingStates
 		} else {
