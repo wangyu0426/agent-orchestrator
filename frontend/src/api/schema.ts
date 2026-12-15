@@ -4558,6 +4558,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/sessions/{sessionId}/reviews/convergence": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Read bounded, persisted review-convergence diagnostics for one pull request */
+        get: operations["listReviewConvergenceDiagnostics"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/sessions/{sessionId}/reviews/kill": {
         parameters: {
             query?: never;
@@ -8846,6 +8863,13 @@ export interface components {
             receiptSha256?: string;
             targetSha: string;
         };
+        ReviewConvergenceDiagnosticsResponse: {
+            hasMore: boolean;
+            items: components["schemas"]["ReviewRunDiagnostics"][];
+            nextBeforeRunId?: string;
+            pullRequestUrl: string;
+            version: number;
+        };
         ReviewCoverageUnit: {
             evidenceIds?: string[];
             id: string;
@@ -8908,6 +8932,20 @@ export interface components {
             ruleId: "acceptance_violation" | "correctness" | "regression" | "security_data_integrity" | "api_architecture_contract" | "essential_test_coverage" | "mandatory_project_rule";
             /** @enum {string} */
             urgency: "none" | "before_acceptance" | "before_named_event" | "active_exposure";
+        };
+        ReviewFindingStateCounts: {
+            advisory: number;
+            confirmed: number;
+            deferred: number;
+            held: number;
+            open: number;
+            rejected: number;
+            resolved: number;
+        };
+        ReviewFindingTransitionCounts: {
+            new: number;
+            reopened: number;
+            resolved: number;
         };
         ReviewImpactPlan: {
             algorithm: string;
@@ -9060,6 +9098,50 @@ export interface components {
             verdict: string;
             workerHandoff?: string;
         };
+        ReviewRunDiagnostics: {
+            advisoryFindings: number;
+            assessmentMissingReason?: string;
+            /** @enum {string} */
+            assessmentState: "recorded" | "missing";
+            baseSha?: string;
+            baselineRunId?: string;
+            baselineSha?: string;
+            blockingFindings: number;
+            escalationReason?: string;
+            executionContextMissingReasons: string[];
+            /** @enum {string} */
+            executionContextState: "observed" | "partial" | "missing";
+            fallbackReason?: string;
+            findingHistoryTruncated: boolean;
+            findingStates: components["schemas"]["ReviewFindingStateCounts"];
+            heldFindings: number;
+            ledgerMissingReason?: string;
+            /** Format: int64 */
+            ledgerRevision: number;
+            /** @enum {string} */
+            ledgerState: "recorded" | "missing";
+            legacyHistoryUnknown: boolean;
+            mergeBaseSha?: string;
+            /** @enum {string} */
+            mode?: "full" | "incremental" | "full_fallback";
+            outstandingFindings: number;
+            planMissingReason?: string;
+            /** @enum {string} */
+            planState: "recorded" | "missing";
+            policyDigest?: string;
+            reviewHoldActive: boolean;
+            reviewedHeadSha: string;
+            reviewerHarness?: string;
+            roundNumber: number;
+            ruleIds: string[];
+            runId: string;
+            transitionStates: components["schemas"]["ReviewFindingStateCounts"];
+            transitions: components["schemas"]["ReviewFindingTransitionCounts"];
+            usageEvidence: components["schemas"]["ReviewUsageEvidence"];
+            /** @enum {string} */
+            verdict?: "approved" | "changes_requested";
+            version: number;
+        };
         ReviewRunResponse: {
             /** @description True when one or more strict assessment packets passed schema and run binding; inspect the review result for a verdict or non-verdict hold. */
             assessmentAccepted?: boolean;
@@ -9083,6 +9165,11 @@ export interface components {
             uncertaintyReason?: string;
             verification?: string;
             whyDeferralFails?: string;
+        };
+        ReviewUsageEvidence: {
+            missingReason?: string;
+            /** @enum {string} */
+            state: "observed" | "partial" | "missing";
         };
         RevokeOwnerReviewPolicyRequest: {
             authorizationReason: string;
@@ -28456,6 +28543,63 @@ export interface operations {
             };
             /** @description Not Found */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Not Implemented */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+        };
+    };
+    listReviewConvergenceDiagnostics: {
+        parameters: {
+            query: {
+                /** @description Pull request URL whose persisted review runs should be summarized. */
+                prUrl: string;
+                /** @description Maximum diagnostic runs to return (default 20). */
+                limit?: number;
+                /** @description Continue before the run ID returned by the previous page. */
+                beforeRunId?: string;
+            };
+            header?: never;
+            path: {
+                /** @description Session identifier, e.g. project-1. */
+                sessionId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReviewConvergenceDiagnosticsResponse"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
                 headers: {
                     [name: string]: unknown;
                 };

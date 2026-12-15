@@ -40,6 +40,7 @@ type fakeReviewService struct {
 	trigger           reviewcore.TriggerResult
 	cancel            reviewcore.CancelResult
 	list              reviewcore.SessionReviews
+	listCalls         int
 	submitted         []reviewsvc.SubmittedReview
 	activityID        string
 	activitySignal    reviewsvc.ActivitySignal
@@ -63,6 +64,13 @@ type fakeReviewService struct {
 	budgetAuthPRURL   string
 	budgetAuthLimit   *int
 	budgetAuthReason  string
+	diagnostics       reviewsvc.ConvergenceDiagnosticsPage
+	diagnosticsErr    error
+	diagnosticsCalls  int
+	diagnosticsWorker domain.SessionID
+	diagnosticsPRURL  string
+	diagnosticsCursor string
+	diagnosticsLimit  int
 }
 
 func (*fakeReviewService) RecoverChatReviewers(context.Context) error { return nil }
@@ -184,7 +192,14 @@ func (f *fakeReviewService) SubmitMany(_ context.Context, _ domain.SessionID, re
 }
 
 func (f *fakeReviewService) List(context.Context, domain.SessionID) (reviewcore.SessionReviews, error) {
+	f.listCalls++
 	return f.list, nil
+}
+
+func (f *fakeReviewService) ConvergenceDiagnostics(_ context.Context, workerID domain.SessionID, prURL, beforeRunID string, limit int) (reviewsvc.ConvergenceDiagnosticsPage, error) {
+	f.diagnosticsCalls++
+	f.diagnosticsWorker, f.diagnosticsPRURL, f.diagnosticsCursor, f.diagnosticsLimit = workerID, prURL, beforeRunID, limit
+	return f.diagnostics, f.diagnosticsErr
 }
 
 func (f *fakeReviewService) AuthorizePRReviewRounds(_ context.Context, workerID domain.SessionID, prURL string, limit *int, reason string) (domain.AutoReviewRoundBudget, error) {
@@ -309,6 +324,54 @@ func TestReviewsListIncludesReviewStates(t *testing.T) {
 	}
 	if strings.Contains(string(body), `"items"`) || strings.Contains(string(body), `"reviewItems"`) || strings.Contains(string(body), `"reviewRuns"`) {
 		t.Fatalf("body contains deprecated review item aliases: %s", body)
+	}
+}
+
+func TestReviewsConvergenceDiagnosticsAreReadOnlyAndBounded(t *testing.T) {
+	svc := &fakeReviewService{diagnostics: reviewsvc.ConvergenceDiagnosticsPage{
+		PullRequestURL: "https://github.com/o/r/pull/1", NextBeforeRunID: "run-1",
+		Items: []domain.ReviewRunDiagnostics{{Version: 1, RunID: "run-1", PlanState: "missing", PlanMissingReason: "no_server_selected_plan",
+			AssessmentState: "missing", AssessmentReason: "no_persisted_assessment", UsageEvidence: domain.ReviewUsageEvidence{State: "missing", MissingReason: "run_level_usage_not_attributed"}}},
+		HasMore: true,
+	}}
+	srv := newReviewTestServer(t, svc)
+	body, status, _ := doRequest(t, srv, "GET", "/api/v1/sessions/mer-1/reviews/convergence?prUrl=https%3A%2F%2Fgithub.com%2Fo%2Fr%2Fpull%2F1&limit=5&beforeRunId=run-2", "")
+	if status != http.StatusOK {
+		t.Fatalf("status=%d body=%s", status, body)
+	}
+	for _, want := range []string{`"runId":"run-1"`, `"hasMore":true`, `"nextBeforeRunId":"run-1"`, `"assessmentMissingReason":"no_persisted_assessment"`, `"state":"missing"`} {
+		if !strings.Contains(string(body), want) {
+			t.Fatalf("response missing %s: %s", want, body)
+		}
+	}
+	if svc.diagnosticsCalls != 1 || svc.listCalls != 0 || svc.diagnosticsWorker != "mer-1" || svc.diagnosticsPRURL != "https://github.com/o/r/pull/1" ||
+		svc.diagnosticsCursor != "run-2" || svc.diagnosticsLimit != 5 {
+		t.Fatalf("diagnostic request = diag calls %d list calls %d worker %q pr %q cursor %q limit %d", svc.diagnosticsCalls, svc.listCalls, svc.diagnosticsWorker, svc.diagnosticsPRURL, svc.diagnosticsCursor, svc.diagnosticsLimit)
+	}
+
+	body, status, _ = doRequest(t, srv, "GET", "/api/v1/sessions/mer-1/reviews", "")
+	if status != http.StatusOK || strings.Contains(string(body), `"runId"`) || svc.diagnosticsCalls != 1 || svc.listCalls != 1 {
+		t.Fatalf("default list changed: status=%d diagCalls=%d listCalls=%d body=%s", status, svc.diagnosticsCalls, svc.listCalls, body)
+	}
+}
+
+func TestReviewsDiagnosticsRequirePRAndRejectOutOfBoundsLimit(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		path string
+	}{
+		{name: "missing pull request", path: "/api/v1/sessions/mer-1/reviews/convergence"},
+		{name: "limit too large", path: "/api/v1/sessions/mer-1/reviews/convergence?prUrl=https%3A%2F%2Fgithub.com%2Fo%2Fr%2Fpull%2F1&limit=51"},
+		{name: "cursor too long", path: "/api/v1/sessions/mer-1/reviews/convergence?prUrl=https%3A%2F%2Fgithub.com%2Fo%2Fr%2Fpull%2F1&beforeRunId=" + strings.Repeat("x", 129)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc := &fakeReviewService{}
+			srv := newReviewTestServer(t, svc)
+			body, status, _ := doRequest(t, srv, "GET", tc.path, "")
+			if status != http.StatusBadRequest || svc.diagnosticsCalls != 0 {
+				t.Fatalf("status=%d calls=%d body=%s", status, svc.diagnosticsCalls, body)
+			}
+		})
 	}
 }
 

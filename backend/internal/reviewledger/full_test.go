@@ -128,6 +128,19 @@ func TestIncrementalUsesTheSameReducerObligationsAndBudget(t *testing.T) {
 	require.Empty(t, boundedHold.Verdict)
 }
 
+func TestEvaluateFullReplayIsDeterministicForFixedSyntheticEvidence(t *testing.T) {
+	in := fullFixture(t, false)
+	pinFull(t, &in)
+	usage := Usage{InitialPackets: 1, InitialIDs: 2, RoundsLeft: 2}
+	first, err := EvaluateFull(Ledger{}, in, usage)
+	require.NoError(t, err)
+	second, err := EvaluateFull(Ledger{}, in, usage)
+	require.NoError(t, err)
+	require.Equal(t, first, second)
+	require.Equal(t, domain.VerdictChangesRequested, first.Decision.Verdict)
+	require.Equal(t, []string{first.AssignedIDs[0]}, first.Decision.InitialIDs)
+}
+
 func TestIncrementalReducerRejectsOmittedOutstandingFinding(t *testing.T) {
 	in := fullFixture(t, false)
 	oldAssessment := ledgerTestFinding()

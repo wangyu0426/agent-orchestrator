@@ -427,6 +427,15 @@ func TestHistoricalFindingsDoNotLockOutAssessmentOrOwnerDecision(t *testing.T) {
 	if _, ok := ledger.Findings["history-0500"]; ok {
 		t.Fatal("oldest historical finding unexpectedly occupied bounded context")
 	}
+	run, found, err := s.GetReviewRun(ctx, fixture.run.ID)
+	if err != nil || !found {
+		t.Fatalf("get run for bounded diagnostics: found=%v err=%v", found, err)
+	}
+	diagnostics, err := s.GetReviewRunDiagnostics(ctx, run)
+	if err != nil || diagnostics.LedgerState != "recorded" || !diagnostics.FindingHistoryTruncated ||
+		diagnostics.OutstandingFindings != 1 || diagnostics.FindingStates.Open != 1 || diagnostics.FindingStates.Resolved != 501 {
+		t.Fatalf("bounded diagnostics = %+v err=%v", diagnostics, err)
+	}
 	historical, found, err := s.GetReviewFindingByID(ctx, prURL, "history-0500")
 	if err != nil || !found || historical.State != reviewledger.StateResolved {
 		t.Fatalf("explicit historical lookup = %+v found=%v err=%v", historical, found, err)
@@ -580,6 +589,10 @@ func TestHeldFindingSurvivesStoreRestartWithoutVerdictDebit(t *testing.T) {
 	storedRun, ok, err := s.GetReviewRun(ctx, fixture.run.ID)
 	if err != nil || !ok || storedRun.Verdict != domain.VerdictNone {
 		t.Fatalf("held run=%+v ok=%v err=%v", storedRun, ok, err)
+	}
+	diagnostics, err := s.GetReviewRunDiagnostics(ctx, storedRun)
+	if err != nil || diagnostics.TransitionStates.Held != 1 || diagnostics.Transitions.New != 1 {
+		t.Fatalf("held finding transition diagnostics = %+v err=%v", diagnostics, err)
 	}
 	budget, err := s.GetAutoReviewRoundBudget(ctx, fixture.run.PRURL, fixture.run.TargetSHA, 3, "global")
 	if err != nil || budget.RoundsUsed != 0 {
@@ -1041,6 +1054,72 @@ func TestLegacyAutomaticVerdictRecordsExplicitShadowMissingness(t *testing.T) {
 	}
 	if version != 1 || kind != "missing" || reason != "no_server_selected_full_plan" {
 		t.Fatalf("legacy shadow record version=%d kind=%q reason=%q", version, kind, reason)
+	}
+	run, found, err := s.GetReviewRun(ctx, fixture.run.ID)
+	if err != nil || !found {
+		t.Fatalf("get legacy run for diagnostics: found=%v err=%v", found, err)
+	}
+	diagnostics, err := s.GetReviewRunDiagnostics(ctx, run)
+	if err != nil || diagnostics.AssessmentReason != "no_persisted_assessment" || diagnostics.PlanMissingReason != reason {
+		t.Fatalf("legacy missingness diagnostics = %+v err=%v", diagnostics, err)
+	}
+}
+
+func TestReviewRunDiagnosticsReadPersistedFactsWithoutEffects(t *testing.T) {
+	ctx := context.Background()
+	s := sqlitetest.MustOpen(t)
+	fixture := seedLedgerRun(t, s, "diagnostics", "https://github.com/acme/ledger-repo/pull/41", strings.Repeat("a", 40), true)
+	input := ledgerCommitInput(t, fixture, "changes_requested", false)
+	input.Assessment.Findings = []reviewcontract.Finding{storageTestFinding()}
+	input.DecisionBasisJSON = `{"Decision":{"Attention":"urgent","Reason":"late severe issue"}}`
+	if _, replay, err := s.CommitReviewFindingAssessment(ctx, input); err != nil || replay {
+		t.Fatalf("commit diagnostic assessment: replay=%v err=%v", replay, err)
+	}
+	run, found, err := s.GetReviewRun(ctx, fixture.run.ID)
+	if err != nil || !found {
+		t.Fatalf("get committed run: found=%v err=%v", found, err)
+	}
+	run.ReviewPlan = &domain.ReviewPlan{Version: 1, Mode: domain.ReviewPlanModeFullFallback,
+		BaselineRunID: "baseline", BaselineSHA: strings.Repeat("b", 40), BaseSHA: strings.Repeat("1", 40),
+		MergeBaseSHA: strings.Repeat("2", 40), TargetSHA: run.TargetSHA, PolicyHash: "policy-digest",
+		FallbackReason: "policy_changed", CoverageOutcome: domain.ReviewPlanCoverageComplete}
+	diagnostics, err := s.GetReviewRunDiagnostics(ctx, run)
+	if err != nil {
+		t.Fatalf("get convergence diagnostics: %v", err)
+	}
+	if diagnostics.AssessmentState != "recorded" || diagnostics.PlanState != "recorded" || diagnostics.PolicyDigest != "policy-digest" ||
+		diagnostics.BaselineRunID != "baseline" || diagnostics.BaselineSHA != strings.Repeat("b", 40) || diagnostics.ReviewedHeadSHA != run.TargetSHA ||
+		diagnostics.Mode != domain.ReviewPlanModeFullFallback || diagnostics.FallbackReason != "policy_changed" {
+		t.Fatalf("run identity diagnostics = %+v", diagnostics)
+	}
+	if diagnostics.Transitions.New != 1 || diagnostics.BlockingFindings != 1 || diagnostics.FindingStates.Open != 1 ||
+		diagnostics.RoundNumber != 1 || diagnostics.EscalationReason != "late severe issue" {
+		t.Fatalf("convergence diagnostics = %+v", diagnostics)
+	}
+	if diagnostics.UsageEvidence.State != "missing" || diagnostics.UsageEvidence.MissingReason == "" {
+		t.Fatalf("unattributed usage was not reported as missing: %+v", diagnostics.UsageEvidence)
+	}
+	if diagnostics.LedgerState != "recorded" || diagnostics.OutstandingFindings != 1 || diagnostics.FindingStates.Open != 1 {
+		t.Fatalf("current ledger state was not reported: %+v", diagnostics)
+	}
+	if err := s.InsertReviewRun(ctx, domain.ReviewRun{ID: "diagnostics-older", ReviewID: fixture.run.ReviewID,
+		SessionID: fixture.sessionID, Harness: fixture.run.Harness, PRURL: "http://github.com/acme/ledger-repo/pull/41",
+		TargetSHA: strings.Repeat("c", 40), Status: domain.ReviewRunComplete, CreatedAt: fixture.run.CreatedAt.Add(-time.Hour)}); err != nil {
+		t.Fatalf("insert older diagnostic run: %v", err)
+	}
+	page, hasMore, err := s.ListReviewRunDiagnosticsBySessionPR(ctx, fixture.sessionID,
+		[]string{fixture.run.PRURL, "http://github.com/acme/ledger-repo/pull/41"}, "", 1)
+	if err != nil || len(page) != 1 || !hasMore || page[0].RunID != fixture.run.ID {
+		t.Fatalf("bounded PR diagnostic page=%+v hasMore=%v err=%v", page, hasMore, err)
+	}
+	page, hasMore, err = s.ListReviewRunDiagnosticsBySessionPR(ctx, fixture.sessionID,
+		[]string{fixture.run.PRURL, "http://github.com/acme/ledger-repo/pull/41"}, page[0].RunID, 1)
+	if err != nil || len(page) != 1 || hasMore || page[0].RunID != "diagnostics-older" {
+		t.Fatalf("continued PR diagnostic page=%+v hasMore=%v err=%v", page, hasMore, err)
+	}
+	ledger, _, err := s.GetReviewFindingLedger(ctx, run.PRURL)
+	if err != nil || ledger.Revision != 1 || len(ledger.Findings) != 1 {
+		t.Fatalf("diagnostic read changed ledger state: ledger=%+v err=%v", ledger, err)
 	}
 }
 

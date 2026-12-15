@@ -1074,6 +1074,76 @@ func (q *Queries) ListRecoverableChatReviews(ctx context.Context) ([]ListRecover
 	return items, nil
 }
 
+const listReviewDiagnosticRunsBySessionPR = `-- name: ListReviewDiagnosticRunsBySessionPR :many
+SELECT r.id, r.harness, r.pr_url, r.target_sha, r.verdict, r.review_evidence_json
+FROM review_run r
+WHERE r.session_id = ?1
+  AND lower(r.pr_url) IN (lower(?2), lower(?3), lower(?4), lower(?5))
+  AND (CAST(?6 AS TEXT) = '' OR (r.created_at, r.id) < (
+      SELECT cursor.created_at, cursor.id FROM review_run cursor
+      WHERE cursor.id = CAST(?6 AS TEXT) AND cursor.session_id = ?1
+        AND lower(cursor.pr_url) IN (lower(?2), lower(?3), lower(?4), lower(?5))
+  ))
+ORDER BY r.created_at DESC, r.id DESC LIMIT ?7
+`
+
+type ListReviewDiagnosticRunsBySessionPRParams struct {
+	SessionID   domain.SessionID
+	PRURL       string
+	PRURLAlt1   string
+	PRURLAlt2   string
+	PRURLAlt3   string
+	BeforeRunID string
+	PageLimit   int64
+}
+
+type ListReviewDiagnosticRunsBySessionPRRow struct {
+	ID                 string
+	Harness            domain.ReviewerHarness
+	PRURL              string
+	TargetSha          string
+	Verdict            domain.ReviewVerdict
+	ReviewEvidenceJson string
+}
+
+func (q *Queries) ListReviewDiagnosticRunsBySessionPR(ctx context.Context, arg ListReviewDiagnosticRunsBySessionPRParams) ([]ListReviewDiagnosticRunsBySessionPRRow, error) {
+	rows, err := q.db.QueryContext(ctx, listReviewDiagnosticRunsBySessionPR,
+		arg.SessionID,
+		arg.PRURL,
+		arg.PRURLAlt1,
+		arg.PRURLAlt2,
+		arg.PRURLAlt3,
+		arg.BeforeRunID,
+		arg.PageLimit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListReviewDiagnosticRunsBySessionPRRow{}
+	for rows.Next() {
+		var i ListReviewDiagnosticRunsBySessionPRRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.Harness,
+			&i.PRURL,
+			&i.TargetSha,
+			&i.Verdict,
+			&i.ReviewEvidenceJson,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listReviewRunsByBatch = `-- name: ListReviewRunsByBatch :many
 SELECT id, review_id, session_id, harness, pr_url, target_sha, status, verdict, body, created_at, github_review_id, delivered_at, batch_id, auto_inject_review, trigger_source, completed_at, github_review_state, github_review_author, github_review_commit_sha, github_review_error, github_review_request_fingerprint, github_review_event, github_review_comments, github_review_expected_actor, github_review_pr_author, worker_handoff, review_evidence_json
 FROM review_run WHERE session_id = ? AND batch_id = ? ORDER BY created_at ASC, id ASC

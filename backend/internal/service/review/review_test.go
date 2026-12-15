@@ -300,6 +300,22 @@ func (f *fakeReviewRequester) RequestReview(_ context.Context, request ports.SCM
 	return f.err
 }
 
+func TestReviewPRURLVariantsPreserveLegacyCanonicalAliases(t *testing.T) {
+	ref, err := domain.ParseChangeRequestURL("http://www.github.com/Acme/Review-Repo/pull/1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{
+		"https://github.com/acme/review-repo/pull/1",
+		"http://github.com/acme/review-repo/pull/1",
+		"https://www.github.com/acme/review-repo/pull/1",
+		"http://www.github.com/acme/review-repo/pull/1",
+	}
+	if got := reviewPRURLVariants(ref); strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("PR URL variants = %q, want %q", got, want)
+	}
+}
+
 func TestResolveReviewCommentResolvesTrackedThread(t *testing.T) {
 	prURL := "https://github.com/acme/widget/pull/7"
 	commentURL := "https://github.com/acme/widget/pull/7#discussion_r1"
