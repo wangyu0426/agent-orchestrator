@@ -391,6 +391,7 @@ func TestServiceQualifyFullAssessmentVerifiesTrustedComparableRegression(t *test
 	f := newFullQualifierFixture(t, false)
 	f.store.ledger.CoverageRevision = 1
 	f.store.ledger.TargetSHA = f.run.EvidencePlan.BaseSHA
+	f.store.ledger.VerifiedCoverageHeadSHA = f.run.EvidencePlan.BaseSHA
 	f.repinForLedger(t)
 
 	baseline := []byte("package decision\n")
@@ -467,6 +468,66 @@ func TestServiceQualifyFullAssessmentVerifiesTrustedComparableRegression(t *test
 	}
 	if !containsString(forged.Record.HoldReasons, "regression_witness_unverified") || containsEvidenceQualification(forged.Record.VerifiedEvidence, "baseline-span") {
 		t.Fatalf("forged baseline attestation gained qualification: %+v", forged.Record)
+	}
+
+	// Restore valid receipt and move TargetSHA to a later held/uncovered head while
+	// keeping VerifiedCoverageHeadSHA at BaseSHA: comparing against BaseSHA still
+	// succeeds, whereas comparing against uncovered TargetSHA fails closed.
+	f.provider.receipts[comparison.ReceiptSHA256] = reviewcore.TrustedReceipt{
+		RunID: f.run.ID, PRURL: f.run.PRURL, TargetSHA: f.run.TargetSHA,
+		PlanDigest: f.run.StrictPlanDigest, PolicyDigest: f.assessment.Policy.Digest,
+		ProducerID: comparison.ProducerID, ProducerKind: "test-observer",
+		ReceiptSHA256: comparison.ReceiptSHA256, SubjectSHA256: comparisonDigest,
+		FindingDigest: findingDigest, ComparisonDigest: comparisonDigest,
+		VerifiedEvidence: []reviewcore.EvidenceAttestation{{ID: baselineRef.ID, Digest: evidenceReferenceTestDigest(baselineRef)}},
+	}
+	uncoveredHead := strings.Repeat("d", 40)
+	f.store.ledger.TargetSHA = uncoveredHead
+	stillVerified, err := f.qualify()
+	if err != nil {
+		t.Fatalf("qualify with uncovered TargetSHA and verified baseline: %v", err)
+	}
+	if containsString(stillVerified.Record.HoldReasons, "regression_witness_unverified") || stillVerified.Record.Witnesses[0].Disputed {
+		t.Fatalf("valid verified baseline rejected when TargetSHA moved to held head: %+v", stillVerified.Record)
+	}
+
+	// Unknown VerifiedCoverageHeadSHA fails closed even if TargetSHA matches BaselineSHA.
+	f.store.ledger.TargetSHA = f.run.EvidencePlan.BaseSHA
+	f.store.ledger.VerifiedCoverageHeadSHA = ""
+	unknownCov, err := f.qualify()
+	if err != nil {
+		t.Fatalf("qualify with unknown coverage head: %v", err)
+	}
+	if !containsString(unknownCov.Record.HoldReasons, "regression_witness_unverified") {
+		t.Fatalf("unknown coverage head gained regression qualification: %+v", unknownCov.Record)
+	}
+
+	// Comparing against uncovered head fails closed even when TargetSHA matches it.
+	f.store.ledger.TargetSHA = uncoveredHead
+	f.store.ledger.VerifiedCoverageHeadSHA = f.run.EvidencePlan.BaseSHA
+	comparison.BaselineSHA = uncoveredHead
+	comparisonDigest = digestText(string(marshalQualifier(comparison)))
+	baselineRef.HeadSHA = uncoveredHead
+	f.assessment.Evidence[len(f.assessment.Evidence)-5] = baselineRef
+	f.assessment.Evidence[len(f.assessment.Evidence)-1].SubjectSHA256 = comparisonDigest
+	finding.Comparison = comparison
+	f.assessment.Findings[0] = finding
+	findingDigest = digestText(string(marshalQualifier(finding)))
+	f.provider.receipts[comparison.ReceiptSHA256] = reviewcore.TrustedReceipt{
+		RunID: f.run.ID, PRURL: f.run.PRURL, TargetSHA: f.run.TargetSHA,
+		PlanDigest: f.run.StrictPlanDigest, PolicyDigest: f.assessment.Policy.Digest,
+		ProducerID: comparison.ProducerID, ProducerKind: "test-observer",
+		ReceiptSHA256: comparison.ReceiptSHA256, SubjectSHA256: comparisonDigest,
+		FindingDigest: findingDigest, ComparisonDigest: comparisonDigest,
+		VerifiedEvidence: []reviewcore.EvidenceAttestation{{ID: baselineRef.ID, Digest: evidenceReferenceTestDigest(baselineRef)}},
+	}
+	f.saveAssessment(t)
+	uncoveredAttempt, err := f.qualify()
+	if err != nil {
+		t.Fatalf("qualify regression against uncovered head: %v", err)
+	}
+	if !containsString(uncoveredAttempt.Record.HoldReasons, "regression_witness_unverified") {
+		t.Fatalf("uncovered head gained regression qualification: %+v", uncoveredAttempt.Record)
 	}
 }
 

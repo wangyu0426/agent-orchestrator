@@ -287,12 +287,12 @@ func loadReviewFindingLedger(ctx context.Context, q interface {
 	var ledger reviewledger.Ledger
 	var holdActive, historyUnknown int
 	err := q.QueryRowContext(ctx, `SELECT revision, base_sha, target_sha, policy_owner_id, policy_revision,
-		policy_digest, policy_json, coverage_revision, plan_digest, hold_active, hold_reason,
+		policy_digest, policy_json, coverage_revision, verified_coverage_head_sha, plan_digest, hold_active, hold_reason,
 		decision_basis_json, owner_request_revision, owner_request_payload_digest, legacy_history_unknown
 		FROM pr_review_finding_ledger WHERE provider = ? AND host = ? AND repository = ? AND pr_number = ?`,
 		key.Provider, key.Host, key.Repository, key.Number).Scan(&ledger.Revision, &ledger.BaseSHA, &ledger.TargetSHA,
 		&ledger.PolicyOwnerID, &ledger.PolicyRevision, &ledger.PolicyDigest, &ledger.PolicyJSON, &ledger.CoverageRevision,
-		&ledger.PlanDigest, &holdActive, &ledger.HoldReason, &ledger.DecisionBasisJSON,
+		&ledger.VerifiedCoverageHeadSHA, &ledger.PlanDigest, &holdActive, &ledger.HoldReason, &ledger.DecisionBasisJSON,
 		&ledger.OwnerRequestRevision, &ledger.OwnerRequestPayloadDigest, &historyUnknown)
 	if errors.Is(err, sql.ErrNoRows) {
 		return reviewledger.Ledger{}, false, nil
@@ -450,11 +450,11 @@ func hasLegacyReviewHistory(ctx context.Context, q interface {
 func writePreparedFindingLedger(ctx context.Context, tx *sql.Tx, p reviewledger.Prepared) error {
 	result, err := tx.ExecContext(ctx, `UPDATE pr_review_finding_ledger SET
 		revision = ?, base_sha = ?, target_sha = ?, policy_owner_id = ?, policy_revision = ?, policy_digest = ?, policy_json = ?,
-		coverage_revision = CASE WHEN ? THEN coverage_revision ELSE ? END, plan_digest = ?, hold_active = ?, hold_reason = ?, decision_basis_json = ?,
+		coverage_revision = ?, verified_coverage_head_sha = ?, plan_digest = ?, hold_active = ?, hold_reason = ?, decision_basis_json = ?,
 		updated_at = CURRENT_TIMESTAMP
 		WHERE provider = ? AND host = ? AND repository = ? AND pr_number = ? AND revision = ?`,
 		p.NextRevision, p.BaseSHA, p.TargetSHA, p.PolicyOwnerID, p.PolicyRevision, p.PolicyDigest, p.PolicyJSON,
-		p.HoldActive && p.Decision.Attention != "", p.CoverageRevision, p.PlanDigest, boolInt(p.HoldActive), p.HoldReason, p.DecisionBasisJSON,
+		p.VerifiedCoverageRevision, p.VerifiedCoverageHeadSHA, p.PlanDigest, boolInt(p.HoldActive), p.HoldReason, p.DecisionBasisJSON,
 		p.Key.Provider, p.Key.Host, p.Key.Repository, p.Key.Number, p.ExpectedRevision)
 	if err != nil {
 		return fmt.Errorf("compare-and-swap finding ledger revision: %w", err)
@@ -554,8 +554,6 @@ func writePreparedReviewResult(ctx context.Context, tx *sql.Tx, q *gen.Queries, 
 	outcome := domain.ReviewPlanCoverageUnqualified
 	if p.HoldActive {
 		outcome = domain.ReviewPlanCoverageHeld
-	} else if verdict == domain.VerdictApproved || verdict == domain.VerdictChangesRequested {
-		outcome = domain.ReviewPlanCoverageComplete
 	}
 	if err := persistReviewPlanOutcomeTx(ctx, tx, run, outcome); err != nil {
 		return err

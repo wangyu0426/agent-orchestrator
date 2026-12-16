@@ -393,14 +393,239 @@ func TestFullRegressionRequiresCoveredBaseline(t *testing.T) {
 	require.ErrorIs(t, err, ErrInvalid)
 	require.Equal(t, c.CodeAuthorityMismatch, c.ErrorCode(err))
 
-	l := Ledger{Revision: 1, CoverageRevision: 1, TargetSHA: baseline}
+	l := Ledger{Revision: 1, CoverageRevision: 1, TargetSHA: baseline, VerifiedCoverageHeadSHA: baseline}
 	p, err := EvaluateFull(l, in, Usage{RoundsLeft: 2})
 	require.NoError(t, err)
 	require.NotEmpty(t, p.Decision.Feedback)
 	require.Empty(t, p.Decision.LateIDs)
+
+	// A held/uncovered latest target SHA must not be treated as the covered baseline,
+	// while comparisons against the actual verified coverage head remain admissible.
 	l.TargetSHA = strings.Repeat("c", 40)
 	p, err = EvaluateFull(l, in, Usage{RoundsLeft: 2})
 	require.NoError(t, err)
+	require.False(t, p.HoldActive)
+	require.NotEmpty(t, p.Decision.Feedback)
+
+	// Unknown verified coverage head fails closed even when CoverageRevision > 0 and TargetSHA matches.
+	unknown := Ledger{Revision: 1, CoverageRevision: 1, TargetSHA: baseline}
+	p, err = EvaluateFull(unknown, in, Usage{RoundsLeft: 2})
+	require.NoError(t, err)
 	require.True(t, p.HoldActive)
+	require.Equal(t, "unverified regression baseline", p.HoldReason)
 	require.Empty(t, p.Decision.Feedback)
+
+	uncoveredIn := in
+	uncoveredAssessment, err := cloneAssessment(in.Assessment)
+	require.NoError(t, err)
+	uncoveredIn.Assessment = uncoveredAssessment
+	uncovered := *uncoveredIn.Assessment.Findings[0].Comparison
+	uncovered.BaselineSHA = l.TargetSHA
+	uncoveredIn.Assessment.Findings[0].Comparison = &uncovered
+	uncoveredIn.Assessment.Evidence[len(uncoveredIn.Assessment.Evidence)-1] = ledgerTestSpan("before", l.TargetSHA, c.EvidenceBranch, 20)
+	pinFull(t, &uncoveredIn)
+	p, err = EvaluateFull(l, uncoveredIn, Usage{RoundsLeft: 2})
+	require.NoError(t, err)
+	require.True(t, p.HoldActive)
+	require.Equal(t, "unverified regression baseline", p.HoldReason)
+	require.Empty(t, p.Decision.Feedback)
+}
+
+func TestPrepareUnqualifiedAcceptedDoesNotAdvanceVerifiedCoverage(t *testing.T) {
+	// 1. Fresh ledger: an accepted non-full Prepare() submission must leave
+	// VerifiedCoverageRevision = 0 and VerifiedCoverageHeadSHA = "".
+	policy := ledgerTestPolicy()
+	repairHeadA := strings.Repeat("a", 40)
+	authA, runA := ledgerTestRun(policy, "run-unqualified-a", repairHeadA)
+	aA := ledgerTestAssessment(t, authA)
+	aA.Findings = []c.Finding{ledgerTestFinding()}
+	inA := ledgerTestInput(t, authA, runA, aA, "changes_requested", 0, 1)
+	prepA, err := Prepare(Ledger{}, inA)
+	require.NoError(t, err)
+	require.False(t, prepA.HoldActive)
+	require.Equal(t, "accepted", prepA.Status)
+	require.Equal(t, int64(0), prepA.VerifiedCoverageRevision)
+	require.Empty(t, prepA.VerifiedCoverageHeadSHA)
+
+	// A subsequent full review with a regression comparing against that unqualified
+	// head must fail closed and refuse ordinary bounded repair authority.
+	ledgerAfterUnqualified := Ledger{
+		Revision:                prepA.NextRevision,
+		TargetSHA:               prepA.TargetSHA,
+		CoverageRevision:        prepA.VerifiedCoverageRevision,
+		VerifiedCoverageHeadSHA: prepA.VerifiedCoverageHeadSHA,
+		PolicyOwnerID:           prepA.PolicyOwnerID,
+		PolicyRevision:          prepA.PolicyRevision,
+		PolicyDigest:            prepA.PolicyDigest,
+		PlanDigest:              prepA.PlanDigest,
+	}
+	regIn := fullFixture(t, true)
+	regIn.Run.TargetSHA = strings.Repeat("c", 40)
+	regIn.Run.EvidencePlan.RunID, regIn.Run.EvidencePlan.TargetSHA = regIn.Run.ID, regIn.Run.TargetSHA
+	regIn.Authority.RunID, regIn.Authority.TargetSHA = regIn.Run.ID, regIn.Run.TargetSHA
+	regIn.Assessment.RunID, regIn.Assessment.TargetSHA = regIn.Run.ID, regIn.Run.TargetSHA
+	regIn.LatestHeadSHA = regIn.Run.TargetSHA
+	for i := range regIn.Assessment.Evidence {
+		regIn.Assessment.Evidence[i].HeadSHA = regIn.Run.TargetSHA
+	}
+	rf := &regIn.Assessment.Findings[0]
+	rf.RuleID, rf.Obligation, rf.AcceptanceClauseID = c.RuleRegression, c.ObligationContract, ""
+	regIn.Authority.Policy.RepairBoundaries[0].RuleIDs = []c.RuleID{c.RuleRegression}
+	regIn.Authority.Policy.PerPRAllowances = c.Allowances{}
+	rf.RepairAuthorization, rf.EvidenceStrength = c.RepairBounded, c.EvidencePairedRegression
+	rf.Comparison = &c.ComparisonEvidence{
+		Kind: c.ComparisonStaticPair, BaselineSHA: repairHeadA, TargetSHA: regIn.Run.TargetSHA,
+		InputSHA256: c.TextDigest("in"), FixtureSHA256: c.TextDigest("fix"),
+		EnvironmentSHA256: c.TextDigest("env"), OracleSHA256: c.TextDigest("ora"),
+	}
+	rf.EvidenceIDs = append(rf.EvidenceIDs, "before")
+	regIn.Assessment.Evidence = append(regIn.Assessment.Evidence, ledgerTestSpan("before", repairHeadA, c.EvidenceBranch, 20))
+	regIn.ExpectedRevision, regIn.CoverageRevision = ledgerAfterUnqualified.Revision, 1
+	pinFull(t, &regIn)
+	evalFromUnqualified, err := EvaluateFull(ledgerAfterUnqualified, regIn, Usage{RoundsLeft: 2})
+	require.NoError(t, err)
+	require.True(t, evalFromUnqualified.HoldActive)
+	require.Equal(t, "unverified regression baseline", evalFromUnqualified.HoldReason)
+	require.Empty(t, evalFromUnqualified.Verdict)
+
+	// 2. Existing qualified coverage at head A: a non-full Prepare() accepted
+	// submission at head B must preserve (CoverageRevision=1, VerifiedCoverageHeadSHA=A)
+	// while updating TargetSHA=B.
+	headB := strings.Repeat("b", 40)
+	authB, runB := ledgerTestRun(policy, "run-unqualified-b", headB)
+	aB := ledgerTestAssessment(t, authB)
+	aB.Findings = []c.Finding{ledgerTestFinding()}
+	inB := ledgerTestInput(t, authB, runB, aB, "changes_requested", 1, 2)
+	existingQualified := Ledger{
+		Revision:                1,
+		TargetSHA:               repairHeadA,
+		CoverageRevision:        1,
+		VerifiedCoverageHeadSHA: repairHeadA,
+	}
+	prepB, err := Prepare(existingQualified, inB)
+	require.NoError(t, err)
+	require.False(t, prepB.HoldActive)
+	require.Equal(t, headB, prepB.TargetSHA)
+	require.Equal(t, int64(1), prepB.VerifiedCoverageRevision)
+	require.Equal(t, repairHeadA, prepB.VerifiedCoverageHeadSHA)
+}
+
+func TestEvaluateFullHoldReasonDeterministicAcrossMapOrders(t *testing.T) {
+	runCase := func(deferredID, openID string, insertDeferredFirst bool) Prepared {
+		in := fullFixture(t, false)
+		in.ExpectedRevision, in.CoverageRevision = 1, 2
+		// Advisory-only current assessment so decide() reaches the ledger p.Findings checks.
+		in.Assessment.Findings = in.Assessment.Findings[1:]
+		in.Full.Witnesses = in.Full.Witnesses[1:]
+
+		defFinding := ledgerTestFinding()
+		defFinding.RuleID = c.RuleCorrectness
+		defFinding.Obligation = c.ObligationOptionalGoal
+		defFinding.AcceptanceClauseID = ""
+		defFinding.Disposition = c.ApprovalAdvisory
+		defFinding.Deferrability = c.DeferralAllowed
+		exception := in.Authority.Policy.Deferrals[0]
+		defFinding.DeferralPolicyID = exception.ID
+		defFinding.DeferralPredicate = exception.Predicate
+		defFinding.Containment = exception.Containment
+		defFinding.AccountableRole = exception.AccountableRole
+		defFinding.DeferralExpiry = exception.ExpiryEvent
+
+		openFinding := ledgerTestFinding()
+
+		pin, err := in.Authority.Policy.Pin()
+		require.NoError(t, err)
+		defEntry := Finding{
+			ID: deferredID, RuleID: defFinding.RuleID, Origin: c.OriginFirstPass,
+			State: StateDeferred, Disposition: c.ApprovalAdvisory,
+			FindingJSON: marshalString(defFinding), LatestHeadSHA: in.Run.TargetSHA,
+			LatestPolicyDigest:      pin.Digest,
+			DeferralPolicyID:        exception.ID,
+			DeferralPredicate:       exception.Predicate,
+			DeferralContainment:     exception.Containment,
+			DeferralExpiry:          exception.ExpiryEvent,
+			DeferralAccountableRole: exception.AccountableRole,
+			DeferralExpiresAt:       in.Full.At.Add(-time.Minute).UTC().Format(time.RFC3339Nano),
+		}
+		openEntry := Finding{
+			ID: openID, RuleID: openFinding.RuleID, Origin: c.OriginFirstPass,
+			State: StateOpen, Disposition: c.ApprovalBlocking,
+			FindingJSON: marshalString(openFinding), LatestHeadSHA: in.Run.TargetSHA,
+			LatestPolicyDigest: pin.Digest,
+		}
+
+		// Populate Prior and PriorFindings in deterministic order matching canonical IDs.
+		priors := []struct {
+			id   string
+			f    Finding
+			tran c.PriorTransition
+		}{
+			{id: deferredID, f: defEntry, tran: c.PriorDeferred},
+			{id: openID, f: openEntry, tran: c.PriorRetained},
+		}
+		sort.Slice(priors, func(i, j int) bool { return priors[i].id < priors[j].id })
+		in.Authority.PriorFindings = make([]c.PriorFindingAuthority, 0, 2)
+		in.Assessment.Prior = make([]c.PriorFinding, 0, 2)
+		for _, item := range priors {
+			in.Authority.PriorFindings = append(in.Authority.PriorFindings, c.PriorFindingAuthority{
+				ID: item.id, RuleID: item.f.RuleID, Disposition: item.f.Disposition,
+			})
+			pf := c.PriorFinding{
+				ID: item.id, Transition: item.tran, EvidenceIDs: []string{"output"},
+				Reason: "Outstanding prior obligation.",
+			}
+			if item.tran == c.PriorDeferred {
+				pf.DeferralPolicyID = item.f.DeferralPolicyID
+				pf.DeferralPredicate = item.f.DeferralPredicate
+				pf.Containment = item.f.DeferralContainment
+				pf.DeferralExpiry = item.f.DeferralExpiry
+				pf.AccountableRole = item.f.DeferralAccountableRole
+			}
+			in.Assessment.Prior = append(in.Assessment.Prior, pf)
+		}
+		pinFull(t, &in)
+
+		findings := make(map[string]Finding, 2)
+		if insertDeferredFirst {
+			findings[deferredID] = defEntry
+			findings[openID] = openEntry
+		} else {
+			findings[openID] = openEntry
+			findings[deferredID] = defEntry
+		}
+		ledger := Ledger{Revision: 1, CoverageRevision: 1, TargetSHA: in.Run.TargetSHA, VerifiedCoverageHeadSHA: in.Run.TargetSHA, Findings: findings}
+		prepared, err := EvaluateFull(ledger, in, Usage{RoundsLeft: 2})
+		require.NoError(t, err)
+		return prepared
+	}
+
+	// Case 1: deferred ID < open ID -> expired deferral always wins regardless of insertion order or repetitions.
+	baseline := runCase("finding-a", "finding-b", true)
+	require.True(t, baseline.HoldActive)
+	require.Empty(t, baseline.Verdict)
+	require.Equal(t, c.AttentionGrouped, baseline.Decision.Attention)
+	require.Equal(t, "expired or unauthorized exception", baseline.Decision.Reason)
+	for i := range 20 {
+		again := runCase("finding-a", "finding-b", i%2 == 0)
+		require.Equal(t, baseline.Verdict, again.Verdict)
+		require.Equal(t, baseline.Decision, again.Decision)
+		require.Equal(t, baseline.HoldReason, again.HoldReason)
+		require.Equal(t, baseline.DecisionBasisJSON, again.DecisionBasisJSON)
+		require.Equal(t, baseline.ReceiptJSON, again.ReceiptJSON)
+	}
+
+	// Case 2: open ID < deferred ID -> outstanding obligation without repair always wins.
+	openFirst := runCase("finding-z", "finding-a", true)
+	require.True(t, openFirst.HoldActive)
+	require.Empty(t, openFirst.Verdict)
+	require.Equal(t, c.AttentionGrouped, openFirst.Decision.Attention)
+	require.Equal(t, "outstanding obligation lacks a current repair", openFirst.Decision.Reason)
+	for i := range 20 {
+		again := runCase("finding-z", "finding-a", i%2 == 0)
+		require.Equal(t, openFirst.Verdict, again.Verdict)
+		require.Equal(t, openFirst.Decision, again.Decision)
+		require.Equal(t, openFirst.HoldReason, again.HoldReason)
+		require.Equal(t, openFirst.DecisionBasisJSON, again.DecisionBasisJSON)
+		require.Equal(t, openFirst.ReceiptJSON, again.ReceiptJSON)
+	}
 }
