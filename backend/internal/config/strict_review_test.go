@@ -15,6 +15,7 @@ func TestStrictFullReviewPilotConfigDefaultsOff(t *testing.T) {
 	t.Setenv(StrictFullReviewEnabledEnv, "")
 	t.Setenv(StrictFullReviewCohortEnv, "")
 	t.Setenv(StrictFullReviewQualificationProfileEnv, "")
+	t.Setenv(StrictFullReviewIncrementalEnv, "")
 
 	cfg, err := Load()
 	if err != nil {
@@ -29,6 +30,9 @@ func TestStrictFullReviewPilotConfigDefaultsOff(t *testing.T) {
 	if cfg.StrictFullReview.QualificationProfile != reviewcontract.QualificationProfileReceiptQualified {
 		t.Fatalf("StrictFullReview.QualificationProfile = %q, want default receipt_qualified", cfg.StrictFullReview.QualificationProfile)
 	}
+	if cfg.StrictFullReview.IncrementalEnabled {
+		t.Fatal("StrictFullReview.IncrementalEnabled = true, want default off")
+	}
 }
 
 func TestStrictFullReviewQualificationProfileIsExplicitAndClosed(t *testing.T) {
@@ -36,6 +40,7 @@ func TestStrictFullReviewQualificationProfileIsExplicitAndClosed(t *testing.T) {
 	t.Setenv(StrictFullReviewEnabledEnv, "on")
 	t.Setenv(StrictFullReviewCohortEnv, "proj-1=owner-v1")
 	t.Setenv(StrictFullReviewQualificationProfileEnv, "structural_only")
+	t.Setenv(StrictFullReviewIncrementalEnv, "on")
 	cfg, err := Load()
 	if err != nil {
 		t.Fatalf("Load() with structural_only profile: %v", err)
@@ -43,9 +48,17 @@ func TestStrictFullReviewQualificationProfileIsExplicitAndClosed(t *testing.T) {
 	if cfg.StrictFullReview.QualificationProfile != reviewcontract.QualificationProfileStructuralOnly {
 		t.Fatalf("qualification profile = %q, want structural_only", cfg.StrictFullReview.QualificationProfile)
 	}
+	if !cfg.StrictFullReview.IncrementalEnabled {
+		t.Fatal("incremental selection = false, want explicit opt-in")
+	}
 	t.Setenv(StrictFullReviewQualificationProfileEnv, "unknown")
 	if _, err := Load(); err == nil {
 		t.Fatal("Load() accepted an unknown qualification profile")
+	}
+	t.Setenv(StrictFullReviewQualificationProfileEnv, "structural_only")
+	t.Setenv(StrictFullReviewIncrementalEnv, "maybe")
+	if _, err := Load(); err == nil {
+		t.Fatal("Load() accepted an invalid incremental toggle")
 	}
 }
 

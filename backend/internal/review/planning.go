@@ -15,6 +15,7 @@ type PlanSelectionInput struct {
 	Run                  domain.ReviewRun
 	Evidence             *domain.ReviewEvidencePlan
 	PolicyHash           string
+	QualificationProfile reviewcontract.QualificationProfile
 	Baseline             *domain.ReviewRun
 	BaselineExpected     bool
 	BaselineLookupFailed bool
@@ -30,8 +31,8 @@ type PlanSelectionInput struct {
 }
 
 // SelectReviewPlan chooses a deterministic review mode. Incremental selection
-// is available to the planner for qualification tests, but production callers
-// keep it disabled until owner-approved evidence qualifies impact selection.
+// remains default-off and production callers enable it only for the explicitly
+// opted-in bounded structural-only cohort.
 func SelectReviewPlan(in PlanSelectionInput) domain.ReviewPlan {
 	plan := domain.ReviewPlan{
 		Version:         1,
@@ -52,6 +53,10 @@ func SelectReviewPlan(in PlanSelectionInput) domain.ReviewPlan {
 	if in.Baseline != nil {
 		plan.BaselineRunID = in.Baseline.ID
 		plan.BaselineSHA = in.Baseline.TargetSHA
+		if in.Baseline.ReviewPlan != nil {
+			plan.BaselineQualificationProfile = reviewcontract.EffectiveQualificationProfile(in.Baseline.ReviewPlan.QualificationProfile)
+			plan.BaselineCoverageOutcome = in.Baseline.ReviewPlan.CoverageOutcome
+		}
 	}
 	if in.Evidence == nil || !in.Evidence.MatchesRun(in.Run) {
 		return fallback("current_evidence_untrusted")
@@ -79,7 +84,7 @@ func SelectReviewPlan(in PlanSelectionInput) domain.ReviewPlan {
 		return fallback("baseline_run_incomplete")
 	}
 	if baseline.ReviewPlan == nil || baseline.EvidencePlan == nil ||
-		baseline.ReviewPlan.CoverageOutcome != domain.ReviewPlanCoverageComplete ||
+		!incrementalBaselineCoverageEligible(*baseline.ReviewPlan, in.QualificationProfile) ||
 		!baseline.EvidencePlan.MatchesRun(*baseline) || !reviewPlanMatchesEvidence(*baseline.ReviewPlan, *baseline.EvidencePlan) {
 		return fallback("baseline_coverage_untrusted")
 	}
@@ -120,6 +125,10 @@ func SelectReviewPlan(in PlanSelectionInput) domain.ReviewPlan {
 	if !in.IncrementalEnabled {
 		return fallback("incremental_selection_disabled")
 	}
+	if reviewcontract.EffectiveQualificationProfile(in.QualificationProfile) != reviewcontract.QualificationProfileStructuralOnly ||
+		reviewcontract.EffectiveQualificationProfile(baseline.ReviewPlan.QualificationProfile) != reviewcontract.QualificationProfileStructuralOnly {
+		return fallback("incremental_profile_not_enabled")
+	}
 	if in.ImpactFallbackReason != "" {
 		return fallback(in.ImpactFallbackReason)
 	}
@@ -136,11 +145,11 @@ func SelectReviewPlan(in PlanSelectionInput) domain.ReviewPlan {
 	return plan
 }
 
-func incrementalBaselineCandidate(current, baseline domain.ReviewRun, policyHash string) bool {
+func incrementalBaselineCandidate(current, baseline domain.ReviewRun, policyHash string, profile reviewcontract.QualificationProfile) bool {
 	if current.EvidencePlan == nil || !current.EvidencePlan.MatchesRun(current) ||
 		(baseline.Status != domain.ReviewRunComplete && baseline.Status != domain.ReviewRunDelivered) || baseline.EvidencePlan == nil ||
 		!baseline.EvidencePlan.MatchesRun(baseline) || baseline.ReviewPlan == nil ||
-		baseline.ReviewPlan.CoverageOutcome != domain.ReviewPlanCoverageComplete ||
+		!incrementalBaselineCoverageEligible(*baseline.ReviewPlan, profile) ||
 		!reviewPlanMatchesEvidence(*baseline.ReviewPlan, *baseline.EvidencePlan) ||
 		baseline.ReviewPlan.PolicyHash != policyHash || baseline.EvidencePlan.BaseSHA != current.EvidencePlan.BaseSHA ||
 		baseline.EvidencePlan.MergeBaseSHA != current.EvidencePlan.MergeBaseSHA {
@@ -150,6 +159,20 @@ func incrementalBaselineCandidate(current, baseline domain.ReviewRun, policyHash
 		strings.EqualFold(current.EvidencePlan.HeadRepository, baseline.EvidencePlan.HeadRepository) &&
 		strings.EqualFold(current.EvidencePlan.WorkspaceRepositoryPath, baseline.EvidencePlan.WorkspaceRepositoryPath) &&
 		current.EvidencePlan.GitlinksSHA256 == baseline.EvidencePlan.GitlinksSHA256
+}
+
+func incrementalBaselineCoverageEligible(plan domain.ReviewPlan, profile reviewcontract.QualificationProfile) bool {
+	if reviewcontract.EffectiveQualificationProfile(plan.QualificationProfile) != reviewcontract.EffectiveQualificationProfile(profile) {
+		return false
+	}
+	switch reviewcontract.EffectiveQualificationProfile(profile) {
+	case reviewcontract.QualificationProfileReceiptQualified:
+		return plan.CoverageOutcome == domain.ReviewPlanCoverageComplete
+	case reviewcontract.QualificationProfileStructuralOnly:
+		return plan.CoverageOutcome == domain.ReviewPlanCoverageDeclared
+	default:
+		return false
+	}
 }
 
 func reviewPlanMatchesEvidence(plan domain.ReviewPlan, evidence domain.ReviewEvidencePlan) bool {

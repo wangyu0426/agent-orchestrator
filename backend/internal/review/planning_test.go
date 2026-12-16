@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+	"github.com/aoagents/agent-orchestrator/backend/internal/reviewcontract"
 )
 
 func TestSelectReviewPlanUsesFullForFirstRunAndGatedFallbackForRework(t *testing.T) {
@@ -28,6 +29,25 @@ func TestSelectReviewPlanUsesFullForFirstRunAndGatedFallbackForRework(t *testing
 	selected := SelectReviewPlan(input)
 	if selected.Mode != domain.ReviewPlanModeIncremental || selected.FallbackReason != "" || selected.Impact == nil || !domain.ValidReviewImpactPlan(*selected.Impact) {
 		t.Fatalf("eligible plan = %+v; want incremental", selected)
+	}
+	if selected.BaselineQualificationProfile != reviewcontract.QualificationProfileStructuralOnly || selected.BaselineCoverageOutcome != domain.ReviewPlanCoverageDeclared {
+		t.Fatalf("incremental baseline provenance = (%q, %q), want structural_only/declared", selected.BaselineQualificationProfile, selected.BaselineCoverageOutcome)
+	}
+
+	input.Baseline.Verdict = domain.VerdictChangesRequested
+	input.Baseline.ReviewPlan.Mode = domain.ReviewPlanModeIncremental
+	if got := SelectReviewPlan(input); got.Mode != domain.ReviewPlanModeIncremental {
+		t.Fatalf("accepted changes-requested incremental baseline = %+v", got)
+	}
+
+	receiptQualified := eligiblePlanInput(current, plannedRun("receipt-baseline", "head-1", "base", "merge-base", "policy-1"))
+	receiptQualified.IncrementalEnabled = true
+	receiptQualified.QualificationProfile = reviewcontract.QualificationProfileReceiptQualified
+	receiptQualified.Baseline.ReviewPlan.QualificationProfile = reviewcontract.QualificationProfileReceiptQualified
+	receiptQualified.Baseline.ReviewPlan.CoverageOutcome = domain.ReviewPlanCoverageComplete
+	receiptQualified.ImpactPlan = testImpactPlan(current, *receiptQualified.Baseline)
+	if got := SelectReviewPlan(receiptQualified); got.Mode != domain.ReviewPlanModeFullFallback || got.FallbackReason != "incremental_profile_not_enabled" {
+		t.Fatalf("receipt-qualified selection = %+v; want structural-only gate", got)
 	}
 }
 
@@ -112,7 +132,7 @@ func eligiblePlanInput(current, baseline domain.ReviewRun) PlanSelectionInput {
 		baselineCopy.ReviewPlan = &plan
 	}
 	return PlanSelectionInput{
-		Run: current, Evidence: current.EvidencePlan, PolicyHash: "policy-1", Baseline: &baselineCopy,
+		Run: current, Evidence: current.EvidencePlan, PolicyHash: "policy-1", QualificationProfile: reviewcontract.QualificationProfileStructuralOnly, Baseline: &baselineCopy,
 		BaselineExpected: true, BaselineIsAncestor: true,
 		ImpactPlan: testImpactPlan(current, baselineCopy),
 	}
@@ -146,7 +166,8 @@ func plannedRun(id, head, base, mergeBase, policy string) domain.ReviewRun {
 	}
 	run.ReviewPlan = &domain.ReviewPlan{
 		Version: 1, Mode: domain.ReviewPlanModeFull, BaseSHA: base, MergeBaseSHA: mergeBase,
-		TargetSHA: head, PolicyHash: policy, CoverageOutcome: domain.ReviewPlanCoverageComplete,
+		TargetSHA: head, PolicyHash: policy, CoverageOutcome: domain.ReviewPlanCoverageDeclared,
+		QualificationProfile: reviewcontract.QualificationProfileStructuralOnly,
 	}
 	return run
 }

@@ -29,6 +29,7 @@ type StrictPilotConfig struct {
 	Enabled              bool
 	Cohort               []StrictCohortEntry
 	QualificationProfile reviewcontract.QualificationProfile
+	IncrementalEnabled   bool
 }
 
 // StrictPilotControl persists owner-controlled enrollment pause/rollback state
@@ -302,7 +303,7 @@ func (p *Pilot) setPaused(ctx context.Context, paused bool, reason string) (Stri
 // configured cohort entry.
 func (p *Pilot) Summary(ctx context.Context) (domain.StrictPilotSummary, error) {
 	out := domain.StrictPilotSummary{
-		IncrementalEnabled: false,
+		IncrementalConfigured: func() bool { return p != nil && p.Config.IncrementalEnabled }(),
 		QualificationProfile: reviewcontract.EffectiveQualificationProfile(func() reviewcontract.QualificationProfile {
 			if p == nil {
 				return ""
@@ -346,6 +347,7 @@ func (p *Pilot) Summary(ctx context.Context) (domain.StrictPilotSummary, error) 
 		out.PauseActor = ctrl.Actor
 		out.UpdatedAt = ctrl.UpdatedAt
 	}
+	out.IncrementalEnabled = p.incrementalSelectionEffective() && !out.EnrollmentPaused
 	for _, entry := range p.Config.Cohort {
 		item := domain.StrictPilotCohortStatus{
 			ProjectID:            entry.ProjectID,
@@ -409,12 +411,12 @@ func (p *Pilot) InspectPR(
 	transportErr error,
 ) domain.StrictReviewStatus {
 	status := domain.StrictReviewStatus{
-		EnrollmentState:      "disabled",
-		EffectiveMode:        "legacy",
-		QualificationProfile: reviewcontract.QualificationProfileReceiptQualified,
-		HoldActive:           holdActive,
-		HoldReason:           holdReason,
-		IncrementalEnabled:   false,
+		EnrollmentState:       "disabled",
+		EffectiveMode:         "legacy",
+		QualificationProfile:  reviewcontract.QualificationProfileReceiptQualified,
+		HoldActive:            holdActive,
+		HoldReason:            holdReason,
+		IncrementalConfigured: p != nil && p.Config.IncrementalEnabled,
 	}
 	if p != nil {
 		status.QualificationProfile = reviewcontract.EffectiveQualificationProfile(p.Config.QualificationProfile)
@@ -536,5 +538,12 @@ func (p *Pilot) InspectPR(
 	}
 	status.EnrollmentState = "enrolled"
 	status.EffectiveMode = "strict_full"
+	status.IncrementalEnabled = p.incrementalSelectionEffective()
 	return status
+}
+
+func (p *Pilot) incrementalSelectionEffective() bool {
+	return p != nil && p.Config.Enabled && len(p.Config.Cohort) > 0 && p.Config.IncrementalEnabled &&
+		reviewcontract.EffectiveQualificationProfile(p.Config.QualificationProfile) == reviewcontract.QualificationProfileStructuralOnly &&
+		p.TrustedReceiptReady && p.ReceiptReadinessError == ""
 }

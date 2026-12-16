@@ -171,18 +171,20 @@ const (
 // inspection responses. CoverageOutcome is updated atomically with the
 // authoritative assessment result; the other fields are immutable for a run.
 type ReviewPlan struct {
-	Version              int                                 `json:"version"`
-	Mode                 ReviewPlanMode                      `json:"mode" enum:"full,incremental,full_fallback"`
-	BaselineRunID        string                              `json:"baselineRunId,omitempty"`
-	BaselineSHA          string                              `json:"baselineSha,omitempty"`
-	BaseSHA              string                              `json:"baseSha"`
-	MergeBaseSHA         string                              `json:"mergeBaseSha"`
-	TargetSHA            string                              `json:"targetSha"`
-	PolicyHash           string                              `json:"policyHash,omitempty"`
-	FallbackReason       string                              `json:"fallbackReason,omitempty"`
-	CoverageOutcome      ReviewPlanCoverageOutcome           `json:"coverageOutcome" enum:"pending,complete,declared,held,unqualified,failed,cancelled"`
-	QualificationProfile reviewcontract.QualificationProfile `json:"qualificationProfile,omitempty" enum:"receipt_qualified,structural_only"`
-	Impact               *ReviewImpactPlan                   `json:"impact,omitempty"`
+	Version                      int                                 `json:"version"`
+	Mode                         ReviewPlanMode                      `json:"mode" enum:"full,incremental,full_fallback"`
+	BaselineRunID                string                              `json:"baselineRunId,omitempty"`
+	BaselineSHA                  string                              `json:"baselineSha,omitempty"`
+	BaselineQualificationProfile reviewcontract.QualificationProfile `json:"baselineQualificationProfile,omitempty" enum:"receipt_qualified,structural_only"`
+	BaselineCoverageOutcome      ReviewPlanCoverageOutcome           `json:"baselineCoverageOutcome,omitempty" enum:"complete,declared"`
+	BaseSHA                      string                              `json:"baseSha"`
+	MergeBaseSHA                 string                              `json:"mergeBaseSha"`
+	TargetSHA                    string                              `json:"targetSha"`
+	PolicyHash                   string                              `json:"policyHash,omitempty"`
+	FallbackReason               string                              `json:"fallbackReason,omitempty"`
+	CoverageOutcome              ReviewPlanCoverageOutcome           `json:"coverageOutcome" enum:"pending,complete,declared,held,unqualified,failed,cancelled"`
+	QualificationProfile         reviewcontract.QualificationProfile `json:"qualificationProfile,omitempty" enum:"receipt_qualified,structural_only"`
+	Impact                       *ReviewImpactPlan                   `json:"impact,omitempty"`
 }
 
 // ReviewRunDiagnostics is a bounded, read-only summary derived from one
@@ -200,6 +202,8 @@ type ReviewRunDiagnostics struct {
 	ExecutionContextMissingReasons []string                            `json:"executionContextMissingReasons"`
 	BaselineRunID                  string                              `json:"baselineRunId,omitempty"`
 	BaselineSHA                    string                              `json:"baselineSha,omitempty"`
+	BaselineQualificationProfile   reviewcontract.QualificationProfile `json:"baselineQualificationProfile,omitempty" enum:"receipt_qualified,structural_only"`
+	BaselineCoverageOutcome        ReviewPlanCoverageOutcome           `json:"baselineCoverageOutcome,omitempty" enum:"complete,declared"`
 	BaseSHA                        string                              `json:"baseSha,omitempty"`
 	MergeBaseSHA                   string                              `json:"mergeBaseSha,omitempty"`
 	ReviewedHeadSHA                string                              `json:"reviewedHeadSha"`
@@ -811,6 +815,7 @@ type StrictReviewStatus struct {
 	RefusalReason             string                              `json:"refusalReason,omitempty"`
 	TrustedReceiptSourceReady bool                                `json:"trustedReceiptSourceReady"`
 	QualificationNote         string                              `json:"qualificationNote,omitempty"`
+	IncrementalConfigured     bool                                `json:"incrementalConfigured"`
 	IncrementalEnabled        bool                                `json:"incrementalEnabled"`
 }
 
@@ -865,6 +870,7 @@ type StrictPilotSummary struct {
 	PauseReason             string                              `json:"pauseReason,omitempty"`
 	PauseActor              string                              `json:"pauseActor,omitempty"`
 	UpdatedAt               *time.Time                          `json:"updatedAt,omitempty"`
+	IncrementalConfigured   bool                                `json:"incrementalConfigured"`
 	IncrementalEnabled      bool                                `json:"incrementalEnabled"`
 	NativeTransportReady    bool                                `json:"nativeTransportReady"`
 	TrustedReceiptReady     bool                                `json:"trustedReceiptReady"`

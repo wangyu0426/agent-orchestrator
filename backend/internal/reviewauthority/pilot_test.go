@@ -271,7 +271,7 @@ func TestStructuralOnlyPilotPinsDeterministicGitHubReceiptRequirements(t *testin
 		RequiredChecks: []string{"ci/test"}, CoverageUnits: []string{"acceptance:AC-1"},
 	}
 	pilot := NewPilot(owner, StrictPilotConfig{Enabled: true, Cohort: cohort,
-		QualificationProfile: reviewcontract.QualificationProfileStructuralOnly}, &memoryPilotControlStore{}, true, false).
+		QualificationProfile: reviewcontract.QualificationProfileStructuralOnly, IncrementalEnabled: true}, &memoryPilotControlStore{}, true, false).
 		WithReceiptReadiness(true, "", []domain.StrictReceiptProducerStatus{producer})
 	if err := pilot.ValidateLaunchReadiness(); err != nil {
 		t.Fatalf("ValidateLaunchReadiness() = %v", err)
@@ -287,8 +287,13 @@ func TestStructuralOnlyPilotPinsDeterministicGitHubReceiptRequirements(t *testin
 		t.Fatalf("deterministic requirements = %+v", selection.RequiredReceiptRequirements)
 	}
 	status := pilot.InspectPR(ctx, "proj-1", prURL, false, "", false, nil)
-	if status.QualificationProfile != reviewcontract.QualificationProfileStructuralOnly || !strings.Contains(status.QualificationNote, "declared") {
+	if status.QualificationProfile != reviewcontract.QualificationProfileStructuralOnly || !strings.Contains(status.QualificationNote, "declared") ||
+		!status.IncrementalConfigured || !status.IncrementalEnabled {
 		t.Fatalf("structural-only PR status = %+v", status)
+	}
+	summary, err := pilot.Summary(ctx)
+	if err != nil || !summary.IncrementalConfigured || !summary.IncrementalEnabled {
+		t.Fatalf("structural-only pilot incremental status = %+v err=%v", summary, err)
 	}
 
 	missing := NewPilot(owner, StrictPilotConfig{Enabled: true, Cohort: cohort,
