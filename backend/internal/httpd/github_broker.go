@@ -19,6 +19,8 @@ import (
 const (
 	maxBrokerRequestBytes   = 8 << 10
 	maxBrokerPRRequestBytes = 128 << 10
+	// A 64 KiB reply body can grow sixfold when JSON-escaped.
+	maxBrokerReplyRequestBytes = 512 << 10
 )
 
 type githubBrokerRequest struct {
@@ -36,6 +38,15 @@ type githubBrokerPRCreateRequest struct {
 	Title      string `json:"title"`
 	Body       string `json:"body,omitempty"`
 	Draft      bool   `json:"draft,omitempty"`
+}
+
+type githubBrokerReviewReplyRequest struct {
+	SessionID   string `json:"session_id"`
+	Host        string `json:"host,omitempty"`
+	Repository  string `json:"repository,omitempty"`
+	PullRequest int    `json:"pull_request"`
+	CommentID   int64  `json:"comment_id"`
+	Body        string `json:"body"`
 }
 
 func mountGitHubBroker(r chi.Router, broker *githubbroker.Broker) {
@@ -139,6 +150,53 @@ func mountGitHubBroker(r chi.Router, broker *githubbroker.Broker) {
 		}
 		envelope.WriteJSON(w, http.StatusOK, resp)
 	})
+
+	r.Post("/internal/github/broker/review-replies", func(w http.ResponseWriter, req *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Pragma", "no-cache")
+		if !localControlRequest(req) {
+			envelope.WriteJSON(w, http.StatusForbidden, map[string]any{
+				"status": "forbidden", "service": daemonmeta.ServiceName,
+			})
+			return
+		}
+		if broker == nil {
+			envelope.WriteJSON(w, http.StatusServiceUnavailable, map[string]any{
+				"error": "github worker review replies are disabled",
+			})
+			return
+		}
+		token, ok := parseBrokerBearerToken(req.Header.Get("Authorization"))
+		if !ok {
+			envelope.WriteJSON(w, http.StatusUnauthorized, map[string]any{
+				"error":  "missing or invalid bearer token",
+				"code":   "GITHUB_BROKER_UNAUTHORIZED",
+				"reason": githubbroker.AuthRejectReasonMissingCredentials,
+			})
+			return
+		}
+		var body githubBrokerReviewReplyRequest
+		dec := json.NewDecoder(io.LimitReader(req.Body, maxBrokerReplyRequestBytes))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&body); err != nil {
+			envelope.WriteJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid review reply request body"})
+			return
+		}
+		resp, err := broker.ReplyToReviewComment(req.Context(), githubbroker.ReviewReplyRequest{
+			SessionID:   domain.SessionID(strings.TrimSpace(body.SessionID)),
+			BrokerToken: token,
+			Host:        strings.TrimSpace(body.Host),
+			Repository:  strings.TrimSpace(body.Repository),
+			PullRequest: body.PullRequest,
+			CommentID:   body.CommentID,
+			Body:        body.Body,
+		})
+		if err != nil {
+			writeBrokerError(w, err)
+			return
+		}
+		envelope.WriteJSON(w, http.StatusOK, resp)
+	})
 }
 
 func decodeBrokerRequest(w http.ResponseWriter, req *http.Request) (githubbroker.IssueRequest, bool) {
@@ -194,7 +252,7 @@ func writeBrokerError(w http.ResponseWriter, err error) {
 		status = http.StatusBadRequest
 	case errors.Is(err, githubbroker.ErrDisabled):
 		status = http.StatusServiceUnavailable
-	case errors.Is(err, githubbroker.ErrForbiddenBranch):
+	case errors.Is(err, githubbroker.ErrForbiddenBranch), errors.Is(err, githubbroker.ErrForbiddenReviewTarget):
 		status = http.StatusForbidden
 	case errors.Is(err, githubbroker.ErrActorMismatch), errors.Is(err, githubbroker.ErrPullRequestMismatch), errors.Is(err, githubbroker.ErrPullRequestConflict):
 		status = http.StatusConflict
@@ -236,6 +294,10 @@ func brokerErrorCode(err error) string {
 		return "GITHUB_BROKER_PERMISSION_GRANT_REQUIRED"
 	case errors.Is(err, githubbroker.ErrForbiddenBranch):
 		return "GITHUB_BROKER_BRANCH_FORBIDDEN"
+	case errors.Is(err, githubbroker.ErrForbiddenReviewTarget):
+		return "GITHUB_BROKER_REVIEW_TARGET_FORBIDDEN"
+	case errors.Is(err, githubbroker.ErrReplyOutcomeUnknown):
+		return "GITHUB_BROKER_REPLY_OUTCOME_UNKNOWN"
 	case errors.Is(err, githubbroker.ErrActorMismatch):
 		return "GITHUB_BROKER_ACTOR_MISMATCH"
 	case errors.Is(err, githubbroker.ErrPullRequestMismatch):

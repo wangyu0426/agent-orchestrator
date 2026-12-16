@@ -293,3 +293,62 @@ func TestMountGitHubBroker_UnauthorizedEnvelopeIncludesSanitizedReason(t *testin
 	})
 	assertUnauthorized("inactive session", "Bearer "+tok, `{"session_id":"sess-http-diag"}`, githubbroker.AuthRejectReasonInactiveSession, tok)
 }
+
+func TestMountGitHubBroker_ReviewReplyRoute(t *testing.T) {
+	provider := &stubTokenMinter{token: "ghs_http_reply_token_1234567890", expiresAt: time.Now().Add(time.Hour)}
+	github := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/wangyu0426/agent-orchestrator/pulls/comments/100":
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": 100, "pull_request_url": "https://api.github.com/repos/wangyu0426/agent-orchestrator/pulls/7"})
+		case "/repos/wangyu0426/agent-orchestrator/pulls/7/comments":
+			_ = json.NewEncoder(w).Encode([]any{})
+		case "/repos/wangyu0426/agent-orchestrator/pulls/7/comments/100/replies":
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": 201, "in_reply_to_id": 100, "user": map[string]any{"login": "yu-ao-worker[bot]"}})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(github.Close)
+	broker, err := githubbroker.New(githubbroker.Config{
+		Provider: provider, AllowedRepos: []string{"wangyu0426/agent-orchestrator"},
+		APIBaseURL: github.URL, PullRequestCreationEnabled: true,
+	})
+	if err != nil {
+		t.Fatalf("githubbroker.New: %v", err)
+	}
+	capability, err := broker.RegisterSession("sess-reply", "proj", []string{"wangyu0426/agent-orchestrator"})
+	if err != nil {
+		t.Fatalf("RegisterSession: %v", err)
+	}
+	broker.SetSessionActiveChecker(func(context.Context, domain.SessionID) (bool, error) { return true, nil })
+	broker.SetSessionPullRequestChecker(func(_ context.Context, _ domain.SessionID, _ domain.ProjectID, _ string, number int) error {
+		if number != 7 {
+			return githubbroker.ErrForbiddenReviewTarget
+		}
+		return nil
+	})
+	r := chi.NewRouter()
+	mountGitHubBroker(r, broker)
+	do := func(body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:4242/internal/github/broker/review-replies", strings.NewReader(body))
+		req.Host = "127.0.0.1:4242"
+		req.Header.Set("Authorization", "Bearer "+capability)
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, req)
+		return rec
+	}
+
+	rec := do(`{"session_id":"sess-reply","pull_request":7,"comment_id":100,"body":"done"}`)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"author":"yu-ao-worker[bot]"`) || strings.Contains(rec.Body.String(), provider.token) {
+		t.Fatalf("reply status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	rec = do(`{"session_id":"sess-reply","pull_request":8,"comment_id":100,"body":"done"}`)
+	if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "GITHUB_BROKER_REVIEW_TARGET_FORBIDDEN") {
+		t.Fatalf("wrong PR status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	// Review verdicts, thread resolution and other fields are not part of this operation.
+	if rec = do(`{"session_id":"sess-reply","pull_request":7,"comment_id":100,"body":"done","event":"APPROVE"}`); rec.Code != http.StatusBadRequest {
+		t.Fatalf("unknown field status=%d body=%s", rec.Code, rec.Body.String())
+	}
+}

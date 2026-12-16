@@ -3,12 +3,14 @@ package daemon
 import (
 	"context"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/config"
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 	"github.com/aoagents/agent-orchestrator/backend/internal/service/githubapp"
 	"github.com/aoagents/agent-orchestrator/backend/internal/service/githubbroker"
 	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite"
@@ -223,5 +225,63 @@ func TestGitHubBrokerWorkerWorkflowWriteUsesDurableProjectAndRepoBindings(t *tes
 	}
 	if scope, err := githubBrokerWorkerPermissionScope(ctx, store, "github.com", recycledSession.ID, "enabled", "attacker/replacement", allowedBindings); err != nil || !scope.ActionsRead || scope.WorkflowsWrite {
 		t.Fatalf("recycled project ID permission scope = %+v, %v; want Actions read without Workflows write", scope, err)
+	}
+}
+
+func TestGitHubBrokerSessionPullRequestRequiresOwningActiveWorker(t *testing.T) {
+	ctx := context.Background()
+	store, err := sqlite.Open(filepath.Join(t.TempDir(), "ao.db"))
+	if err != nil {
+		t.Fatalf("sqlite.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	now := time.Now().UTC()
+	if err := store.UpsertProject(ctx, domain.ProjectRecord{ID: "project-1", RepoOriginURL: "https://github.com/org/repo.git", RegisteredAt: now}); err != nil {
+		t.Fatalf("UpsertProject: %v", err)
+	}
+	newSession := func(kind domain.SessionKind, number int) domain.SessionID {
+		t.Helper()
+		rec, err := store.CreateSession(ctx, domain.SessionRecord{
+			ProjectID: "project-1", Kind: kind,
+			Activity: domain.Activity{State: domain.ActivityIdle, LastActivityAt: now},
+		})
+		if err != nil {
+			t.Fatalf("CreateSession: %v", err)
+		}
+		if err := store.WriteSCMObservation(ctx, domain.PullRequest{
+			URL: fmt.Sprintf("https://github.com/org/repo/pull/%d", number), Number: number, SessionID: rec.ID,
+			Provider: "github", Host: "github.com", Repo: "Org/Repo", UpdatedAt: now,
+		}, nil, nil, nil, nil, ports.ReviewWritePreserve); err != nil {
+			t.Fatalf("WriteSCMObservation: %v", err)
+		}
+		return rec.ID
+	}
+	worker := newSession(domain.KindWorker, 7)
+	other := newSession(domain.KindWorker, 8)
+	orchestrator := newSession(domain.KindOrchestrator, 9)
+
+	check := func(id domain.SessionID, project domain.ProjectID, repository string, number int) error {
+		return githubBrokerSessionPullRequest(ctx, store, "github.com", id, project, repository, number)
+	}
+	if err := check(worker, "project-1", "org/repo", 7); err != nil {
+		t.Fatalf("owned PR: %v", err)
+	}
+	for name, err := range map[string]error{
+		"another session's PR": check(worker, "project-1", "org/repo", 8),
+		"untracked PR":         check(other, "project-1", "org/repo", 99),
+		"orchestrator":         check(orchestrator, "project-1", "org/repo", 9),
+	} {
+		if !errors.Is(err, githubbroker.ErrForbiddenReviewTarget) {
+			t.Errorf("%s: err = %v, want forbidden review target", name, err)
+		}
+	}
+	for name, err := range map[string]error{
+		"wrong repository": check(worker, "project-1", "org/other", 7),
+		"wrong project":    check(worker, "project-2", "org/repo", 7),
+		"unknown session":  check("missing", "project-1", "org/repo", 7),
+	} {
+		if !errors.Is(err, githubbroker.ErrForbiddenRepo) {
+			t.Errorf("%s: err = %v, want forbidden repository", name, err)
+		}
 	}
 }

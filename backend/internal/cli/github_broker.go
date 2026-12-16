@@ -225,6 +225,12 @@ func newGitHubBrokerGHCommand(ctx *commandContext) *cobra.Command {
 				_, _ = fmt.Fprintln(cmd.OutOrStdout(), resp.URL)
 				return nil
 			}
+			if reply, ok, err := parseGHReviewReplyArgs(args, cmd.InOrStdin()); ok {
+				if err != nil {
+					return err
+				}
+				return ctx.runWorkerReviewReply(cmd.Context(), cmd.OutOrStdout(), reply)
+			}
 			if isGHAPIPullRequestCreate(args) {
 				return errors.New("github-broker: direct gh api pull request creation is disabled; use `gh pr create --title ... --body ...` so AO can verify session and Worker App identity")
 			}

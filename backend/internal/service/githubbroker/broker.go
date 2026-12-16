@@ -103,7 +103,8 @@ func (e *AuthRejectionError) Unwrap() error {
 // DefaultWorkerPermissions defines the least-privilege GitHub App permissions
 // minted for worker git push and generic gh/API operations. The durable session
 // policy narrows Actions read to Worker sessions and may add workflows:write for
-// allowlisted projects; PR creation uses a separate daemon-held token.
+// allowlisted projects; PR creation and inline review replies use separate
+// daemon-held tokens.
 // Administrative, Actions write, and organization permissions are excluded.
 var DefaultWorkerPermissions = map[string]string{
 	"contents":      "write",
@@ -152,7 +153,8 @@ type Config struct {
 	// HTTPClient is used for daemon-owned worker PR creation.
 	HTTPClient *http.Client
 	// PullRequestCreationEnabled is set only when the broker is backed by the
-	// distinct Worker App. A shared legacy App must not create worker PRs.
+	// distinct Worker App. A shared legacy App must not create worker PRs or
+	// reply to review comments.
 	PullRequestCreationEnabled bool
 	Logger                     *slog.Logger
 }
@@ -196,9 +198,11 @@ type Broker struct {
 	publicationStateRecorder func(ctx context.Context, id domain.SessionID, state *domain.SessionPublicationBlocked) error
 	publicationStateClearer  func(ctx context.Context, id domain.SessionID, repository, head, base, headSHA string) error
 	localCommitResolver      func(ctx context.Context, id domain.SessionID, repository, branch string) (string, error)
+	pullRequestChecker       SessionPullRequestChecker
 
 	mu         sync.RWMutex
 	createPRMu sync.Mutex
+	replyMu    sync.Mutex
 	grants     map[domain.SessionID]*sessionGrant
 }
 
