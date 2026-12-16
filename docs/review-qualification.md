@@ -133,3 +133,127 @@ For the earlier policy rationale, synthetic replay details, candidate thresholds
 and rollback constraints, see [`review-drift.md`](review-drift.md). The typed
 diagnostic contract and its missingness semantics are documented in
 [`review-assessments.md`](review-assessments.md).
+
+## Reviewer prompt audit and subtractive qualification (#240)
+
+**Assessment date:** 16 December 2026
+
+**Status:** Deterministic prompt and routing checks only. No model-level quality,
+token, delivery, owner-time, or cost result was collected. This audit does not
+authorize reviewer activation, live provider calls, or rollout.
+
+### Cumulative scope
+
+The serial root delivered the following changes before this reviewer slice:
+
+| Slice | Merged change | What this reviewer audit measures |
+| --- | --- | --- |
+| #237 / [PR #241](https://github.com/wangyu0426/agent-orchestrator/pull/241) | Pruned obsolete and duplicated agent guidance. | No reviewer prompt source changed. |
+| #238 / [PR #259](https://github.com/wangyu0426/agent-orchestrator/pull/259) | Simplified worker and orchestrator standing prompts. | No reviewer prompt source changed. |
+| #239 / [PR #266](https://github.com/wangyu0426/agent-orchestrator/pull/266) | Made the daemon own normal automatic review and retry decisions while retaining explicit human review requests. | No reviewer prompt source changed. |
+| #240 | Consolidates common reviewer role, evidence, safety, and authority instructions. | The task and system files for each supported reviewer submission mode below. |
+
+Legacy, strict-aware legacy, native, and mixed-queue compatibility paths remain
+supported. This slice changes prompt composition and idle restoration guidance;
+it does not change plan selection, reducer behavior, admission, or activation.
+
+The reviewer source files were unchanged between the root-start commit
+`a647f3366cca57a07e59bac161217be1d155d8f4` and the #240 base
+`25cbda270029fcc923200ae5e36a89106673cfdd`. The byte comparison therefore
+represents the cumulative reviewer-prompt change from the start of the serial
+root through #240. It does not include the separately measured worker,
+orchestrator, or `AGENTS.md` instructions from the earlier slices.
+
+### Fixed-input byte audit
+
+`backend/internal/review/prompt_audit_test.go` renders five protocol/queue modes
+against full, delta, and full-fallback plans. Its inputs fix the worker/run IDs,
+PR URLs, head SHAs, evidence IDs and paths, policy pin, acceptance snapshot, and
+plan fields. The task-file count matches the launcher's newline handling. The
+system-file count includes the immutable-task-file instruction appended by the
+launcher. Counts are UTF-8 bytes; they are not model tokens.
+
+These rows measure the generated task and system files. When `Notify` sends a
+task to an existing or restored reviewer, it also includes the current
+mode-specific system policy inline before the immutable task-file reference;
+that delivery copy is covered by launcher tests but is excluded from the
+stored-file byte totals. Neither measurement describes the full provider
+conversation context or model token usage.
+
+The delta rows render the existing AO impact plan text for measurement. They do
+not enable incremental review or change full/fallback selection.
+
+Reproduce the candidate rows from `backend/` with:
+
+```sh
+go test -run '^TestReviewPromptFixedInputSizeAudit$' -count=1 -v ./internal/review
+```
+
+The baseline test was run by archiving the root-start commit, copying the audit
+test file into that archive, and running the same command there. This allows the
+same fixed fixture to exercise the pre-change prompt builder. The unchanged
+reviewer sources at #240 base produce the same baseline values.
+
+| Mode | Plan | Task bytes before → after | System bytes before → after | Combined bytes before → after |
+| --- | --- | ---: | ---: | ---: |
+| Legacy | Full | 4,424 → 3,816 (−608) | 1,684 → 2,041 (+357) | 6,108 → 5,857 (−251; 4.1%) |
+| Legacy | Delta | 5,065 → 4,457 (−608) | 1,684 → 2,041 (+357) | 6,749 → 6,498 (−251; 3.7%) |
+| Legacy | Full fallback | 4,459 → 3,851 (−608) | 1,684 → 2,041 (+357) | 6,143 → 5,892 (−251; 4.1%) |
+| Strict-aware legacy | Full | 6,109 → 4,727 (−1,382) | 1,999 → 2,823 (+824) | 8,108 → 7,550 (−558; 6.9%) |
+| Strict-aware legacy | Delta | 6,750 → 5,368 (−1,382) | 1,999 → 2,823 (+824) | 8,749 → 8,191 (−558; 6.4%) |
+| Strict-aware legacy | Full fallback | 6,144 → 4,762 (−1,382) | 1,999 → 2,823 (+824) | 8,143 → 7,585 (−558; 6.9%) |
+| Native | Full | 5,568 → 3,186 (−2,382) | 1,539 → 2,944 (+1,405) | 7,107 → 6,130 (−977; 13.7%) |
+| Native | Delta | 6,209 → 3,827 (−2,382) | 1,539 → 2,944 (+1,405) | 7,748 → 6,771 (−977; 12.6%) |
+| Native | Full fallback | 5,603 → 3,221 (−2,382) | 1,539 → 2,944 (+1,405) | 7,142 → 6,165 (−977; 13.7%) |
+| Mixed legacy | Full | 6,890 → 5,508 (−1,382) | 1,999 → 2,823 (+824) | 8,889 → 8,331 (−558; 6.3%) |
+| Mixed legacy | Delta | 8,172 → 6,790 (−1,382) | 1,999 → 2,823 (+824) | 10,171 → 9,613 (−558; 5.5%) |
+| Mixed legacy | Full fallback | 6,960 → 5,578 (−1,382) | 1,999 → 2,823 (+824) | 8,959 → 8,401 (−558; 6.2%) |
+| Mixed native | Full | 7,476 → 5,094 (−2,382) | 1,539 → 2,944 (+1,405) | 9,015 → 8,038 (−977; 10.8%) |
+| Mixed native | Delta | 8,758 → 6,376 (−2,382) | 1,539 → 2,944 (+1,405) | 10,297 → 9,320 (−977; 9.5%) |
+| Mixed native | Full fallback | 7,546 → 5,164 (−2,382) | 1,539 → 2,944 (+1,405) | 9,085 → 8,108 (−977; 10.8%) |
+
+System bytes increase because shared pinned-evidence and failure-hold rules,
+plus mode-specific strict/native authority, now live in the system role. The
+task file shrinks by more than that addition in every measured mode/plan pair,
+so combined deterministic bytes decrease. This is a byte-count result only: no
+token savings or change in model behavior is inferred from it.
+
+### Bounded paired evaluation proposal
+
+Use the existing `ao-eval-lab` replay/report structure if it has a suitable
+review dataset. The available local `ao-eval-lab` checkout contains no replay
+implementation, and this repository's existing qualification review records no
+comparative review-policy benchmark. Do not add a second evaluator or use the
+worker-task fixtures as review ground truth. If a suitable fixed dataset is not
+available, report the paired evaluation as unavailable rather than creating a
+new cohort or making live calls.
+
+If separately authorized, bound the comparison to at most 12 already-existing,
+sanitized review cases and one baseline/candidate pair per case. Freeze the task,
+reviewed head, evidence, model, effort, prompt context, policy, and acceptance
+rubric across each pair. Use independently adjudicated material findings and
+non-defects where those labels already exist; preserve unknown labels and omit
+unjoinable cases from quality denominators while reporting them. Do not retry,
+add reviewer passes, activate a mode, or publish effects as part of the
+comparison.
+
+Report these outcomes separately:
+
+| Measure | Required evidence | Current result |
+| --- | --- | --- |
+| Deterministic fixtures | Prompt routing, mandatory schema and identity fields, required/advisory finding routing, pinned plan text, and incomplete/untrusted evidence holds. | Covered by the prompt and launcher tests; see verification. |
+| Input/output tokens or quota | Run-attributed counters from both arms, retaining missingness and provenance. | Unavailable; no model call or review-run usage was observed. |
+| Safe delivery success | Correct run/head/policy/plan binding, authorized provider effects, no stale publication, and recoverable failure behavior. | Provider delivery was not exercised. Prompt tests prove rendered instructions only. |
+| Material defect recall and false approvals | Independent head-specific material-defect and non-defect labels, including silent-miss controls. | Unavailable beyond deterministic fixtures' seeded expectations; no reviewer output was evaluated. |
+| Owner interventions and review rounds | Joined review history with decision requests, interruptions, reopens, and all attempts. | Unavailable; no paired review runs were made. |
+| Total cost and time | Worker, reviewer, validation, and owner activity plus elapsed time to verified safe acceptance. | Unavailable; no paired review runs were made. |
+
+| Evidence class | Result |
+| --- | --- |
+| Deterministic fixture outcomes | The fixed prompt audit and mode/plan routing assertions pass; rendered task-plus-system byte totals decrease as shown above. |
+| Actual observations | None. No model calls, provider delivery, paired review runs, owner activity, or cost/time observations were made. |
+| Hypothesis | Fewer prompt bytes may reduce input usage, but tokenization and model behavior are unmeasured. |
+
+Keep these evidence classes separate in any future report. The existing
+CI/manual merge gates and strict admission policy remain authoritative; the byte
+result does not qualify a model or authorize rollout.
