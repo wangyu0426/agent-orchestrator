@@ -22,11 +22,12 @@ being listed in the contract layer does not make their prose drift-proof.
 | Document                                                    | Covers                                                                       |
 | ----------------------------------------------------------- | ---------------------------------------------------------------------------- |
 | [README.md](../README.md)                                   | Product overview, install, quickstart, top-level doc index.                  |
-| [CONTRIBUTING.md](../CONTRIBUTING.md)                       | How to pick up work, claim issues, and open PRs.                             |
+| [CONTRIBUTING.md](../CONTRIBUTING.md)                       | Issue intake, approvals, scoped local checks, remote CI evidence, and delivery/review policy. |
 | [docs/README.md](README.md)                                 | Index of the repository's architecture and reference docs.                   |
 | [docs/architecture.md](architecture.md)                     | Backend mental model, lifecycle, persistence/CDC, status derivation.         |
 | [docs/backend-code-structure.md](backend-code-structure.md) | Package ownership rules for the Go backend.                                  |
 | [docs/development.md](development.md)                       | Prerequisites, build, test, and troubleshooting for local development.       |
+| [docs/agent-guidance-audit.md](agent-guidance-audit.md)       | Baseline inventory and reusable format for audits of always-loaded agent guidance. |
 | [docs/STATUS.md](STATUS.md)                                 | What ships on `main` today and what is in flight.                            |
 | [docs/documentation-coverage.md](documentation-coverage.md) | Public-manual coverage, release baseline, and unverified hands-on paths.     |
 | [docs/adr/](adr/)                                           | Architecture decision records: why a boundary exists, not just what it is.   |
@@ -54,24 +55,45 @@ records those limits and any post-release differences.
 | `backend/internal/httpd/apispec/openapi.yaml`                          | Daemon HTTP API: routes, request/response shapes, errors                | `backend/internal/httpd/controllers/dto.go` + `backend/internal/httpd/apispec/specgen/build.go` via `npm run api:spec` | `TestBuild_MatchesEmbedded` (embedded spec matches generator output) and `TestRouteSpecParity` (every registered route is in the spec) in `go test ./internal/httpd/...` |
 | `frontend/src/api/schema.ts`                                           | Typed client the frontend uses to talk to the daemon                    | `openapi.yaml` via `npm run api:ts`                                                                                    | `codegen-drift` job in `.github/workflows/go.yml` regenerates and fails on `git diff`                                                                                    |
 | `backend/internal/storage/sqlite/gen/`                                 | Query/DTO code for SQLite storage                                       | `backend/internal/storage/sqlite/queries/*` + migrations via `npm run sqlc`                                            | `codegen-drift` job in `.github/workflows/go.yml`                                                                                                                        |
-| [AGENTS.md](../AGENTS.md)                                              | Agent operating contract: repo layout, commands, hard rules, PR hygiene | Hand-written; `CLAUDE.md` is a pointer to it                                                                           | Not machine-checked. The hard rules it names are enforced by tests (for example loopback-only routing, status derivation) rather than by a doc gate.                     |
+| [AGENTS.md](../AGENTS.md)                                              | Concise repository agent contract: architecture boundaries, hard rules, and links to detailed procedures | Hand-written; `CLAUDE.md` is a pointer to it | Not machine-checked. The hard rules it names are enforced by tests (for example loopback-only routing, status derivation) rather than by a doc gate. |
 | `backend/internal/skillassets/using-ao/`                               | The `ao` CLI catalog installed into agent workspaces                    | Hand-written Markdown with YAML frontmatter, embedded in the binary                                                    | `TestEmbeddedSkillFrontmatterIsValidYAML` and sibling tests in `backend/internal/skillassets`                                                                            |
 | `MobileAPIVersion` in `backend/internal/httpd/controllers/identity.go` | Contract version negotiated by the mobile client                        | Go constant                                                                                                            | Bump rule documented in the constant's comment and `docs/adr/0003-unauthenticated-identity-probe.md`                                                                     |
 | `ao <command> --help`                                                  | Authoritative flag list for every CLI command                           | Cobra command definitions in `backend/internal/cli/`                                                                   | Table tests in `backend/internal/cli/*_test.go`                                                                                                                          |
 
 The CLI's hand-mirrored DTOs (`backend/internal/cli/`) are a deliberate manual
 boundary: they are not generated from `openapi.yaml`, and wire compatibility is
-covered by tests rather than a generator. See "API contract changes" in
-[AGENTS.md](../AGENTS.md).
+covered by tests rather than a generator. See [HTTP API contract](#http-api-contract).
+
+## HTTP API contract
+
+The daemon API is code-first. Change its source and regenerate the checked-in
+contracts together:
+
+- Edit request/response DTOs in
+  `backend/internal/httpd/controllers/dto.go` and operation registrations in
+  `backend/internal/httpd/apispec/specgen/build.go`. Add a `schemaNames` entry
+  for each new named type.
+- Run `npm run api` from the repository root. It runs `npm run api:spec` (Go
+  generation under `backend/internal/httpd/apispec/`) followed by
+  `npm run api:ts` (`openapi-typescript` from the generated spec).
+- Commit `backend/internal/httpd/apispec/openapi.yaml` and
+  `frontend/src/api/schema.ts` with the Go changes.
+- Verify with `cd backend && go test ./internal/httpd/...`. These tests check
+  generator drift and route/spec parity, but not `schema.ts`; the
+  `codegen-drift` job in `.github/workflows/go.yml` regenerates the TypeScript
+  client and fails if it differs.
+
+Do not hand-edit generated contracts. The CLI's manually mirrored DTOs are a
+separate compatibility boundary covered by wire tests.
 
 ## How to keep the layers in sync
 
-- **Changing the daemon API**: edit `dto.go` and `build.go`, run `npm run api`,
-  commit `openapi.yaml` and `schema.ts` with the Go change. CI fails otherwise.
+- **Changing the daemon API**: follow [HTTP API contract](#http-api-contract).
 - **Changing storage**: edit queries or add a migration, run `npm run sqlc`,
   commit `gen/`. Never hand-edit `gen/` or already-merged migrations.
-- **Changing a hard rule or boundary**: update `AGENTS.md` in the same PR, and
-  add an ADR under `docs/adr/` when the rule is a decision that needs rationale.
+- **Changing a technical hard rule or boundary**: update `AGENTS.md` in the same
+  PR, and add an ADR under `docs/adr/` when the rule is a decision that needs
+  rationale. Change contributor delivery or review policy in `CONTRIBUTING.md`.
 - **Changing `ao` CLI behavior**: update the command, its table test, and the
   matching page under `backend/internal/skillassets/using-ao/commands/`.
 - **Changing prose only**: fine, but if the prose describes a contract artifact,
@@ -83,6 +105,7 @@ covered by tests rather than a generator. See "API contract changes" in
   `frontend/src/docs/content/`).
 - A contributor needs it to change the code: `docs/`, and add a row to
   [docs/README.md](README.md).
-- An agent needs it to operate safely in the repo: `AGENTS.md`.
+- An agent needs repository boundaries: `AGENTS.md`; issue, delivery, and review
+  policy: `CONTRIBUTING.md`.
 - An agent needs it to use the `ao` CLI at runtime: `backend/internal/skillassets/using-ao/`.
 - It is a decision with trade-offs: `docs/adr/`.

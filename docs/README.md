@@ -25,9 +25,10 @@ in [gemini-cli.md](gemini-cli.md).
 
 | Doc                                                    | What it covers                                                                                                        |
 | ------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------- |
+| [agent-guidance-audit.md](agent-guidance-audit.md) | Before/after inventory and reusable audit format for always-loaded agent guidance. |
 | [configuration.md](configuration.md) | Human and agent configuration handbook: daemon, projects, role routing, identity, review and dependency roots. |
-| [documentation-map.md](documentation-map.md)           | Human-facing docs vs the machine-readable contract layer, source of truth per concern, and the CI gates that hold it. |
 | [documentation-coverage.md](documentation-coverage.md) | Stable-release baseline, covered user paths, and hands-on verification still needed. |
+| [documentation-map.md](documentation-map.md) | Human-facing docs vs the machine-readable contract layer, source of truth per concern, and the CI gates that hold it. |
 | [Public manual sources](../frontend/src/docs/content/index.mdx) | Existing user guides, configuration, capability catalog, CLI reference, and mobile access pages. |
 | [architecture.md](architecture.md)                     | Current backend model, package layout, status derivation, persistence/CDC, and load-bearing rules.                    |
 | [dependency-graph-api.md](dependency-graph-api.md) | Project-scoped resolver graph API, snapshot freshness, bounds, and dashboard gateway contract. |

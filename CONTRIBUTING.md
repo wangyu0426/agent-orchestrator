@@ -23,7 +23,9 @@ Use Discord for questions and the weekly contributor call.
 
 ## Quick start
 
-1. Read [AGENTS.md](AGENTS.md) for setup, commands, and PR requirements.
+1. Read [AGENTS.md](AGENTS.md) for repository boundaries,
+   [docs/development.md](docs/development.md) for setup and commands, and this
+   guide for issue and PR policy.
 2. Pick an unclaimed `bug` from [open issues](https://github.com/OrchestratorInc/agent-orchestrator/issues). Check assignees, comments, and linked PRs first.
 3. Comment `I'd like to work on this` before starting.
 4. Open a PR with `Fixes #123` and describe how you checked the change.
@@ -70,39 +72,95 @@ Review the draft and attachments before submitting. A clear observation is usefu
 ### Pull requests
 
 New PRs are prefilled from [`.github/pull_request_template.md`](.github/pull_request_template.md).
-Also follow **PR hygiene** in [AGENTS.md](AGENTS.md): branch from `main`, one issue per PR, conventional commits, explain intentional omissions, and keep CI green for the area you touched.
+Use the [PR description skill](.agents/skills/pr-description/SKILL.md) for the
+verified change-count header and before/after evidence. Keep one issue per PR,
+branch from `main`, use a conventional commit, and explain intentional omissions.
+See [Delivery, review, and engineering memory](#delivery-review-and-engineering-memory)
+for scope, review, and readiness policy.
 
-The AO Cloud control plane (the hosted service behind Cloud Agents) is not in this repository and does not take outside contributions. Changes to the desktop's cloud features, the CLI, and the cloud contract in `contracts/cloud/` are welcome here.
+The AO Cloud control plane (the hosted service behind Cloud Agents) is not in this
+repository and does not take outside contributions. Changes to the desktop's
+cloud features, the CLI, and the cloud contract in `contracts/cloud/` are welcome here.
 
 ### CI lanes
 
 `.github/workflows/ci.yml` runs on every PR. Its `changes` job reads the PR's
 files and starts only the lanes those files can affect; the rules live in
-`scripts/ci-lanes.mjs`. `ci-ok` passes when every lane that started passes, so
-it is the one check to watch. A change to a workflow or to the lane rules starts
-every Linux lane, and a push to `main` runs every lane in full.
+`scripts/ci-lanes.mjs`. `ci-ok` aggregates the lanes that started. Confirm it and
+every check currently required by branch protection on the PR. Workflow or lane
+rule changes start every Linux lane; pushes to `main` run all lanes in full.
 
-On a PR, vitest runs the tests related to the changed frontend files plus the
-files listed in `frontend/scripts/ci-vitest-always-run.txt`. Add a test to that
-list when it reads source files from disk instead of importing them.
+On a PR, vitest runs tests related to changed frontend files plus the files
+listed in `frontend/scripts/ci-vitest-always-run.txt`. Add a test to that list
+when it reads source files from disk instead of importing them.
 
 Draft and stacked PRs run no lanes. Marking a PR ready, or retargeting a stacked
 PR to `main`, starts them. Editing a PR's title or body starts nothing. A PR
 from a fork that targets another branch fails `ci-ok`: target `main` and push
 again.
 
+### Local and remote verification
+
+Run local checks that cover the changed behavior, affected contracts, and risks.
+Start with the narrowest relevant check, then run broader suites when an issue's
+acceptance criteria, a repository contract, cross-package effects, or a
+security, lifecycle, storage, or release boundary requires them. Path-based lane
+selection does not waive explicit acceptance tests or manual product checks.
+
+Do not repeat unrelated CI lanes locally just because they exist. Before
+handoff, inspect the PR's selected lanes and required branch-protection checks
+on GitHub; confirm every required check passes and report the local commands,
+results, and any environment-limited remote validation accurately. A remotely
+run native job is not a local pass. Do not run publishing or production
+deployment as validation.
+
 ### Native CI coverage
 
-Ready PRs targeting `main` run the Linux suites. Ask a maintainer to add
-`ci:macos` for macOS helpers, updater or packaging changes, or `ci:full` for
-Windows paths, process handling, or other cross-platform changes. `ci:full`
-also enables the frontend macOS jobs. Changes to the macOS helpers under
-`frontend/native/`, their build scripts, or the DMG assets start the macOS jobs
-without a label.
+A ready PR targeting `main` runs the Linux lanes selected by its changed files.
+Ask a maintainer to add `ci:macos` for macOS helpers, updater or packaging
+changes, or `ci:full` for Windows paths, process handling, or other
+cross-platform changes. `ci:full` also enables the frontend macOS jobs. Changes
+to the macOS helpers under `frontend/native/`, their build scripts, or the DMG
+assets start the macOS jobs without a label.
 
 Label changes alone do not restart CI. CI reads the labels when it runs, so
 push again or re-run the latest CI run after changing them. Main pushes retain
 full native coverage.
+
+### Delivery, review, and engineering memory
+
+Deliver one independently reviewable PR per issue, based on `main`. Avoid
+cross-PR blockers for unrelated work; sequence genuine technical dependencies
+so each delivered slice remains correct. Once core acceptance and applicable
+local checks pass, mark the PR ready without waiting for unrelated work,
+optional screenshots, extra verification, or non-core polish. Required remote
+checks still gate merge; ready does not mean merged or that every CI lane ran.
+
+Review the delivered slice. Request changes only for a concrete material defect,
+an explicit acceptance failure, or a required check failure. Routine cleanup,
+preferences, optional coverage, and proposed memory rules remain advisory. Do not
+hold a PR in draft or stop unrelated work for advisory findings. Record advisory
+findings without changing automated review gates, dispatch authority, or session
+state. Changes to automated review behavior need a separately scoped task and
+verification.
+
+Report actual local test results, required remote check status, environment
+gaps, and linked follow-ups. Defer only non-core work; never defer essential
+correctness, security, or explicit acceptance evidence. If blocked, hand off a
+reproducible state with the PR URL, head SHA, delivered scope, checks, gaps, and
+follow-ups.
+
+For recurring or high-impact failures, propose a compact, scoped engineering
+rule with its rationale, issue/PR/test/contract evidence (or owner decision),
+and verification method. Prefer executable regressions where useful. Submit
+memory changes separately for owner review; do not change rules, merge, or
+expand scope automatically. Keep instructions current and compact, with no
+credentials or private context, and do not package developer-only files.
+
+For AO-managed issue authoring and worker/reviewer handoffs, follow the target
+task's scoped contract. Do not change automated lifecycle or dispatch behavior
+just to document this policy; implement runtime changes in a separately scoped
+task with verification.
 
 ### Weekly contributor call
 
