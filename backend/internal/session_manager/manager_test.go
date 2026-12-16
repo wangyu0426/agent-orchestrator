@@ -6459,12 +6459,12 @@ func TestSpawnWorker_IncludesReviewCIAndPlanningInstructions(t *testing.T) {
 
 	systemPrompt := agent.lastLaunch.SystemPrompt
 	for _, want := range []string{
-		"## Review, CI, and Task Planning",
-		"mark every thread you fixed as resolved",
-		"multiple PRs/MRs with CI failures or review comments",
-		"decide the order based on blockers, stack order, failing scope, and user priority",
+		"## Task Planning and Help",
+		"resolve fixed threads when supported",
+		"If multiple owned PRs need CI or review follow-up",
+		"order them by blockers, stack order, failing scope, and user priority",
 		"Do not use the agent runtime's built-in subagent or task-delegation tools",
-		"For complex tasks, write a short implementation plan before editing",
+		"For complex tasks, write a short plan before editing",
 	} {
 		if !strings.Contains(systemPrompt, want) {
 			t.Fatalf("worker system prompt missing %q:\n%s", want, systemPrompt)
@@ -6669,16 +6669,14 @@ func TestSpawnOrchestrator_UsesCoordinatorPrompt(t *testing.T) {
 	systemPrompt := agent.lastLaunch.SystemPrompt
 	for _, want := range []string{
 		"You are the human-facing orchestrator for project mer",
-		`ao spawn --project mer --name "<label>" --prompt "<clear worker task>"`,
-		"Before running `ao spawn`, count the `--name` label yourself",
+		"For someone else's PR, spawn one normal worker session solely for review",
 		"coordination-only by default",
-		"always spawn or redirect a worker session",
-		"Never edit source files, resolve merge conflicts, run implementation-focused changes",
-		"spawn or redirect a worker session instead of doing the work yourself",
-		"Use `ao send` for session communication",
-		"`ao session ls --project mer`",
-		"`ao session get <worker-session-id>`",
-		"Delegate implementation, fixes, tests, and PR ownership to worker sessions",
+		"Delegate implementation, tests, PR updates, and merge-conflict resolution to worker sessions",
+		"do not edit source, make implementation changes, commit, push, or open PRs here",
+		"ask for confirmation and prefer a worker",
+		"Use `ao send --session <worker-session-id> --message",
+		"Check active sessions before spawning to avoid duplicate work",
+		"Never claim a PR into the orchestrator session",
 		filepath.ToSlash(filepath.Join("skills", "using-ao", "SKILL.md")),
 		"Orchestrator desktop Browser panel",
 		"agent.browsers.get(\"iab\")",
