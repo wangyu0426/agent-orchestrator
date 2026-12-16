@@ -554,8 +554,6 @@ func writePreparedReviewResult(ctx context.Context, tx *sql.Tx, q *gen.Queries, 
 	outcome := domain.ReviewPlanCoverageUnqualified
 	if p.HoldActive {
 		outcome = domain.ReviewPlanCoverageHeld
-	} else if verdict == domain.VerdictApproved || verdict == domain.VerdictChangesRequested {
-		outcome = domain.ReviewPlanCoverageComplete
 	}
 	if err := persistReviewPlanOutcomeTx(ctx, tx, run, outcome); err != nil {
 		return err

@@ -598,7 +598,7 @@ func prepare(current Ledger, in CommitInput, usage Usage) (Prepared, error) {
 	}
 	if prepared.HoldActive {
 		prepared.Status, prepared.Verdict = "held", ""
-	} else {
+	} else if in.Full != nil {
 		prepared.VerifiedCoverageRevision = in.CoverageRevision
 		prepared.VerifiedCoverageHeadSHA = in.Run.TargetSHA
 	}

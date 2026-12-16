@@ -1,6 +1,7 @@
 package sqlite
 
 import (
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -555,8 +556,53 @@ func TestMigrateVerifiedCoverageHeadBackfillAndFailClosed(t *testing.T) {
 	headB := strings.Repeat("b", 40)
 	base := strings.Repeat("1", 40)
 
-	// PR 1: accepted coverage_revision=1 at headA, followed by a held run at headB
+	if _, err := db.Exec(`INSERT INTO projects (id, path, repo_origin_url, display_name, registered_at, config, kind)
+		VALUES ('proj-mig', '/tmp/proj-mig', 'https://github.com/acme/repo.git', 'Mig', '2026-12-15T00:00:00Z', '{}', 'single_repo')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO sessions (id, project_id, num, kind, harness, activity_last_at, branch, workspace_path, created_at, updated_at)
+		VALUES ('sess-mig', 'proj-mig', 1, 'worker', 'fake', '2026-12-15T00:00:00Z', 'ao/mig/1', '/tmp/ws', '2026-12-15T00:00:00Z', '2026-12-15T00:00:00Z')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO review (id, session_id, project_id, harness, pr_url, created_at, updated_at)
+		VALUES ('rev-mig', 'sess-mig', 'proj-mig', 'codex', 'https://github.com/acme/repo/pull/1', '2026-12-15T00:00:00Z', '2026-12-15T00:00:00Z')`); err != nil {
+		t.Fatal(err)
+	}
+
+	qualifiedEvidence := func(planDigest, outcome string) string {
+		if outcome != "" {
+			return fmt.Sprintf(`{"strictPlanDigest":%q,"reviewPlan":{"coverageOutcome":%q}}`, planDigest, outcome)
+		}
+		return fmt.Sprintf(`{"strictPlanDigest":%q}`, planDigest)
+	}
+	qualifiedBasis := func(planDigest, policyDigest, verdict string) string {
+		return fmt.Sprintf(`{"Authority":{"planDigest":%q},"Record":{"Scope":"full","QualificationVersion":1,"QualificationDigest":"qual-digest","PolicyDigest":%q,"VerifiedCoverage":["component:review-ledger"],"HoldReasons":null},"Decision":{"Verdict":%q}}`,
+			planDigest, policyDigest, verdict)
+	}
+	insertRun := func(id, prURL, sha, status, verdict, evidenceJSON string) {
+		t.Helper()
+		if _, err := db.Exec(`INSERT INTO review_run (id, review_id, session_id, harness, pr_url, target_sha, status, verdict, review_evidence_json, created_at)
+			VALUES (?, 'rev-mig', 'sess-mig', 'codex', ?, ?, ?, ?, ?, '2026-12-15T00:00:00Z')`,
+			id, prURL, sha, status, verdict, evidenceJSON); err != nil {
+			t.Fatal(err)
+		}
+	}
+	insertTransition := func(tid string, pr int, rev int64, runID, headSHA, planDigest, policyDigest string, covRev int64, basisJSON string) {
+		t.Helper()
+		if _, err := db.Exec(`INSERT INTO pr_review_finding_transition (
+			transition_id, provider, host, repository, pr_number, ledger_revision, ordinal,
+			finding_id, transition, run_id, head_sha, policy_digest, coverage_revision, plan_digest,
+			from_state, to_state, decision_basis_json
+		) VALUES (?, 'github', 'github.com', 'acme/repo', ?, ?, 0, '', 'assessment', ?, ?, ?, ?, ?, '', 'accepted', ?)`,
+			tid, pr, rev, runID, headSHA, policyDigest, covRev, planDigest, basisJSON); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// PR 1: qualified full accepted coverage_revision=1 at headA, followed by a held run at headB
 	// (so target_sha became headB while coverage_revision stayed 1).
+	insertRun("run-1a", "https://github.com/acme/repo/pull/1", headA, "complete", "approved", qualifiedEvidence("plan-a", "complete"))
+	insertRun("run-1b", "https://github.com/acme/repo/pull/1", headB, "cancelled", "", qualifiedEvidence("plan-b", "held"))
 	if _, err := db.Exec(`INSERT INTO pr_review_finding_ledger (
 		provider, host, repository, pr_number, revision, base_sha, target_sha,
 		policy_owner_id, policy_revision, policy_digest, coverage_revision, plan_digest, hold_active, hold_reason
@@ -574,8 +620,10 @@ func TestMigrateVerifiedCoverageHeadBackfillAndFailClosed(t *testing.T) {
 		base, headA, base, headB); err != nil {
 		t.Fatal(err)
 	}
+	insertTransition("tr-1a", 1, 1, "run-1a", headA, "plan-a", "p1", 1, qualifiedBasis("plan-a", "p1", "approved"))
 
 	// PR 2: held submission that previously wrote coverage_revision=1 without an accepted submission -> must fail closed ('').
+	insertRun("run-2a", "https://github.com/acme/repo/pull/2", headA, "complete", "", "")
 	if _, err := db.Exec(`INSERT INTO pr_review_finding_ledger (
 		provider, host, repository, pr_number, revision, base_sha, target_sha,
 		policy_owner_id, policy_revision, policy_digest, coverage_revision, plan_digest, hold_active, hold_reason
@@ -601,6 +649,49 @@ func TestMigrateVerifiedCoverageHeadBackfillAndFailClosed(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// PR 4: historical unqualified (non-full Prepare) accepted submission with coverage_revision=1 -> must fail closed ('').
+	insertRun("run-4a", "https://github.com/acme/repo/pull/4", headA, "complete", "approved", `{"fullEvidence":{"targetSha":"`+headA+`"}}`)
+	if _, err := db.Exec(`INSERT INTO pr_review_finding_ledger (
+		provider, host, repository, pr_number, revision, base_sha, target_sha,
+		policy_owner_id, policy_revision, policy_digest, coverage_revision, plan_digest, hold_active, hold_reason
+	) VALUES ('github', 'github.com', 'acme/repo', 4, 1, ?, ?, 'owner', 'r1', 'p1', 1, 'plan-4', 0, '')`,
+		base, headA); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO pr_review_finding_submission (
+		run_id, provider, host, repository, pr_number, base_sha, target_sha,
+		policy_owner_id, policy_revision, policy_digest, coverage_revision, plan_digest,
+		expected_revision, ledger_revision, request_digest, result_status, result_verdict, assessment_json, receipt_json
+	) VALUES ('run-4a', 'github', 'github.com', 'acme/repo', 4, ?, ?, 'owner', 'r1', 'p1', 1, 'plan-4', 0, 1, 'dig-4a', 'accepted', 'approved', '{}', '{}')`,
+		base, headA); err != nil {
+		t.Fatal(err)
+	}
+	insertTransition("tr-4a", 4, 1, "run-4a", headA, "plan-4", "p1", 1, `{"basis":"unqualified prepare"}`)
+
+	// PR 5: qualified submission at headA (rev 1) followed by an unqualified accepted submission at headB (rev 2, same coverage_revision=1)
+	// -> must select qualified headA, never unqualified headB.
+	insertRun("run-5a", "https://github.com/acme/repo/pull/5", headA, "complete", "changes_requested", qualifiedEvidence("plan-5a", ""))
+	insertRun("run-5b", "https://github.com/acme/repo/pull/5", headB, "complete", "approved", `{"reviewPlan":{"coverageOutcome":"complete"}}`)
+	if _, err := db.Exec(`INSERT INTO pr_review_finding_ledger (
+		provider, host, repository, pr_number, revision, base_sha, target_sha,
+		policy_owner_id, policy_revision, policy_digest, coverage_revision, plan_digest, hold_active, hold_reason
+	) VALUES ('github', 'github.com', 'acme/repo', 5, 2, ?, ?, 'owner', 'r1', 'p1', 1, 'plan-5b', 0, '')`,
+		base, headB); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO pr_review_finding_submission (
+		run_id, provider, host, repository, pr_number, base_sha, target_sha,
+		policy_owner_id, policy_revision, policy_digest, coverage_revision, plan_digest,
+		expected_revision, ledger_revision, request_digest, result_status, result_verdict, assessment_json, receipt_json
+	) VALUES
+		('run-5a', 'github', 'github.com', 'acme/repo', 5, ?, ?, 'owner', 'r1', 'p1', 1, 'plan-5a', 0, 1, 'dig-5a', 'accepted', 'changes_requested', '{}', '{}'),
+		('run-5b', 'github', 'github.com', 'acme/repo', 5, ?, ?, 'owner', 'r1', 'p1', 1, 'plan-5b', 1, 2, 'dig-5b', 'accepted', 'approved', '{}', '{}')`,
+		base, headA, base, headB); err != nil {
+		t.Fatal(err)
+	}
+	insertTransition("tr-5a", 5, 1, "run-5a", headA, "plan-5a", "p1", 1, qualifiedBasis("plan-5a", "p1", "changes_requested"))
+	insertTransition("tr-5b", 5, 2, "run-5b", headB, "plan-5b", "p1", 1, `{"basis":"unqualified prepare"}`)
+
 	if err := migrate(db); err != nil {
 		t.Fatalf("migrate verified_coverage_head_sha: %v", err)
 	}
@@ -621,4 +712,6 @@ func TestMigrateVerifiedCoverageHeadBackfillAndFailClosed(t *testing.T) {
 	checkRow(1, headB, headA, 1)
 	checkRow(2, headA, "", 1)
 	checkRow(3, headA, "", 0)
+	checkRow(4, headA, "", 1)
+	checkRow(5, headB, headA, 1)
 }

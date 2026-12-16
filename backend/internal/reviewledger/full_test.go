@@ -431,6 +431,85 @@ func TestFullRegressionRequiresCoveredBaseline(t *testing.T) {
 	require.Empty(t, p.Decision.Feedback)
 }
 
+func TestPrepareUnqualifiedAcceptedDoesNotAdvanceVerifiedCoverage(t *testing.T) {
+	// 1. Fresh ledger: an accepted non-full Prepare() submission must leave
+	// VerifiedCoverageRevision = 0 and VerifiedCoverageHeadSHA = "".
+	policy := ledgerTestPolicy()
+	repairHeadA := strings.Repeat("a", 40)
+	authA, runA := ledgerTestRun(policy, "run-unqualified-a", repairHeadA)
+	aA := ledgerTestAssessment(t, authA)
+	aA.Findings = []c.Finding{ledgerTestFinding()}
+	inA := ledgerTestInput(t, authA, runA, aA, "changes_requested", 0, 1)
+	prepA, err := Prepare(Ledger{}, inA)
+	require.NoError(t, err)
+	require.False(t, prepA.HoldActive)
+	require.Equal(t, "accepted", prepA.Status)
+	require.Equal(t, int64(0), prepA.VerifiedCoverageRevision)
+	require.Empty(t, prepA.VerifiedCoverageHeadSHA)
+
+	// A subsequent full review with a regression comparing against that unqualified
+	// head must fail closed and refuse ordinary bounded repair authority.
+	ledgerAfterUnqualified := Ledger{
+		Revision:                prepA.NextRevision,
+		TargetSHA:               prepA.TargetSHA,
+		CoverageRevision:        prepA.VerifiedCoverageRevision,
+		VerifiedCoverageHeadSHA: prepA.VerifiedCoverageHeadSHA,
+		PolicyOwnerID:           prepA.PolicyOwnerID,
+		PolicyRevision:          prepA.PolicyRevision,
+		PolicyDigest:            prepA.PolicyDigest,
+		PlanDigest:              prepA.PlanDigest,
+	}
+	regIn := fullFixture(t, true)
+	regIn.Run.TargetSHA = strings.Repeat("c", 40)
+	regIn.Run.EvidencePlan.RunID, regIn.Run.EvidencePlan.TargetSHA = regIn.Run.ID, regIn.Run.TargetSHA
+	regIn.Authority.RunID, regIn.Authority.TargetSHA = regIn.Run.ID, regIn.Run.TargetSHA
+	regIn.Assessment.RunID, regIn.Assessment.TargetSHA = regIn.Run.ID, regIn.Run.TargetSHA
+	regIn.LatestHeadSHA = regIn.Run.TargetSHA
+	for i := range regIn.Assessment.Evidence {
+		regIn.Assessment.Evidence[i].HeadSHA = regIn.Run.TargetSHA
+	}
+	rf := &regIn.Assessment.Findings[0]
+	rf.RuleID, rf.Obligation, rf.AcceptanceClauseID = c.RuleRegression, c.ObligationContract, ""
+	regIn.Authority.Policy.RepairBoundaries[0].RuleIDs = []c.RuleID{c.RuleRegression}
+	regIn.Authority.Policy.PerPRAllowances = c.Allowances{}
+	rf.RepairAuthorization, rf.EvidenceStrength = c.RepairBounded, c.EvidencePairedRegression
+	rf.Comparison = &c.ComparisonEvidence{
+		Kind: c.ComparisonStaticPair, BaselineSHA: repairHeadA, TargetSHA: regIn.Run.TargetSHA,
+		InputSHA256: c.TextDigest("in"), FixtureSHA256: c.TextDigest("fix"),
+		EnvironmentSHA256: c.TextDigest("env"), OracleSHA256: c.TextDigest("ora"),
+	}
+	rf.EvidenceIDs = append(rf.EvidenceIDs, "before")
+	regIn.Assessment.Evidence = append(regIn.Assessment.Evidence, ledgerTestSpan("before", repairHeadA, c.EvidenceBranch, 20))
+	regIn.ExpectedRevision, regIn.CoverageRevision = ledgerAfterUnqualified.Revision, 1
+	pinFull(t, &regIn)
+	evalFromUnqualified, err := EvaluateFull(ledgerAfterUnqualified, regIn, Usage{RoundsLeft: 2})
+	require.NoError(t, err)
+	require.True(t, evalFromUnqualified.HoldActive)
+	require.Equal(t, "unverified regression baseline", evalFromUnqualified.HoldReason)
+	require.Empty(t, evalFromUnqualified.Verdict)
+
+	// 2. Existing qualified coverage at head A: a non-full Prepare() accepted
+	// submission at head B must preserve (CoverageRevision=1, VerifiedCoverageHeadSHA=A)
+	// while updating TargetSHA=B.
+	headB := strings.Repeat("b", 40)
+	authB, runB := ledgerTestRun(policy, "run-unqualified-b", headB)
+	aB := ledgerTestAssessment(t, authB)
+	aB.Findings = []c.Finding{ledgerTestFinding()}
+	inB := ledgerTestInput(t, authB, runB, aB, "changes_requested", 1, 2)
+	existingQualified := Ledger{
+		Revision:                1,
+		TargetSHA:               repairHeadA,
+		CoverageRevision:        1,
+		VerifiedCoverageHeadSHA: repairHeadA,
+	}
+	prepB, err := Prepare(existingQualified, inB)
+	require.NoError(t, err)
+	require.False(t, prepB.HoldActive)
+	require.Equal(t, headB, prepB.TargetSHA)
+	require.Equal(t, int64(1), prepB.VerifiedCoverageRevision)
+	require.Equal(t, repairHeadA, prepB.VerifiedCoverageHeadSHA)
+}
+
 func TestEvaluateFullHoldReasonDeterministicAcrossMapOrders(t *testing.T) {
 	runCase := func(deferredID, openID string, insertDeferredFirst bool) Prepared {
 		in := fullFixture(t, false)

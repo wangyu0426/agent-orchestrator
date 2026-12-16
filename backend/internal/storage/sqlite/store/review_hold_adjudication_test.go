@@ -519,3 +519,229 @@ func TestVerifiedCoverageBaselineSurvivesHoldAdjudicationAndRestart(t *testing.T
 		t.Fatalf("ledger after C = %+v found=%v err=%v", ledgerC, found, err)
 	}
 }
+
+func TestUnqualifiedAcceptedSubmissionDoesNotBecomeVerifiedBaseline(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	s := sqlitetest.MustOpenAt(t, dataDir)
+	headA := strings.Repeat("a", 40)
+	headB := strings.Repeat("b", 40)
+	headC := strings.Repeat("c", 40)
+	const prURL = "https://github.com/acme/ledger-repo/pull/41"
+
+	// 1. Commit a non-full Prepare() accepted submission at headA.
+	fixtureA := seedLedgerRun(t, s, "unqual-a", prURL, headA, false)
+	inUnqualA := ledgerCommitInput(t, fixtureA, "approved", false)
+	if _, _, err := s.CommitReviewFindingAssessment(ctx, inUnqualA); err != nil {
+		t.Fatalf("commit unqualified accepted A: %v", err)
+	}
+	ledgerA, found, err := s.GetReviewFindingLedger(ctx, prURL)
+	if err != nil || !found || ledgerA.HoldActive || ledgerA.TargetSHA != headA ||
+		ledgerA.CoverageRevision != 0 || ledgerA.VerifiedCoverageHeadSHA != "" {
+		t.Fatalf("unqualified accepted A promoted coverage: %+v found=%v err=%v", ledgerA, found, err)
+	}
+	if _, found, err := s.GetLatestAcceptedReviewBaseline(ctx, ledgerA); err != nil || found {
+		t.Fatalf("unqualified accepted submission selected as baseline: found=%v err=%v", found, err)
+	}
+	// Even if a caller queries with synthetic CoverageRevision=1 and VerifiedCoverageHeadSHA=headA,
+	// GetLatestAcceptedReviewBaseline must not return the unqualified submission.
+	forgedQuery := ledgerA
+	forgedQuery.CoverageRevision = 1
+	forgedQuery.VerifiedCoverageHeadSHA = headA
+	if _, found, err := s.GetLatestAcceptedReviewBaseline(ctx, forgedQuery); err != nil || found {
+		t.Fatalf("baseline lookup selected unqualified submission: found=%v err=%v", found, err)
+	}
+
+	// Regression comparison against headA must fail closed (unverified regression baseline).
+	regPolicy := fixtureA.authority.Policy
+	regPolicy.RepairBoundaries = []reviewcontract.RepairBoundary{{
+		ID: "local", RuleIDs: []reviewcontract.RuleID{reviewcontract.RuleRegression},
+		PathPatterns: []string{"backend/internal/storage/sqlite/store/review_finding_ledger.go"},
+		MaxFiles:     1, MaxChangedLines: 10, Verification: "go test ./...",
+	}}
+	regPolicyPin, err := regPolicy.Pin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	regAuth := reviewcontract.RunAuthority{
+		Mode: reviewcontract.RunModeStrict, RunID: "run-reg-c", TargetSHA: headC,
+		Policy: regPolicy, Acceptance: append([]reviewcontract.AcceptanceClause(nil), regPolicy.Acceptance...),
+		RequiredCoverage: []string{"component:review-ledger"},
+	}
+	regRun := domain.ReviewRun{
+		ID: "run-reg-c", ReviewID: fixtureA.run.ReviewID, SessionID: fixtureA.sessionID,
+		Harness: domain.ReviewerCodex, TriggerSource: domain.ReviewTriggerAuto,
+		PRURL: prURL, TargetSHA: headC, Status: domain.ReviewRunRunning, CreatedAt: time.Now().UTC(),
+		EvidencePlan: &domain.ReviewEvidencePlan{
+			Version: 1, RunID: "run-reg-c", RunPRURL: prURL, PRURL: prURL,
+			Provider: "github", Host: "github.com", Repository: "acme/ledger-repo", HeadRepository: "fork/ledger-repo",
+			WorkspaceRepositoryPath: ".", PRNumber: 41, BaseSHA: strings.Repeat("1", 40), MergeBaseSHA: strings.Repeat("2", 40),
+			TargetSHA: headC, TargetTreeSHA: strings.Repeat("3", 40), ArchiveSHA256: strings.Repeat("4", 64),
+			SnapshotSHA256: strings.Repeat("5", 64), PatchSHA256: strings.Repeat("6", 64), EvidenceID: "ev-reg-c",
+		},
+	}
+	regFinding := storageTestFinding()
+	regFinding.RuleID = reviewcontract.RuleRegression
+	regFinding.Obligation = reviewcontract.ObligationContract
+	regFinding.AcceptanceClauseID = ""
+	regFinding.RepairAuthorization = reviewcontract.RepairBounded
+	regFinding.EvidenceStrength = reviewcontract.EvidencePairedRegression
+	regFinding.RepairBoundaryID = "local"
+	regFinding.RepairScope = &reviewcontract.RepairScope{Files: []string{"backend/internal/storage/sqlite/store/review_finding_ledger.go"}, ChangedLines: 2}
+	regFinding.Comparison = &reviewcontract.ComparisonEvidence{
+		Kind: reviewcontract.ComparisonStaticPair, BaselineSHA: headA, TargetSHA: headC,
+		InputSHA256: reviewcontract.TextDigest("in"), FixtureSHA256: reviewcontract.TextDigest("fix"),
+		EnvironmentSHA256: reviewcontract.TextDigest("env"), OracleSHA256: reviewcontract.TextDigest("ora"),
+	}
+	beforeSpan := storageTestSpan("before", headA, reviewcontract.EvidenceBranch, 20)
+	repairSpan := storageTestSpan("repair", headC, reviewcontract.EvidenceRepair, 40)
+	regFinding.EvidenceIDs = append(regFinding.EvidenceIDs, "before", "repair")
+	accDigest, err := reviewcontract.SnapshotDigest(regAuth.Acceptance)
+	if err != nil {
+		t.Fatal(err)
+	}
+	regAssess := &reviewcontract.Assessment{
+		Version: reviewcontract.Version, RunID: regRun.ID, TargetSHA: headC,
+		Policy: regPolicyPin, Acceptance: regAuth.Acceptance, AcceptanceDigest: accDigest,
+		Completion: reviewcontract.CompletionComplete, Consistency: reviewcontract.ConsistencyChecked,
+		Coverage: []reviewcontract.CoverageUnit{{ID: "component:review-ledger", Status: reviewcontract.CoverageChecked, EvidenceIDs: []string{"entry"}}},
+		Evidence: []reviewcontract.EvidenceReference{
+			storageTestSpan("entry", headC, reviewcontract.EvidenceEntry, 10),
+			storageTestSpan("branch", headC, reviewcontract.EvidenceBranch, 20),
+			storageTestSpan("output", headC, reviewcontract.EvidenceOutput, 30),
+			beforeSpan, repairSpan,
+		},
+		Prior: []reviewcontract.PriorFinding{}, Findings: []reviewcontract.Finding{regFinding},
+	}
+	regIn := reviewledger.CommitInput{
+		Run: regRun, Authority: regAuth, Assessment: regAssess,
+		ExpectedRevision: ledgerA.Revision, CoverageRevision: ledgerA.CoverageRevision + 1,
+		LatestHeadSHA: headC, CurrentPolicyRevision: regPolicy.Revision, CurrentPolicyDigest: regPolicyPin.Digest,
+	}
+	planDig := reviewledger.FullPlanDigest(regIn)
+	regIn.Run.StrictPlanDigest, regIn.Authority.PlanDigest, regIn.Assessment.PlanDigest = planDig, planDig, planDig
+	rawAssess, _ := json.Marshal(regIn.Assessment)
+	fullRec := reviewledger.SealFullRecord(reviewledger.FullRecord{
+		Scope: "full", VerifiedAssessment: reviewcontract.TextDigest(string(rawAssess)),
+		QualificationVersion: 1, EvidencePlanID: regRun.EvidencePlan.EvidenceID, PolicyDigest: regPolicyPin.Digest,
+		VerifiedCoverage: []string{"component:review-ledger"},
+		Witnesses:        []reviewledger.Witness{{Key: "reg-c", Material: true}},
+		At:               time.Now().UTC(), Reviewer: "reviewer[bot]", Author: "worker[bot]",
+		VerifiedEvidence: func() []reviewledger.EvidenceQualification {
+			out := make([]reviewledger.EvidenceQualification, 0, len(regIn.Assessment.Evidence))
+			for _, ref := range regIn.Assessment.Evidence {
+				enc, _ := json.Marshal(ref)
+				out = append(out, reviewledger.EvidenceQualification{ID: ref.ID, Digest: reviewcontract.TextDigest(string(enc))})
+			}
+			return out
+		}(),
+	})
+	regIn.Full = &fullRec
+	evalReg, err := reviewledger.EvaluateFull(ledgerA, regIn, reviewledger.Usage{RoundsLeft: 2})
+	if err != nil {
+		t.Fatalf("EvaluateFull against unqualified headA: %v", err)
+	}
+	if !evalReg.HoldActive || evalReg.Verdict != "" || evalReg.Decision.Reason != "unverified regression baseline" {
+		t.Fatalf("regression against unqualified headA gained authority: %+v", evalReg)
+	}
+
+	// 2. Establish a genuine qualified full baseline at headB, then commit an
+	// unqualified Prepare() accepted submission at headC: the qualified headB
+	// identity must remain intact and GetLatestAcceptedReviewBaseline must
+	// select the qualified run at headB (never headC or unqualified headA).
+	session, _, err := s.GetSession(ctx, fixtureA.sessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner := reviewauthority.NewProvider(s, nil)
+	if _, err := owner.RegisterOwnerPolicy(ctx, string(session.ProjectID), regPolicy.SourceID, regPolicy, "", "register policy"); err != nil {
+		t.Fatalf("RegisterOwnerPolicy: %v", err)
+	}
+	if err := s.WriteSCMObservation(ctx, domain.PullRequest{URL: prURL, SessionID: session.ID, Number: 41, HeadSHA: headB}, nil, nil, nil, nil, ports.ReviewWritePreserve); err != nil {
+		t.Fatal(err)
+	}
+	qualRunB := domain.ReviewRun{
+		ID: "run-qual-b", ReviewID: fixtureA.run.ReviewID, SessionID: session.ID,
+		Harness: domain.ReviewerCodex, TriggerSource: domain.ReviewTriggerAuto,
+		PRURL: prURL, TargetSHA: headB, Status: domain.ReviewRunRunning, CreatedAt: time.Now().UTC(),
+		EvidencePlan: &domain.ReviewEvidencePlan{
+			Version: 1, RunID: "run-qual-b", RunPRURL: prURL, PRURL: prURL,
+			Provider: "github", Host: "github.com", Repository: "acme/ledger-repo", HeadRepository: "fork/ledger-repo",
+			WorkspaceRepositoryPath: ".", PRNumber: 41, BaseSHA: strings.Repeat("1", 40), MergeBaseSHA: strings.Repeat("2", 40),
+			TargetSHA: headB, TargetTreeSHA: strings.Repeat("3", 40), ArchiveSHA256: strings.Repeat("4", 64),
+			SnapshotSHA256: strings.Repeat("5", 64), PatchSHA256: strings.Repeat("6", 64), EvidenceID: "ev-qual-b",
+		},
+		ReviewPlan: &domain.ReviewPlan{
+			Version: 1, Mode: domain.ReviewPlanModeFull,
+			BaseSHA: strings.Repeat("1", 40), MergeBaseSHA: strings.Repeat("2", 40), TargetSHA: headB,
+			PolicyHash: regPolicyPin.Digest, CoverageOutcome: domain.ReviewPlanCoveragePending,
+		},
+	}
+	qualAuthB := regAuth
+	qualAuthB.RunID, qualAuthB.TargetSHA = qualRunB.ID, headB
+	qualAssessB := &reviewcontract.Assessment{
+		Version: reviewcontract.Version, RunID: qualRunB.ID, TargetSHA: headB,
+		Policy: regPolicyPin, Acceptance: qualAuthB.Acceptance, AcceptanceDigest: accDigest,
+		Completion: reviewcontract.CompletionComplete, Consistency: reviewcontract.ConsistencyChecked,
+		Coverage: []reviewcontract.CoverageUnit{{ID: "component:review-ledger", Status: reviewcontract.CoverageChecked, EvidenceIDs: []string{"entry"}}},
+		Evidence: []reviewcontract.EvidenceReference{
+			storageTestSpan("entry", headB, reviewcontract.EvidenceEntry, 10),
+			storageTestSpan("branch", headB, reviewcontract.EvidenceBranch, 20),
+			storageTestSpan("output", headB, reviewcontract.EvidenceOutput, 30),
+		},
+		Prior: []reviewcontract.PriorFinding{}, Findings: []reviewcontract.Finding{},
+	}
+	qualInB := reviewledger.CommitInput{
+		Run: qualRunB, Authority: qualAuthB, Assessment: qualAssessB,
+		ExpectedRevision: ledgerA.Revision, CoverageRevision: ledgerA.CoverageRevision + 1,
+		LatestHeadSHA: headB, CurrentPolicyRevision: regPolicy.Revision, CurrentPolicyDigest: regPolicyPin.Digest,
+		GithubReviewState: domain.GithubReviewStateNotPosted, AutoInjectReview: true,
+	}
+	planDigB := reviewledger.FullPlanDigest(qualInB)
+	qualInB.Run.StrictPlanDigest, qualInB.Authority.PlanDigest, qualInB.Assessment.PlanDigest = planDigB, planDigB, planDigB
+	qualInB.Run.AssessmentAuthority = &qualInB.Authority
+	rawB, _ := json.Marshal(qualInB.Assessment)
+	fullRecB := reviewledger.SealFullRecord(reviewledger.FullRecord{
+		Scope: "full", VerifiedAssessment: reviewcontract.TextDigest(string(rawB)),
+		QualificationVersion: 1, EvidencePlanID: qualRunB.EvidencePlan.EvidenceID, PolicyDigest: regPolicyPin.Digest,
+		VerifiedCoverage: []string{"component:review-ledger"}, Witnesses: []reviewledger.Witness{},
+		At: time.Now().UTC(), Reviewer: "reviewer[bot]", Author: "worker[bot]",
+		VerifiedEvidence: func() []reviewledger.EvidenceQualification {
+			out := make([]reviewledger.EvidenceQualification, 0, len(qualInB.Assessment.Evidence))
+			for _, ref := range qualInB.Assessment.Evidence {
+				enc, _ := json.Marshal(ref)
+				out = append(out, reviewledger.EvidenceQualification{ID: ref.ID, Digest: reviewcontract.TextDigest(string(enc))})
+			}
+			return out
+		}(),
+	})
+	qualInB.Full = &fullRecB
+	if _, ok, reason, err := s.TryInsertAutomaticReviewRun(ctx, qualInB.Run, 5, "project"); err != nil || !ok {
+		t.Fatalf("admit qualB: ok=%v reason=%s err=%v", ok, reason, err)
+	}
+	if _, err := owner.PinRun(ctx, qualInB.Run.ID, string(session.ProjectID), regPolicy.SourceID); err != nil {
+		t.Fatalf("pin qualB: %v", err)
+	}
+	if _, _, err := s.CommitReviewFindingAssessment(ctx, qualInB); err != nil {
+		t.Fatalf("commit qualB: %v", err)
+	}
+
+	// Follow with an unqualified Prepare() accepted run at headC.
+	fixtureC := seedLedgerRun(t, s, "unqual-c", prURL, headC, false)
+	inUnqualC := ledgerCommitInput(t, fixtureC, "approved", false)
+	inUnqualC.ExpectedRevision = 2
+	inUnqualC.CoverageRevision = 2
+	if _, _, err := s.CommitReviewFindingAssessment(ctx, inUnqualC); err != nil {
+		t.Fatalf("commit unqualified accepted C: %v", err)
+	}
+	ledgerAfterC, found, err := s.GetReviewFindingLedger(ctx, prURL)
+	if err != nil || !found || ledgerAfterC.TargetSHA != headC ||
+		ledgerAfterC.CoverageRevision != 1 || ledgerAfterC.VerifiedCoverageHeadSHA != headB {
+		t.Fatalf("ledger after unqualified C = %+v found=%v err=%v", ledgerAfterC, found, err)
+	}
+	baseline, found, err := s.GetLatestAcceptedReviewBaseline(ctx, ledgerAfterC)
+	if err != nil || !found || baseline.ID != qualRunB.ID || baseline.TargetSHA != headB {
+		t.Fatalf("baseline after unqualified C = (%q/%q, %v, %v), want %q/%q",
+			baseline.ID, baseline.TargetSHA, found, err, qualRunB.ID, headB)
+	}
+}
