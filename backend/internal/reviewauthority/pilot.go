@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"sort"
 	"strings"
 	"time"
 
@@ -350,20 +349,6 @@ func (p *Pilot) Summary(ctx context.Context) (domain.StrictPilotSummary, error) 
 		out.Cohort = append(out.Cohort, item)
 	}
 	return out, nil
-}
-
-func sortedUniqueStrings(values []string) []string {
-	if len(values) == 0 {
-		return []string{}
-	}
-	sort.Strings(values)
-	out := values[:1]
-	for _, value := range values[1:] {
-		if value != out[len(out)-1] {
-			out = append(out, value)
-		}
-	}
-	return out
 }
 
 // InspectPR computes the read-only effective mode, enrollment state, and

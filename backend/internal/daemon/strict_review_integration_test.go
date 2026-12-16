@@ -1965,7 +1965,7 @@ func TestDaemonProductionStructuralOnlyQualificationAndProfileContinuity(t *test
 		ID: "gh-checks", Kind: "github-checks", Mode: config.StrictReceiptModeGitHubChecks,
 		RequiredChecks: []string{"ci/unit"}, CoverageUnits: []string{"acceptance:AC-1"},
 	}}}
-	store, revSvc, rt, router := startRealProductionStrictHarness(t, dataDir, repoDir, ownerToken, structuralCfg, receiptsCfg, ghFake, nil)
+	store, revSvc, _, router := startRealProductionStrictHarness(t, dataDir, repoDir, ownerToken, structuralCfg, receiptsCfg, ghFake, nil)
 	defer func() {
 		if store != nil {
 			_ = store.Close()
@@ -2038,7 +2038,7 @@ func TestDaemonProductionStructuralOnlyQualificationAndProfileContinuity(t *test
 	if err != nil {
 		t.Fatal(err)
 	}
-	store, revSvc, rt, router = startRealProductionStrictHarness(t, dataDir, repoDir, ownerToken, structuralCfg, receiptsCfg, ghFake, reopened)
+	store, revSvc, rt, router := startRealProductionStrictHarness(t, dataDir, repoDir, ownerToken, structuralCfg, receiptsCfg, ghFake, reopened)
 
 	trig2, err := revSvc.TriggerAutoWithOptions(ctx, worker, reviewcore.TriggerOptions{PRURL: prURL})
 	if err != nil || len(trig2.CreatedRuns) != 1 {
