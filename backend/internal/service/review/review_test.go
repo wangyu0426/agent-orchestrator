@@ -1203,6 +1203,38 @@ func TestTriggerFailureReportsWhichPassFailed(t *testing.T) {
 	}
 }
 
+func TestTriggerPartialBatchEmitsTriggeredAndEvidenceFailureTelemetry(t *testing.T) {
+	sink := &recordingSink{}
+	svc := newTestService(nil, &fakeStore{}, WithTelemetry(sink))
+	svc.engineTrigger = func(
+		_ context.Context, _ domain.SessionID, _ reviewcore.TriggerOptions,
+	) (reviewcore.TriggerResult, error) {
+		return reviewcore.TriggerResult{
+			Created:     true,
+			Run:         domain.ReviewRun{ID: "run-1", Harness: "codex"},
+			CreatedRuns: []domain.ReviewRun{{ID: "run-1", Harness: "codex"}},
+			EvidenceErrors: map[string]error{
+				"https://github.com/o/r/pull/11": fmt.Errorf("%w: gitlink changed", reviewcore.ErrEvidenceBlocked),
+			},
+		}, nil
+	}
+
+	res, err := svc.TriggerAuto(context.Background(), "worker-1", "codex")
+	if err != nil {
+		t.Fatalf("TriggerAuto partial batch err = %v, want nil", err)
+	}
+	if !res.Created || len(res.CreatedRuns) != 1 {
+		t.Fatalf("TriggerAuto partial batch = %+v", res)
+	}
+	if got := sink.named("ao.reviews.triggered"); len(got) != 1 {
+		t.Fatalf("ao.reviews.triggered count = %d, want 1", len(got))
+	}
+	failed := sink.named("ao.reviews.trigger_failed")
+	if len(failed) != 1 || failed[0].Payload["error_kind"] != "evidence_blocked" || failed[0].Payload["pr_url"] != "https://github.com/o/r/pull/11" {
+		t.Fatalf("ao.reviews.trigger_failed = %+v", failed)
+	}
+}
+
 func TestTriggerRejectsInvalidReviewerConfigBeforeEngine(t *testing.T) {
 	sink := &recordingSink{}
 	svc := newTestService(nil, &fakeStore{}, WithTelemetry(sink))

@@ -640,3 +640,123 @@ func TestGitReviewEvidenceRejectsGitlinkAndGitmodulesMutations(t *testing.T) {
 		})
 	}
 }
+
+func TestGitReviewEvidenceClassifiesTransientAvailabilityVsProvenMismatch(t *testing.T) {
+	t.Run("unavailable worktree classifies transient and recovers on same commit", func(t *testing.T) {
+		workspace := t.TempDir()
+		missingChild := filepath.Join(workspace, "modules", "widget")
+		store := newTestGitReviewEvidenceStore(t)
+		repo := createEvidenceRepo(t, filepath.Join(t.TempDir(), "source-widget"), "https://github.com/acme/widget.git", "widget.go")
+		req := evidenceRequest(repo, "run-unavail", "https://github.com/acme/widget/pull/7", "acme/widget")
+		req.PRNumber = 7
+		req.WorkspaceRoot = workspace
+		req.Repositories = []EvidenceRepository{
+			{RelativePath: "modules/widget", OriginURL: "https://github.com/acme/widget.git"},
+		}
+
+		// Worktree directory does not exist yet -> transient repository_unavailable.
+		_, err := store.Capture(context.Background(), req)
+		var capErr *EvidenceCaptureError
+		if !errors.As(err, &capErr) || capErr.Classification != domain.EvidenceCaptureTransient || capErr.Code != "repository_unavailable" {
+			t.Fatalf("missing worktree err = %+v (%v), want transient repository_unavailable", capErr, err)
+		}
+
+		// Restore repository at the expected path and re-capture the exact same commit.
+		if err := os.MkdirAll(filepath.Dir(missingChild), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(repo.path, missingChild); err != nil {
+			t.Fatal(err)
+		}
+		plan, err := store.Capture(context.Background(), req)
+		if err != nil {
+			t.Fatalf("Capture after worktree became available failed: %v", err)
+		}
+		if plan.TargetSHA != repo.target || plan.BaseSHA != repo.base {
+			t.Fatalf("recovered plan mismatch = %+v", plan)
+		}
+	})
+
+	t.Run("proven remote identity mismatch classifies deterministic", func(t *testing.T) {
+		repo := createEvidenceRepo(t, filepath.Join(t.TempDir(), "other-repo"), "https://github.com/acme/other.git", "other.go")
+		store := newTestGitReviewEvidenceStore(t)
+		req := evidenceRequest(repo, "run-mismatch", "https://github.com/acme/widget/pull/41", "acme/widget")
+
+		_, err := store.Capture(context.Background(), req)
+		var capErr *EvidenceCaptureError
+		if !errors.As(err, &capErr) || capErr.Classification != domain.EvidenceCaptureDeterministic || capErr.Code != "repository_mismatch" {
+			t.Fatalf("remote mismatch err = %+v (%v), want deterministic repository_mismatch", capErr, err)
+		}
+	})
+
+	t.Run("shallow clone missing merge-base classifies transient and recovers when deepened", func(t *testing.T) {
+		originPath := filepath.Join(t.TempDir(), "origin")
+		if err := os.MkdirAll(originPath, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		gitEvidence(t, originPath, "init", "-b", "main")
+		gitEvidence(t, originPath, "config", "user.name", "Review Evidence Test")
+		gitEvidence(t, originPath, "config", "user.email", "review-evidence@example.invalid")
+		writeEvidenceFile(t, originPath, "app.go", "v1\n")
+		ancestor := commitEvidenceTree(t, originPath, "ancestor")
+		writeEvidenceFile(t, originPath, "app.go", "v2\n")
+		base := commitEvidenceTree(t, originPath, "base")
+		gitEvidence(t, originPath, "switch", "-c", "feature", ancestor)
+		writeEvidenceFile(t, originPath, "feature.go", "f1\n")
+		_ = commitEvidenceTree(t, originPath, "feature 1")
+		writeEvidenceFile(t, originPath, "feature.go", "f2\n")
+		target := commitEvidenceTree(t, originPath, "feature 2")
+
+		// Clone shallowly with depth=1 on main and depth=1 on feature so both commits exist
+		// locally without their common ancestor.
+		shallowPath := filepath.Join(t.TempDir(), "shallow")
+		cmd := exec.Command("git", "clone", "--depth=1", "--branch", "main", "file://"+originPath, shallowPath)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("shallow clone: %v\n%s", err, out)
+		}
+		gitEvidence(t, shallowPath, "remote", "set-url", "origin", "https://github.com/acme/widget.git")
+		gitEvidence(t, shallowPath, "fetch", "--depth=1", "file://"+originPath, "feature:refs/remotes/origin/feature")
+
+		store := newTestGitReviewEvidenceStore(t)
+		req := evidenceRequest(evidenceRepo{path: shallowPath, base: base, target: target}, "run-shallow", "https://github.com/acme/widget/pull/41", "acme/widget")
+		_, err := store.Capture(context.Background(), req)
+		var capErr *EvidenceCaptureError
+		if !errors.As(err, &capErr) || capErr.Classification != domain.EvidenceCaptureTransient || capErr.Code != "merge_base_unavailable" {
+			t.Fatalf("shallow missing merge-base err = %+v (%v), want transient merge_base_unavailable", capErr, err)
+		}
+
+		// Deepening the shallow history recovers on the exact same BaseSHA/TargetSHA.
+		gitEvidence(t, shallowPath, "fetch", "--unshallow", "file://"+originPath, "main", "feature")
+		plan, err := store.Capture(context.Background(), req)
+		if err != nil {
+			t.Fatalf("Capture after unshallow failed: %v", err)
+		}
+		if plan.MergeBaseSHA != ancestor {
+			t.Fatalf("MergeBaseSHA = %s, want %s", plan.MergeBaseSHA, ancestor)
+		}
+	})
+
+	t.Run("proven unrelated histories in non-shallow repo classify deterministic", func(t *testing.T) {
+		repoPath := filepath.Join(t.TempDir(), "unrelated")
+		if err := os.MkdirAll(repoPath, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		gitEvidence(t, repoPath, "init", "-b", "main")
+		gitEvidence(t, repoPath, "config", "user.name", "Review Evidence Test")
+		gitEvidence(t, repoPath, "config", "user.email", "review-evidence@example.invalid")
+		gitEvidence(t, repoPath, "remote", "add", "origin", "https://github.com/acme/widget.git")
+		writeEvidenceFile(t, repoPath, "main.go", "main\n")
+		base := commitEvidenceTree(t, repoPath, "base")
+		gitEvidence(t, repoPath, "checkout", "--orphan", "orphan")
+		writeEvidenceFile(t, repoPath, "orphan.go", "orphan\n")
+		target := commitEvidenceTree(t, repoPath, "orphan")
+
+		store := newTestGitReviewEvidenceStore(t)
+		req := evidenceRequest(evidenceRepo{path: repoPath, base: base, target: target}, "run-orphan", "https://github.com/acme/widget/pull/41", "acme/widget")
+		_, err := store.Capture(context.Background(), req)
+		var capErr *EvidenceCaptureError
+		if !errors.As(err, &capErr) || capErr.Classification != domain.EvidenceCaptureDeterministic || capErr.Code != "merge_base_unavailable" {
+			t.Fatalf("unrelated orphan histories err = %+v (%v), want deterministic merge_base_unavailable", capErr, err)
+		}
+	})
+}

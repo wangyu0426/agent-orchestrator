@@ -904,6 +904,15 @@ func (s *Service) triggerWithOptions(
 	if !createdOrRestarted {
 		return result, nil
 	}
+	if len(result.EvidenceErrors) > 0 {
+		for prURL, captureErr := range result.EvidenceErrors {
+			s.emit(ctx, "ao.reviews.trigger_failed", workerID, map[string]any{
+				"error_kind": reviewErrorKind(captureErr),
+				"trigger":    string(source),
+				"pr_url":     prURL,
+			})
+		}
+	}
 	triggeredPayload["created_runs"] = len(result.CreatedRuns)
 	s.emit(ctx, "ao.reviews.triggered", workerID, triggeredPayload)
 	return result, nil

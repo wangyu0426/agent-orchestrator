@@ -143,10 +143,7 @@ func (s *GitReviewEvidenceStore) Capture(ctx context.Context, request EvidenceRe
 	}
 	repoRoot, workspaceRepositoryPath, err := resolveReviewRepository(ctx, request, pr)
 	if err != nil {
-		if ctx.Err() != nil {
-			return domain.ReviewEvidencePlan{}, transientEvidenceError("context_cancelled", ctx.Err(), "%s", err.Error())
-		}
-		return domain.ReviewEvidencePlan{}, deterministicEvidenceError("repository_mismatch", "%s", err.Error())
+		return domain.ReviewEvidencePlan{}, err
 	}
 	baseSHA, err := gitText(ctx, repoRoot, "rev-parse", "--verify", request.BaseSHA+"^{commit}")
 	if err != nil || !strings.EqualFold(baseSHA, request.BaseSHA) {
@@ -162,7 +159,7 @@ func (s *GitReviewEvidenceStore) Capture(ctx context.Context, request EvidenceRe
 	}
 	mergeBaseSHA, err := gitText(ctx, repoRoot, "merge-base", baseSHA, targetSHA)
 	if err != nil || !validGitOID(mergeBaseSHA) {
-		return domain.ReviewEvidencePlan{}, deterministicEvidenceError("merge_base_unavailable", "review evidence: no immutable merge base is available for base %s and target %s", request.BaseSHA, request.TargetSHA)
+		return domain.ReviewEvidencePlan{}, classifyMergeBaseError(ctx, repoRoot, request.BaseSHA, request.TargetSHA, err)
 	}
 	mergeBaseTreeSHA, err := gitText(ctx, repoRoot, "rev-parse", "--verify", mergeBaseSHA+"^{tree}")
 	if err != nil || !validGitOID(mergeBaseTreeSHA) {
@@ -801,18 +798,34 @@ func reviewPRIdentity(request EvidenceRequest) (domain.ChangeRequestReference, e
 	return ref, nil
 }
 
+func classifyMergeBaseError(ctx context.Context, repoRoot, baseSHA, targetSHA string, err error) error {
+	if ctx.Err() != nil {
+		return transientEvidenceError("context_cancelled", ctx.Err(), "review evidence: merge-base check interrupted for base %s and target %s: %v", baseSHA, targetSHA, ctx.Err())
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
+		shallow, shallowErr := gitText(ctx, repoRoot, "rev-parse", "--is-shallow-repository")
+		if shallowErr != nil || strings.EqualFold(strings.TrimSpace(shallow), "true") {
+			return transientEvidenceError("merge_base_unavailable", err, "review evidence: merge base for base %s and target %s is unavailable in incomplete or shallow history", baseSHA, targetSHA)
+		}
+		return deterministicEvidenceError("merge_base_unavailable", "review evidence: no immutable merge base is available for base %s and target %s", baseSHA, targetSHA)
+	}
+	return transientEvidenceError("merge_base_unavailable", err, "review evidence: merge base for base %s and target %s is temporarily unavailable", baseSHA, targetSHA)
+}
+
 func resolveReviewRepository(ctx context.Context, request EvidenceRequest, pr domain.ChangeRequestReference) (string, string, error) {
 	if len(request.Repositories) == 0 {
-		return "", "", errors.New("review evidence: no registered repository candidates are available")
+		return "", "", deterministicEvidenceError("repository_mismatch", "review evidence: no registered repository candidates are available")
 	}
 	root, err := filepath.Abs(request.WorkspaceRoot)
 	if err != nil {
-		return "", "", fmt.Errorf("review evidence: resolve workspace root: %w", err)
+		return "", "", transientEvidenceError("repository_unavailable", err, "review evidence: resolve workspace root: %v", err)
 	}
 	var matches []struct{ root, relativePath string }
+	var unavailableErr error
 	for _, candidate := range request.Repositories {
 		if err := ctx.Err(); err != nil {
-			return "", "", err
+			return "", "", transientEvidenceError("context_cancelled", err, "%s", err.Error())
 		}
 		relativePath := strings.ReplaceAll(filepath.Clean(filepath.FromSlash(candidate.RelativePath)), string(filepath.Separator), "/")
 		if candidate.RelativePath == "" || relativePath == "." {
@@ -828,10 +841,20 @@ func resolveReviewRepository(ctx context.Context, request EvidenceRequest, pr do
 		}
 		actualRoot, rootErr := gitText(ctx, candidatePath, "rev-parse", "--show-toplevel")
 		if rootErr != nil {
-			continue // non-repository children and unavailable worktrees are not candidates
+			if ctx.Err() != nil {
+				return "", "", transientEvidenceError("context_cancelled", ctx.Err(), "%s", ctx.Err().Error())
+			}
+			// Unavailable worktrees or temporary Git failures do not prove an identity mismatch.
+			if unavailableErr == nil {
+				unavailableErr = rootErr
+			}
+			continue
 		}
 		actualRoot, rootErr = filepath.Abs(actualRoot)
 		if rootErr != nil {
+			if unavailableErr == nil {
+				unavailableErr = rootErr
+			}
 			continue
 		}
 		if resolved, resolveErr := filepath.EvalSymlinks(actualRoot); resolveErr == nil {
@@ -842,10 +865,19 @@ func resolveReviewRepository(ctx context.Context, request EvidenceRequest, pr do
 			expectedRoot = resolved
 		}
 		if !sameReviewPath(actualRoot, expectedRoot) {
+			if unavailableErr == nil {
+				unavailableErr = fmt.Errorf("repository root %q does not match expected %q", actualRoot, expectedRoot)
+			}
 			continue
 		}
 		remotes, remoteErr := gitRepositoryIdentities(ctx, actualRoot)
 		if remoteErr != nil {
+			if ctx.Err() != nil {
+				return "", "", transientEvidenceError("context_cancelled", ctx.Err(), "%s", ctx.Err().Error())
+			}
+			if unavailableErr == nil {
+				unavailableErr = remoteErr
+			}
 			continue
 		}
 		if candidate.OriginURL != "" {
@@ -861,11 +893,14 @@ func resolveReviewRepository(ctx context.Context, request EvidenceRequest, pr do
 	}
 	switch len(matches) {
 	case 0:
-		return "", "", fmt.Errorf("review evidence: tracked repository %s is unavailable or does not match registered workspace remotes", pr.Repository)
+		if unavailableErr != nil {
+			return "", "", transientEvidenceError("repository_unavailable", unavailableErr, "review evidence: tracked repository %s is unavailable (%v)", pr.Repository, unavailableErr)
+		}
+		return "", "", deterministicEvidenceError("repository_mismatch", "review evidence: tracked repository %s does not match registered workspace remotes", pr.Repository)
 	case 1:
 		return matches[0].root, matches[0].relativePath, nil
 	default:
-		return "", "", fmt.Errorf("review evidence: repository %s matches multiple workspace repositories", pr.Repository)
+		return "", "", deterministicEvidenceError("repository_mismatch", "review evidence: repository %s matches multiple workspace repositories", pr.Repository)
 	}
 }
 

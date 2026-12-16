@@ -344,6 +344,9 @@ type TriggerResult struct {
 	// SkipReason is set only for a normal automatic-trigger policy race, such
 	// as the worker becoming active after the coordinator's initial read.
 	SkipReason string
+	// EvidenceErrors carries per-PR evidence capture errors when another PR in the
+	// same batch still launched cleanly.
+	EvidenceErrors map[string]error `json:"-"`
 }
 
 // SessionReviews is a worker's review state: the live reviewer handle plus its
@@ -636,7 +639,16 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 	var restarted []domain.ReviewRun
 	autoRoundLimitReason := ""
 	evidenceSkipReason := ""
+	var evidenceErrors map[string]error
+	var evidenceErrList []error
 	batchID := ""
+	recordPREvidenceError := func(prURL string, captureErr error) {
+		if evidenceErrors == nil {
+			evidenceErrors = make(map[string]error)
+		}
+		evidenceErrors[prURL] = captureErr
+		evidenceErrList = append(evidenceErrList, captureErr)
+	}
 	for _, reviewState := range reviews {
 		// A PR that is already up to date has nothing due — unless the caller asked
 		// for a different reviewer than the one that produced that verdict. Picking
@@ -677,14 +689,11 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 		case !eligible && !secondOpinionWanted(reviewState, hasHarnessOverride, secondOpinionOverride, harness):
 			continue
 		}
-		if hasConfigOverride {
+		if hasConfigOverride && reviewState.LatestRun != nil && reviewState.LatestRun.Status == domain.ReviewRunRunning &&
+			(reviewState.LatestRun.Harness == harness || reviewState.LatestRun.Harness == "") {
 			pendingSupersedes = append(pendingSupersedes, staleSupersede{prURL: reviewState.PRURL, targetSHA: reviewState.TargetSHA})
-			if reviewState.LatestRun != nil && reviewState.LatestRun.Status == domain.ReviewRunRunning && (reviewState.LatestRun.Harness == harness || reviewState.LatestRun.Harness == "") {
-				restarted = append(restarted, *reviewState.LatestRun)
-				continue
-			}
-		} else if _, err := e.store.SupersedeStaleRunningReviewRuns(ctx, workerID, reviewState.PRURL, reviewState.TargetSHA, "superseded by a review trigger for a newer commit"); err != nil {
-			return TriggerResult{}, err
+			restarted = append(restarted, *reviewState.LatestRun)
+			continue
 		}
 		if batchID == "" {
 			batchID = e.newID()
@@ -706,15 +715,18 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 			AutoInjectReview: worker.AutoInjectReview,
 		}
 		if !foundPR {
-			err := deterministicEvidenceError("pr_unavailable", "review evidence: tracked pull request %s is unavailable", reviewState.PRURL)
-			failErr := e.failRunningRestoredRuns(ctx, append(append([]domain.ReviewRun{}, restarted...), created...), err.Error())
-			return TriggerResult{}, errors.Join(err, failErr)
+			recordPREvidenceError(reviewState.PRURL, deterministicEvidenceError("pr_unavailable", "review evidence: tracked pull request %s is unavailable", reviewState.PRURL))
+			continue
 		}
 		evidencePlan, evidenceErr := e.captureReviewEvidence(ctx, worker, pr, run.ID, run.PRURL)
 		if evidenceErr != nil {
+			if ctx.Err() != nil {
+				failErr := e.failRunningRestoredRuns(ctx, append(append([]domain.ReviewRun{}, restarted...), created...), evidenceErr.Error())
+				return TriggerResult{}, errors.Join(evidenceErr, failErr)
+			}
 			classification, reasonCode, reasonMsg := ClassifyEvidenceCaptureError(evidenceErr)
-			if captureStore, ok := e.store.(EvidenceCaptureStateStore); ok && !errors.Is(ctx.Err(), stdctx.Canceled) {
-				if _, upsertErr := captureStore.UpsertReviewEvidenceCaptureState(ctx, domain.ReviewEvidenceCaptureState{
+			if captureStore, ok := e.store.(EvidenceCaptureStateStore); ok {
+				savedState, upsertErr := captureStore.UpsertReviewEvidenceCaptureState(ctx, domain.ReviewEvidenceCaptureState{
 					SessionID:      workerID,
 					PRURL:          pr.URL,
 					TargetSHA:      pr.HeadSHA,
@@ -724,21 +736,30 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 					Reason:         reasonMsg,
 					LastFailedAt:   now,
 					UpdatedAt:      now,
-				}); upsertErr != nil {
+				})
+				if upsertErr != nil {
 					evidenceErr = errors.Join(evidenceErr, upsertErr)
+				} else {
+					evidenceStates = upsertEvidenceCaptureStateInList(evidenceStates, savedState)
 				}
 			}
 			if classification == domain.EvidenceCaptureDeterministic && !errors.Is(evidenceErr, ErrEvidenceBlocked) {
 				evidenceErr = fmt.Errorf("%w: %w", ErrEvidenceBlocked, evidenceErr)
 			}
-			failErr := e.failRunningRestoredRuns(ctx, append(append([]domain.ReviewRun{}, restarted...), created...), evidenceErr.Error())
-			return TriggerResult{}, errors.Join(evidenceErr, failErr)
+			recordPREvidenceError(pr.URL, evidenceErr)
+			continue
 		}
 		if captureStore, ok := e.store.(EvidenceCaptureStateStore); ok {
 			if clearErr := captureStore.ClearReviewEvidenceCaptureState(ctx, workerID, pr.URL); clearErr != nil {
 				failErr := e.failRunningRestoredRuns(ctx, append(append([]domain.ReviewRun{}, restarted...), created...), clearErr.Error())
 				return TriggerResult{}, errors.Join(clearErr, failErr)
 			}
+			evidenceStates = removeEvidenceCaptureStateFromList(evidenceStates, pr.URL)
+		}
+		if hasConfigOverride {
+			pendingSupersedes = append(pendingSupersedes, staleSupersede{prURL: reviewState.PRURL, targetSHA: reviewState.TargetSHA})
+		} else if _, err := e.store.SupersedeStaleRunningReviewRuns(ctx, workerID, reviewState.PRURL, reviewState.TargetSHA, "superseded by a review trigger for a newer commit"); err != nil {
+			return TriggerResult{}, err
 		}
 		run.EvidencePlan = &evidencePlan
 		if source != domain.ReviewTriggerAuto {
@@ -947,7 +968,12 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 			reviewRow.ControllerGeneration = ""
 		}
 		if autoRoundLimitReason != "" {
-			return TriggerResult{SkipReason: autoRoundLimitReason, Reviews: reviews, Runs: runs, ReviewerSurface: reviewerSurface(reviewRow)}, nil
+			attachEvidenceCaptureStates(reviews, prs, evidenceStates)
+			return TriggerResult{SkipReason: autoRoundLimitReason, Reviews: reviews, Runs: runs, ReviewerSurface: reviewerSurface(reviewRow), EvidenceErrors: evidenceErrors}, nil
+		}
+		if len(evidenceErrList) > 0 {
+			attachEvidenceCaptureStates(reviews, prs, evidenceStates)
+			return TriggerResult{Reviews: reviews, Runs: runs, ReviewerSurface: reviewerSurface(reviewRow), EvidenceErrors: evidenceErrors}, errors.Join(evidenceErrList...)
 		}
 		if evidenceSkipReason != "" {
 			attachEvidenceCaptureStates(reviews, prs, evidenceStates)
@@ -1190,11 +1216,12 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 	for i := range created {
 		created[i].ReviewID = reviewRow.ID
 	}
+	attachEvidenceCaptureStates(reviews, prs, evidenceStates)
 	triggerRuns := append([]domain.ReviewRun{}, created...)
 	triggerRuns = append(triggerRuns, runs...)
 	resultRun := launchRun
 	createdFlag := len(created) > 0 || len(restarted) > 0
-	return TriggerResult{Run: resultRun, ReviewerHandleID: legacyReviewerHandle(reviewRow), Created: createdFlag, Reviews: reviews, Runs: triggerRuns, CreatedRuns: created, ReviewerSurface: reviewerSurface(reviewRow)}, nil
+	return TriggerResult{Run: resultRun, ReviewerHandleID: legacyReviewerHandle(reviewRow), Created: createdFlag, Reviews: reviews, Runs: triggerRuns, CreatedRuns: created, ReviewerSurface: reviewerSurface(reviewRow), EvidenceErrors: evidenceErrors}, nil
 }
 
 func replaceReviewRoundBudget(reviews []PRReviewState, prURL string, budget domain.AutoReviewRoundBudget) {
@@ -2383,6 +2410,25 @@ func (e *Engine) listLocked(ctx stdctx.Context, workerID domain.SessionID, selec
 		ReviewerSurface:       reviewerSurface(reviewRow),
 		ActiveReviewers:       active,
 	}, nil
+}
+
+func upsertEvidenceCaptureStateInList(states []domain.ReviewEvidenceCaptureState, state domain.ReviewEvidenceCaptureState) []domain.ReviewEvidenceCaptureState {
+	for i := range states {
+		if states[i].PRURL == state.PRURL {
+			states[i] = state
+			return states
+		}
+	}
+	return append(states, state)
+}
+
+func removeEvidenceCaptureStateFromList(states []domain.ReviewEvidenceCaptureState, prURL string) []domain.ReviewEvidenceCaptureState {
+	for i := range states {
+		if states[i].PRURL == prURL {
+			return append(states[:i], states[i+1:]...)
+		}
+	}
+	return states
 }
 
 func matchingEvidenceCaptureState(states []domain.ReviewEvidenceCaptureState, pr domain.PullRequest) (domain.ReviewEvidenceCaptureState, bool) {
