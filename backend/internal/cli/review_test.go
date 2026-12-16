@@ -1271,3 +1271,39 @@ func TestReviewListSurfacesEvidenceCaptureState(t *testing.T) {
 		}
 	}
 }
+
+func TestReviewSubmitBatchPreservesActionableAssessmentDecodeError(t *testing.T) {
+	cfg := setReviewEnv(t)
+	srv, capture := reviewServer(t, http.StatusOK, `{}`)
+	writeRunFileFor(t, cfg, srv)
+	deps := aliveDeps()
+	deps.In = strings.NewReader(`{"reviews":[{"runId":"run-1","verdict":"approved","assessment":{"coverage":[{"unitId":"x"}]}}]}`)
+	_, _, err := executeCLI(t, deps, "review", "submit", "mer-1", "--reviews", "-")
+	if err == nil || !strings.Contains(err.Error(), `unknown field "unitId"`) || !strings.Contains(err.Error(), "coverage[] {id, status, evidenceIds, reason}") {
+		t.Fatalf("envelope path must keep the specific decode hint: %v", err)
+	}
+	if capture.body != "" {
+		t.Fatalf("malformed payload must not be submitted: %s", capture.body)
+	}
+}
+
+func TestReviewSubmitBatchAcceptsBareArrayAndRejectsBadShape(t *testing.T) {
+	cfg := setReviewEnv(t)
+	srv, capture := reviewServer(t, http.StatusOK, `{"review":{"id":"run-1","status":"complete","verdict":"approved"},"reviews":[{"id":"run-1","status":"complete","verdict":"approved"}]}`)
+	writeRunFileFor(t, cfg, srv)
+	deps := aliveDeps()
+	deps.In = strings.NewReader(`[{"runId":"run-1","verdict":"approved"}]`)
+	if _, errOut, err := executeCLI(t, deps, "review", "submit", "mer-1", "--reviews", "-"); err != nil {
+		t.Fatalf("bare array: %v\nstderr=%s", err, errOut)
+	}
+	if !strings.Contains(capture.body, `"runId":"run-1"`) {
+		t.Fatalf("bare array not submitted: %s", capture.body)
+	}
+	capture.body = ""
+	deps = aliveDeps()
+	deps.In = strings.NewReader(`"nope"`)
+	_, _, err := executeCLI(t, deps, "review", "submit", "mer-1", "--reviews", "-")
+	if err == nil || !strings.Contains(err.Error(), `{"reviews"`) || capture.body != "" {
+		t.Fatalf("bad shape must show expected envelope and submit nothing: %v %q", err, capture.body)
+	}
+}
