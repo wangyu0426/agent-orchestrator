@@ -618,7 +618,7 @@ func (a *Assessment) UnmarshalJSON(data []byte) error {
 	decoder.DisallowUnknownFields()
 	var decoded assessmentJSON
 	if err := decoder.Decode(&decoded); err != nil {
-		return fmt.Errorf("decode review assessment: %w", err)
+		return fmt.Errorf("decode review assessment: %s", DecodeHint(err))
 	}
 	if err := decoder.Decode(new(any)); err != io.EOF {
 		if err == nil {
@@ -1171,8 +1171,11 @@ func validateAssessment(authority RunAuthority, assessment *Assessment, full boo
 	if assessment.AcceptanceDigest != acceptanceDigest {
 		return invalid(CodeAuthorityMismatch, "assessment.acceptanceDigest", "acceptance digest does not match the pinned task snapshot")
 	}
-	if !validCompletion(assessment.Completion) || !validConsistency(assessment.Consistency) {
-		return invalid(CodeInvalidSchema, "assessment.completion", "completion and consistency must use the version 1 enums")
+	if !validCompletion(assessment.Completion) {
+		return invalid(CodeInvalidSchema, "assessment.completion", fmt.Sprintf("got %q; must be one of complete, incomplete, failed, unverifiable", assessment.Completion))
+	}
+	if !validConsistency(assessment.Consistency) {
+		return invalid(CodeInvalidSchema, "assessment.consistency", fmt.Sprintf("got %q; must be one of checked, uncertain, mismatch", assessment.Consistency))
 	}
 	if err := validatePrior(authority.Policy, authority.PriorFindings, assessment.Prior, assessment.Findings); err != nil {
 		return err
@@ -1300,7 +1303,7 @@ func validateEvidence(policy Policy, assessment *Assessment) (map[string]Evidenc
 			return nil, invalid(CodeInvalidReference, p+".id", "duplicate evidence id")
 		}
 		if !validEvidenceRole(ref.Role) {
-			return nil, invalid(CodeInvalidReference, p+".role", "unknown evidence role")
+			return nil, invalid(CodeInvalidReference, p+".role", fmt.Sprintf("got %q; must be one of entry, branch, output, fixture, guard, impact, repair, other", ref.Role))
 		}
 		switch ref.Kind {
 		case EvidenceSourceSpan:
@@ -1362,7 +1365,7 @@ func validateCoverage(required []string, targetSHA string, assessment *Assessmen
 			return invalid(CodeInvalidSchema, p+".id", "duplicate coverage unit")
 		}
 		if !validCoverage(unit.Status) {
-			return invalid(CodeInvalidSchema, p+".status", "unknown coverage status")
+			return invalid(CodeInvalidSchema, p+".status", fmt.Sprintf("got %q; must be one of checked, gap, unknown", unit.Status))
 		}
 		if unit.Status == CoverageChecked && len(unit.EvidenceIDs) == 0 {
 			return invalid(CodeMissingEvidence, p+".evidenceIds", "checked coverage requires evidence references")

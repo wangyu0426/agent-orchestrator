@@ -7,6 +7,7 @@ import (
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
+	"github.com/aoagents/agent-orchestrator/backend/internal/reviewcontract"
 )
 
 // reviewTexts returns the user-facing prompt and the system prompt to deliver to
@@ -200,6 +201,9 @@ func reviewQueueText(spec LaunchSpec) string {
 			if raw, err := json.Marshal(task.AssessmentContext); err == nil {
 				fmt.Fprintf(&b, "  Strict assessment context (AO-issued; echo identity values exactly): %s\n", raw)
 			}
+			if raw, err := reviewcontract.SubmissionTemplate(*task.AssessmentContext, templateReceipts(task)); err == nil {
+				fmt.Fprintf(&b, "  Strict submission template (AO-generated, run-bound; fill ONLY the empty reviewer-owned fields, add findings if any, keep every other value, then pipe it to `ao review submit --session <worker> --reviews -`):\n  %s\n  Reviewer-owned fields and legal values:\n    %s\n", raw, strings.ReplaceAll(reviewcontract.ReviewerDecisionGuide(), "\n", "\n    "))
+			}
 		}
 		if len(task.AvailableReceipts) > 0 {
 			if raw, err := json.Marshal(task.AvailableReceipts); err == nil {
@@ -222,4 +226,21 @@ func displayPlanValue(value string) string {
 		return "none"
 	}
 	return value
+}
+
+// templateReceipts maps AO-verified receipt refs to evidence entries for the
+// submission template. The reviewer still chooses each entry's role.
+func templateReceipts(task ports.ReviewTask) []reviewcontract.EvidenceReference {
+	var out []reviewcontract.EvidenceReference
+	for _, r := range task.AvailableReceipts {
+		id := r.EvidenceID
+		if id == "" && len(r.EvidenceIDs) > 0 {
+			id = r.EvidenceIDs[0]
+		}
+		if id == "" {
+			continue
+		}
+		out = append(out, reviewcontract.EvidenceReference{ID: id, ProducerID: r.ProducerID, ReceiptSHA256: r.ReceiptSHA256, SubjectSHA256: r.SubjectSHA256})
+	}
+	return out
 }

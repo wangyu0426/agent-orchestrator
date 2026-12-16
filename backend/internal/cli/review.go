@@ -1374,7 +1374,7 @@ func readReviewItems(cmd *cobra.Command, path string) ([]submitReviewItem, error
 	}
 	var reviews []submitReviewItem
 	if err := json.Unmarshal(raw, &reviews); err != nil {
-		return nil, usageError{fmt.Errorf("decode review results JSON: %w", err)}
+		return nil, usageError{fmt.Errorf("decode review results JSON: %w; expected {\"reviews\": [{\"runId\": ..., \"verdict\": ..., \"assessment\": {...}}]} (a bare array of items is also accepted); use the AO-generated submission template from your task", err)}
 	}
 	if len(reviews) == 0 {
 		return nil, usageError{errors.New("usage: --reviews requires at least one review result")}
