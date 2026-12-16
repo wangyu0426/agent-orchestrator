@@ -25,6 +25,10 @@ const defaultReviewerInitialDelay = 500 * time.Millisecond
 
 const reviewerTaskMessagePrefix = "Read and follow the AO review task in `"
 
+const reviewerTaskFileSystemInstruction = "Orchestrator stores each review task in an immutable file. Whenever Orchestrator asks you to start a review task, read the exact file path in that request first and follow it completely."
+
+const reviewerIdleSystemInstruction = "Orchestrator may restore your terminal before a new review task exists. In that state, wait for Orchestrator to send a review task file path before reviewing or submitting results."
+
 // EnvRunFile points reviewer-local AO CLI calls at the live daemon run-file.
 const EnvRunFile = "AO_RUN_FILE"
 
@@ -405,9 +409,7 @@ func (l *agentLauncher) prepareInvocation(ctx context.Context, spec LaunchSpec) 
 		return ports.ReviewInvocation{}, err
 	}
 	systemPath := filepath.Join(promptRoot, "system.md")
-	systemPrompt := strings.TrimRight(inv.SystemPrompt, "\n") + "\n\n" +
-		"Orchestrator stores each review task in an immutable file. Whenever Orchestrator asks you to start a review task, " +
-		"read the exact file path in that request first and follow it completely.\n"
+	systemPrompt := strings.TrimRight(inv.SystemPrompt, "\n") + "\n\n" + reviewerTaskFileSystemInstruction + "\n"
 	if err := os.WriteFile(systemPath, []byte(systemPrompt), 0o600); err != nil {
 		return ports.ReviewInvocation{}, fmt.Errorf("write reviewer system prompt: %w", err)
 	}
@@ -446,12 +448,7 @@ func (l *agentLauncher) prepareIdleInvocation(spec LaunchSpec) (ports.ReviewInvo
 		}
 		workspacePath = setupWorkspace
 	}
-	systemPromptBase := reviewSystemPrompt()
-	if spec.NativeReviewSubmission {
-		systemPromptBase = nativeReviewSystemPrompt()
-	}
-	systemPrompt := systemPromptBase + "\n\n" +
-		"Orchestrator may restore your terminal before a new review task exists. In that state, wait for Orchestrator to send a review task file path before reviewing or submitting results.\n"
+	systemPrompt := idleReviewSystemPrompt() + "\n\n" + reviewerIdleSystemInstruction + "\n"
 	if err := os.MkdirAll(promptRoot, 0o700); err != nil {
 		return ports.ReviewInvocation{}, fmt.Errorf("create reviewer prompt directory: %w", err)
 	}
