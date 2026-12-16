@@ -345,7 +345,8 @@ func QualifyFullAssessment(ctx context.Context, in FullQualificationInput) (Full
 			}
 		}
 		semanticReceiptRequired := profile == reviewcontract.QualificationProfileReceiptQualified
-		uncertain := !allEvidenceVerified || !hasCurrentSourceSpan || (semanticReceiptRequired && !receiptSupportsFinding) || finding.Claim.UncertaintyReason != "" ||
+		structuralSourceSpanMissing := profile == reviewcontract.QualificationProfileStructuralOnly && !hasCurrentSourceSpan
+		uncertain := !allEvidenceVerified || structuralSourceSpanMissing || (semanticReceiptRequired && !receiptSupportsFinding) || finding.Claim.UncertaintyReason != "" ||
 			finding.Obligation == reviewcontract.ObligationDisputed || finding.Reachability == reviewcontract.ReachUnknown ||
 			finding.Deferrability == reviewcontract.DeferralUnresolved || finding.EvidenceStrength == reviewcontract.EvidenceUnsupported ||
 			finding.EvidenceStrength == reviewcontract.EvidenceAnchoredIncomplete || finding.EvidenceStrength == reviewcontract.EvidenceIncomparable
