@@ -24,6 +24,14 @@ type strictEvidence struct {
 	Authority                *reviewcontract.RunAuthority `json:"assessmentAuthority,omitempty"`
 }
 
+// nativeEvidence is the envelope of an ordinary native run's scope plan. It
+// shares the fullEvidence/reviewPlan keys with strictEvidence but never has a
+// strict marker.
+type nativeEvidence struct {
+	Plan       *domain.ReviewEvidencePlan `json:"fullEvidence"`
+	ReviewPlan *domain.ReviewPlan         `json:"reviewPlan,omitempty"`
+}
+
 func reviewEvidenceJSON(run domain.ReviewRun) (string, error) {
 	if run.EvidencePlan == nil {
 		if run.StrictPlanDigest != "" || run.AssessmentAuthority != nil || run.ReviewPlan != nil {
@@ -51,6 +59,10 @@ func reviewEvidenceJSON(run domain.ReviewRun) (string, error) {
 		// existing qualifier flows. New typed ingress requires persisted
 		// AssessmentAuthority and fails closed when it is absent.
 		value = strictEvidence{StrictPlanDigest: run.StrictPlanDigest, Plan: run.EvidencePlan, ReviewPlan: run.ReviewPlan}
+	} else if run.ReviewPlan != nil && run.ReviewPlan.Native != nil {
+		// Native envelopes must not carry a strictPlanDigest key at all: strict
+		// continuity and round-budget queries treat the key's presence as strict.
+		value = nativeEvidence{Plan: run.EvidencePlan, ReviewPlan: run.ReviewPlan}
 	} else if run.ReviewPlan != nil {
 		value = strictEvidence{Plan: run.EvidencePlan, ReviewPlan: run.ReviewPlan}
 	}
@@ -89,10 +101,21 @@ func validateReviewPlan(run domain.ReviewRun) error {
 		return fmt.Errorf("review run %s has an unknown review-plan mode", run.ID)
 	}
 	switch plan.CoverageOutcome {
-	case domain.ReviewPlanCoveragePending, domain.ReviewPlanCoverageComplete, domain.ReviewPlanCoverageDeclared, domain.ReviewPlanCoverageHeld,
+	case domain.ReviewPlanCoveragePending, domain.ReviewPlanCoverageComplete, domain.ReviewPlanCoverageDeclared, domain.ReviewPlanCoverageRecorded, domain.ReviewPlanCoverageHeld,
 		domain.ReviewPlanCoverageUnqualified, domain.ReviewPlanCoverageFailed, domain.ReviewPlanCoverageCancelled:
 	default:
 		return fmt.Errorf("review run %s has an unknown coverage outcome", run.ID)
+	}
+	if plan.Native != nil {
+		if run.StrictPlanDigest != "" || run.AssessmentAuthority != nil || plan.QualificationProfile != "" {
+			return fmt.Errorf("review run %s mixes native and strict review plans", run.ID)
+		}
+		if err := validateNativePlan(run); err != nil {
+			return err
+		}
+	}
+	if plan.CoverageOutcome == domain.ReviewPlanCoverageRecorded && plan.Native == nil {
+		return fmt.Errorf("review run %s records native coverage without a native plan", run.ID)
 	}
 	if run.StrictPlanDigest != "" {
 		if run.AssessmentAuthority == nil || plan.PolicyHash == "" {
@@ -363,4 +386,34 @@ func groupFullHold(ctx context.Context, tx *sql.Tx, p reviewledger.Prepared) err
 		return err
 	}
 	return writeDecisionRequest(ctx, tx, p.Key, current, req, "full-owner-"+p.RunID)
+}
+
+// validateNativePlan checks the immutable shape of an ordinary native plan.
+func validateNativePlan(run domain.ReviewRun) error {
+	plan := run.ReviewPlan
+	native := plan.Native
+	if native.Version != 1 || native.Provenance != domain.NativeReviewProvenanceReviewerDeclared ||
+		native.ChainDepth < 0 || native.ChainDepth > domain.MaxNativeIncrementalChain ||
+		len(native.Carried) > domain.MaxNativeCarriedFindings || plan.PolicyHash == "" {
+		return fmt.Errorf("review run %s has an invalid native review plan", run.ID)
+	}
+	ids := make([]string, 0, len(native.Carried))
+	for _, finding := range native.Carried {
+		if finding.ID == "" || (finding.Path != "" && finding.Line < 1) {
+			return fmt.Errorf("review run %s has an invalid carried finding", run.ID)
+		}
+		ids = append(ids, finding.ID)
+	}
+	if plan.Mode == domain.ReviewPlanModeIncremental {
+		if native.ChainDepth < 1 {
+			return fmt.Errorf("review run %s has an incremental native plan without a baseline chain", run.ID)
+		}
+		sort.Strings(ids)
+		expected := append([]string{}, plan.Impact.OutstandingFindingIDs...)
+		sort.Strings(expected)
+		if len(plan.Impact.RelevantResolvedIDs) != 0 || !sameReviewIDSlice(ids, expected) {
+			return fmt.Errorf("review run %s has mismatched native carried findings", run.ID)
+		}
+	}
+	return nil
 }

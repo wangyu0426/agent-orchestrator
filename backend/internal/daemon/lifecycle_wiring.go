@@ -517,6 +517,9 @@ func startSessionWithReviewReceipts(ctx context.Context, cfg config.Config, ghAu
 		FullReviewAdmission:   reviewauthority.NewFullReviewPlanProvider(reviewPolicyProvider, strictPilot.Selector()),
 		StrictReviewInspector: strictPilot,
 		StrictReceiptProducer: strictReceiptProducer,
+		// Native incremental scope is an independent opt-in; it needs neither
+		// strict enrollment nor a qualification profile.
+		NativeIncrementalReview: cfg.NativeIncrementalReview,
 		AllowIncrementalReviewSelection: cfg.StrictFullReview.Enabled && cfg.StrictFullReview.IncrementalEnabled &&
 			reviewcontract.EffectiveQualificationProfile(cfg.StrictFullReview.QualificationProfile) == reviewcontract.QualificationProfileStructuralOnly,
 		Launcher: reviewcore.NewLauncher(reviewers, runtime, cfg.DataDir,

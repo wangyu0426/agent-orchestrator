@@ -284,6 +284,10 @@ type Config struct {
 	// StrictFullReview controls bounded, default-off owner-selected pilot
 	// activation for strict full-input automatic review.
 	StrictFullReview reviewauthority.StrictPilotConfig
+	// NativeIncrementalReview opts ordinary native reviews into deterministic
+	// incremental scope selection. It is independent of StrictFullReview and
+	// defaults off.
+	NativeIncrementalReview bool
 	// StrictReviewReceipts configures authenticated trusted receipt producers
 	// wired into strict full-review qualification. Defaults to empty/off.
 	StrictReviewReceipts StrictReviewReceiptConfig
@@ -759,6 +763,14 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 	cfg.StrictFullReview = strictPilot
+
+	if raw := os.Getenv(NativeIncrementalReviewEnv); strings.TrimSpace(raw) != "" {
+		enabled, err := parseToggleEnv(NativeIncrementalReviewEnv, raw)
+		if err != nil {
+			return Config{}, err
+		}
+		cfg.NativeIncrementalReview = enabled
+	}
 
 	strictReceipts, err := loadStrictReviewReceipts()
 	if err != nil {

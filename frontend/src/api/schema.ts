@@ -7855,6 +7855,22 @@ export interface components {
             steerActivityId?: string;
             turnId: string;
         };
+        DomainNativeCarriedFinding: {
+            body: string;
+            headSha: string;
+            id: string;
+            line: number;
+            path: string;
+            runId: string;
+            side: string;
+        };
+        DomainNativeReviewPlan: {
+            baselineVerdict?: string;
+            carried: components["schemas"]["DomainNativeCarriedFinding"][];
+            chainDepth: number;
+            provenance: string;
+            version: number;
+        };
         DomainReviewerConfig: {
             agentConfig?: components["schemas"]["AgentConfig"];
             harness: string;
@@ -9298,18 +9314,19 @@ export interface components {
         ReviewPlan: {
             baseSha: string;
             /** @enum {string} */
-            baselineCoverageOutcome?: "complete" | "declared";
+            baselineCoverageOutcome?: "complete" | "declared" | "recorded";
             /** @enum {string} */
             baselineQualificationProfile?: "receipt_qualified" | "structural_only";
             baselineRunId?: string;
             baselineSha?: string;
             /** @enum {string} */
-            coverageOutcome: "pending" | "complete" | "declared" | "held" | "unqualified" | "failed" | "cancelled";
+            coverageOutcome: "pending" | "complete" | "declared" | "recorded" | "held" | "unqualified" | "failed" | "cancelled";
             fallbackReason?: string;
             impact?: components["schemas"]["ReviewImpactPlan"];
             mergeBaseSha: string;
             /** @enum {string} */
             mode: "full" | "incremental" | "full_fallback";
+            native?: components["schemas"]["DomainNativeReviewPlan"];
             policyHash?: string;
             /** @enum {string} */
             qualificationProfile?: "receipt_qualified" | "structural_only";
@@ -9435,7 +9452,7 @@ export interface components {
             assessmentState: "recorded" | "missing";
             baseSha?: string;
             /** @enum {string} */
-            baselineCoverageOutcome?: "complete" | "declared";
+            baselineCoverageOutcome?: "complete" | "declared" | "recorded";
             /** @enum {string} */
             baselineQualificationProfile?: "receipt_qualified" | "structural_only";
             baselineRunId?: string;
@@ -9444,7 +9461,7 @@ export interface components {
             /** @enum {string} */
             coverageEvidenceState: "recorded" | "missing" | "unreadable" | "oversized";
             /** @enum {string} */
-            coverageOutcome?: "pending" | "complete" | "declared" | "held" | "unqualified" | "failed" | "cancelled";
+            coverageOutcome?: "pending" | "complete" | "declared" | "recorded" | "held" | "unqualified" | "failed" | "cancelled";
             declaredCoverage: string[];
             escalationReason?: string;
             executionContextMissingReasons: string[];

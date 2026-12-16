@@ -27,6 +27,10 @@ const (
 	// StrictFullReviewIncrementalEnv opts the bounded structural-only cohort
 	// into deterministic incremental review selection. Defaults to off.
 	StrictFullReviewIncrementalEnv = "AO_STRICT_FULL_REVIEW_INCREMENTAL_ENABLED"
+	// NativeIncrementalReviewEnv opts ordinary native (non-strict) reviews into
+	// deterministic incremental scope selection. It is independent of the strict
+	// full-review settings and defaults to off.
+	NativeIncrementalReviewEnv = "AO_NATIVE_REVIEW_INCREMENTAL_ENABLED"
 	// StrictReviewReceiptProducersEnv configures external Ed25519 receipt
 	// producers (<id>:<kind>:<keyId>=ed25519:<base64-pubkey>).
 	StrictReviewReceiptProducersEnv = "AO_STRICT_REVIEW_RECEIPT_PRODUCERS"

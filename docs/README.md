@@ -42,6 +42,7 @@ in [gemini-cli.md](gemini-cli.md).
 | [native-review-policy-v1.md](native-review-policy-v1.md) | Versioned owner policy, typed findings and evidence, reducer behavior, and strict-review compatibility and rollout contract. |
 | [owner-review-policy-authority.md](owner-review-policy-authority.md) | Daemon-owned owner policy registration, immutable revision/run pins, authorization, and remaining owner decisions. |
 | [strict-full-review-pilot.md](strict-full-review-pilot.md) | Eval-instance configuration, owner-selected qualification profiles, CLI/HTTP activation, diagnostics, stop gates, and safe rollback for the bounded Strict Full Review pilot. |
+| [native-incremental-review.md](native-incremental-review.md) | Opt-in incremental scope for ordinary native review without strict qualification: baseline provenance, invalidation, finding carryover, rollout and rollback. |
 | [automatic-review-round-budgets.md](automatic-review-round-budgets.md) | Per-PR automatic verdict limits, configuration precedence, owner authorization, and upgrade baseline. |
 | [worker-quota-failover.md](worker-quota-failover.md) | Daemon-wide worker quota routing, Quotum configuration, and session recovery. |
 | [codex-efficiency.md](codex-efficiency.md) | Local Codex token and duration comparison by model, reasoning effort, role, and project. |

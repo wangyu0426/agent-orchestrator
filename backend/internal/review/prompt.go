@@ -197,6 +197,9 @@ func reviewQueueText(spec LaunchSpec) string {
 					displayImpactList(impact.OutstandingFindingIDs), displayImpactList(impact.RelevantResolvedIDs))
 			}
 		}
+		if reviewPlan := task.ReviewPlan; reviewPlan != nil && reviewPlan.Native != nil {
+			b.WriteString(nativeContinuityText(*reviewPlan.Native))
+		}
 		if task.AssessmentContext != nil {
 			if raw, err := json.Marshal(task.AssessmentContext); err == nil {
 				fmt.Fprintf(&b, "  Strict assessment context (AO-issued; echo identity values exactly): %s\n", raw)
@@ -243,4 +246,25 @@ func templateReceipts(task ports.ReviewTask) []reviewcontract.EvidenceReference 
 		out = append(out, reviewcontract.EvidenceReference{ID: id, ProducerID: r.ProducerID, ReceiptSHA256: r.ReceiptSHA256, SubjectSHA256: r.SubjectSHA256})
 	}
 	return out
+}
+
+// nativeContinuityText states the carried-finding rules for an ordinary native
+// run. Provenance is reviewer-declared; AO verifies only identity and scope.
+func nativeContinuityText(native domain.NativeReviewPlan) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "  Native review continuity (reviewer-declared, not independently verified; chain depth %d).", native.ChainDepth)
+	if len(native.Carried) == 0 {
+		b.WriteString(" No prior finding is outstanding.\n")
+		return b.String()
+	}
+	b.WriteString(" These prior findings remain outstanding and stay outstanding after this run unless you approve:\n")
+	for _, finding := range native.Carried {
+		location := "review body"
+		if finding.Path != "" {
+			location = fmt.Sprintf("%s:%d", finding.Path, finding.Line)
+		}
+		fmt.Fprintf(&b, "    - %s (%s, from run %s at %s): %s\n", finding.ID, location, finding.RunID, shortSHA(finding.HeadSHA), finding.Body)
+	}
+	b.WriteString("  Inspect each one against the target. Omitting a finding, a closed thread, or silence never resolves it. Submit approved only if you verified every carried finding is repaired; AO records that verdict as your explicit declaration. Otherwise submit changes_requested and add any new required changes as inline comments.\n")
+	return b.String()
 }

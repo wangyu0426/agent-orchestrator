@@ -1344,6 +1344,9 @@ func (s *Service) submitOne(ctx context.Context, workerID domain.SessionID, revi
 			}
 		}
 	}
+	if run.ReviewPlan != nil && run.ReviewPlan.Native != nil && s.nativeReviewer == nil {
+		return domain.ReviewRun{}, fmt.Errorf("%w: review run %q carries a native review plan that needs daemon native GitHub reviews", ErrInvalid, runID)
+	}
 	if verdict == domain.VerdictChangesRequested && strings.TrimSpace(body) == "" {
 		return domain.ReviewRun{}, fmt.Errorf("%w: a changes_requested review requires a body", ErrInvalid)
 	}
