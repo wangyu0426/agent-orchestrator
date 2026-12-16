@@ -208,7 +208,10 @@ func assertReviewerSawText(t *testing.T, rt *strictIntegrationRuntime, dataDir, 
 	rt.mu.Unlock()
 	found := false
 	_ = filepath.Walk(dataDir, func(path string, info os.FileInfo, err error) error {
-		if err != nil || info.IsDir() || info.Size() > 1<<20 || found || strings.HasSuffix(path, ".db") {
+		if err != nil {
+			return filepath.SkipDir
+		}
+		if info.IsDir() || info.Size() > 1<<20 || found || strings.HasSuffix(path, ".db") {
 			return nil
 		}
 		if raw, readErr := os.ReadFile(path); readErr == nil && strings.Contains(string(raw), want) {

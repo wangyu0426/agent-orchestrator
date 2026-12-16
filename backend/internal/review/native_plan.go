@@ -363,7 +363,7 @@ func (e *Engine) planNativeReview(ctx stdctx.Context, workspacePath string, run 
 
 func nativeBaselineChainHasRoom(baseline domain.ReviewRun) bool {
 	return baseline.ReviewPlan != nil && baseline.ReviewPlan.Native != nil &&
-		baseline.ReviewPlan.Native.ChainDepth+1 <= domain.MaxNativeIncrementalChain
+		baseline.ReviewPlan.Native.ChainDepth < domain.MaxNativeIncrementalChain
 }
 
 func sameNativeEvidenceSource(current, baseline *domain.ReviewEvidencePlan) bool {
