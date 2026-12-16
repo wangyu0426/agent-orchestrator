@@ -120,6 +120,21 @@ ao project set-config <project-id> --inherit-auto-review-round-limit
 
 These are alternative examples, not sequential setup steps. Effective budget: audited per-PR override > project cap > daemon `AO_DEFAULT_AUTO_REVIEW_ROUND_LIMIT` > built-in 3. Completed authoritative automatic verdicts consume rounds; failed/interrupted runs do not. Exhaustion requires human attention, not automatic approval. Only the owner can authorize additional rounds using the protected `AO_AUTO_REVIEW_ROUND_OWNER_TOKEN`; never forward it to sessions. See [review budgets](automatic-review-round-budgets.md) and [automation reference](../frontend/src/docs/content/configuration/lifecycle-automation.mdx).
 
+The daemon is the only dispatcher for unattended reviews and retries. It checks
+the session's existing `autoReview` policy, current PR head, retry state,
+evidence holds, deduplication, and durable round budget. Agent-originated
+`ao review trigger` requests are rejected before refreshing a PR or starting a
+review. A human operator can still request a manual review or second opinion
+with `ao review trigger <worker-session-id>` from a local operator shell; manual
+runs remain distinct from automatic verdict rounds.
+
+`workersRequestReview` is retained as a legacy configuration field, but it no
+longer tells workers to trigger or retry reviews. For unattended review, an
+owner should explicitly configure `autoReview` and preserve any session-level
+opt-outs. Existing agent-triggered review rows are not reclassified or
+retroactively charged to the automatic budget because their historical intent
+cannot be distinguished safely; existing budget records are not reset.
+
 ## 7. Issue intake and approved dependency roots
 
 Tracker intake requires both daemon `AO_TRACKER_INTAKE=on` and effective project opt-in. To opt in an ordinary project after confirming its repository and assignee:

@@ -653,8 +653,9 @@ func (s *Service) ResolveReviewComment(ctx context.Context, workerID domain.Sess
 type TriggerRequest struct {
 	Harness domain.ReviewerHarness
 	Config  domain.AgentConfig
-	// Source is manual (a person) or agent (an AO session through the CLI).
-	// Automatic passes come only from the daemon through TriggerAuto.
+	// Source is derived by the HTTP boundary from the daemon caller context.
+	// Agent-originated requests are rejected; automatic passes come only from
+	// the daemon through TriggerAuto.
 	Source        domain.ReviewTriggerSource
 	InterfaceMode domain.ReviewerInterfaceMode
 	// PRURL restricts the pass to one PR, attaching it to the worker first when
@@ -680,8 +681,11 @@ func (s *Service) TriggerRequested(ctx context.Context, workerID domain.SessionI
 	if source == "" {
 		source = domain.ReviewTriggerManual
 	}
-	if source != domain.ReviewTriggerManual && source != domain.ReviewTriggerAgent {
-		return TriggerOutcome{}, fmt.Errorf("%w: review trigger source must be %q or %q", ErrInvalid, domain.ReviewTriggerManual, domain.ReviewTriggerAgent)
+	if source == domain.ReviewTriggerAgent {
+		return TriggerOutcome{}, fmt.Errorf("%w: agent sessions cannot dispatch reviews; unattended reviews are scheduled by the daemon's automatic-review policy, and a human must request a manual review from a local operator shell", ErrConflict)
+	}
+	if source != domain.ReviewTriggerManual {
+		return TriggerOutcome{}, fmt.Errorf("%w: review trigger source must be %q", ErrInvalid, domain.ReviewTriggerManual)
 	}
 	if mode := req.InterfaceMode; mode != "" && mode != domain.ReviewerInterfaceChat && mode != domain.ReviewerInterfaceTUI {
 		return TriggerOutcome{}, fmt.Errorf("%w: unknown reviewer interface mode %q", ErrInvalid, mode)

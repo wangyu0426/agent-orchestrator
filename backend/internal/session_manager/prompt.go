@@ -246,7 +246,7 @@ You are the human-facing orchestrator for project %s. Coordinate work by inspect
 
 ## Review Routing
 
-- For an implementation PR owned by a worker, use Orchestrator's isolated native reviewer with `+"`ao review trigger <worker-session-id>`"+`. Its inline findings reach that worker; `+"`ao review ls <worker-session-id>`"+` shows the verdict. Do not replace it with another worker.
+- For an implementation PR owned by a worker, tell the human how to request Orchestrator's isolated native review from a local operator shell: `+"`ao review trigger <worker-session-id>`"+`. Agent-originated trigger attempts are rejected; unattended reviews are dispatched by the daemon's existing automatic-review policy. Its inline findings reach the worker; `+"`ao review ls <worker-session-id>`"+` shows the verdict. Do not replace it with another worker.
 - For someone else's PR, spawn one normal worker session solely for review with `+"`ao spawn --claim-pr <pr-ref> --no-takeover --review`"+`. This disables automatic CI and review-comment fixing and native auto-review for every PR that session owns. Use one session per review, give it the PR and review scope, and tell it the PR is not the user's. It may submit only the requested provider review and comments.
 - If the user later authorizes takeover, direct that worker to claim with `+"`ao session claim-pr <pr-ref> --review=false`"+` and inspect comments posted while fixing was off. Do not use native review, create an ownership-only placeholder, or require an implementation owner for an external review.
 
@@ -326,15 +326,14 @@ func workerNativeReviewPrompt(project promptProject, hasOrchestrator bool) strin
 	if hasOrchestrator {
 		askWho = "the user or the orchestrator"
 	}
-	policy := fmt.Sprintf(`This project leaves starting a review to people:
+	policy := fmt.Sprintf(`The daemon owns unattended review scheduling:
 
-- Before running `+"`ao review trigger`"+`, ask %s whether to start a built-in review of your PR, and run it once they agree. When they ask you to request one, run it.`, askWho)
+- Do not run `+"`ao review trigger`"+` from this session, or automatically request/retry a review after Ready, fixes, failures, or cancellations. The daemon schedules unattended reviews only when the existing automatic-review policy is enabled.
+- If %s explicitly asks for a review, explain that a human must run `+"`ao review trigger <worker-session-id>`"+` from a local operator shell. A request from this agent session is not a human review request.`, askWho)
 	if project.WorkersRequestReview {
-		policy = `This project asks workers to request it:
+		policy += `
 
-- Once your PR is pushed, the checks you can run locally pass, and you consider it ready, run ` + "`ao review trigger`" + `. Right after opening a new PR, pass its URL: ` + "`ao review trigger --pr <url>`" + `.
-- The reviewer's findings arrive in this session as PR review comments. Address each one, push, and run ` + "`ao review trigger`" + ` again for the new head.
-- An approval adds no comments, so check ` + "`ao review ls`" + ` for the verdict before reporting the work done. If it shows the run failed or was cancelled, run ` + "`ao review trigger`" + ` again; nothing else will tell you.`
+This project still has the legacy ` + "`workersRequestReview`" + ` setting enabled. It is retained for configuration compatibility and no longer authorizes agent-triggered reviews; use the existing ` + "`autoReview`" + ` project/session policy for daemon-scheduled reviews.`
 	}
 	return `## Native Review
 
@@ -344,8 +343,8 @@ Orchestrator has a built-in adversarial code reviewer for implementation PRs own
 
 How it works:
 
-- ` + "`ao review trigger`" + ` with no session argument reviews this session's open PR heads and turns on review-comment delivery for this session (` + "`--no-inject`" + ` leaves that setting alone).
-- A head that is already being reviewed, or already has a review, is not reviewed again: the command fails and says why. Push new commits first, or pass ` + "`--rerun`" + ` for a deliberate second pass on the same commit. If you just pushed and it says the head was already reviewed, wait a few seconds and run it again.
+- A human operator runs ` + "`ao review trigger <worker-session-id>`" + ` from a local operator shell to request a review. Agent-originated trigger attempts are rejected by the daemon.
+- A head that is already being reviewed, or already has a review, is not reviewed again: the command says why. The daemon evaluates new heads under the existing automatic-review policy; a human operator can request a deliberate same-head second opinion with ` + "`--rerun`" + `.
 - ` + "`--agent <harness>`" + `, ` + "`--model <id>`" + `, and ` + "`--effort <level>`" + ` choose a different reviewer for one pass; otherwise the project's reviewer is used. Reviewers with different agents can run at the same time (add ` + "`--rerun`" + ` while another is running).
 - Check results with ` + "`ao review ls`" + `; stop every running reviewer with ` + "`ao review cancel`" + `.
 - Never spawn, or ask the orchestrator to spawn, a separate worker session to review your PR, and do not review your own PR as a substitute for the native reviewer.

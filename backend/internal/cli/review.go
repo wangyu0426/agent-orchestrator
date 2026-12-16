@@ -254,7 +254,6 @@ type triggerReviewRequest struct {
 	InterfaceMode      string             `json:"interfaceMode,omitempty"`
 	AgentConfig        *reviewAgentConfig `json:"agentConfig,omitempty"`
 	PRURL              string             `json:"prUrl,omitempty"`
-	Source             string             `json:"source,omitempty"`
 	RejectReviewedHead bool               `json:"rejectReviewedHead,omitempty"`
 	Rerun              bool               `json:"rerun,omitempty"`
 	EnableAutoInject   bool               `json:"enableAutoInject,omitempty"`
@@ -757,11 +756,12 @@ func newReviewTriggerCommand(ctx *commandContext) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:     "trigger [worker-session-id]",
 		Aliases: []string{"execute", "restart"},
-		Short:   "Start an Orchestrator review of a worker's PR (default: this session's PR)",
-		Long: `Start an independent Orchestrator reviewer on the worker session's open PR heads.
+		Short:   "Request an Orchestrator review of a worker's PR from a human shell",
+		Long: `Request an independent Orchestrator reviewer on the worker session's open PR heads from a human operator shell.
 
-With no session argument the calling Orchestrator-managed session is reviewed, so a
-worker can request a review of its own PR. Orchestrator fetches the session's
+With no session argument the calling session is selected. Agent-originated
+trigger attempts are rejected; unattended reviews are scheduled by the daemon
+under the existing automatic-review policy. Orchestrator fetches the session's
 PRs fresh from the provider first, so the pass reviews the commit really on the
 PR. Right after opening a PR, pass --pr <url>: Orchestrator attaches it to the
 session if it does not track it yet (never taking it from another active
@@ -824,11 +824,6 @@ func (c *commandContext) triggerReview(cmd *cobra.Command, args []string, opts r
 	}
 	if model, effort := strings.TrimSpace(opts.model), strings.TrimSpace(opts.effort); model != "" || effort != "" {
 		req.AgentConfig = &reviewAgentConfig{Model: model, Effort: effort}
-	}
-	// A request from inside an AO session (a worker reviewing its own PR, or an
-	// orchestrator) is labelled as such, so it is never mistaken for a person.
-	if strings.TrimSpace(os.Getenv("AO_SESSION_ID")) != "" {
-		req.Source = "agent"
 	}
 	path := "sessions/" + url.PathEscape(session) + "/reviews/trigger"
 	var res triggerReviewResponse

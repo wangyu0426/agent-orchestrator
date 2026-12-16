@@ -35,11 +35,11 @@ ao review cancel <worker-session-id>
 
 Reviewer runs are separate from worker sessions. Their verdict and body are recorded against the worker.
 
-### Reviews requested by agents
+### Manual review requests
 
-A worker can request a review of its own PR: inside the worker, `ao review trigger` reviews the calling session. An orchestrator runs `ao review trigger <worker-session-id>` instead of spawning a worker to review. These runs are labelled **Requested by agent** in the inspector.
+An operator can request a review from a local shell with `ao review trigger <worker-session-id>`. Agent-originated trigger attempts are rejected. Unattended reviews are dispatched by the daemon only when the existing `autoReview` policy is enabled for the worker session.
 
-- The project setting **Workers request Orchestrator review** (`workersRequestReview`) tells new workers to request a review once their PR is ready and again after each fix. When it is off, workers ask the user or orchestrator first.
+- The legacy project setting `workersRequestReview` is still accepted for configuration compatibility, but it no longer authorizes agent-triggered reviews. Owners who want unattended reviews should use `autoReview`; existing session-level opt-outs remain in effect.
 - A head that already has a review, or a review still running, is not reviewed again; the command says so. `--rerun` reviews the same commit again, and with a different `--agent` it adds a reviewer that runs alongside the first. Each live reviewer can be opened from the inspector.
 - The command turns on the session's review auto-inject unless `--no-inject` is passed. The reviewer posts an inline comment for each change it requires; with auto-inject on, Orchestrator forwards those comments to the worker like any other review comments. Optional suggestions stay in the review summary. An approval adds no comments, so the worker checks `ao review ls` for the verdict. Orchestrator's approval is never a GitHub approval.
 

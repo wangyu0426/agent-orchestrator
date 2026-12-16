@@ -86,12 +86,9 @@ type ProjectConfig struct {
 	// Nil inherits the user's global default; explicit false opts this project out.
 	TerminateOnPRMerge *bool `json:"terminateOnPrMerge,omitempty"`
 
-	// WorkersRequestReview changes what worker sessions are told about AO's
-	// native reviewer. When set, a worker requests an AO review of its own PR
-	// (`ao review trigger`) once the PR is pushed and verified, and again after
-	// each fix it pushes. When unset (the default), workers are still taught
-	// the feature but check with the user or orchestrator before using it.
-	// Read at spawn, when the worker prompt is built.
+	// WorkersRequestReview is a legacy compatibility setting. It no longer
+	// authorizes workers to trigger or retry native reviews. New unattended
+	// reviews are controlled by AutoReview and dispatched by the daemon.
 	WorkersRequestReview bool `json:"workersRequestReview,omitempty"`
 
 	// PRCommentFeedback controls opt-in ingestion of explicit top-level PR

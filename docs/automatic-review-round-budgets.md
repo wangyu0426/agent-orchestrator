@@ -70,6 +70,23 @@ dispatches cannot both reserve the same head or exceed the cap. Retry of a
 failed execution releases its reservation; delivery retries do not create a
 new verdict round.
 
+## Trigger compatibility
+
+Unattended review admission belongs to the daemon coordinator. It applies the
+session's existing `autoReview` policy, head deduplication, retry/backoff,
+evidence holds, and this durable budget before dispatch. Requests from managed
+agent sessions no longer dispatch a review; they are rejected before provider
+refresh or worker-feedback changes. A human operator can still request a
+manual review or second opinion from a local operator shell. Manual runs remain
+separate from automatic verdict rounds.
+
+The legacy project `workersRequestReview` setting remains readable but no
+longer authorizes worker-triggered reviews or retries. Owners who want
+unattended dispatch should explicitly configure `autoReview` and retain existing
+session opt-outs. Earlier agent-triggered runs are not reclassified or charged
+retroactively: their historical request intent is ambiguous, and existing
+budgets are not reset.
+
 The migration backfills completed, valid verdicts whose stored trigger source
 is `auto`. Legacy review rows written before trigger-source persistence default
 to `manual`, so their origin cannot be proven and is not guessed. The baseline

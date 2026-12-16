@@ -11267,13 +11267,8 @@ export interface components {
             prUrl?: string;
             /** @description Return 409 instead of reusing when every open PR head is already being reviewed or already has a review. */
             rejectReviewedHead?: boolean;
-            /** @description Start a fresh pass for already-reviewed current heads; a different reviewer may run alongside one that is still running. A person's rerun reuses an active pass from the same reviewer; an agent's rerun returns 409 REVIEW_ALREADY_RUNNING instead. */
+            /** @description Start a fresh pass for already-reviewed current heads; a different reviewer may run alongside one that is still running. A human's rerun reuses an active pass from the same reviewer; managed agent requests are rejected. */
             rerun?: boolean;
-            /**
-             * @description Who requested the pass: manual (a person, the default) or agent (an AO session through the CLI).
-             * @enum {string}
-             */
-            source?: "manual" | "agent";
         };
         TriggerReviewResponse: {
             /** @description True when this request turned the worker session's review auto-inject on. */
