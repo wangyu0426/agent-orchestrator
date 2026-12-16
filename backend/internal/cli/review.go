@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -1365,8 +1366,17 @@ func readReviewItems(cmd *cobra.Command, path string) ([]submitReviewItem, error
 	if err != nil {
 		return nil, err
 	}
-	var req submitReviewRequest
-	if err := json.Unmarshal(raw, &req); err == nil && len(req.Reviews) > 0 {
+	const shapeHint = "expected {\"reviews\": [{\"runId\": ..., \"verdict\": ..., \"assessment\": {...}}]} (a bare array of items is also accepted); use the AO-generated submission template from your task"
+	if trimmed := bytes.TrimSpace(raw); len(trimmed) > 0 && trimmed[0] == '{' {
+		// Decode the object envelope once so a nested assessment error (for
+		// example an unknown coverage key) reaches the reviewer unchanged.
+		var req submitReviewRequest
+		if err := json.Unmarshal(raw, &req); err != nil {
+			return nil, usageError{fmt.Errorf("decode review results JSON: %w; %s", err, shapeHint)}
+		}
+		if len(req.Reviews) == 0 {
+			return nil, usageError{fmt.Errorf("usage: --reviews requires at least one review result; %s", shapeHint)}
+		}
 		if req.RunID != "" || req.Verdict != "" || req.Event != "" || req.Body != "" || req.GithubReviewID != "" || len(req.Comments) > 0 || req.Assessment != nil {
 			return nil, usageError{errors.New("decode review results JSON: batch cannot also contain single-submission fields")}
 		}
@@ -1374,7 +1384,7 @@ func readReviewItems(cmd *cobra.Command, path string) ([]submitReviewItem, error
 	}
 	var reviews []submitReviewItem
 	if err := json.Unmarshal(raw, &reviews); err != nil {
-		return nil, usageError{fmt.Errorf("decode review results JSON: %w", err)}
+		return nil, usageError{fmt.Errorf("decode review results JSON: %w; %s", err, shapeHint)}
 	}
 	if len(reviews) == 0 {
 		return nil, usageError{errors.New("usage: --reviews requires at least one review result")}

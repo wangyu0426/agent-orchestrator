@@ -393,3 +393,25 @@ func TestReviewPromptPreservesPercentInQueueDataAcrossModes(t *testing.T) {
 		})
 	}
 }
+
+func TestStrictHandoffIncludesRunBoundSubmissionTemplateAndLegalValues(t *testing.T) {
+	sha := strings.Repeat("a", 40)
+	task := reviewTaskFixture("strict-run", "https://github.com/o/r/pull/1", sha, 1)
+	task.AssessmentContext = auditAssessmentContext(task)
+	task.AvailableReceipts = []domain.StrictReceiptRef{{EvidenceID: "ci-ok", ProducerID: "ci", ProducerKind: "ci", ReceiptSHA256: "sha256:" + strings.Repeat("1", 64), SubjectSHA256: "sha256:" + strings.Repeat("2", 64)}}
+	spec := reviewLaunchSpec(domain.SessionRecord{ID: "mer-1"}, domain.ReviewerCodex, domain.AgentConfig{}, domain.ReviewRun{
+		ID: task.RunID, SessionID: "mer-1", PRURL: task.PRURL, TargetSHA: task.TargetSHA,
+	}, []ports.ReviewTask{task}, "", "", false)
+	prompt, _ := reviewTexts(spec)
+	for _, want := range []string{
+		"Strict submission template", `{"reviews":[{"runId":"strict-run","verdict":"","body":"","assessment":{`,
+		`"completion":""`, `"consistency":""`, `{"id":"acceptance:AC-1","status":""}`,
+		`"id":"ci-ok","kind":"trusted_producer_receipt","role":""`, `"headSha":"` + sha + `"`,
+		`assessment.completion: "complete"`, `assessment.coverage[].status: "checked"`,
+		"ao review submit --session <worker> --reviews -",
+	} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("handoff prompt missing %q:\n%s", want, prompt)
+		}
+	}
+}
