@@ -32,24 +32,23 @@ Override roots with `AO_LOCAL_CI_ROOT`, `AO_LOCAL_CI_RUNS_DIR`, `AO_LOCAL_CI_CAC
 ### Concurrency and symlink safety
 
 - Each run receives its own `LOCAL_CI_WORKING_DIR` (`runs/<runId>`) and atomic ownership manifest (`.ao-local-ci-run.json` recording `pid`, `pidStartTimeTicks`, `childPid`, `childPidStartTimeTicks`, `sessionId`, `dockerLabel`, `createdAt`, `exitedAt`, `status`).
-- `cacheRoot/runner` initialization is serialized with `.runner-seed.lock`; each run hardlink-clones `runner/` (`cp -al`, falling back to `cp -a --reflink=auto` across filesystems) so concurrent runs share disk blocks without interfering on `.runner`/`.credentials` or `cp -a`.
-- `cacheRoot/cache` is symlinked into `runs/<runId>/cache`. Cleanup walkers (`measureTreeBytes`, `retainRunDiagnostics`, `removeDisposableTree`) never follow symlinks and fail closed if a path escapes its owned root or crosses a filesystem mount boundary (`stat.dev`).
+- `cacheRoot/runner` initialization is serialized with `.runner-seed.lock`; each run copies `runner/` with independent file inodes (`cp -a --reflink=auto`, falling back to `fs.cpSync`, never `cp -al` hardlinks) so in-place writes to mutable runner files cannot corrupt the seed or concurrent sessions.
+- Run admission (`runLocalCi`) and shared cache pruning (`pruneSharedCaches`) synchronize via `cacheRoot/.cache-gc.lock` and per-run active leases (`cacheRoot/leases/<runId>.json`). Lock recovery never steals a lock based solely on age; it requires positive confirmation that the owning PID has exited in the same PID namespace.
+- `cacheRoot/cache` is symlinked into `runs/<runId>/cache`. Cleanup walkers (`verifyTreeContainment`, `measureTreeBytes`, `retainRunDiagnostics`, `removeDisposableTree`) read `/proc/self/mountinfo` to reject same-device bind mounts and nested mounts, fail closed on inaccessible (`EACCES`) subtrees without elevating deletion authority, never follow symlinks, and verify `(dev, ino)` identity before deletion.
 
 ## Cleanup triggers, liveness protection, and diagnostic retention
 
-1. **Completion, failure, and cancellation**: Before deleting `runs/<runId>`, `scripts/local-ci.mjs` updates `.ao-local-ci-run.json` (`exitedAt`, `status`, `exitCode`) and copies bounded diagnostics (`run-state.json`, `diag/**`, `test-results/**`, `playwright-report/**`, capped at 32 MiB total / 4 MiB per file, skipping symlinks) into `<logDir>/retained-diagnostics/<runId>/`.
-2. **Container-created dependency trees (no `sudo`)**: Unprivileged `fs.rmSync` runs first. With `.github/local-ci/Dockerfile`, standard runner jobs write files owned by host `uid:gid` and succeed directly. For `container:` jobs running as `0:0` or legacy `1001:1001` trees that fail with `EACCES`/`EPERM`, `removeDisposableTree` runs a strictly scoped Docker container (`--rm`, mounted only to that single validated `runDir` at `/cleanup-target:rw`) without `sudo` or broad `chmod`/`chown`. Failures are surfaced on stderr and persisted in `manifest.cleanupError` rather than swallowed.
-3. **Orphan / crash recovery (`gc`)**: Pre-run startup and `npm run local-ci -- gc` inspect `.ao-local-ci-run.json` manifests and require positive termination evidence:
-   - Launcher `pid` and runner `childPid` must be absent (or `/proc/<pid>/stat` `starttime` mismatched, detecting PID reuse).
-   - `docker ps -a` must report no running/paused/restarting containers matching `ao.local_ci_run=<runId>` or `local-ci.pid`. If `/proc` or `docker` is unavailable and `exitedAt` is unset, `gc` fails closed and skips the run.
-   - Unowned directories (missing `.ao-local-ci-run.json`) are always skipped.
+1. **Completion, failure, and cancellation**: Before marking `exitedAt` or deleting `runs/<runId>`, `scripts/local-ci.mjs` verifies positive termination of the full descendant process tree (matching `pidNamespace`, `/proc/<pid>/stat` PGID/start-time, `detached.json` workers, and `AO_LOCAL_CI_RUN_ID` in `/proc/<pid>/environ`) and positively owned Docker containers (via `docker inspect` bind-mount sources, runner/service names, and `ao.local_ci_run=<runId>`, never trusting reusable `local-ci.pid` alone). If any descendant, container, Docker probe, or container teardown fails, the run stays unmarked and the workspace is retained for deferred GC. Once exit is confirmed, bounded diagnostics (`run-state.json`, `diag/**`, `test-results/**`, `playwright-report/**`, capped at 32 MiB total / 4 MiB per file, skipping symlinks) are copied into `<logDir>/retained-diagnostics/<runId>/` before removing `runs/<runId>`.
+2. **Container-created dependency trees (no `sudo`)**: Unprivileged host deletion runs first (keeping `.ao-local-ci-run.json` until last). With `.github/local-ci/Dockerfile`, standard runner jobs write files owned by host `uid:gid` and succeed directly. For `container:` jobs running as `0:0` or legacy `1001:1001` trees that fail with `EACCES`/`EPERM`, `removeDisposableTree` first verifies full host-side `verifyTreeContainment` (failing closed on `EACCES` subdirectories or nested mounts) and then runs a strictly scoped Docker container (`--rm`, mounted only to that single validated `runDir` at `/cleanup-target:rw`) which re-verifies `/proc/self/mountinfo`, `.ao-local-ci-run.json` `runId`, and `find -P -xdev` without `sudo` or broad `chmod`/`chown`. Errors are surfaced and recorded in `manifest.cleanupError`.
+3. **Orphan / crash recovery (`gc`)**: Pre-run startup and `npm run local-ci -- gc` inspect `.ao-local-ci-run.json` manifests and require positive termination evidence in the same PID namespace before reclaiming workspaces or dead leases. Unowned directories are always skipped.
 
 ## Cache retention policy
 
-When no active or indeterminate Local CI run is present:
+When synchronized under `cacheRoot/.cache-gc.lock` and no active or indeterminate Local CI lease/run is present:
 
-- `cache/node-modules-v2/<repo>/<pm>/<lockfileHash>`: keeps the newest `LOCAL_CI_CACHE_RETAIN_SNAPSHOTS` (default `3`) complete lockfile hashes per repo/package manager and removes abandoned `.staging-*` / `.publish-lock` entries older than 24h.
-- Shared cache buckets (`remote-workflows`, `dtu`, `npm-cache`, `playwright`, `toolcache`): pruned when older than `LOCAL_CI_CACHE_RETAIN_DAYS` (default `14`) or oldest-first if total shared cache size exceeds `LOCAL_CI_CACHE_MAX_BYTES` (default `8 GiB`).
+- `cache/node-modules-v2/<repo>/<pm>/<lockfileHash>`: keeps up to `LOCAL_CI_CACHE_RETAIN_SNAPSHOTS` (default `3`) newest lockfile hashes per repo/package manager and removes abandoned `.staging-*` / `.publish-lock` entries older than 24h.
+- Shared cache buckets (`remote-workflows`, `dtu`, `npm-cache`, `playwright`, `toolcache`): pruned when older than `LOCAL_CI_CACHE_RETAIN_DAYS` (default `14`).
+- **Global byte cap**: `LOCAL_CI_CACHE_MAX_BYTES` (default `8 GiB`) is enforced across **all** shared cache entries (both `node-modules-v2` snapshots and other cache buckets, oldest-first). `pruneSharedCaches` accounts only actually reclaimed bytes (never subtracting failed removals) and reports `totalCacheBytesAfter`, `withinCap`, and `overshootBytes`.
 - Retained diagnostics under `<logDir>/retained-diagnostics/`: pruned beyond `LOCAL_CI_LOG_RETAIN_RUNS` (`20`) and `LOCAL_CI_LOG_RETAIN_DAYS` (`7`).
 
 ## Verification
@@ -101,5 +100,6 @@ Historical sessions created before this fix may have left `local-ci/run-local-ci
 
 ## Follow-ups
 
+- **Remote CI workflow wiring (`config` lane)**: Wire `npm run test:scripts` (or `scripts/local-ci.test.mjs`) into `.github/workflows/ci.yml`'s `config` job using a workflow-permitted token so remote CI executes the new Local CI lifecycle tests alongside `ci-lanes`, `ci-sharding`, and `create-migration`.
 - **Historical session exit markers**: Historical sessions archived/terminated before the `ArchiveMergedSession` fix still carry `exitedAt: "0001-01-01T00:00:00Z"` in `.ao-session-temp.json`. Reconciling pre-existing manifests or evaluating whether `ReconcileSessionTemp` should backfill exit timestamps for archived Chat sessions is left as a separate follow-up.
 - **Global disk-pressure admission controls / `~/.cache/go-build` sizing**: Bounding global Go build cache (`GOCACHE`) and daemon-wide disk-pressure admission controls are intentionally out of scope for Local CI storage ownership.

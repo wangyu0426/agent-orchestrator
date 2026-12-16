@@ -8,6 +8,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 export const RUN_MANIFEST_NAME = ".ao-local-ci-run.json";
 export const RUN_MANIFEST_VERSION = 1;
+export const LEASE_VERSION = 1;
 export const DEFAULT_RUN_GC_LIMIT = 64;
 export const MAX_RUN_GC_LIMIT = 256;
 export const DEFAULT_RETAINED_DIAG_CAP_BYTES = 32 * 1024 * 1024;
@@ -17,7 +18,7 @@ export const DEFAULT_CACHE_RETAIN_DAYS = 14;
 export const DEFAULT_CACHE_MAX_BYTES = 8 * 1024 * 1024 * 1024;
 export const DEFAULT_LOG_RETAIN_DAYS = 7;
 export const DEFAULT_LOG_RETAIN_RUNS = 20;
-const LOCK_STALE_MS = 10 * 60 * 1000;
+const ORPHAN_LOCK_EMPTY_GRACE_MS = 5_000;
 const SCOPED_CLEANUP_IMAGE_FALLBACKS = [
 	"ghcr.io/actions/actions-runner:latest",
 	"node:22.23.3-bookworm-slim",
@@ -50,7 +51,7 @@ export function resolveRepoRoot(startDir = process.cwd()) {
 /**
  * Resolve isolated Local CI directories:
  * - disposable per-run workspaces (`runsRoot`)
- * - shared reusable caches and runner seed (`cacheRoot`)
+ * - shared reusable caches, active run leases, and runner seed (`cacheRoot`)
  * - retained logs, run results, and bounded diagnostics (`stateDir`, `logDir`)
  *
  * Intentionally distinct from `~/.cache/go-build` (Go's GOCACHE) and from
@@ -97,6 +98,8 @@ export function resolveLocalCiLayout(options = {}) {
 		runsRoot,
 		cacheRoot,
 		sharedCacheDir: path.join(cacheRoot, "cache"),
+		leasesDir: path.join(cacheRoot, "leases"),
+		cacheLockDir: path.join(cacheRoot, ".cache-gc.lock"),
 		runnerSeedDir: path.join(cacheRoot, "runner"),
 		runnerLockDir: path.join(cacheRoot, ".runner-seed.lock"),
 		stateDir,
@@ -110,10 +113,51 @@ function isSubPath(rootReal, candidateReal) {
 	return rel !== "" && rel !== "." && !rel.startsWith(".." + path.sep) && rel !== ".." && !path.isAbsolute(rel);
 }
 
+function unescapeMountInfoPath(raw) {
+	return raw.replace(/\\([0-7]{3})/g, (_, oct) => String.fromCharCode(Number.parseInt(oct, 8)));
+}
+
+/**
+ * Read active mount points from `/proc/self/mountinfo` on Linux.
+ * Fails closed (throws) if mountinfo cannot be read on Linux so same-device
+ * bind mounts can never pass undetected.
+ */
+export function readMountPoints(options = {}) {
+	if (options.readMountPoints) {
+		return options.readMountPoints();
+	}
+	const platform = options.platform ?? process.platform;
+	if (platform !== "linux") {
+		return [];
+	}
+	const mountInfoPath = options.mountInfoPath ?? "/proc/self/mountinfo";
+	const raw = fs.readFileSync(mountInfoPath, "utf8");
+	const points = [];
+	for (const line of raw.split("\n")) {
+		if (!line.trim()) {
+			continue;
+		}
+		const fields = line.split(" ");
+		if (fields.length < 5) {
+			continue;
+		}
+		points.push(path.resolve(unescapeMountInfoPath(fields[4])));
+	}
+	return points;
+}
+
+export function checkNoMountBoundaryInside(targetReal, mountPoints) {
+	for (const mp of mountPoints) {
+		if (mp === targetReal || mp.startsWith(targetReal + path.sep)) {
+			throw new Error(`refusing to delete across mount boundary at ${mp}`);
+		}
+	}
+}
+
 /**
  * Verify targetDir is a real directory strictly contained inside rootDir,
  * has no symlink components at rootDir or targetDir, and stays on the same
- * filesystem device (never crosses mount boundaries).
+ * filesystem device.
  */
 export function assertContainedRealDir(rootDir, targetDir) {
 	const rootStat = fs.lstatSync(rootDir);
@@ -136,7 +180,54 @@ export function assertContainedRealDir(rootDir, targetDir) {
 }
 
 /**
- * Walk a directory tree without following symlinks and reject cross-mount paths.
+ * Full pre-deletion containment check:
+ * 1. Verifies rootDir and targetDir are real non-symlink directories on the same dev.
+ * 2. Verifies no mount point (including same-device bind mounts) exists at or inside targetReal.
+ * 3. Walks the entire subtree with lstat/readdir without following symlinks, refusing
+ *    inaccessible (EACCES/EPERM) directories or cross-mount entries rather than
+ *    elevating deletion authority over uninspected subtrees.
+ */
+export function verifyTreeContainment(rootDir, targetDir, options = {}) {
+	const { rootReal, targetReal, rootStat, targetStat } = assertContainedRealDir(rootDir, targetDir);
+	const mountPoints = readMountPoints(options);
+	checkNoMountBoundaryInside(targetReal, mountPoints);
+
+	let totalBytes = 0;
+	const stack = [targetReal];
+	while (stack.length > 0) {
+		const current = stack.pop();
+		const entries = fs.readdirSync(current, { withFileTypes: true });
+		for (const entry of entries) {
+			const full = path.join(current, entry.name);
+			const st = fs.lstatSync(full);
+			if (st.dev !== rootStat.dev) {
+				throw new Error(`entry crosses mount boundary: ${full}`);
+			}
+			if (st.isSymbolicLink()) {
+				totalBytes += st.size;
+				continue;
+			}
+			if (st.isDirectory()) {
+				checkNoMountBoundaryInside(full, mountPoints);
+				stack.push(full);
+			} else {
+				totalBytes += st.size;
+			}
+		}
+	}
+
+	return {
+		rootReal,
+		targetReal,
+		dev: targetStat.dev,
+		ino: targetStat.ino,
+		totalBytes,
+	};
+}
+
+/**
+ * Walk a directory tree without following symlinks, failing closed on mount
+ * crossings or unreadable subdirectories.
  */
 export function measureTreeBytes(rootDir, options = {}) {
 	const rootStat = fs.lstatSync(rootDir);
@@ -150,30 +241,18 @@ export function measureTreeBytes(rootDir, options = {}) {
 	if (!rootStat.isDirectory()) {
 		return rootStat.size;
 	}
+	const rootReal = fs.realpathSync(rootDir);
+	const mountPoints = readMountPoints(options);
+	checkNoMountBoundaryInside(rootReal, mountPoints);
+
 	let total = 0;
-	const stack = [rootDir];
+	const stack = [rootReal];
 	while (stack.length > 0) {
 		const current = stack.pop();
-		let entries;
-		try {
-			entries = fs.readdirSync(current, { withFileTypes: true });
-		} catch (err) {
-			if (isPermissionDeniedError(err) && current !== rootDir) {
-				continue;
-			}
-			throw err;
-		}
+		const entries = fs.readdirSync(current, { withFileTypes: true });
 		for (const entry of entries) {
 			const full = path.join(current, entry.name);
-			let st;
-			try {
-				st = fs.lstatSync(full);
-			} catch (err) {
-				if (isPermissionDeniedError(err)) {
-					continue;
-				}
-				throw err;
-			}
+			const st = fs.lstatSync(full);
 			if (st.dev !== rootDev) {
 				throw new Error(`entry crosses mount boundary: ${full}`);
 			}
@@ -182,6 +261,7 @@ export function measureTreeBytes(rootDir, options = {}) {
 				continue;
 			}
 			if (st.isDirectory()) {
+				checkNoMountBoundaryInside(full, mountPoints);
 				stack.push(full);
 			} else {
 				total += st.size;
@@ -193,9 +273,46 @@ export function measureTreeBytes(rootDir, options = {}) {
 
 export function writeJsonAtomic(filePath, payload, mode = 0o600) {
 	fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
-	const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+	const tmp = `${filePath}.${process.pid}.${Date.now()}.${crypto.randomBytes(2).toString("hex")}.tmp`;
 	fs.writeFileSync(tmp, JSON.stringify(payload, null, 2) + "\n", { mode });
 	fs.renameSync(tmp, filePath);
+}
+
+export function readPidNamespace(options = {}) {
+	if (options.readPidNamespace) {
+		return options.readPidNamespace();
+	}
+	const platform = options.platform ?? process.platform;
+	if (platform !== "linux") {
+		return "non-linux";
+	}
+	const procRoot = options.procRoot ?? "/proc";
+	try {
+		return fs.readlinkSync(path.join(procRoot, "self", "ns", "pid"));
+	} catch {
+		return null;
+	}
+}
+
+export function parseProcStatFields(raw) {
+	const closeParen = raw.lastIndexOf(")");
+	if (closeParen === -1) {
+		return null;
+	}
+	// Fields after ") " start at field 3 (state); ppid is field 4 (idx 1), pgid is field 5 (idx 2), starttime is field 22 (idx 19).
+	const fields = raw.slice(closeParen + 2).trim().split(/\s+/);
+	const ppid = Number.parseInt(fields[1], 10);
+	const pgid = Number.parseInt(fields[2], 10);
+	const startTimeTicks = fields[19];
+	if (!startTimeTicks || !/^\d+$/.test(startTimeTicks)) {
+		return null;
+	}
+	return {
+		state: fields[0] || "",
+		ppid: Number.isFinite(ppid) ? ppid : null,
+		pgid: Number.isFinite(pgid) ? pgid : null,
+		startTimeTicks,
+	};
 }
 
 export function readProcessStartTimeTicks(pid, options = {}) {
@@ -207,17 +324,11 @@ export function readProcessStartTimeTicks(pid, options = {}) {
 	const statPath = path.join(procRoot, String(pid), "stat");
 	try {
 		const raw = fs.readFileSync(statPath, "utf8");
-		const closeParen = raw.lastIndexOf(")");
-		if (closeParen === -1) {
+		const parsed = parseProcStatFields(raw);
+		if (!parsed) {
 			return { status: "unknown", reason: "malformed /proc stat entry" };
 		}
-		// Fields after ") " start at field 3 (state); starttime is field 22 -> index 19.
-		const fields = raw.slice(closeParen + 2).trim().split(/\s+/);
-		const startTimeTicks = fields[19];
-		if (!startTimeTicks || !/^\d+$/.test(startTimeTicks)) {
-			return { status: "unknown", reason: "missing starttime in /proc stat" };
-		}
-		return { status: "alive", startTimeTicks };
+		return { status: "alive", pgid: parsed.pgid, startTimeTicks: parsed.startTimeTicks };
 	} catch (err) {
 		if (err && (err.code === "ENOENT" || err.code === "ESRCH")) {
 			return { status: "dead" };
@@ -241,7 +352,6 @@ function checkSinglePidActive(pid, startTimeTicks, label, options = {}) {
 		return { state: "active", reason: `${label} process is still running` };
 	}
 
-	// Non-Linux fallback: signal 0 liveness check.
 	const killFn = options.processKill ?? ((targetPid, sig) => process.kill(targetPid, sig));
 	try {
 		killFn(pid, 0);
@@ -257,14 +367,35 @@ function checkSinglePidActive(pid, startTimeTicks, label, options = {}) {
 	}
 }
 
+function verifyPidNamespaceMatches(ownerRecord, options = {}) {
+	const platform = options.platform ?? process.platform;
+	if (platform !== "linux") {
+		return { ok: true };
+	}
+	const currentNs = readPidNamespace(options);
+	if (!ownerRecord?.pidNamespace || !currentNs) {
+		return { ok: false, reason: "pid namespace evidence is missing or unavailable" };
+	}
+	if (ownerRecord.pidNamespace !== currentNs) {
+		return { ok: false, reason: `pid namespace mismatch (${ownerRecord.pidNamespace} != ${currentNs})` };
+	}
+	return { ok: true };
+}
+
 export function isLauncherProcessActive(manifest, options = {}) {
+	const nsCheck = verifyPidNamespaceMatches(manifest, options);
+	if (!nsCheck.ok) {
+		return { state: "unknown", reason: nsCheck.reason };
+	}
 	const pid = manifest?.pid;
 	if (!Number.isInteger(pid) || pid <= 0) {
 		return { state: "unknown", reason: "manifest missing valid launcher pid" };
 	}
-	const launcherCheck = checkSinglePidActive(pid, manifest.pidStartTimeTicks, "launcher", options);
-	if (launcherCheck.state !== "exited") {
-		return launcherCheck;
+	if (options.ignorePid !== pid) {
+		const launcherCheck = checkSinglePidActive(pid, manifest.pidStartTimeTicks, "launcher", options);
+		if (launcherCheck.state !== "exited") {
+			return launcherCheck;
+		}
 	}
 	if (Number.isInteger(manifest?.childPid) && manifest.childPid > 0) {
 		const childCheck = checkSinglePidActive(manifest.childPid, manifest.childPidStartTimeTicks, "runner child", options);
@@ -272,43 +403,243 @@ export function isLauncherProcessActive(manifest, options = {}) {
 			return childCheck;
 		}
 	}
-	return launcherCheck;
+	return { state: "exited", reason: "tracked launcher and child pids are absent" };
 }
 
-export function defaultListDockerContainers(options = {}) {
-	const statusFilter = options.runningOnly ? ["--filter", "status=running"] : [];
-	const out = execFileSync(
-		"docker",
-		[
-			"ps",
-			...(options.runningOnly ? [] : ["-a"]),
-			...statusFilter,
-			"--format",
-			'{{.ID}}\t{{.Names}}\t{{.State}}\t{{.Label "local-ci.pid"}}\t{{.Label "ao.local_ci_run"}}',
-		],
-		{ encoding: "utf8", stdio: ["pipe", "pipe", "pipe"] },
+function collectDetachedWorkerPids(runDir) {
+	const pids = [];
+	const runsSub = path.join(runDir, "runs");
+	if (!fs.existsSync(runsSub)) {
+		return pids;
+	}
+	let entries;
+	try {
+		entries = fs.readdirSync(runsSub, { withFileTypes: true });
+	} catch {
+		return pids;
+	}
+	for (const entry of entries) {
+		if (!entry.isDirectory()) {
+			continue;
+		}
+		const markerPath = path.join(runsSub, entry.name, "detached.json");
+		try {
+			const st = fs.lstatSync(markerPath);
+			if (!st.isFile() || st.isSymbolicLink()) {
+				continue;
+			}
+			const parsed = JSON.parse(fs.readFileSync(markerPath, "utf8"));
+			if (Number.isInteger(parsed?.workerPid) && parsed.workerPid > 0) {
+				pids.push(parsed.workerPid);
+			}
+		} catch {
+			// Ignore missing/malformed detached markers.
+		}
+	}
+	return pids;
+}
+
+/**
+ * Verify no descendant or detached worker belonging to this run is alive.
+ * Checks namespace match, tracked PIDs/PGID, detached.json markers, and
+ * `/proc/<pid>/environ` (`AO_LOCAL_CI_RUN_ID=<runId>`).
+ */
+export function inspectOwnedProcesses(manifest, runDir, options = {}) {
+	if (options.inspectOwnedProcesses) {
+		return options.inspectOwnedProcesses(manifest, runDir, options);
+	}
+	const baseCheck = isLauncherProcessActive(manifest, options);
+	if (baseCheck.state !== "exited") {
+		return baseCheck;
+	}
+
+	if (runDir) {
+		for (const workerPid of collectDetachedWorkerPids(runDir)) {
+			const workerCheck = checkSinglePidActive(workerPid, null, `detached worker ${workerPid}`, options);
+			if (workerCheck.state !== "exited") {
+				return workerCheck;
+			}
+		}
+	}
+
+	const platform = options.platform ?? process.platform;
+	if (platform !== "linux" || options.skipProcScan) {
+		return { state: "exited", reason: baseCheck.reason };
+	}
+
+	const procRoot = options.procRoot ?? "/proc";
+	let procEntries;
+	try {
+		procEntries = fs.readdirSync(procRoot, { withFileTypes: true });
+	} catch (err) {
+		return { state: "unknown", reason: `cannot inspect ${procRoot}: ${err.message}` };
+	}
+
+	const selfUid = typeof process.getuid === "function" ? process.getuid() : null;
+	const targetPgid = Number.isInteger(manifest.pgid) && manifest.pgid > 0 ? manifest.pgid : null;
+	const envNeedle = manifest.runId ? `AO_LOCAL_CI_RUN_ID=${manifest.runId}` : null;
+	const minStartTicks =
+		manifest.pidStartTimeTicks && /^\d+$/.test(manifest.pidStartTimeTicks)
+			? BigInt(manifest.pidStartTimeTicks)
+			: null;
+
+	const statRecords = [];
+	const rootPids = new Set(
+		[manifest.pid, manifest.childPid].filter((p) => Number.isInteger(p) && p > 0 && p !== options.ignorePid),
 	);
-	return out
-		.split("\n")
-		.map((line) => line.trim())
-		.filter(Boolean)
-		.map((line) => {
-			const [id, name, state, pidLabel, runLabel] = line.split("\t");
-			return {
-				id: id || "",
-				name: name || "",
-				state: (state || "").toLowerCase(),
-				pidLabel: pidLabel || "",
-				runLabel: runLabel || "",
-			};
-		});
+	for (const entry of procEntries) {
+		if (!/^\d+$/.test(entry.name)) {
+			continue;
+		}
+		const pid = Number.parseInt(entry.name, 10);
+		if (options.ignorePid && pid === options.ignorePid) {
+			continue;
+		}
+		const pDir = path.join(procRoot, entry.name);
+		let rawStat;
+		try {
+			rawStat = fs.readFileSync(path.join(pDir, "stat"), "utf8");
+		} catch (err) {
+			if (err && (err.code === "ENOENT" || err.code === "ESRCH")) {
+				continue;
+			}
+			return { state: "unknown", reason: `cannot read /proc/${entry.name}/stat: ${err.message}` };
+		}
+		const parsed = parseProcStatFields(rawStat);
+		if (parsed && targetPgid && parsed.pgid === targetPgid) {
+			return { state: "active", reason: `descendant process ${entry.name} still running in pgid ${targetPgid}` };
+		}
+		statRecords.push({ pid, name: entry.name, pDir, parsed });
+	}
+
+	// Check parent-child descendant chains rooted at manifest.pid / manifest.childPid.
+	if (rootPids.size > 0) {
+		const childrenByParent = new Map();
+		for (const rec of statRecords) {
+			if (rec.parsed?.ppid && rec.parsed.ppid > 0) {
+				let list = childrenByParent.get(rec.parsed.ppid);
+				if (!list) {
+					list = [];
+					childrenByParent.set(rec.parsed.ppid, list);
+				}
+				list.push(rec.pid);
+			}
+		}
+		const queue = [...rootPids];
+		const visited = new Set(rootPids);
+		while (queue.length > 0) {
+			const parentPid = queue.shift();
+			for (const childPid of childrenByParent.get(parentPid) ?? []) {
+				if (!visited.has(childPid)) {
+					return { state: "active", reason: `descendant process ${childPid} still running under ${parentPid}` };
+				}
+			}
+		}
+	}
+
+	// Check /proc/<pid>/environ for reparented/setsid descendants started at or after launcher.
+	if (envNeedle) {
+		for (const rec of statRecords) {
+			if (minStartTicks !== null && rec.parsed?.startTimeTicks && BigInt(rec.parsed.startTimeTicks) < minStartTicks) {
+				continue;
+			}
+			const envPath = path.join(rec.pDir, "environ");
+			try {
+				const envStat = fs.lstatSync(envPath);
+				if (selfUid !== null && envStat.uid !== selfUid) {
+					continue;
+				}
+				const rawEnv = fs.readFileSync(envPath, "utf8");
+				if (rawEnv.split("\0").includes(envNeedle)) {
+					return { state: "active", reason: `descendant process ${rec.name} still running for ${manifest.runId}` };
+				}
+			} catch (err) {
+				if (err && (err.code === "ENOENT" || err.code === "ESRCH")) {
+					continue;
+				}
+				// Unrelated non-dumpable host processes (e.g. systemd --user) return EACCES on
+				// environ even when same-UID; only fail closed if cmdline implicates local-ci.
+				if (err && err.code === "EACCES") {
+					try {
+						const cmdline = fs.readFileSync(path.join(rec.pDir, "cmdline"), "utf8");
+						if (cmdline.includes("local-ci") || cmdline.includes("agent-ci")) {
+							return { state: "unknown", reason: `cannot inspect /proc/${rec.name}/environ: ${err.message}` };
+						}
+					} catch {
+						// Ignore exited process.
+					}
+					continue;
+				}
+				return { state: "unknown", reason: `cannot read /proc/${rec.name}/environ: ${err.message}` };
+			}
+		}
+	}
+
+	return { state: "exited", reason: "all tracked processes and run descendants have exited" };
 }
 
-export function inspectRunContainers(manifest, options = {}) {
-	const listContainers = options.listDockerContainers ?? defaultListDockerContainers;
+export function defaultListDockerContainerDetails() {
+	const idsRaw = execFileSync("docker", ["ps", "-aq"], { encoding: "utf8", stdio: ["pipe", "pipe", "pipe"] }).trim();
+	if (!idsRaw) {
+		return [];
+	}
+	const ids = idsRaw.split("\n").map((s) => s.trim()).filter(Boolean);
+	if (ids.length === 0) {
+		return [];
+	}
+	const inspectRaw = execFileSync("docker", ["inspect", ...ids], { encoding: "utf8", stdio: ["pipe", "pipe", "pipe"] });
+	const inspected = JSON.parse(inspectRaw);
+	return inspected.map((item) => ({
+		id: item.Id || "",
+		name: (item.Name || "").replace(/^\//, ""),
+		state: (item.State?.Status || (item.State?.Running ? "running" : "exited")).toLowerCase(),
+		labels: item.Config?.Labels || {},
+		mounts: (item.Mounts || []).map((m) => m.Source).filter(Boolean),
+		networks: Object.keys(item.NetworkSettings?.Networks || {}),
+	}));
+}
+
+function collectRunRunnerNames(runDir) {
+	const names = new Set();
+	if (!runDir) {
+		return names;
+	}
+	const runsSub = path.join(runDir, "runs");
+	if (!fs.existsSync(runsSub)) {
+		return names;
+	}
+	try {
+		for (const entry of fs.readdirSync(runsSub, { withFileTypes: true })) {
+			if (!entry.isDirectory()) {
+				continue;
+			}
+			if (entry.name.startsWith("local-ci-") || entry.name.startsWith("agent-ci-")) {
+				names.add(entry.name);
+			}
+		}
+	} catch {
+		// Ignore unreadable runs subdir here; containment checks catch it elsewhere.
+	}
+	return names;
+}
+
+function isMountUnderRunDir(mountSource, runDirReal) {
+	const resolved = path.resolve(mountSource);
+	return resolved === runDirReal || isSubPath(runDirReal, resolved);
+}
+
+/**
+ * Inspect Docker containers positively owned by this run via:
+ * - explicit `ao.local_ci_run=<runId>` label, OR
+ * - bind mount Source inside `runDir`, OR
+ * - runner/service container name or network matching an allocated runner dir in `runDir/runs/`.
+ * Never matches solely on reusable `local-ci.pid`.
+ */
+export function inspectRunContainers(manifest, runDir, options = {}) {
+	const listDetails = options.listDockerContainers ?? defaultListDockerContainerDetails;
 	let containers;
 	try {
-		containers = listContainers({ runningOnly: false });
+		containers = listDetails();
 	} catch (err) {
 		return {
 			state: "unknown",
@@ -317,14 +648,40 @@ export function inspectRunContainers(manifest, options = {}) {
 			reason: `docker probe failed: ${err?.message ?? String(err)}`,
 		};
 	}
-	const pidSet = new Set([manifest.pid, manifest.childPid].filter((p) => Number.isInteger(p) && p > 0).map(String));
+
+	let runDirReal = null;
+	if (runDir && fs.existsSync(runDir)) {
+		try {
+			runDirReal = fs.realpathSync(runDir);
+		} catch {
+			runDirReal = path.resolve(runDir);
+		}
+	}
+	const runnerNames = collectRunRunnerNames(runDir);
 	const runId = String(manifest.runId ?? "");
-	const matching = containers.filter(
-		(c) =>
-			(runId && c.runLabel === runId) ||
-			(c.pidLabel && pidSet.has(c.pidLabel) && (c.name.startsWith("local-ci-") || c.name.startsWith("agent-ci-"))),
+
+	const matching = containers.filter((c) => {
+		const labels = c.labels || {};
+		if (runId && (labels["ao.local_ci_run"] === runId || c.runLabel === runId)) {
+			return true;
+		}
+		if (runDirReal && Array.isArray(c.mounts) && c.mounts.some((src) => isMountUnderRunDir(src, runDirReal))) {
+			return true;
+		}
+		for (const rn of runnerNames) {
+			if (c.name === rn || c.name.startsWith(`${rn}-svc-`)) {
+				return true;
+			}
+			if (Array.isArray(c.networks) && (c.networks.includes(`local-ci-net-${rn}`) || c.networks.includes(`agent-ci-net-${rn}`))) {
+				return true;
+			}
+		}
+		return false;
+	});
+
+	const active = matching.filter(
+		(c) => c.state === "running" || c.state === "restarting" || c.state === "paused" || c.state === "created",
 	);
-	const active = matching.filter((c) => c.state === "running" || c.state === "restarting" || c.state === "paused");
 	if (active.length > 0) {
 		return {
 			state: "active",
@@ -337,7 +694,7 @@ export function inspectRunContainers(manifest, options = {}) {
 		state: "none",
 		activeContainers: [],
 		allContainers: matching,
-		reason: "no active runner containers found",
+		reason: "no active owned runner containers found",
 	};
 }
 
@@ -380,28 +737,19 @@ export function readRunManifest(runDir) {
 
 /**
  * Evaluate whether a run directory can be safely reclaimed.
- * Fails closed whenever process or container liveness is active or unknown.
+ * Requires positive termination evidence of the full process tree and owned
+ * Docker containers; fails closed on ambiguous namespace, active/unknown
+ * descendants, or Docker probe failure.
  */
 export function evaluateRunEligibility(runDir, manifest, options = {}) {
-	const procCheck = isLauncherProcessActive(manifest, options);
-	if (procCheck.state === "active") {
-		return { eligible: false, reason: procCheck.reason };
-	}
-	if (procCheck.state === "unknown") {
+	const procCheck = inspectOwnedProcesses(manifest, runDir, options);
+	if (procCheck.state !== "exited") {
 		return { eligible: false, reason: procCheck.reason };
 	}
 
-	const containerCheck = inspectRunContainers(manifest, options);
-	if (containerCheck.state === "active") {
+	const containerCheck = inspectRunContainers(manifest, runDir, options);
+	if (containerCheck.state !== "none") {
 		return { eligible: false, reason: containerCheck.reason, containers: containerCheck.allContainers };
-	}
-	if (containerCheck.state === "unknown") {
-		// If the launcher durably recorded its own exit after child cleanup,
-		// avoid leaking forever only when no container check is needed? No: fail closed
-		// when Docker cannot confirm no stray runner container survived unless skipped by policy.
-		if (!manifest.exitedAt) {
-			return { eligible: false, reason: containerCheck.reason };
-		}
 	}
 
 	if (manifest.exitedAt) {
@@ -413,7 +761,7 @@ export function evaluateRunEligibility(runDir, manifest, options = {}) {
 	}
 	return {
 		eligible: true,
-		reason: "confirmed dead launcher and no active runner containers",
+		reason: "confirmed dead runner process tree and no active owned containers",
 		containers: containerCheck.allContainers,
 	};
 }
@@ -457,6 +805,7 @@ export function retainRunDiagnostics(runDir, retainedRunDir, options = {}) {
 		return summary;
 	}
 	const rootDev = rootStat.dev;
+	const mountPoints = readMountPoints(options);
 	const candidates = [];
 	const stack = [runDir];
 	while (stack.length > 0) {
@@ -482,7 +831,10 @@ export function retainRunDiagnostics(runDir, retainedRunDir, options = {}) {
 			}
 			const rel = path.relative(runDir, full);
 			if (st.isDirectory()) {
-				// Avoid descending into huge node_modules unless matching diag/test-results.
+				const resolved = path.resolve(full);
+				if (mountPoints.some((mp) => mp === resolved || mp.startsWith(resolved + path.sep))) {
+					continue;
+				}
 				if (entry.name === "node_modules" || entry.name === ".git" || entry.name === "cache" || entry.name === "runner") {
 					continue;
 				}
@@ -551,10 +903,34 @@ export function selectScopedCleanupImage(options = {}) {
 	return SCOPED_CLEANUP_IMAGE_FALLBACKS[0];
 }
 
+export function buildScopedContainerCleanupScript(expectedRunId) {
+	const manifestCheck = expectedRunId
+		? `
+mf="/cleanup-target/${RUN_MANIFEST_NAME}"
+if [ ! -f "$mf" ] || [ -L "$mf" ]; then
+  echo "missing or symlink run manifest inside cleanup mount" >&2
+  exit 2
+fi
+if ! grep -Eq '"runId"[[:space:]]*:[[:space:]]*"${expectedRunId.replace(/[^A-Za-z0-9._-]/g, "")}"' "$mf"; then
+  echo "manifest runId mismatch inside cleanup mount" >&2
+  exit 2
+fi`
+		: "";
+	return `set -eu
+if awk '$5 ~ /^\\/cleanup-target\\// { exit 1 }' /proc/self/mountinfo; then
+  :
+else
+  echo "nested mount detected inside container cleanup view" >&2
+  exit 2
+fi${manifestCheck}
+find -P /cleanup-target -xdev -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +`;
+}
+
 export function defaultContainerTreeRemover(targetRealDir, options = {}) {
 	const image = selectScopedCleanupImage(options);
 	const env = options.env ?? process.env;
 	const labelArgs = env.AO_SESSION_ID ? ["--label", `ao.session=${env.AO_SESSION_ID}`] : [];
+	const script = buildScopedContainerCleanupScript(options.expectedRunId);
 	execFileSync(
 		"docker",
 		[
@@ -569,7 +945,7 @@ export function defaultContainerTreeRemover(targetRealDir, options = {}) {
 			"sh",
 			image,
 			"-c",
-			"find /cleanup-target -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +",
+			script,
 		],
 		{ stdio: ["pipe", "pipe", "pipe"] },
 	);
@@ -580,22 +956,60 @@ function isPermissionDeniedError(err) {
 }
 
 /**
- * Path-contained, symlink-safe, mount-safe removal for disposable workspaces.
- * Attempts unprivileged host removal first; falls back to a strictly scoped
- * container mount only on EACCES/EPERM (never sudo, never broad chmod/chown).
+ * Path-contained, mount-verified, symlink-safe removal for disposable trees.
+ * Fails closed on nested/bind mounts, symlinks, inaccessible subtrees, or
+ * path replacement between inspection and deletion.
  */
 export function removeDisposableTree(runsRoot, targetDir, options = {}) {
-	const { targetReal } = assertContainedRealDir(runsRoot, targetDir);
+	const verified = verifyTreeContainment(runsRoot, targetDir, options);
+	const { targetReal, dev, ino } = verified;
+	const assertSameTarget = () => {
+		const current = fs.lstatSync(targetReal);
+		if (!current.isDirectory() || current.isSymbolicLink() || current.dev !== dev || current.ino !== ino) {
+			throw new Error(`target directory identity changed before deletion: ${targetReal}`);
+		}
+	};
+
 	const rmSync = options.rmSync ?? fs.rmSync;
-	try {
+	const removeHostChildren = () => {
+		if (!options.expectedRunId) {
+			rmSync(targetReal, { recursive: true, force: true });
+			return;
+		}
+		// Keep .ao-local-ci-run.json until last so a mid-tree EACCES leaves the
+		// manifest intact for container-side runId verification.
+		const entries = fs.readdirSync(targetReal, { withFileTypes: true });
+		for (const entry of entries) {
+			if (entry.name === RUN_MANIFEST_NAME) {
+				continue;
+			}
+			rmSync(path.join(targetReal, entry.name), { recursive: true, force: true });
+		}
 		rmSync(targetReal, { recursive: true, force: true });
+	};
+
+	try {
+		assertSameTarget();
+		removeHostChildren();
 		return { removed: true, usedContainerHelper: false };
 	} catch (err) {
 		if (!isPermissionDeniedError(err)) {
 			throw err;
 		}
+		// Unlink host-owned shared cache symlink first so container helper never sees it.
+		const cacheLink = path.join(targetReal, "cache");
+		try {
+			if (fs.lstatSync(cacheLink).isSymbolicLink()) {
+				fs.unlinkSync(cacheLink);
+			}
+		} catch {
+			// Ignore if absent or unreadable; verifyTreeContainment will check below.
+		}
+		verifyTreeContainment(runsRoot, targetReal, options);
+		assertSameTarget();
 		const containerRemover = options.containerRemover ?? defaultContainerTreeRemover;
 		containerRemover(targetReal, options);
+		assertSameTarget();
 		rmSync(targetReal, { recursive: true, force: true });
 		return { removed: true, usedContainerHelper: true };
 	}
@@ -612,11 +1026,7 @@ function removeDeadRunContainers(containers, options = {}) {
 		});
 	const ids = containers.map((c) => c.id || c.name).filter(Boolean);
 	if (ids.length > 0) {
-		try {
-			rmContainers(ids);
-		} catch {
-			// Best-effort container cleanup for already-dead runs.
-		}
+		rmContainers(ids);
 	}
 }
 
@@ -707,14 +1117,14 @@ export function collectLocalCiRuns(options = {}) {
 
 		let bytes = 0;
 		try {
-			bytes = measureTreeBytes(runDir, { rootDev: rootStat.dev });
+			bytes = measureTreeBytes(runDir, { ...options, rootDev: rootStat.dev });
 		} catch (err) {
 			result.entries.push({
 				runId: mf.manifest.runId,
 				path: runDir,
 				category: "run-workspace",
 				action: "skipped",
-				reason: "cannot measure directory safely",
+				reason: "containment verification failed",
 				bytes: 0,
 				error: err.message,
 			});
@@ -736,11 +1146,21 @@ export function collectLocalCiRuns(options = {}) {
 		}
 
 		try {
+			removeDeadRunContainers(eligibility.containers, options);
+			if (!mf.manifest.exitedAt) {
+				mf.manifest.exitedAt = new Date().toISOString();
+				mf.manifest.status = mf.manifest.status === "running" ? "recovered" : mf.manifest.status;
+			}
 			if (!mf.manifest.diagnosticsRetained) {
+				mf.manifest.diagnosticsRetained = true;
+				writeJsonAtomic(mf.manifestPath, mf.manifest);
 				retainRunDiagnostics(runDir, path.join(layout.retainedDiagnosticsDir, mf.manifest.runId), options);
 			}
-			removeDeadRunContainers(eligibility.containers, options);
-			const removal = removeDisposableTree(layout.runsRoot, runDir, options);
+			const removal = removeDisposableTree(layout.runsRoot, runDir, {
+				...options,
+				expectedRunId: mf.manifest.runId,
+			});
+			removeRunLeaseFile(layout, mf.manifest.runId);
 			result.removed++;
 			result.reclaimedBytes += bytes;
 			result.entries.push({
@@ -774,9 +1194,168 @@ export function collectLocalCiRuns(options = {}) {
 	return result;
 }
 
+/**
+ * Acquire an exclusive directory lock with live-owner verification.
+ * Never steals a lock solely based on age; only recovers a lock after
+ * positively confirming the owning process is dead in the same PID namespace.
+ */
+export function acquireLockDir(lockDir, options = {}) {
+	const timeoutMs = options.timeoutMs ?? 60_000;
+	const waitMs = options.waitMs ?? 50;
+	fs.mkdirSync(path.dirname(lockDir), { recursive: true, mode: 0o700 });
+	const deadline = Date.now() + timeoutMs;
+	const ownerFile = path.join(lockDir, "owner.json");
+	const selfProc = readProcessStartTimeTicks(process.pid, options);
+	const selfNs = readPidNamespace(options);
+
+	while (true) {
+		try {
+			fs.mkdirSync(lockDir, { mode: 0o700 });
+			writeJsonAtomic(ownerFile, {
+				pid: process.pid,
+				pidStartTimeTicks: selfProc.startTimeTicks ?? null,
+				pidNamespace: selfNs,
+				acquiredAt: new Date().toISOString(),
+			});
+			return () => {
+				fs.rmSync(lockDir, { recursive: true, force: true });
+			};
+		} catch (err) {
+			if (err.code !== "EEXIST") {
+				throw err;
+			}
+			let owner = null;
+			let ownerMissing = false;
+			try {
+				owner = JSON.parse(fs.readFileSync(ownerFile, "utf8"));
+			} catch (readErr) {
+				if (readErr && readErr.code === "ENOENT") {
+					ownerMissing = true;
+				}
+			}
+
+			if (ownerMissing) {
+				let ageMs = 0;
+				try {
+					ageMs = Date.now() - fs.lstatSync(lockDir).mtimeMs;
+				} catch {
+					continue;
+				}
+				if (ageMs > ORPHAN_LOCK_EMPTY_GRACE_MS) {
+					try {
+						const entries = fs.readdirSync(lockDir);
+						if (entries.length === 0) {
+							fs.rmdirSync(lockDir);
+							continue;
+						}
+					} catch {
+						// Retry waiting.
+					}
+				}
+			} else if (owner) {
+				const nsCheck = verifyPidNamespaceMatches(owner, options);
+				if (!nsCheck.ok) {
+					throw new Error(`lock owner check failed closed (${nsCheck.reason}): ${lockDir}`);
+				}
+				const procCheck = checkSinglePidActive(owner.pid, owner.pidStartTimeTicks, "lock owner", options);
+				if (procCheck.state === "exited") {
+					fs.rmSync(lockDir, { recursive: true, force: true });
+					continue;
+				}
+				if (procCheck.state === "unknown") {
+					throw new Error(`lock owner liveness is unknown (${procCheck.reason}): ${lockDir}`);
+				}
+			}
+
+			if (Date.now() >= deadline) {
+				throw new Error(`Timed out waiting for lock held by active owner: ${lockDir}`);
+			}
+			Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, waitMs);
+		}
+	}
+}
+
+function registerRunLeaseFile(layout, manifest) {
+	fs.mkdirSync(layout.leasesDir, { recursive: true, mode: 0o700 });
+	writeJsonAtomic(path.join(layout.leasesDir, `${manifest.runId}.json`), {
+		version: LEASE_VERSION,
+		runId: manifest.runId,
+		pid: manifest.pid,
+		pidStartTimeTicks: manifest.pidStartTimeTicks ?? null,
+		pidNamespace: manifest.pidNamespace ?? null,
+		acquiredAt: new Date().toISOString(),
+	});
+}
+
+function removeRunLeaseFile(layout, runId) {
+	if (!runId) {
+		return;
+	}
+	try {
+		fs.rmSync(path.join(layout.leasesDir, `${runId}.json`), { force: true });
+	} catch {
+		// Best-effort lease removal.
+	}
+}
+
+function checkActiveCacheLeases(layout, options = {}) {
+	if (!fs.existsSync(layout.leasesDir)) {
+		return { busy: false };
+	}
+	let entries;
+	try {
+		entries = fs.readdirSync(layout.leasesDir, { withFileTypes: true });
+	} catch (err) {
+		return { busy: true, reason: `cannot inspect active cache leases: ${err.message}` };
+	}
+	for (const entry of entries) {
+		if (!entry.isFile() || !entry.name.endsWith(".json")) {
+			continue;
+		}
+		const leasePath = path.join(layout.leasesDir, entry.name);
+		let lease;
+		try {
+			lease = JSON.parse(fs.readFileSync(leasePath, "utf8"));
+		} catch {
+			return { busy: true, reason: `unreadable cache lease ${entry.name}` };
+		}
+		const runDir = lease?.runId ? path.join(layout.runsRoot, lease.runId) : null;
+		const manifestPath = runDir ? path.join(runDir, RUN_MANIFEST_NAME) : null;
+		let targetManifest = lease;
+		if (manifestPath && fs.existsSync(manifestPath)) {
+			try {
+				targetManifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+			} catch {
+				return { busy: true, reason: `unreadable run manifest for lease ${lease.runId}` };
+			}
+		}
+		const procCheck = inspectOwnedProcesses(targetManifest, runDir, options);
+		if (procCheck.state !== "exited") {
+			return { busy: true, reason: procCheck.reason };
+		}
+		const containerCheck = inspectRunContainers(targetManifest, runDir, options);
+		if (containerCheck.state !== "none") {
+			return { busy: true, reason: containerCheck.reason };
+		}
+		// Dead lease with confirmed no active processes or containers: clean up stale lease if not dryRun.
+		if (!options.dryRun) {
+			try {
+				fs.rmSync(leasePath, { force: true });
+			} catch {
+				return { busy: true, reason: `cannot release dead lease ${entry.name}` };
+			}
+		}
+	}
+	return { busy: false };
+}
+
 function hasAnyActiveOrUnknownRun(layout, options = {}) {
+	const leaseState = checkActiveCacheLeases(layout, options);
+	if (leaseState.busy) {
+		return { busy: true, reason: leaseState.reason };
+	}
 	if (!fs.existsSync(layout.runsRoot)) {
-		return false;
+		return { busy: false };
 	}
 	const entries = fs.readdirSync(layout.runsRoot, { withFileTypes: true }).filter((e) => !e.name.startsWith("."));
 	for (const entry of entries) {
@@ -788,20 +1367,22 @@ function hasAnyActiveOrUnknownRun(layout, options = {}) {
 		}
 		const mf = readRunManifest(runDir);
 		if (!mf.ok) {
-			// Unknown directory without valid manifest -> fail closed for shared cache pruning.
-			return true;
+			return { busy: true, reason: `unowned or invalid run directory ${entry.name}` };
 		}
 		const elig = evaluateRunEligibility(runDir, mf.manifest, options);
 		if (!elig.eligible) {
-			return true;
+			return { busy: true, reason: elig.reason };
 		}
 	}
-	return false;
+	return { busy: false };
 }
 
 /**
  * Bounded retention for Local CI shared caches (`cache/`) and retained diagnostics/logs.
- * Distinct from `~/.cache/go-build` (GOCACHE), which is never modified.
+ * Synchronized with run admission via `cacheLockDir` + active-run leases.
+ * Enforces a global byte cap across BOTH `node-modules-v2` snapshots and other
+ * cache buckets, reports actual failures and overshoot accurately, and never
+ * touches `~/.cache/go-build` (GOCACHE).
  */
 export function pruneSharedCaches(options = {}) {
 	const env = options.env ?? process.env;
@@ -836,201 +1417,214 @@ export function pruneSharedCaches(options = {}) {
 		dryRun,
 		skipped: false,
 		skipReason: "",
+		cacheMaxBytes,
 		totalCacheBytesBefore: 0,
+		totalCacheBytesAfter: 0,
+		withinCap: true,
+		overshootBytes: 0,
 		reclaimableBytes: 0,
 		reclaimedBytes: 0,
 		entries: [],
 	};
 
-	if (fs.existsSync(layout.sharedCacheDir)) {
-		try {
-			report.totalCacheBytesBefore = measureTreeBytes(layout.sharedCacheDir);
-		} catch {
-			report.totalCacheBytesBefore = 0;
-		}
-	}
-
-	if (hasAnyActiveOrUnknownRun(layout, options)) {
-		report.skipped = true;
-		report.skipReason = "active or indeterminate local-ci run in progress";
-		return report;
-	}
-
-	const removeCacheEntry = (rootParent, entryPath, category, reason) => {
-		let bytes = 0;
-		try {
-			bytes = measureTreeBytes(entryPath);
-		} catch (err) {
-			report.entries.push({ path: entryPath, category, action: "skipped", reason: "cannot measure safely", bytes: 0, error: err.message });
-			return 0;
-		}
-		report.reclaimableBytes += bytes;
-		if (dryRun) {
-			report.entries.push({ path: entryPath, category, action: "would_remove", reason, bytes });
-			return bytes;
-		}
-		try {
-			removeDisposableTree(rootParent, entryPath, options);
-			report.reclaimedBytes += bytes;
-			report.entries.push({ path: entryPath, category, action: "removed", reason, bytes });
-			return bytes;
-		} catch (err) {
-			report.entries.push({ path: entryPath, category, action: "failed", reason, bytes, error: err.message });
-			return 0;
-		}
-	};
-
-	// 1. Prune old node-modules-v2 lockfile snapshots per repoSlug/packageManager.
-	const nmv2Root = path.join(layout.sharedCacheDir, "node-modules-v2");
-	if (fs.existsSync(nmv2Root)) {
-		for (const repoEntry of fs.readdirSync(nmv2Root, { withFileTypes: true })) {
-			if (!repoEntry.isDirectory()) {
-				continue;
+	const releaseCacheLock = acquireLockDir(layout.cacheLockDir, options);
+	try {
+		if (fs.existsSync(layout.sharedCacheDir)) {
+			try {
+				report.totalCacheBytesBefore = measureTreeBytes(layout.sharedCacheDir, options);
+			} catch {
+				report.totalCacheBytesBefore = 0;
 			}
-			const repoDir = path.join(nmv2Root, repoEntry.name);
-			for (const pmEntry of fs.readdirSync(repoDir, { withFileTypes: true })) {
-				if (!pmEntry.isDirectory()) {
+		}
+
+		const activeState = hasAnyActiveOrUnknownRun(layout, { ...options, dryRun });
+		if (activeState.busy) {
+			report.skipped = true;
+			report.skipReason = activeState.reason || "active or indeterminate local-ci run in progress";
+			report.totalCacheBytesAfter = report.totalCacheBytesBefore;
+			report.overshootBytes = Math.max(0, report.totalCacheBytesAfter - cacheMaxBytes);
+			report.withinCap = report.overshootBytes === 0;
+			return report;
+		}
+
+		const removedPaths = new Set();
+		const removeCacheEntry = (rootParent, entryPath, category, reason) => {
+			if (removedPaths.has(entryPath)) {
+				return 0;
+			}
+			let bytes = 0;
+			try {
+				bytes = measureTreeBytes(entryPath, options);
+			} catch (err) {
+				report.entries.push({ path: entryPath, category, action: "skipped", reason: "containment verification failed", bytes: 0, error: err.message });
+				return 0;
+			}
+			report.reclaimableBytes += bytes;
+			if (dryRun) {
+				removedPaths.add(entryPath);
+				report.entries.push({ path: entryPath, category, action: "would_remove", reason, bytes });
+				return bytes;
+			}
+			try {
+				removeDisposableTree(rootParent, entryPath, options);
+				removedPaths.add(entryPath);
+				report.reclaimedBytes += bytes;
+				report.entries.push({ path: entryPath, category, action: "removed", reason, bytes });
+				return bytes;
+			} catch (err) {
+				report.entries.push({ path: entryPath, category, action: "failed", reason, bytes, error: err.message });
+				return 0;
+			}
+		};
+
+		let currentEstimatedBytes = report.totalCacheBytesBefore;
+		const evictionPool = [];
+
+		// 1. Collect and prune old node-modules-v2 lockfile snapshots per repoSlug/packageManager.
+		const nmv2Root = path.join(layout.sharedCacheDir, "node-modules-v2");
+		if (fs.existsSync(nmv2Root)) {
+			for (const repoEntry of fs.readdirSync(nmv2Root, { withFileTypes: true })) {
+				if (!repoEntry.isDirectory()) {
 					continue;
 				}
-				const pmDir = path.join(repoDir, pmEntry.name);
-				const completeSnapshots = [];
-				for (const item of fs.readdirSync(pmDir, { withFileTypes: true })) {
-					if (!item.isDirectory()) {
+				const repoDir = path.join(nmv2Root, repoEntry.name);
+				for (const pmEntry of fs.readdirSync(repoDir, { withFileTypes: true })) {
+					if (!pmEntry.isDirectory()) {
 						continue;
 					}
-					const full = path.join(pmDir, item.name);
-					const st = fs.lstatSync(full);
-					if (st.isSymbolicLink()) {
-						continue;
-					}
-					if (item.name.includes(".staging-") || item.name.endsWith(".publish-lock")) {
-						if (nowMs - st.mtimeMs > 24 * 60 * 60 * 1000) {
-							removeCacheEntry(pmDir, full, "cache-staging", "abandoned staging/lock entry older than 24h");
+					const pmDir = path.join(repoDir, pmEntry.name);
+					const completeSnapshots = [];
+					for (const item of fs.readdirSync(pmDir, { withFileTypes: true })) {
+						if (!item.isDirectory()) {
+							continue;
 						}
-						continue;
+						const full = path.join(pmDir, item.name);
+						const st = fs.lstatSync(full);
+						if (st.isSymbolicLink()) {
+							continue;
+						}
+						if (item.name.includes(".staging-") || item.name.endsWith(".publish-lock")) {
+							if (nowMs - st.mtimeMs > 24 * 60 * 60 * 1000) {
+								currentEstimatedBytes -= removeCacheEntry(pmDir, full, "cache-staging", "abandoned staging/lock entry older than 24h");
+							}
+							continue;
+						}
+						completeSnapshots.push({ parent: pmDir, full, mtimeMs: st.mtimeMs });
 					}
-					completeSnapshots.push({ full, mtimeMs: st.mtimeMs });
-				}
-				completeSnapshots.sort((a, b) => b.mtimeMs - a.mtimeMs);
-				for (const stale of completeSnapshots.slice(retainSnapshots)) {
-					removeCacheEntry(pmDir, stale.full, "cache-snapshot", `exceeds retain count (${retainSnapshots})`);
+					completeSnapshots.sort((a, b) => b.mtimeMs - a.mtimeMs);
+					for (const stale of completeSnapshots.slice(retainSnapshots)) {
+						currentEstimatedBytes -= removeCacheEntry(pmDir, stale.full, "cache-snapshot", `exceeds retain count (${retainSnapshots})`);
+					}
+					for (const retained of completeSnapshots.slice(0, retainSnapshots)) {
+						evictionPool.push({
+							parent: retained.parent,
+							path: retained.full,
+							category: "cache-snapshot",
+							mtimeMs: retained.mtimeMs,
+						});
+					}
 				}
 			}
 		}
-	}
 
-	// 2. Prune aged sub-caches (remote-workflows, dtu, npm-cache, playwright, toolcache)
-	// when older than cacheRetainDays OR if total cache exceeds cacheMaxBytes.
-	const cutoffMs = nowMs - cacheRetainDays * 24 * 60 * 60 * 1000;
-	const cacheBuckets = [];
-	if (fs.existsSync(layout.sharedCacheDir)) {
-		for (const bucket of fs.readdirSync(layout.sharedCacheDir, { withFileTypes: true })) {
-			if (!bucket.isDirectory() || bucket.name === "node-modules-v2") {
-				continue;
-			}
-			const bucketPath = path.join(layout.sharedCacheDir, bucket.name);
-			const st = fs.lstatSync(bucketPath);
-			if (st.isSymbolicLink()) {
-				continue;
-			}
-			if (st.mtimeMs < cutoffMs) {
-				removeCacheEntry(layout.sharedCacheDir, bucketPath, "shared-cache", `older than ${cacheRetainDays}d retention`);
-			} else {
-				try {
-					cacheBuckets.push({
+		// 2. Collect and prune aged sub-caches (remote-workflows, dtu, npm-cache, playwright, toolcache).
+		const cutoffMs = nowMs - cacheRetainDays * 24 * 60 * 60 * 1000;
+		if (fs.existsSync(layout.sharedCacheDir)) {
+			for (const bucket of fs.readdirSync(layout.sharedCacheDir, { withFileTypes: true })) {
+				if (!bucket.isDirectory() || bucket.name === "node-modules-v2") {
+					continue;
+				}
+				const bucketPath = path.join(layout.sharedCacheDir, bucket.name);
+				const st = fs.lstatSync(bucketPath);
+				if (st.isSymbolicLink()) {
+					continue;
+				}
+				if (st.mtimeMs < cutoffMs) {
+					currentEstimatedBytes -= removeCacheEntry(
+						layout.sharedCacheDir,
+						bucketPath,
+						"shared-cache",
+						`older than ${cacheRetainDays}d retention`,
+					);
+				} else {
+					evictionPool.push({
+						parent: layout.sharedCacheDir,
 						path: bucketPath,
+						category: "shared-cache",
 						mtimeMs: st.mtimeMs,
-						bytes: measureTreeBytes(bucketPath),
 					});
-				} catch {
-					// Ignore unreadable bucket for size estimation.
 				}
 			}
 		}
-	}
 
-	let remainingBytes = report.totalCacheBytesBefore - report.reclaimableBytes;
-	if (remainingBytes > cacheMaxBytes) {
-		cacheBuckets.sort((a, b) => a.mtimeMs - b.mtimeMs);
-		for (const bucket of cacheBuckets) {
-			if (remainingBytes <= cacheMaxBytes) {
-				break;
-			}
-			const reclaimed = removeCacheEntry(
-				layout.sharedCacheDir,
-				bucket.path,
-				"shared-cache",
-				`shared cache exceeds max cap (${cacheMaxBytes} bytes)`,
-			);
-			remainingBytes -= reclaimed;
-		}
-	}
-
-	// 3. Prune retained diagnostics beyond logRetainRuns and logRetainDays.
-	if (fs.existsSync(layout.retainedDiagnosticsDir)) {
-		const diagCutoff = nowMs - logRetainDays * 24 * 60 * 60 * 1000;
-		const diagRuns = fs
-			.readdirSync(layout.retainedDiagnosticsDir, { withFileTypes: true })
-			.filter((e) => e.isDirectory())
-			.map((e) => {
-				const full = path.join(layout.retainedDiagnosticsDir, e.name);
-				return { full, mtimeMs: fs.lstatSync(full).mtimeMs };
-			})
-			.sort((a, b) => b.mtimeMs - a.mtimeMs);
-		diagRuns.forEach((entry, idx) => {
-			if (idx >= logRetainRuns && entry.mtimeMs < diagCutoff) {
-				removeCacheEntry(
-					layout.retainedDiagnosticsDir,
-					entry.full,
-					"retained-diagnostics",
-					`exceeds retained diagnostics policy (${logRetainRuns} runs / ${logRetainDays}d)`,
+		// 3. Global byte cap across ALL shared cache entries (including node-modules-v2).
+		if (currentEstimatedBytes > cacheMaxBytes) {
+			evictionPool.sort((a, b) => a.mtimeMs - b.mtimeMs);
+			for (const candidate of evictionPool) {
+				if (currentEstimatedBytes <= cacheMaxBytes) {
+					break;
+				}
+				const freed = removeCacheEntry(
+					candidate.parent,
+					candidate.path,
+					candidate.category,
+					`shared cache exceeds global cap (${cacheMaxBytes} bytes)`,
 				);
+				currentEstimatedBytes -= freed;
 			}
-		});
-	}
-
-	return report;
-}
-
-function acquireLockDir(lockDir, timeoutMs = 60_000) {
-	fs.mkdirSync(path.dirname(lockDir), { recursive: true, mode: 0o700 });
-	const deadline = Date.now() + timeoutMs;
-	while (true) {
-		try {
-			fs.mkdirSync(lockDir, { mode: 0o700 });
-			writeJsonAtomic(path.join(lockDir, "owner.json"), {
-				pid: process.pid,
-				createdAt: Date.now(),
-			});
-			return () => {
-				fs.rmSync(lockDir, { recursive: true, force: true });
-			};
-		} catch (err) {
-			if (err.code !== "EEXIST") {
-				throw err;
-			}
-			let stale = false;
-			try {
-				const st = fs.lstatSync(lockDir);
-				stale = Date.now() - st.mtimeMs > LOCK_STALE_MS;
-			} catch {
-				stale = false;
-			}
-			if (stale) {
-				fs.rmSync(lockDir, { recursive: true, force: true });
-				continue;
-			}
-			if (Date.now() >= deadline) {
-				throw new Error(`Timed out waiting for lock: ${lockDir}`);
-			}
-			Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100);
 		}
+
+		// Measure actual remaining sharedCacheDir bytes after non-dryRun pruning so failed removals
+		// never underreport overshoot.
+		if (!dryRun && fs.existsSync(layout.sharedCacheDir)) {
+			try {
+				report.totalCacheBytesAfter = measureTreeBytes(layout.sharedCacheDir, options);
+			} catch {
+				report.totalCacheBytesAfter = Math.max(0, report.totalCacheBytesBefore - report.reclaimedBytes);
+			}
+		} else {
+			report.totalCacheBytesAfter = Math.max(0, report.totalCacheBytesBefore - report.reclaimableBytes);
+		}
+		report.overshootBytes = Math.max(0, report.totalCacheBytesAfter - cacheMaxBytes);
+		report.withinCap = report.overshootBytes === 0;
+
+		// 4. Prune retained diagnostics beyond logRetainRuns and logRetainDays.
+		if (fs.existsSync(layout.retainedDiagnosticsDir)) {
+			const diagCutoff = nowMs - logRetainDays * 24 * 60 * 60 * 1000;
+			const diagRuns = fs
+				.readdirSync(layout.retainedDiagnosticsDir, { withFileTypes: true })
+				.filter((e) => e.isDirectory())
+				.map((e) => {
+					const full = path.join(layout.retainedDiagnosticsDir, e.name);
+					return { full, mtimeMs: fs.lstatSync(full).mtimeMs };
+				})
+				.sort((a, b) => b.mtimeMs - a.mtimeMs);
+			diagRuns.forEach((entry, idx) => {
+				if (idx >= logRetainRuns && entry.mtimeMs < diagCutoff) {
+					removeCacheEntry(
+						layout.retainedDiagnosticsDir,
+						entry.full,
+						"retained-diagnostics",
+						`exceeds retained diagnostics policy (${logRetainRuns} runs / ${logRetainDays}d)`,
+					);
+				}
+			});
+		}
+
+		return report;
+	} finally {
+		releaseCacheLock();
 	}
 }
 
-function prepareRunnerSeedInRun(layout, runDir) {
+/**
+ * Copy runner seed to runDir using independent inodes (`cp -a --reflink=auto`,
+ * falling back to `fs.cpSync`). Never uses hardlinks (`cp -al`) so mutable
+ * runner files cannot corrupt the seed or concurrent sessions.
+ */
+export function prepareRunnerSeedInRun(layout, runDir, options = {}) {
 	const targetRunner = path.join(runDir, "runner");
-	const release = acquireLockDir(layout.runnerLockDir);
+	const release = acquireLockDir(layout.runnerLockDir, options);
 	try {
 		const seededMarker = path.join(layout.runnerSeedDir, ".seeded");
 		const runSh = path.join(layout.runnerSeedDir, "run.sh");
@@ -1038,14 +1632,13 @@ function prepareRunnerSeedInRun(layout, runDir) {
 			return false;
 		}
 		fs.mkdirSync(targetRunner, { recursive: true, mode: 0o777 });
-		// Hardlink-clone when on the same filesystem so concurrent runs don't duplicate 708 MiB.
 		try {
-			execFileSync("cp", ["-al", `${layout.runnerSeedDir}/.`, targetRunner], { stdio: ["pipe", "pipe", "pipe"] });
+			execFileSync("cp", ["-a", "--reflink=auto", `${layout.runnerSeedDir}/.`, targetRunner], { stdio: ["pipe", "pipe", "pipe"] });
 			return true;
 		} catch {
 			fs.rmSync(targetRunner, { recursive: true, force: true });
 			fs.mkdirSync(targetRunner, { recursive: true, mode: 0o777 });
-			execFileSync("cp", ["-a", "--reflink=auto", `${layout.runnerSeedDir}/.`, targetRunner], { stdio: ["pipe", "pipe", "pipe"] });
+			fs.cpSync(layout.runnerSeedDir, targetRunner, { recursive: true, force: true, verbatimSymlinks: true });
 			return true;
 		}
 	} finally {
@@ -1053,27 +1646,32 @@ function prepareRunnerSeedInRun(layout, runDir) {
 	}
 }
 
-function publishRunnerSeedFromRun(layout, runDir) {
+export function publishRunnerSeedFromRun(layout, runDir, options = {}) {
 	const sourceRunner = path.join(runDir, "runner");
 	if (!fs.existsSync(path.join(sourceRunner, ".seeded")) || !fs.existsSync(path.join(sourceRunner, "run.sh"))) {
-		return;
+		return false;
 	}
-	const release = acquireLockDir(layout.runnerLockDir);
+	const release = acquireLockDir(layout.runnerLockDir, options);
 	try {
 		if (fs.existsSync(path.join(layout.runnerSeedDir, ".seeded")) && fs.existsSync(path.join(layout.runnerSeedDir, "run.sh"))) {
-			return;
+			return false;
 		}
 		const staging = `${layout.runnerSeedDir}.staging-${process.pid}`;
 		fs.rmSync(staging, { recursive: true, force: true });
 		fs.mkdirSync(staging, { recursive: true, mode: 0o777 });
-		execFileSync("cp", ["-a", `${sourceRunner}/.`, staging], { stdio: ["pipe", "pipe", "pipe"] });
+		try {
+			execFileSync("cp", ["-a", "--reflink=auto", `${sourceRunner}/.`, staging], { stdio: ["pipe", "pipe", "pipe"] });
+		} catch {
+			fs.cpSync(sourceRunner, staging, { recursive: true, force: true, verbatimSymlinks: true });
+		}
 		for (const ephemeral of [".runner", ".credentials", ".credentials_rsaparams"]) {
 			fs.rmSync(path.join(staging, ephemeral), { force: true });
 		}
 		fs.rmSync(layout.runnerSeedDir, { recursive: true, force: true });
 		fs.renameSync(staging, layout.runnerSeedDir);
+		return true;
 	} catch {
-		// Best-effort seed publication; next run can re-seed if needed.
+		return false;
 	} finally {
 		release();
 	}
@@ -1119,7 +1717,6 @@ export function ensureUidAlignedRunnerImage(repoRoot, options = {}) {
 		]);
 		return tag;
 	} catch {
-		// Fall back to run-local-ci's default discovery if Docker build fails or Docker is down.
 		return undefined;
 	}
 }
@@ -1148,17 +1745,16 @@ export async function runLocalCi(args, options = {}) {
 
 	const runId = buildRunId();
 	const runDir = path.join(layout.runsRoot, runId);
-	fs.mkdirSync(runDir, { recursive: true, mode: 0o700 });
-	fs.symlinkSync(layout.sharedCacheDir, path.join(runDir, "cache"));
-	prepareRunnerSeedInRun(layout, runDir);
-
 	const procInfo = readProcessStartTimeTicks(process.pid, options);
+	const pidNamespace = readPidNamespace(options);
 	const manifestPath = path.join(runDir, RUN_MANIFEST_NAME);
 	const manifest = {
 		version: RUN_MANIFEST_VERSION,
 		runId,
 		pid: process.pid,
 		pidStartTimeTicks: procInfo.startTimeTicks ?? null,
+		pidNamespace,
+		pgid: null,
 		sessionId: env.AO_SESSION_ID || null,
 		repoRoot,
 		dockerLabel: `ao.local_ci_run=${runId}`,
@@ -1169,11 +1765,24 @@ export async function runLocalCi(args, options = {}) {
 		diagnosticsRetained: false,
 		cleanupError: null,
 	};
-	writeJsonAtomic(manifestPath, manifest);
+
+	// Atomically register active run lease under cacheLockDir so pruneSharedCaches
+	// cannot race run admission.
+	const releaseAdmissionLock = acquireLockDir(layout.cacheLockDir, options);
+	try {
+		fs.mkdirSync(runDir, { recursive: true, mode: 0o700 });
+		fs.symlinkSync(layout.sharedCacheDir, path.join(runDir, "cache"));
+		prepareRunnerSeedInRun(layout, runDir, options);
+		writeJsonAtomic(manifestPath, manifest);
+		registerRunLeaseFile(layout, manifest);
+	} finally {
+		releaseAdmissionLock();
+	}
 
 	const runnerImage = ensureUidAlignedRunnerImage(repoRoot, { ...options, env });
 	const childEnv = {
 		...env,
+		AO_LOCAL_CI_RUN_ID: runId,
 		LOCAL_CI_WORKING_DIR: runDir,
 		LOCAL_CI_STATE_DIR: layout.stateDir,
 		LOCAL_CI_LOG_DIR: layout.logDir,
@@ -1193,23 +1802,95 @@ export async function runLocalCi(args, options = {}) {
 	let child;
 
 	const finalizeWorkspace = (statusLabel, code) => {
-		publishRunnerSeedFromRun(layout, runDir);
+		publishRunnerSeedFromRun(layout, runDir, options);
+
+		// Verify positive termination of all owned descendants and containers BEFORE
+		// marking exitedAt or deleting runDir.
+		const procCheck = inspectOwnedProcesses(manifest, runDir, { ...options, ignorePid: process.pid });
+		if (procCheck.state !== "exited") {
+			manifest.status = "active_descendants";
+			manifest.exitCode = code;
+			manifest.cleanupError = `retained workspace: ${procCheck.reason}`;
+			try {
+				writeJsonAtomic(manifestPath, manifest);
+			} catch {
+				// Best-effort manifest persistence.
+			}
+			console.error(`[local-ci] Warning: retaining workspace ${runId} (${procCheck.reason}).`);
+			return false;
+		}
+
+		const containerCheck = inspectRunContainers(manifest, runDir, options);
+		if (containerCheck.state === "unknown") {
+			manifest.status = statusLabel;
+			manifest.exitCode = code;
+			manifest.cleanupError = `retained workspace: ${containerCheck.reason}`;
+			try {
+				writeJsonAtomic(manifestPath, manifest);
+			} catch {
+				// Best-effort.
+			}
+			console.error(`[local-ci] Warning: retaining workspace ${runId} (${containerCheck.reason}).`);
+			return false;
+		}
+		if (containerCheck.state === "active") {
+			if (signalReceived) {
+				try {
+					removeDeadRunContainers(containerCheck.activeContainers, options);
+				} catch (rmErr) {
+					manifest.status = statusLabel;
+					manifest.exitCode = code;
+					manifest.cleanupError = `container teardown failed: ${rmErr.message}`;
+					writeJsonAtomic(manifestPath, manifest);
+					console.error(`[local-ci] Warning: retaining workspace ${runId} (container teardown failed: ${rmErr.message}).`);
+					return false;
+				}
+				const recheck = inspectRunContainers(manifest, runDir, options);
+				if (recheck.state !== "none") {
+					manifest.status = statusLabel;
+					manifest.exitCode = code;
+					manifest.cleanupError = `retained workspace: ${recheck.reason}`;
+					writeJsonAtomic(manifestPath, manifest);
+					console.error(`[local-ci] Warning: retaining workspace ${runId} (${recheck.reason}).`);
+					return false;
+				}
+			} else {
+				manifest.status = statusLabel;
+				manifest.exitCode = code;
+				manifest.cleanupError = `retained workspace: ${containerCheck.reason}`;
+				writeJsonAtomic(manifestPath, manifest);
+				console.error(`[local-ci] Warning: retaining workspace ${runId} (${containerCheck.reason}).`);
+				return false;
+			}
+		}
+
+		try {
+			removeDeadRunContainers(containerCheck.allContainers, options);
+		} catch (rmErr) {
+			manifest.status = statusLabel;
+			manifest.exitCode = code;
+			manifest.cleanupError = `dead container cleanup failed: ${rmErr.message}`;
+			writeJsonAtomic(manifestPath, manifest);
+			console.error(`[local-ci] Warning: retaining workspace ${runId} (${manifest.cleanupError}).`);
+			return false;
+		}
+
 		manifest.exitedAt = new Date().toISOString();
 		manifest.status = statusLabel;
 		manifest.exitCode = code;
 		manifest.diagnosticsRetained = true;
+		manifest.cleanupError = null;
 		writeJsonAtomic(manifestPath, manifest);
 		const diagSummary = retainRunDiagnostics(runDir, path.join(layout.retainedDiagnosticsDir, runId), options);
 
-		const containers = inspectRunContainers(manifest, options).allContainers ?? [];
-		removeDeadRunContainers(containers, options);
-
 		try {
-			const bytes = measureTreeBytes(runDir);
-			removeDisposableTree(layout.runsRoot, runDir, options);
+			const bytes = measureTreeBytes(runDir, options);
+			removeDisposableTree(layout.runsRoot, runDir, { ...options, expectedRunId: runId });
+			removeRunLeaseFile(layout, runId);
 			console.error(
 				`[local-ci] Reclaimed workspace ${runId} (${bytes} bytes; retained ${diagSummary.retainedFiles} diagnostic file(s)).`,
 			);
+			return true;
 		} catch (err) {
 			manifest.cleanupError = err.message;
 			try {
@@ -1218,18 +1899,22 @@ export async function runLocalCi(args, options = {}) {
 				// Best-effort.
 			}
 			console.error(`[local-ci] Warning: failed to clean workspace ${runDir}: ${err.message}`);
+			return false;
 		}
 	};
 
+	let cleanedUp = false;
 	try {
 		exitCode = await new Promise((resolve) => {
 			child = spawnChild(bin, binArgs, {
 				cwd: repoRoot,
 				env: childEnv,
 				stdio: "inherit",
+				detached: process.platform !== "win32",
 			});
 			if (Number.isInteger(child?.pid) && child.pid > 0) {
 				manifest.childPid = child.pid;
+				manifest.pgid = child.pid;
 				manifest.childPidStartTimeTicks = readProcessStartTimeTicks(child.pid, options).startTimeTicks ?? null;
 				try {
 					writeJsonAtomic(manifestPath, manifest);
@@ -1241,7 +1926,15 @@ export async function runLocalCi(args, options = {}) {
 			const makeForwarder = (sigName) => () => {
 				signalReceived = sigName;
 				try {
-					child?.kill(sigName);
+					if (process.platform !== "win32" && Number.isInteger(child?.pid) && child.pid > 0) {
+						try {
+							process.kill(-child.pid, sigName);
+						} catch {
+							child?.kill(sigName);
+						}
+					} else {
+						child?.kill(sigName);
+					}
 				} catch {
 					// Child may already be exiting.
 				}
@@ -1275,8 +1968,10 @@ export async function runLocalCi(args, options = {}) {
 		});
 	} finally {
 		const finalStatus = signalReceived ? "cancelled" : exitCode === 0 ? "passed" : "failed";
-		finalizeWorkspace(finalStatus, exitCode);
-		pruneSharedCaches({ ...options, env, layout, dryRun: false });
+		cleanedUp = finalizeWorkspace(finalStatus, exitCode);
+		if (cleanedUp) {
+			pruneSharedCaches({ ...options, env, layout, dryRun: false });
+		}
 	}
 
 	return exitCode;
@@ -1339,7 +2034,7 @@ export async function main(argv = process.argv.slice(2)) {
 				console.log(`  - [${entry.action}] ${entry.runId || entry.path} (${entry.bytes} bytes): ${entry.reason}${entry.error ? ` — ${entry.error}` : ""}`);
 			}
 			if (cacheReport) {
-				console.log(`Local CI shared cache root: ${cacheReport.cacheRoot} (before=${cacheReport.totalCacheBytesBefore} bytes, goBuildCacheSeparate=true)`);
+				console.log(`Local CI shared cache root: ${cacheReport.cacheRoot} (before=${cacheReport.totalCacheBytesBefore} bytes, after=${cacheReport.totalCacheBytesAfter} bytes, cap=${cacheReport.cacheMaxBytes} bytes, withinCap=${cacheReport.withinCap}, overshootBytes=${cacheReport.overshootBytes}, goBuildCacheSeparate=true)`);
 				if (cacheReport.skipped) {
 					console.log(`  cache prune skipped: ${cacheReport.skipReason}`);
 				} else {
@@ -1349,7 +2044,6 @@ export async function main(argv = process.argv.slice(2)) {
 		}
 		return runsReport.entries.some((e) => e.action === "failed") ? 1 : 0;
 	}
-	// Pass through other subcommands (e.g. retry, abort, clean) with matching layout env.
 	return runLocalCi(argv);
 }
 

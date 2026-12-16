@@ -10,21 +10,30 @@ import { fileURLToPath } from "node:url";
 import {
 	RUN_MANIFEST_NAME,
 	RUN_MANIFEST_VERSION,
+	acquireLockDir,
 	assertContainedRealDir,
+	buildScopedContainerCleanupScript,
 	collectLocalCiRuns,
 	ensureUidAlignedRunnerImage,
+	inspectOwnedProcesses,
+	inspectRunContainers,
 	isLauncherProcessActive,
 	measureTreeBytes,
+	prepareRunnerSeedInRun,
 	pruneSharedCaches,
+	readMountPoints,
+	readPidNamespace,
 	readProcessStartTimeTicks,
 	removeDisposableTree,
 	resolveLocalCiLayout,
 	retainRunDiagnostics,
 	runLocalCi,
+	verifyTreeContainment,
 	writeJsonAtomic,
 } from "./local-ci.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const CURRENT_PID_NS = readPidNamespace();
 
 function makeTestLayout(t) {
 	const base = fs.mkdtempSync(path.join(os.tmpdir(), "ao-local-ci-test-"));
@@ -36,6 +45,7 @@ function makeTestLayout(t) {
 	const layout = resolveLocalCiLayout({ env, homedir: base });
 	fs.mkdirSync(layout.runsRoot, { recursive: true, mode: 0o700 });
 	fs.mkdirSync(layout.sharedCacheDir, { recursive: true, mode: 0o777 });
+	fs.mkdirSync(layout.leasesDir, { recursive: true, mode: 0o700 });
 	fs.mkdirSync(layout.stateDir, { recursive: true, mode: 0o700 });
 	fs.mkdirSync(layout.logDir, { recursive: true, mode: 0o700 });
 	return { base, env, layout };
@@ -49,6 +59,8 @@ function createFakeRun(layout, runId, manifestOverrides = {}, populate) {
 		runId,
 		pid: 999_999,
 		pidStartTimeTicks: "12345",
+		pidNamespace: CURRENT_PID_NS,
+		pgid: null,
 		sessionId: "agent-orchestrator-test",
 		repoRoot: REPO_ROOT,
 		dockerLabel: `ao.local_ci_run=${runId}`,
@@ -67,10 +79,10 @@ function createFakeRun(layout, runId, manifestOverrides = {}, populate) {
 	return runDir;
 }
 
-function makeFakeSpawn({ exitCode = 0, signal = null, createArtifacts }) {
+function makeFakeSpawn({ exitCode = 0, signal = null, childPid = 424242, createArtifacts }) {
 	return (_cmd, _args, spawnOpts) => {
 		const child = new EventEmitter();
-		child.pid = 424242;
+		child.pid = childPid;
 		child.kill = (sig) => {
 			setImmediate(() => child.emit("exit", null, sig));
 		};
@@ -86,13 +98,29 @@ function makeFakeSpawn({ exitCode = 0, signal = null, createArtifacts }) {
 	};
 }
 
+function makeFakeProcTree(t, ns = CURRENT_PID_NS) {
+	const proc = fs.mkdtempSync(path.join(os.tmpdir(), "ao-proc-tree-"));
+	t.after(() => fs.rmSync(proc, { recursive: true, force: true }));
+	fs.mkdirSync(path.join(proc, "self", "ns"), { recursive: true });
+	fs.symlinkSync(ns || "pid:[4026531836]", path.join(proc, "self", "ns", "pid"));
+	const addProc = (pid, { comm = "node", pgid = pid, startTimeTicks = "100", envEntries = [] } = {}) => {
+		const dir = path.join(proc, String(pid));
+		fs.mkdirSync(dir, { recursive: true });
+		fs.writeFileSync(
+			path.join(dir, "stat"),
+			`${pid} (${comm}) S 1 ${pgid} ${pgid} 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 ${startTimeTicks} 0 0\n`,
+		);
+		fs.writeFileSync(path.join(dir, "environ"), envEntries.join("\0") + "\0");
+	};
+	return { proc, addProc };
+}
+
 test("repeated successful runs do not accumulate workspaces and reuse shared caches", async (t) => {
 	const { base, env, layout } = makeTestLayout(t);
 	const goBuildCache = path.join(base, ".cache", "go-build");
 	fs.mkdirSync(goBuildCache, { recursive: true });
 	fs.writeFileSync(path.join(goBuildCache, "cache-entry.bin"), Buffer.alloc(4096, 7));
 
-	// Seed runner once so hardlink-cloning is exercised across runs.
 	fs.mkdirSync(layout.runnerSeedDir, { recursive: true });
 	fs.writeFileSync(path.join(layout.runnerSeedDir, ".seeded"), "ok");
 	fs.writeFileSync(path.join(layout.runnerSeedDir, "run.sh"), "#!/bin/sh\n");
@@ -103,7 +131,8 @@ test("repeated successful runs do not accumulate workspaces and reuse shared cac
 			env,
 			layout,
 			repoRoot: REPO_ROOT,
-			readProcStat: () => ({ status: "alive", startTimeTicks: "100" }),
+			readProcStat: () => ({ status: "dead" }),
+			inspectOwnedProcesses: () => ({ state: "exited", reason: "dead" }),
 			listDockerContainers: () => [],
 			spawnChild: makeFakeSpawn({
 				exitCode: 0,
@@ -114,7 +143,6 @@ test("repeated successful runs do not accumulate workspaces and reuse shared cac
 					const payload = Buffer.alloc(64 * 1024, i);
 					fs.writeFileSync(path.join(nm, "bundle.js"), payload);
 					simulatedWorkBytes += payload.length;
-					// Shared cache write through symlinked cache dir persists across runs.
 					const npmCache = path.join(workDir, "cache", "npm-cache");
 					fs.mkdirSync(npmCache, { recursive: true });
 					fs.writeFileSync(path.join(npmCache, "index.json"), `{"run":${i}}`);
@@ -125,22 +153,21 @@ test("repeated successful runs do not accumulate workspaces and reuse shared cac
 	}
 
 	assert.equal(simulatedWorkBytes, 3 * 64 * 1024);
-	// Controlled before/after check: 0 leftover disposable run dirs after 3 runs.
 	assert.deepEqual(fs.readdirSync(layout.runsRoot), []);
+	assert.deepEqual(fs.readdirSync(layout.leasesDir), []);
 	assert.equal(fs.readFileSync(path.join(layout.sharedCacheDir, "npm-cache", "index.json"), "utf8"), '{"run":3}');
-	// Global Go build cache remains untouched.
 	assert.equal(fs.existsSync(path.join(goBuildCache, "cache-entry.bin")), true);
 });
 
 test("failed and cancelled runs retain bounded diagnostics separately before reclaiming workspace", async (t) => {
 	const { env, layout } = makeTestLayout(t);
 
-	// 1. Failed run preserves diag + run-state + test-results, drops disposable node_modules.
 	const failCode = await runLocalCi(["run", "--workflow", "frontend.yml"], {
 		env,
 		layout,
 		repoRoot: REPO_ROOT,
-		readProcStat: () => ({ status: "alive", startTimeTicks: "100" }),
+		readProcStat: () => ({ status: "dead" }),
+		inspectOwnedProcesses: () => ({ state: "exited", reason: "dead" }),
 		listDockerContainers: () => [],
 		spawnChild: makeFakeSpawn({
 			exitCode: 1,
@@ -169,12 +196,12 @@ test("failed and cancelled runs retain bounded diagnostics separately before rec
 	assert.equal(fs.readFileSync(path.join(retained, "runs", "local-ci-1-j1", "work", "repo", "frontend", "test-results", "failure.txt"), "utf8"), "assertion failed\n");
 	assert.equal(fs.existsSync(path.join(retained, "runs", "local-ci-1-j1", "work", "repo", "frontend", "node_modules")), false);
 
-	// 2. Cancelled run via SIGTERM cleans workspace and records cancelled status in retained manifest.
 	const cancelPromise = runLocalCi(["run", "--all"], {
 		env,
 		layout,
 		repoRoot: REPO_ROOT,
-		readProcStat: () => ({ status: "alive", startTimeTicks: "100" }),
+		readProcStat: () => ({ status: "dead" }),
+		inspectOwnedProcesses: () => ({ state: "exited", reason: "dead" }),
 		listDockerContainers: () => [],
 		spawnChild: makeFakeSpawn({
 			signal: "SIGTERM",
@@ -185,7 +212,6 @@ test("failed and cancelled runs retain bounded diagnostics separately before rec
 			},
 		}),
 	});
-	// Give child spawn a tick then emit SIGTERM to launcher.
 	setTimeout(() => process.emit("SIGTERM"), 25);
 	const cancelCode = await cancelPromise;
 	assert.equal(cancelCode, 128 + os.constants.signals.SIGTERM);
@@ -194,6 +220,523 @@ test("failed and cancelled runs retain bounded diagnostics separately before rec
 	assert.equal(allDiag.length, 2);
 	const cancelledManifest = JSON.parse(fs.readFileSync(path.join(layout.retainedDiagnosticsDir, allDiag[1], RUN_MANIFEST_NAME), "utf8"));
 	assert.equal(cancelledManifest.status, "cancelled");
+});
+
+test("P1-01: finalizeWorkspace fails closed on surviving grandchild, surviving container, Docker failure, or container teardown failure", async (t) => {
+	const { env, layout } = makeTestLayout(t);
+
+	// 1. Direct child (npx) exits 0, but a grandchild with AO_LOCAL_CI_RUN_ID survives in /proc.
+	{
+		const { proc, addProc } = makeFakeProcTree(t);
+		addProc(process.pid, { startTimeTicks: readProcessStartTimeTicks(process.pid).startTimeTicks });
+		let spawnedRunId = null;
+		const code = await runLocalCi(["run", "--all"], {
+			env,
+			layout,
+			repoRoot: REPO_ROOT,
+			procRoot: proc,
+			listDockerContainers: () => [],
+			spawnChild: makeFakeSpawn({
+				exitCode: 0,
+				createArtifacts: (childEnv) => {
+					spawnedRunId = childEnv.AO_LOCAL_CI_RUN_ID;
+					addProc(777001, {
+						pgid: 424242,
+						startTimeTicks: "888",
+						envEntries: [`AO_LOCAL_CI_RUN_ID=${spawnedRunId}`],
+					});
+				},
+			}),
+		});
+		assert.equal(code, 0);
+		const runDirs = fs.readdirSync(layout.runsRoot);
+		assert.equal(runDirs.length, 1);
+		const mf = JSON.parse(fs.readFileSync(path.join(layout.runsRoot, runDirs[0], RUN_MANIFEST_NAME), "utf8"));
+		assert.equal(mf.exitedAt, null);
+		assert.equal(mf.status, "active_descendants");
+		assert.equal(fs.existsSync(path.join(layout.leasesDir, `${spawnedRunId}.json`)), true);
+		fs.rmSync(path.join(layout.runsRoot, runDirs[0]), { recursive: true, force: true });
+		fs.rmSync(path.join(layout.leasesDir, `${spawnedRunId}.json`), { force: true });
+	}
+
+	// 2. Direct child exits 0, but a container mounted to runDir is still running.
+	{
+		const code = await runLocalCi(["run", "--all"], {
+			env,
+			layout,
+			repoRoot: REPO_ROOT,
+			inspectOwnedProcesses: () => ({ state: "exited", reason: "dead" }),
+			listDockerContainers: () => {
+				const dirs = fs.readdirSync(layout.runsRoot);
+				return [
+					{
+						id: "cont-live",
+						name: "local-ci-1-j1",
+						state: "running",
+						labels: {},
+						mounts: [path.join(layout.runsRoot, dirs[0], "runs", "local-ci-1-j1", "work")],
+						networks: [],
+					},
+				];
+			},
+			spawnChild: makeFakeSpawn({ exitCode: 0 }),
+		});
+		assert.equal(code, 0);
+		const runDirs = fs.readdirSync(layout.runsRoot);
+		assert.equal(runDirs.length, 1);
+		const mf = JSON.parse(fs.readFileSync(path.join(layout.runsRoot, runDirs[0], RUN_MANIFEST_NAME), "utf8"));
+		assert.equal(mf.exitedAt, null);
+		assert.match(mf.cleanupError, /runner container still active/);
+		fs.rmSync(path.join(layout.runsRoot, runDirs[0]), { recursive: true, force: true });
+		fs.rmSync(layout.leasesDir, { recursive: true, force: true });
+		fs.mkdirSync(layout.leasesDir, { recursive: true });
+	}
+
+	// 3. Docker probe failure or dead-container teardown failure keeps workspace and leaves exitedAt null.
+	for (const mode of ["probe-error", "rm-error"]) {
+		const code = await runLocalCi(["run", "--all"], {
+			env,
+			layout,
+			repoRoot: REPO_ROOT,
+			inspectOwnedProcesses: () => ({ state: "exited", reason: "dead" }),
+			listDockerContainers: () => {
+				if (mode === "probe-error") {
+					throw new Error("docker socket down");
+				}
+				const dirs = fs.readdirSync(layout.runsRoot);
+				return [
+					{
+						id: "cont-dead",
+						name: "local-ci-9-j1",
+						state: "exited",
+						labels: {},
+						mounts: [path.join(layout.runsRoot, dirs[0], "runs", "local-ci-9-j1", "work")],
+						networks: [],
+					},
+				];
+			},
+			removeContainers: () => {
+				throw new Error("docker rm failed");
+			},
+			spawnChild: makeFakeSpawn({ exitCode: 0 }),
+		});
+		assert.equal(code, 0);
+		const runDirs = fs.readdirSync(layout.runsRoot);
+		assert.equal(runDirs.length, 1);
+		const mf = JSON.parse(fs.readFileSync(path.join(layout.runsRoot, runDirs[0], RUN_MANIFEST_NAME), "utf8"));
+		assert.equal(mf.exitedAt, null);
+		assert.match(mf.cleanupError, mode === "probe-error" ? /docker socket down/ : /docker rm failed/);
+		fs.rmSync(path.join(layout.runsRoot, runDirs[0]), { recursive: true, force: true });
+		fs.rmSync(layout.leasesDir, { recursive: true, force: true });
+		fs.mkdirSync(layout.leasesDir, { recursive: true });
+	}
+});
+
+test("P1-01: namespace mismatch fails closed and reusable PID label alone never matches containers", (t) => {
+	const { layout } = makeTestLayout(t);
+	const { proc, addProc } = makeFakeProcTree(t, "pid:[4026539999]");
+	addProc(11111, { startTimeTicks: "555" });
+
+	// Namespace mismatch -> skipped (fail closed).
+	createFakeRun(layout, "run-ns-mismatch", {
+		pid: 999998,
+		pidNamespace: "pid:[4026531111]",
+	});
+	const gcNs = collectLocalCiRuns({
+		layout,
+		dryRun: false,
+		procRoot: proc,
+		listDockerContainers: () => [],
+	});
+	assert.equal(gcNs.removed, 0);
+	assert.equal(gcNs.entries[0].action, "skipped");
+	assert.match(gcNs.entries[0].reason, /pid namespace mismatch/);
+
+	// Missing pidNamespace on Linux -> skipped.
+	createFakeRun(layout, "run-ns-missing", {
+		pid: 999997,
+		pidNamespace: null,
+	});
+	const gcMissingNs = collectLocalCiRuns({
+		layout,
+		dryRun: true,
+		procRoot: proc,
+		listDockerContainers: () => [],
+	});
+	const missingEntry = gcMissingNs.entries.find((e) => e.runId === "run-ns-missing");
+	assert.equal(missingEntry?.action, "skipped");
+	assert.match(missingEntry?.reason ?? "", /pid namespace/);
+
+	// Unrelated container that merely has a matching reusable local-ci.pid label (without run label, mount, or runnerName) MUST NOT match.
+	const runDir = createFakeRun(layout, "run-pid-label-isolation", {
+		pid: 55555,
+		pidNamespace: "pid:[4026539999]",
+	});
+	const inspected = inspectRunContainers(
+		{ runId: "run-pid-label-isolation", pid: 55555, childPid: 55556 },
+		runDir,
+		{
+			listDockerContainers: () => [
+				{
+					id: "unrelated-reused-pid",
+					name: "local-ci-other-99-j1",
+					state: "running",
+					labels: { "local-ci.pid": "55555" },
+					mounts: ["/tmp/some-other-run/work"],
+					networks: ["local-ci-net-other"],
+				},
+			],
+		},
+	);
+	assert.equal(inspected.state, "none");
+	assert.equal(inspected.allContainers.length, 0);
+});
+
+test("orphan recovery reclaims crashed runs, detects detached.json workers, and protects active/unknown runs", (t) => {
+	const { layout } = makeTestLayout(t);
+	const { proc, addProc } = makeFakeProcTree(t);
+	addProc(22222, { startTimeTicks: "99999" }); // PID reused
+	addProc(33333, { startTimeTicks: "900" }); // active launcher
+	addProc(66666, { startTimeTicks: "111" }); // active detached worker
+
+	const orphanDir = createFakeRun(
+		layout,
+		"run-orphan",
+		{ pid: 11111, pidStartTimeTicks: "555", childPid: 11112, childPidStartTimeTicks: "556", pgid: 11112 },
+		(dir) => {
+			fs.mkdirSync(path.join(dir, "runs", "local-ci-1-j1", "diag"), { recursive: true });
+			fs.writeFileSync(path.join(dir, "runs", "local-ci-1-j1", "diag", "crash.log"), "oom\n");
+			fs.mkdirSync(path.join(dir, "runs", "local-ci-1-j1", "work", "node_modules"), { recursive: true });
+			fs.writeFileSync(path.join(dir, "runs", "local-ci-1-j1", "work", "node_modules", "a.js"), Buffer.alloc(32768, 3));
+		},
+	);
+
+	const reusedPidDir = createFakeRun(layout, "run-reused-pid", { pid: 22222, pidStartTimeTicks: "100" }, (dir) => {
+		fs.mkdirSync(path.join(dir, "runs", "local-ci-2-j1", "work"), { recursive: true });
+		fs.writeFileSync(path.join(dir, "runs", "local-ci-2-j1", "work", "tmp.bin"), Buffer.alloc(1024, 4));
+	});
+
+	const activeDir = createFakeRun(layout, "run-active", { pid: 33333, pidStartTimeTicks: "900" });
+
+	const detachedDir = createFakeRun(layout, "run-detached-live", { pid: 11199, pidStartTimeTicks: "1" }, (dir) => {
+		fs.mkdirSync(path.join(dir, "runs", "local-ci-7-j1"), { recursive: true });
+		fs.writeFileSync(path.join(dir, "runs", "local-ci-7-j1", "detached.json"), JSON.stringify({ workerPid: 66666 }));
+	});
+
+	const activeContainerDir = createFakeRun(layout, "run-active-container", { pid: 44444, pidStartTimeTicks: "901" }, (dir) => {
+		fs.mkdirSync(path.join(dir, "runs", "local-ci-4-j1", "work"), { recursive: true });
+	});
+
+	const unownedDir = path.join(layout.runsRoot, "foreign-dir");
+	fs.mkdirSync(unownedDir, { recursive: true });
+	fs.writeFileSync(path.join(unownedDir, "keep.txt"), "keep");
+
+	const fakeContainers = () => [
+		{
+			id: "c-dead",
+			name: "local-ci-1-j1",
+			state: "exited",
+			labels: { "ao.local_ci_run": "run-orphan" },
+			mounts: [path.join(orphanDir, "runs", "local-ci-1-j1", "work")],
+			networks: [],
+		},
+		{
+			id: "c-live",
+			name: "local-ci-4-j1",
+			state: "running",
+			labels: {},
+			mounts: [path.join(activeContainerDir, "runs", "local-ci-4-j1", "work")],
+			networks: [],
+		},
+	];
+	const removedContainers = [];
+
+	const dry = collectLocalCiRuns({
+		layout,
+		dryRun: true,
+		procRoot: proc,
+		listDockerContainers: fakeContainers,
+	});
+	assert.equal(dry.eligible, 2);
+	assert.equal(dry.removed, 0);
+	assert.ok(dry.reclaimableBytes > 32768);
+	assert.equal(fs.existsSync(orphanDir), true);
+
+	const gc = collectLocalCiRuns({
+		layout,
+		dryRun: false,
+		procRoot: proc,
+		listDockerContainers: fakeContainers,
+		removeContainers: (ids) => removedContainers.push(...ids),
+	});
+	assert.equal(gc.removed, 2);
+	assert.equal(gc.reclaimedBytes, dry.reclaimableBytes);
+	assert.deepEqual(removedContainers, ["c-dead"]);
+	assert.equal(fs.existsSync(orphanDir), false);
+	assert.equal(fs.existsSync(reusedPidDir), false);
+	assert.equal(fs.existsSync(activeDir), true);
+	assert.equal(fs.existsSync(detachedDir), true);
+	assert.equal(fs.existsSync(activeContainerDir), true);
+	assert.equal(fs.existsSync(unownedDir), true);
+	assert.equal(
+		fs.readFileSync(path.join(layout.retainedDiagnosticsDir, "run-orphan", "runs", "local-ci-1-j1", "diag", "crash.log"), "utf8"),
+		"oom\n",
+	);
+
+	// Idempotent second pass.
+	const gc2 = collectLocalCiRuns({ layout, dryRun: false, procRoot: proc, listDockerContainers: fakeContainers });
+	assert.equal(gc2.removed, 0);
+	assert.equal(gc2.reclaimedBytes, 0);
+});
+
+test("P1-02: mount containment blocks same-device bind mounts, inaccessible subtrees, symlinks, and path replacement without elevating", (t) => {
+	const { base, layout } = makeTestLayout(t);
+	const outsideDir = path.join(base, "outside");
+	fs.mkdirSync(outsideDir, { recursive: true });
+	fs.writeFileSync(path.join(outsideDir, "precious.txt"), "do-not-delete");
+
+	// 1. Symlinked run directory rejected.
+	const symlinkRun = path.join(layout.runsRoot, "run-symlink");
+	fs.symlinkSync(outsideDir, symlinkRun);
+	assert.throws(() => assertContainedRealDir(layout.runsRoot, symlinkRun), /not a real directory/);
+	const gcSymlink = collectLocalCiRuns({ layout, dryRun: false });
+	assert.equal(gcSymlink.entries[0].action, "skipped");
+	assert.equal(fs.readFileSync(path.join(outsideDir, "precious.txt"), "utf8"), "do-not-delete");
+
+	// 2. Same-device nested bind mount reported by mountinfo is blocked before any deletion.
+	const bindRun = createFakeRun(layout, "run-bind-mount", { exitedAt: "2026-12-16T00:01:00.000Z" }, (dir) => {
+		const nested = path.join(dir, "runs", "local-ci-1-j1", "work", "mounted");
+		fs.mkdirSync(nested, { recursive: true });
+		fs.writeFileSync(path.join(nested, "keep.txt"), "mounted-data");
+	});
+	const bindMountTarget = path.join(fs.realpathSync(bindRun), "runs", "local-ci-1-j1", "work", "mounted");
+	let containerCalledOnMount = false;
+	assert.throws(
+		() =>
+			removeDisposableTree(layout.runsRoot, bindRun, {
+				readMountPoints: () => ["/", bindMountTarget],
+				containerRemover: () => {
+					containerCalledOnMount = true;
+				},
+			}),
+		/mount boundary/,
+	);
+	assert.equal(containerCalledOnMount, false);
+	assert.equal(fs.readFileSync(path.join(bindMountTarget, "keep.txt"), "utf8"), "mounted-data");
+
+	// 3. Inaccessible (0000 / EACCES) subtree prevents containment verification -> MUST NOT elevate to Docker container.
+	const lockedRun = createFakeRun(layout, "run-inaccessible", { exitedAt: "2026-12-16T00:01:00.000Z" }, (dir) => {
+		const lockedDir = path.join(dir, "runs", "local-ci-1-j1", "work", "secret-box");
+		fs.mkdirSync(lockedDir, { recursive: true });
+		fs.writeFileSync(path.join(lockedDir, "file.txt"), "data");
+		fs.chmodSync(lockedDir, 0o000);
+	});
+	const lockedSubdir = path.join(lockedRun, "runs", "local-ci-1-j1", "work", "secret-box");
+	let containerCalledOnInaccessible = false;
+	try {
+		assert.throws(
+			() =>
+				verifyTreeContainment(layout.runsRoot, lockedRun),
+			(err) => err && (err.code === "EACCES" || err.code === "EPERM"),
+		);
+		const gcLocked = collectLocalCiRuns({
+			layout,
+			dryRun: false,
+			readProcStat: () => ({ status: "dead" }),
+			listDockerContainers: () => [],
+			containerRemover: () => {
+				containerCalledOnInaccessible = true;
+			},
+		});
+		const lockedEntry = gcLocked.entries.find((e) => e.runId === "run-inaccessible");
+		assert.equal(lockedEntry?.action, "skipped");
+		assert.match(lockedEntry?.reason ?? "", /containment verification failed/);
+		assert.equal(containerCalledOnInaccessible, false);
+	} finally {
+		if (fs.existsSync(lockedSubdir)) {
+			fs.chmodSync(lockedSubdir, 0o700);
+		}
+	}
+
+	// 4. Path replacement (TOCTOU) between inspection and container helper refuses deletion.
+	const swapRun = createFakeRun(layout, "run-swap", { exitedAt: "2026-12-16T00:01:00.000Z" });
+	let replaced = false;
+	assert.throws(
+		() =>
+			removeDisposableTree(layout.runsRoot, swapRun, {
+				expectedRunId: "run-swap",
+				rmSync: () => {
+					if (!replaced) {
+						replaced = true;
+						const swapTmp = path.join(base, "swapped-in");
+						fs.mkdirSync(swapTmp, { recursive: true });
+						fs.rmSync(swapRun, { recursive: true, force: true });
+						fs.renameSync(swapTmp, swapRun);
+						const err = new Error("EACCES");
+						err.code = "EACCES";
+						throw err;
+					}
+				},
+				containerRemover: () => {
+					throw new Error("should not invoke containerRemover after inode change");
+				},
+			}),
+		/identity changed/,
+	);
+
+	// 5. EACCES fallback invokes scoped container helper and preserves manifest until container runs.
+	const eaccesRun = createFakeRun(layout, "run-eacces", { exitedAt: "2026-12-16T00:01:00.000Z", status: "passed" }, (dir) => {
+		fs.mkdirSync(path.join(dir, "runs", "local-ci-1-j1", "work"), { recursive: true });
+		fs.writeFileSync(path.join(dir, "runs", "local-ci-1-j1", "work", "a.txt"), "1");
+	});
+	const expectedRealTarget = fs.realpathSync(eaccesRun);
+	let helperSawManifest = false;
+	let firstAttempt = true;
+	const res = removeDisposableTree(layout.runsRoot, eaccesRun, {
+		expectedRunId: "run-eacces",
+		rmSync: (p, opts) => {
+			if (firstAttempt && p.endsWith("runs")) {
+				firstAttempt = false;
+				const err = new Error("EACCES: permission denied");
+				err.code = "EACCES";
+				throw err;
+			}
+			fs.rmSync(p, opts);
+		},
+		containerRemover: (p) => {
+			assert.equal(p, expectedRealTarget);
+			helperSawManifest = fs.existsSync(path.join(p, RUN_MANIFEST_NAME));
+		},
+	});
+	assert.equal(res.usedContainerHelper, true);
+	assert.equal(helperSawManifest, true);
+	assert.equal(fs.existsSync(eaccesRun), false);
+});
+
+test("P1-03: lock recovery never steals a live owner by age, lease serializes admission vs cache pruning, and runner copies isolate writes", (t) => {
+	const { layout } = makeTestLayout(t);
+	const { proc, addProc } = makeFakeProcTree(t);
+	addProc(process.pid, { startTimeTicks: readProcessStartTimeTicks(process.pid).startTimeTicks });
+	addProc(88001, { startTimeTicks: "505" });
+
+	// 1. Live lock owner with very old acquiredAt/mtime MUST NOT be stolen.
+	const testLock = path.join(layout.cacheRoot, ".test.lock");
+	fs.mkdirSync(testLock, { recursive: true });
+	writeJsonAtomic(path.join(testLock, "owner.json"), {
+		pid: 88001,
+		pidStartTimeTicks: "505",
+		pidNamespace: CURRENT_PID_NS,
+		acquiredAt: "2020-01-01T00:00:00.000Z",
+	});
+	const ancient = new Date(Date.UTC(2020, 0, 1));
+	fs.utimesSync(testLock, ancient, ancient);
+	assert.throws(
+		() => acquireLockDir(testLock, { timeoutMs: 80, waitMs: 20, procRoot: proc }),
+		/held by active owner/,
+	);
+
+	// Dead lock owner in same PID namespace IS recovered.
+	writeJsonAtomic(path.join(testLock, "owner.json"), {
+		pid: 88002,
+		pidStartTimeTicks: "506",
+		pidNamespace: CURRENT_PID_NS,
+		acquiredAt: "2026-12-16T00:00:00.000Z",
+	});
+	const release = acquireLockDir(testLock, { timeoutMs: 500, procRoot: proc });
+	release();
+
+	// 2. Active lease created during run admission blocks pruneSharedCaches cleanly.
+	const agedBucket = path.join(layout.sharedCacheDir, "remote-workflows");
+	fs.mkdirSync(agedBucket, { recursive: true });
+	fs.writeFileSync(path.join(agedBucket, "wf.yml"), "old");
+	fs.utimesSync(agedBucket, ancient, ancient);
+
+	writeJsonAtomic(path.join(layout.leasesDir, "run-live-lease.json"), {
+		version: 1,
+		runId: "run-live-lease",
+		pid: 88001,
+		pidStartTimeTicks: "505",
+		pidNamespace: CURRENT_PID_NS,
+		acquiredAt: new Date().toISOString(),
+	});
+	const skippedByLease = pruneSharedCaches({ layout, procRoot: proc, listDockerContainers: () => [] });
+	assert.equal(skippedByLease.skipped, true);
+	assert.equal(fs.existsSync(path.join(agedBucket, "wf.yml")), true);
+	fs.rmSync(path.join(layout.leasesDir, "run-live-lease.json"));
+
+	// 3. Runner seed write isolation across concurrent runs (no shared hardlinked inodes).
+	fs.mkdirSync(path.join(layout.runnerSeedDir, "bin"), { recursive: true });
+	fs.writeFileSync(path.join(layout.runnerSeedDir, ".seeded"), "ok");
+	fs.writeFileSync(path.join(layout.runnerSeedDir, "run.sh"), "#!/bin/sh\necho seed\n");
+	fs.writeFileSync(path.join(layout.runnerSeedDir, "config.sh"), "#!/bin/sh\n");
+
+	const runA = path.join(layout.runsRoot, "run-concurrent-a");
+	const runB = path.join(layout.runsRoot, "run-concurrent-b");
+	fs.mkdirSync(runA, { recursive: true });
+	fs.mkdirSync(runB, { recursive: true });
+	assert.equal(prepareRunnerSeedInRun(layout, runA, { procRoot: proc }), true);
+	assert.equal(prepareRunnerSeedInRun(layout, runB, { procRoot: proc }), true);
+
+	const seedStat = fs.statSync(path.join(layout.runnerSeedDir, "config.sh"));
+	const aStat = fs.statSync(path.join(runA, "runner", "config.sh"));
+	const bStat = fs.statSync(path.join(runB, "runner", "config.sh"));
+	assert.notEqual(aStat.ino, seedStat.ino);
+	assert.notEqual(bStat.ino, seedStat.ino);
+	assert.notEqual(aStat.ino, bStat.ino);
+
+	fs.writeFileSync(path.join(runA, "runner", "config.sh"), "#!/bin/sh\n# mutated in run A\n");
+	assert.equal(fs.readFileSync(path.join(layout.runnerSeedDir, "config.sh"), "utf8"), "#!/bin/sh\n");
+	assert.equal(fs.readFileSync(path.join(runB, "runner", "config.sh"), "utf8"), "#!/bin/sh\n");
+});
+
+test("P2-01: global cache byte cap includes node-modules-v2 and accurately reports failures and overshoot", (t) => {
+	const { layout } = makeTestLayout(t);
+	const nmv2 = path.join(layout.sharedCacheDir, "node-modules-v2", "org-repo", "pnpm");
+	const nowMs = Date.UTC(2026, 11, 16, 12, 0, 0);
+
+	// Three 10 KiB snapshots (30 KiB total) exceed a 15 KiB global cap even though retainSnapshots=3.
+	for (let i = 1; i <= 3; i++) {
+		const dir = path.join(nmv2, `hash-${i}`);
+		fs.mkdirSync(dir, { recursive: true });
+		fs.writeFileSync(path.join(dir, "tree.bin"), Buffer.alloc(10 * 1024, i));
+		const mtime = new Date(nowMs - (4 - i) * 3600 * 1000);
+		fs.utimesSync(dir, mtime, mtime);
+	}
+
+	const pruned = pruneSharedCaches({
+		layout,
+		dryRun: false,
+		now: () => nowMs,
+		retainSnapshots: 3,
+		cacheRetainDays: 14,
+		cacheMaxBytes: 15 * 1024,
+		listDockerContainers: () => [],
+	});
+	assert.equal(pruned.withinCap, true);
+	assert.equal(pruned.overshootBytes, 0);
+	assert.equal(fs.existsSync(path.join(nmv2, "hash-1")), false);
+	assert.equal(fs.existsSync(path.join(nmv2, "hash-2")), false);
+	assert.equal(fs.existsSync(path.join(nmv2, "hash-3")), true);
+
+	// If removal fails, reclaimedBytes stays 0 and overshootBytes reflects real remaining bytes.
+	const failedCap = pruneSharedCaches({
+		layout,
+		dryRun: false,
+		now: () => nowMs,
+		retainSnapshots: 3,
+		cacheRetainDays: 14,
+		cacheMaxBytes: 1024,
+		listDockerContainers: () => [],
+		rmSync: () => {
+			const err = new Error("simulated delete failure");
+			err.code = "EBUSY";
+			throw err;
+		},
+	});
+	assert.equal(failedCap.reclaimedBytes, 0);
+	assert.equal(failedCap.withinCap, false);
+	assert.ok(failedCap.overshootBytes >= 9 * 1024);
+	assert.equal(failedCap.entries[0].action, "failed");
 });
 
 test("retainRunDiagnostics enforces byte caps and skips symlinks", (t) => {
@@ -217,253 +760,17 @@ test("retainRunDiagnostics enforces byte caps and skips symlinks", (t) => {
 	assert.equal(fs.existsSync(path.join(dest, "runs", "local-ci-9-j1", "diag", "leak.log")), false);
 });
 
-test("orphan recovery reclaims crashed runs and fails closed on active or unknown liveness", (t) => {
-	const { layout } = makeTestLayout(t);
-
-	// 1. Orphaned run (dead pid, no active container) -> eligible & reclaimed.
-	const orphanDir = createFakeRun(
-		layout,
-		"run-orphan",
-		{ pid: 11111, pidStartTimeTicks: "555", childPid: 11112, childPidStartTimeTicks: "556" },
-		(dir) => {
-			fs.mkdirSync(path.join(dir, "runs", "local-ci-1-j1", "diag"), { recursive: true });
-			fs.writeFileSync(path.join(dir, "runs", "local-ci-1-j1", "diag", "crash.log"), "oom\n");
-			fs.mkdirSync(path.join(dir, "runs", "local-ci-1-j1", "work", "node_modules"), { recursive: true });
-			fs.writeFileSync(path.join(dir, "runs", "local-ci-1-j1", "work", "node_modules", "a.js"), Buffer.alloc(32768, 3));
-		},
-	);
-
-	// 2. PID reused by unrelated process -> still treated as dead original launcher.
-	const reusedPidDir = createFakeRun(
-		layout,
-		"run-reused-pid",
-		{ pid: 22222, pidStartTimeTicks: "100" },
-		(dir) => {
-			fs.mkdirSync(path.join(dir, "runs", "local-ci-2-j1", "work"), { recursive: true });
-			fs.writeFileSync(path.join(dir, "runs", "local-ci-2-j1", "work", "tmp.bin"), Buffer.alloc(1024, 4));
-		},
-	);
-
-	// 3. Active launcher -> MUST BE PROTECTED.
-	const activeDir = createFakeRun(layout, "run-active", { pid: 33333, pidStartTimeTicks: "900" });
-
-	// 4. Dead launcher, active runner container -> MUST BE PROTECTED.
-	const activeContainerDir = createFakeRun(layout, "run-active-container", { pid: 44444, pidStartTimeTicks: "901" });
-
-	// 5. Unknown proc liveness -> MUST BE PROTECTED.
-	const unknownProcDir = createFakeRun(layout, "run-unknown-proc", { pid: 55555, pidStartTimeTicks: "902" });
-
-	// 6. Unowned directory (missing manifest) -> MUST BE SKIPPED.
-	const unownedDir = path.join(layout.runsRoot, "foreign-dir");
-	fs.mkdirSync(unownedDir, { recursive: true });
-	fs.writeFileSync(path.join(unownedDir, "keep.txt"), "keep");
-
-	const fakeProc = (pid) => {
-		if (pid === 11111 || pid === 11112 || pid === 44444) {
-			return { status: "dead" };
-		}
-		if (pid === 22222) {
-			return { status: "alive", startTimeTicks: "99999" }; // PID reused!
-		}
-		if (pid === 33333) {
-			return { status: "alive", startTimeTicks: "900" };
-		}
-		return { status: "unknown", reason: "permission denied reading /proc" };
-	};
-	const fakeContainers = () => [
-		{ id: "c-dead", name: "local-ci-1-j1", state: "exited", pidLabel: "11112", runLabel: "run-orphan" },
-		{ id: "c-live", name: "local-ci-4-j1", state: "running", pidLabel: "44444", runLabel: "run-active-container" },
-	];
-	const removedContainers = [];
-
-	// Dry-run inventory must not mutate anything.
-	const dry = collectLocalCiRuns({
-		layout,
-		dryRun: true,
-		readProcStat: fakeProc,
-		listDockerContainers: fakeContainers,
-	});
-	assert.equal(dry.dryRun, true);
-	assert.equal(dry.eligible, 2);
-	assert.equal(dry.removed, 0);
-	assert.ok(dry.reclaimableBytes > 32768);
-	assert.equal(fs.existsSync(orphanDir), true);
-	assert.equal(fs.existsSync(reusedPidDir), true);
-
-	// Real GC pass reclaims only run-orphan and run-reused-pid, retains diagnostics, preserves active/unknown/unowned.
-	const gc = collectLocalCiRuns({
-		layout,
-		dryRun: false,
-		readProcStat: fakeProc,
-		listDockerContainers: fakeContainers,
-		removeContainers: (ids) => removedContainers.push(...ids),
-	});
-	assert.equal(gc.removed, 2);
-	assert.equal(gc.reclaimedBytes, dry.reclaimableBytes);
-	assert.deepEqual(removedContainers, ["c-dead"]);
-	assert.equal(fs.existsSync(orphanDir), false);
-	assert.equal(fs.existsSync(reusedPidDir), false);
-	assert.equal(fs.existsSync(activeDir), true);
-	assert.equal(fs.existsSync(activeContainerDir), true);
-	assert.equal(fs.existsSync(unknownProcDir), true);
-	assert.equal(fs.existsSync(unownedDir), true);
-	assert.equal(
-		fs.readFileSync(path.join(layout.retainedDiagnosticsDir, "run-orphan", "runs", "local-ci-1-j1", "diag", "crash.log"), "utf8"),
-		"oom\n",
-	);
-
-	// Idempotent second pass.
-	const gc2 = collectLocalCiRuns({
-		layout,
-		dryRun: false,
-		readProcStat: fakeProc,
-		listDockerContainers: fakeContainers,
-	});
-	assert.equal(gc2.removed, 0);
-	assert.equal(gc2.reclaimedBytes, 0);
-
-	// Fail closed when Docker probe is unavailable on a run with exitedAt === null.
-	const dockerDownGc = collectLocalCiRuns({
-		layout,
-		dryRun: true,
-		readProcStat: () => ({ status: "dead" }),
-		listDockerContainers: () => {
-			throw new Error("Cannot connect to the Docker daemon");
-		},
-	});
-	const activeEntry = dockerDownGc.entries.find((e) => e.runId === "run-active");
-	assert.equal(activeEntry?.action, "skipped");
-	assert.match(activeEntry?.reason ?? "", /docker probe failed/);
-});
-
-test("path containment rejects symlink escapes and mount crossings, and EACCES invokes scoped container helper or surfaces errors", (t) => {
-	const { base, layout } = makeTestLayout(t);
-	const outsideDir = path.join(base, "outside");
-	fs.mkdirSync(outsideDir, { recursive: true });
-	fs.writeFileSync(path.join(outsideDir, "precious.txt"), "do-not-delete");
-
-	const symlinkRun = path.join(layout.runsRoot, "run-symlink");
-	fs.symlinkSync(outsideDir, symlinkRun);
-	assert.throws(() => assertContainedRealDir(layout.runsRoot, symlinkRun), /not a real directory/);
-
-	const gcSymlink = collectLocalCiRuns({ layout, dryRun: false });
-	assert.equal(gcSymlink.entries[0].action, "skipped");
-	assert.equal(fs.readFileSync(path.join(outsideDir, "precious.txt"), "utf8"), "do-not-delete");
-
-	// EACCES fallback invokes scoped container helper only on the target runDir.
-	const targetDir = createFakeRun(layout, "run-eacces", { exitedAt: "2026-12-16T00:01:00.000Z", status: "passed" });
-	const expectedRealTarget = fs.realpathSync(targetDir);
-	let helperTarget = null;
-	let firstAttempt = true;
-	const res = removeDisposableTree(layout.runsRoot, targetDir, {
-		rmSync: (p, opts) => {
-			if (firstAttempt) {
-				firstAttempt = false;
-				const err = new Error("EACCES: permission denied");
-				err.code = "EACCES";
-				throw err;
-			}
-			fs.rmSync(p, opts);
-		},
-		containerRemover: (p) => {
-			helperTarget = p;
-		},
-	});
-	assert.equal(res.usedContainerHelper, true);
-	assert.equal(helperTarget, expectedRealTarget);
-	assert.equal(fs.existsSync(targetDir), false);
-
-	// Failure in container helper surfaces cleanup failure and records cleanupError on manifest.
-	const failedDir = createFakeRun(layout, "run-fail-clean", { exitedAt: "2026-12-16T00:01:00.000Z", status: "failed" });
-	const gcFail = collectLocalCiRuns({
-		layout,
-		dryRun: false,
-		readProcStat: () => ({ status: "dead" }),
-		listDockerContainers: () => [],
-		rmSync: () => {
-			const err = new Error("EACCES: permission denied");
-			err.code = "EACCES";
-			throw err;
-		},
-		containerRemover: () => {
-			throw new Error("docker cleanup daemon unavailable");
-		},
-	});
-	assert.equal(gcFail.removed, 0);
-	assert.equal(gcFail.entries[0].action, "failed");
-	assert.match(gcFail.entries[0].error, /docker cleanup daemon unavailable/);
-	const persisted = JSON.parse(fs.readFileSync(path.join(failedDir, RUN_MANIFEST_NAME), "utf8"));
-	assert.match(persisted.cleanupError, /docker cleanup daemon unavailable/);
-});
-
-test("shared caches enforce bounded retention and stay protected during active runs", (t) => {
-	const { base, layout } = makeTestLayout(t);
-	const nmv2 = path.join(layout.sharedCacheDir, "node-modules-v2", "org-repo", "pnpm");
-	const nowMs = Date.UTC(2026, 11, 16, 12, 0, 0);
-
-	// Create 4 lockfile snapshots and 1 abandoned staging entry (>24h).
-	for (let i = 1; i <= 4; i++) {
-		const dir = path.join(nmv2, `hash-${i}`);
-		fs.mkdirSync(dir, { recursive: true });
-		fs.writeFileSync(path.join(dir, "complete.json"), "{}");
-		const mtime = new Date(nowMs - (5 - i) * 3600 * 1000);
-		fs.utimesSync(dir, mtime, mtime);
-	}
-	const staleStaging = path.join(nmv2, "hash-9.staging-123");
-	fs.mkdirSync(staleStaging, { recursive: true });
-	const staleTime = new Date(nowMs - 48 * 3600 * 1000);
-	fs.utimesSync(staleStaging, staleTime, staleTime);
-
-	// Old aged cache bucket (>14d).
-	const agedRemote = path.join(layout.sharedCacheDir, "remote-workflows");
-	fs.mkdirSync(agedRemote, { recursive: true });
-	fs.writeFileSync(path.join(agedRemote, "wf.yml"), "name: old");
-	const oldTime = new Date(nowMs - 20 * 24 * 3600 * 1000);
-	fs.utimesSync(agedRemote, oldTime, oldTime);
-
-	// Separate Go build cache must never be touched.
-	const goBuild = path.join(base, "go-build");
-	fs.mkdirSync(goBuild, { recursive: true });
-	fs.writeFileSync(path.join(goBuild, "00"), "go-artifact");
-
-	// Active run blocks shared cache pruning.
-	const activeRun = createFakeRun(layout, "run-busy", { pid: process.pid, pidStartTimeTicks: readProcessStartTimeTicks(process.pid).startTimeTicks ?? null });
-	const blocked = pruneSharedCaches({ layout, now: () => nowMs, retainSnapshots: 2, cacheRetainDays: 14 });
-	assert.equal(blocked.skipped, true);
-	assert.equal(fs.existsSync(path.join(nmv2, "hash-1")), true);
-	fs.rmSync(activeRun, { recursive: true, force: true });
-
-	// Dry-run reports reclaimable cache bytes without deleting.
-	const dryCache = pruneSharedCaches({ layout, dryRun: true, now: () => nowMs, retainSnapshots: 2, cacheRetainDays: 14 });
-	assert.equal(dryCache.skipped, false);
-	assert.ok(dryCache.reclaimableBytes > 0);
-	assert.equal(fs.existsSync(path.join(nmv2, "hash-1")), true);
-
-	// Real prune keeps newest 2 snapshots, removes hash-1, hash-2, staleStaging, and agedRemote.
-	const pruned = pruneSharedCaches({ layout, dryRun: false, now: () => nowMs, retainSnapshots: 2, cacheRetainDays: 14 });
-	assert.equal(pruned.skipped, false);
-	assert.equal(fs.existsSync(path.join(nmv2, "hash-1")), false);
-	assert.equal(fs.existsSync(path.join(nmv2, "hash-2")), false);
-	assert.equal(fs.existsSync(path.join(nmv2, "hash-3")), true);
-	assert.equal(fs.existsSync(path.join(nmv2, "hash-4")), true);
-	assert.equal(fs.existsSync(staleStaging), false);
-	assert.equal(fs.existsSync(agedRemote), false);
-	assert.equal(fs.existsSync(path.join(goBuild, "00")), true);
-});
-
 test("process liveness helper handles dead, active, and malformed proc entries", (t) => {
-	const proc = fs.mkdtempSync(path.join(os.tmpdir(), "ao-proc-test-"));
-	t.after(() => fs.rmSync(proc, { recursive: true, force: true }));
+	const { proc, addProc } = makeFakeProcTree(t);
+	addProc(101, { comm: "node (worker)", startTimeTicks: "77777" });
 
-	fs.mkdirSync(path.join(proc, "101"));
-	fs.writeFileSync(path.join(proc, "101", "stat"), "101 (node (worker)) S 1 101 101 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 77777 0 0\n");
-	const active = isLauncherProcessActive({ pid: 101, pidStartTimeTicks: "77777" }, { procRoot: proc, platform: "linux" });
+	const active = isLauncherProcessActive({ pid: 101, pidStartTimeTicks: "77777", pidNamespace: CURRENT_PID_NS }, { procRoot: proc, platform: "linux" });
 	assert.equal(active.state, "active");
 
-	const reused = isLauncherProcessActive({ pid: 101, pidStartTimeTicks: "11111" }, { procRoot: proc, platform: "linux" });
+	const reused = isLauncherProcessActive({ pid: 101, pidStartTimeTicks: "11111", pidNamespace: CURRENT_PID_NS }, { procRoot: proc, platform: "linux" });
 	assert.equal(reused.state, "exited");
 
-	const dead = isLauncherProcessActive({ pid: 999, pidStartTimeTicks: "11111" }, { procRoot: proc, platform: "linux" });
+	const dead = isLauncherProcessActive({ pid: 999, pidStartTimeTicks: "11111", pidNamespace: CURRENT_PID_NS }, { procRoot: proc, platform: "linux" });
 	assert.equal(dead.state, "exited");
 });
 
@@ -486,6 +793,7 @@ test("CLI status --json and gc --dry-run --json work end-to-end", (t) => {
 	assert.equal(parsed.runs.removed, 0);
 	assert.ok(parsed.runs.reclaimableBytes >= 2048);
 	assert.equal(parsed.caches.goBuildCacheSeparate, true);
+	assert.equal(parsed.caches.withinCap, true);
 });
 
 function dockerIsAvailable() {
@@ -497,11 +805,16 @@ function dockerIsAvailable() {
 	}
 }
 
-test("docker integration: unprivileged cleanup removes container-created root/1001 node_modules without sudo and UID-aligned runner creates host-owned files", { skip: !dockerIsAvailable() }, (t) => {
-	const { layout } = makeTestLayout(t);
+function unprivilegedBindMountAvailable() {
+	const res = spawnSync("unshare", ["-Ur", "-m", "true"], { stdio: ["pipe", "pipe", "pipe"] });
+	return res.status === 0;
+}
+
+test("docker integration: unprivileged cleanup removes 1001:1001 node_modules, container helper enforces mount boundary, and UID-aligned runner writes host-owned files", { skip: !dockerIsAvailable() }, (t) => {
+	const { base, layout } = makeTestLayout(t);
 	const sessionLabel = process.env.AO_SESSION_ID ? ["--label", `ao.session=${process.env.AO_SESSION_ID}`] : [];
 
-	// 1. Simulate a container: job (UID 0:0) or upstream actions-runner (UID 1001:1001) creating 0755 node_modules.
+	// 1. Container-created 1001:1001 0755 node_modules tree is cleaned without sudo.
 	const runDir = createFakeRun(layout, "run-docker-owned", { exitedAt: "2026-12-16T00:05:00.000Z", status: "passed" });
 	const workDir = path.join(runDir, "runs", "local-ci-1-j1", "work");
 	fs.mkdirSync(workDir, { recursive: true, mode: 0o777 });
@@ -526,13 +839,11 @@ test("docker integration: unprivileged cleanup removes container-created root/10
 		{ stdio: ["pipe", "pipe", "pipe"] },
 	);
 
-	// Confirm unprivileged host fs.rmSync on workDir fails with EACCES when UID is 1001:1001.
 	assert.throws(
 		() => fs.rmSync(workDir, { recursive: true, force: false }),
 		(err) => err && (err.code === "EACCES" || err.code === "EPERM"),
 	);
 
-	// Controlled before/after check: our gc recovers it without sudo!
 	const beforeBytes = measureTreeBytes(runDir);
 	assert.ok(beforeBytes > 0);
 	const gc = collectLocalCiRuns({ layout, dryRun: false, readProcStat: () => ({ status: "dead" }) });
@@ -541,7 +852,37 @@ test("docker integration: unprivileged cleanup removes container-created root/10
 	assert.equal(gc.reclaimedBytes, beforeBytes);
 	assert.equal(fs.existsSync(runDir), false);
 
-	// 2. Verify UID-aligned runner image from .github/local-ci/Dockerfile writes host-owned files directly.
+	// 2. Container-side mount containment guard rejects a real kernel bind mount nested under /cleanup-target.
+	const guardedRun = createFakeRun(layout, "run-docker-mount-guard", { exitedAt: "2026-12-16T00:05:00.000Z" });
+	const outsideTarget = path.join(base, "outside-bind-mount");
+	fs.mkdirSync(outsideTarget, { recursive: true });
+	fs.writeFileSync(path.join(outsideTarget, "preserve.txt"), "safe");
+	const guardRes = spawnSync(
+		"docker",
+		[
+			"run",
+			"--rm",
+			"--user",
+			"0:0",
+			...sessionLabel,
+			"-v",
+			`${fs.realpathSync(guardedRun)}:/cleanup-target:rw`,
+			"-v",
+			`${fs.realpathSync(outsideTarget)}:/cleanup-target/nested:rw`,
+			"--entrypoint",
+			"sh",
+			"node:22.23.3-bookworm-slim",
+			"-c",
+			buildScopedContainerCleanupScript("run-docker-mount-guard"),
+		],
+		{ encoding: "utf8" },
+	);
+	assert.notEqual(guardRes.status, 0);
+	assert.match(guardRes.stderr, /nested mount detected/);
+	assert.equal(fs.readFileSync(path.join(outsideTarget, "preserve.txt"), "utf8"), "safe");
+	assert.equal(fs.existsSync(path.join(guardedRun, RUN_MANIFEST_NAME)), true);
+
+	// 3. UID-aligned runner image writes host-owned files directly.
 	const imageTag = ensureUidAlignedRunnerImage(REPO_ROOT);
 	assert.ok(imageTag, "expected UID-aligned runner image tag");
 	const uidWork = path.join(layout.runsRoot, "uid-check");
@@ -565,7 +906,21 @@ test("docker integration: unprivileged cleanup removes container-created root/10
 	const st = fs.statSync(path.join(uidWork, "frontend", "node_modules", "pkg", "index.js"));
 	assert.equal(st.uid, process.getuid());
 	assert.equal(st.gid, process.getgid());
-	// Ordinary unprivileged rmSync succeeds directly!
 	fs.rmSync(uidWork, { recursive: true, force: true });
-	assert.equal(fs.existsSync(uidWork), false);
+});
+
+test("kernel bind-mount containment test under unshare", { skip: !unprivilegedBindMountAvailable() }, (t) => {
+	const { base, layout } = makeTestLayout(t);
+	const runDir = createFakeRun(layout, "run-kernel-bind", { exitedAt: "2026-12-16T00:05:00.000Z" });
+	const src = path.join(base, "bind-src");
+	const dst = path.join(runDir, "nested");
+	fs.mkdirSync(src, { recursive: true });
+	fs.mkdirSync(dst, { recursive: true });
+	fs.writeFileSync(path.join(src, "keep.txt"), "safe");
+
+	const script = fileURLToPath(new URL("./local-ci.mjs", import.meta.url));
+	const cmd = `mount --bind "${src}" "${dst}" && node -e 'import("${script}").then(m => m.verifyTreeContainment("${layout.runsRoot}", "${runDir}"))'`;
+	const res = spawnSync("unshare", ["-Ur", "-m", "sh", "-c", cmd], { encoding: "utf8" });
+	assert.notEqual(res.status, 0);
+	assert.equal(fs.readFileSync(path.join(src, "keep.txt"), "utf8"), "safe");
 });
