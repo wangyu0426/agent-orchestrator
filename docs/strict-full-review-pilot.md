@@ -242,3 +242,23 @@ ao review strict-pilot resume --reason "Resume bounded pilot after owner check"
 - Approval is not merge authorization and AO does not auto-merge; the owner keeps the final merge decision.
 
 Migration: already-pinned runs are not reinterpreted; a run issued with `requiredReceiptRequirements` keeps enforcing them. New structural-only runs pin none, so no coverage claim or receipt is faked for CI. The `receipt_qualified` profile is unchanged.
+
+### Owner policy migration: remove a CI-only acceptance clause
+
+Dropping receipt requirements does not remove a CI-only **acceptance clause** that an owner policy already carries (for example `structural-ci-v1`'s `ci-green`: "The configured ci-ok check must pass on the exact reviewed head."). Every pinned acceptance clause is mandatory review coverage (`acceptance:<id>`), and a complete review needs every required unit `checked` with real evidence. An honest reviewer cannot do that while CI is pending, and AO neither accepts fake source-span CI evidence nor relaxes that validator. The clause must leave the review policy through an explicit, owner-authorized revision. AO never rewrites a policy on its own, and runs already pinned are never reinterpreted.
+
+Operator steps (local owner shell, owner capability required):
+
+1. Inspect the current revision and note its digest: `ao review authority inspect <project-id> --source structural-ci-v1`.
+2. Save the current policy JSON, delete the CI-only entry from `acceptance` (keep every semantic acceptance clause, rule, boundary and allowance), and bump `revision`. Do not edit the repo or a PR-authored file; the owner config is the source.
+3. Register it as a compare-and-set revision of the same source: `ao review authority register <project-id> --source structural-ci-v1 --policy policy-v2.json --expected-digest <digest from step 1> --reason "remove CI-only acceptance clause from review scope (#270)"`. A stale digest is rejected (`409`), and the source's `sequence` increases by one.
+4. Keep enforcing CI where it belongs: GitHub required checks and branch protection on the exact head. AO only observes and displays provider CI and merge readiness.
+
+Behavior after migration:
+
+- **In-flight and completed runs** keep the policy snapshot, coverage and (if any) receipt requirements they were pinned with. A run launched before the migration still lists `acceptance:ci-green` and is judged under it.
+- **New runs** resolve the new revision, so their required coverage has no CI-only unit and they pin no receipt requirement. A valid approved or changes-requested assessment is recorded while CI is pending, failing or missing.
+- **Active holds and continuity** are not cleared by the migration. A hold raised under the old revision (such as an incomplete assessment caused by CI-pending coverage) stays active until the owner recovers it with the existing `ao review hold recover` flow on the current head, with verified span evidence, as for any hold. Prior-finding obligations in the ledger carry over unchanged. Profile continuity (`structural_only`) is unaffected because the source id is unchanged.
+- To roll back, register another revision restoring the clause; the same compare-and-set rules apply.
+
+`TestDaemonProductionOwnerPolicyMigrationRemovesCIOnlyAcceptanceClause` demonstrates the before and after through the production daemon path.

@@ -2532,3 +2532,159 @@ func buildReceiptCoverageFromDaemonRefs(targetSHA string, required []string, ref
 	}
 	return ev, units
 }
+
+// A deployed owner policy may carry a CI-only acceptance clause (here
+// "ci-green"). Removing receipt requirements alone leaves it in the mandatory
+// review coverage, so an honest reviewer cannot finish while CI is pending.
+// This exercises the explicit owner-authorized revision migration through the
+// production path: pre-migration the clause blocks a verdict; the owner
+// registers a compare-and-set revision without it; already-pinned runs keep
+// their original authority; new runs no longer carry the CI-only obligation.
+func TestDaemonProductionOwnerPolicyMigrationRemovesCIOnlyAcceptanceClause(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	repoDir := filepath.Join(t.TempDir(), "repo")
+	baseSHA, head1SHA := initStrictIntegrationGitRepo(t, repoDir)
+	const (
+		ownerToken = "eval-owner-capability-secret-token-32ch"
+		prURL      = "https://github.com/acme/app/pull/10"
+		sourceID   = "structural-ci-v1"
+		ciClause   = "acceptance:ci-green"
+	)
+	ghFake := newStrictFakeGitHubServer(t)
+	ghFake.setBase(10, baseSHA)
+	ghFake.setHead(10, head1SHA)
+	structuralCfg := reviewauthority.StrictPilotConfig{
+		Enabled: true, QualificationProfile: reviewcontract.QualificationProfileStructuralOnly,
+		Cohort: []reviewauthority.StrictCohortEntry{{ProjectID: "proj-1", PRURL: prURL, SourceID: sourceID}},
+	}
+	store, revSvc, rt, router := startRealProductionStrictHarness(t, dataDir, repoDir, ownerToken, structuralCfg, config.StrictReviewReceiptConfig{}, ghFake, nil)
+	defer func() {
+		if store != nil {
+			_ = store.Close()
+		}
+	}()
+	pr := domain.PullRequest{URL: prURL, Provider: "github", Host: "github.com", Repo: "acme/app", HeadRepo: "acme/app",
+		Number: 10, BaseSHA: baseSHA, HeadSHA: head1SHA, Author: "worker-human"}
+	worker := seedDaemonWorkerAndPR(t, store, "proj-1", repoDir, pr, "rt-ci-migration")
+
+	// The real deployed shape: a semantic clause plus a CI-only clause.
+	ciText := "The configured ci-ok check must pass on the exact reviewed head."
+	policyV1 := strictIntegrationPolicy(sourceID)
+	policyV1.Acceptance = append(policyV1.Acceptance, reviewcontract.AcceptanceClause{
+		ID: "ci-green", Text: ciText, TextSHA256: reviewcontract.TextDigest(ciText),
+	})
+	register := func(policy reviewcontract.Policy, expectedDigest, reason string, want int) controllers.OwnerReviewPolicyResponse {
+		t.Helper()
+		body, _ := json.Marshal(map[string]any{"policy": policy, "expectedPreviousDigest": expectedDigest, "authorizationReason": reason})
+		raw, status := doRouterJSON(t, router, http.MethodPut, "/api/v1/projects/proj-1/review-authority/"+sourceID, string(body), ownerToken)
+		if status != want {
+			t.Fatalf("register policy = %d body=%s, want %d", status, raw, want)
+		}
+		var out controllers.OwnerReviewPolicyResponse
+		_ = json.Unmarshal(raw, &out)
+		return out
+	}
+	rev1 := register(policyV1, "", "initial structural-ci-v1 policy", http.StatusCreated)
+
+	// Before migration: the CI-only clause is mandatory coverage.
+	trig1, err := revSvc.TriggerAutoWithOptions(ctx, worker, reviewcore.TriggerOptions{PRURL: prURL})
+	if err != nil || len(trig1.CreatedRuns) != 1 {
+		t.Fatalf("pre-migration launch = (%+v, %v)", trig1, err)
+	}
+	run1 := trig1.CreatedRuns[0]
+	if !containsString(run1.AssessmentAuthority.RequiredCoverage, ciClause) {
+		t.Fatalf("pre-migration coverage must include %s: %v", ciClause, run1.AssessmentAuthority.RequiredCoverage)
+	}
+	// With CI pending an honest reviewer reports a gap (no fake CI span evidence).
+	assessment1 := buildStructuralOnlyAssessment(t, run1, repoDir, nil, nil, false)
+	for i := range assessment1.Coverage {
+		if assessment1.Coverage[i].ID == ciClause {
+			assessment1.Coverage[i] = reviewcontract.CoverageUnit{ID: ciClause, Status: reviewcontract.CoverageGap, Reason: "ci-ok has not reported on this head"}
+		}
+	}
+	assessment1.Completion = reviewcontract.CompletionIncomplete
+	assessment1.Uncertainty = []string{"ci-ok has not reported on this head"}
+	held, err := revSvc.SubmitMany(ctx, worker, []reviewsvc.SubmittedReview{{
+		RunID: run1.ID, Verdict: domain.VerdictApproved, Event: githubreview.EventApprove, Assessment: &assessment1,
+	}})
+	if err != nil || len(held) != 1 || held[0].Verdict != domain.VerdictNone {
+		t.Fatalf("pre-migration gap assessment = (%+v, %v), want hold with no verdict", held, err)
+	}
+	if posts, _ := ghFake.totalReviews(); posts != 0 || len(rt.messages()) != 0 {
+		t.Fatalf("pre-migration hold caused effects: posts=%d handoffs=%d", posts, len(rt.messages()))
+	}
+
+	// Owner-authorized migration: compare-and-set revision without the CI-only clause.
+	policyV2 := strictIntegrationPolicy(sourceID)
+	policyV2.Revision = "pilot-rev-2"
+	register(policyV2, "sha256:"+strings.Repeat("0", 64), "stale digest", http.StatusConflict)
+	rev2 := register(policyV2, rev1.Revision.PolicyPin.Digest, "owner removes CI-only acceptance clause from review scope (#270)", http.StatusCreated)
+	if rev2.Revision.Sequence != rev1.Revision.Sequence+1 || rev2.Revision.PolicyPin.Digest == rev1.Revision.PolicyPin.Digest {
+		t.Fatalf("migration revision = %+v (previous %+v)", rev2.Revision, rev1.Revision)
+	}
+
+	// The already-pinned run keeps its original authority; nothing is reinterpreted.
+	stored1, found, err := store.GetReviewRun(ctx, run1.ID)
+	if err != nil || !found || !containsString(stored1.AssessmentAuthority.RequiredCoverage, ciClause) ||
+		stored1.AssessmentAuthority.Policy.Revision != "pilot-rev-1" {
+		t.Fatalf("pinned run was reinterpreted: found=%v err=%v authority=%+v", found, err, stored1.AssessmentAuthority)
+	}
+
+	// Existing hold: owner-authorized recovery on a new head, then a fresh run under the migrated policy.
+	holdRaw, status := doRouterJSON(t, router, http.MethodGet,
+		fmt.Sprintf("/api/v1/sessions/%s/reviews/hold?prUrl=%s", worker, prURL), "", ownerToken)
+	var hold controllers.ReviewHoldInspectionResponse
+	if status != http.StatusOK || json.Unmarshal(holdRaw, &hold) != nil || !hold.HoldActive {
+		t.Fatalf("inspect pre-migration hold = %d body=%s", status, holdRaw)
+	}
+	head2SHA := commitStrictRepoHead(t, repoDir, "package app\n\nfunc Guard(v string) bool {\n\treturn true // post-migration head\n}\n", "post-migration head")
+	pr.HeadSHA = head2SHA
+	ghFake.setHead(10, head2SHA) // no CI reported: pending
+	if err := store.WriteSCMObservation(ctx, pr, nil, nil, nil, nil, ports.ReviewWritePreserve); err != nil {
+		t.Fatal(err)
+	}
+	head2Bytes, err := os.ReadFile(filepath.Join(repoDir, "backend", "app.go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	recoveryEvidence := makeSpanRef(t, "migration-recovery", head2SHA, "backend/app.go", head2Bytes, 1, strictSourceLineCount(head2Bytes), reviewcontract.EvidenceRepair)
+	recoveryBody, _ := json.Marshal(map[string]any{
+		"adjudicationId": "ci-migration-recover-1", "expectedRevision": hold.Revision,
+		"expectedHoldReason": hold.HoldReason, "targetSha": head1SHA, "currentHeadSha": head2SHA,
+		"evidence": []reviewcontract.EvidenceReference{recoveryEvidence}, "reason": "policy migrated; owner authorizes fresh review on the new head",
+	})
+	if raw, status := doRouterJSON(t, router, http.MethodPost, fmt.Sprintf("/api/v1/sessions/%s/reviews/hold/recover", worker), string(recoveryBody), ownerToken); status != http.StatusOK || !strings.Contains(string(raw), `"holdActive":false`) {
+		t.Fatalf("hold recovery after migration = %d body=%s", status, raw)
+	}
+
+	// After migration: no CI-only coverage; a valid approval is recorded with CI pending.
+	trig2, err := revSvc.TriggerAutoWithOptions(ctx, worker, reviewcore.TriggerOptions{PRURL: prURL})
+	if err != nil || len(trig2.CreatedRuns) != 1 {
+		t.Fatalf("post-migration launch = (%+v, %v)", trig2, err)
+	}
+	run2 := trig2.CreatedRuns[0]
+	if containsString(run2.AssessmentAuthority.RequiredCoverage, ciClause) || run2.AssessmentAuthority.Policy.Revision != "pilot-rev-2" ||
+		len(run2.AssessmentAuthority.RequiredReceiptRequirements) != 0 {
+		t.Fatalf("post-migration authority still carries CI obligations: %+v", run2.AssessmentAuthority)
+	}
+	assessment2 := buildStructuralOnlyAssessment(t, run2, repoDir, nil, nil, false)
+	result2, err := revSvc.SubmitMany(ctx, worker, []reviewsvc.SubmittedReview{{
+		RunID: run2.ID, Verdict: domain.VerdictApproved, Event: githubreview.EventApprove, Assessment: &assessment2,
+	}})
+	if err != nil || len(result2) != 1 || result2[0].Verdict != domain.VerdictApproved || result2[0].GithubReviewID == "" {
+		t.Fatalf("post-migration approval with pending CI = (%+v, %v)", result2, err)
+	}
+	if posts, _ := ghFake.totalReviews(); posts != 1 {
+		t.Fatalf("post-migration publication count = %d, want 1", posts)
+	}
+}
+
+func containsString(values []string, want string) bool {
+	for _, v := range values {
+		if v == want {
+			return true
+		}
+	}
+	return false
+}
