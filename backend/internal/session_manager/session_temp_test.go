@@ -193,6 +193,112 @@ func TestSuccessfulChatStopRecordsExitAndAllowsRetainedTempCollection(t *testing
 	}
 }
 
+type tempArchiveChatLauncher struct {
+	*recordingLauncher
+	prepareErr error
+	stopErr    error
+	released   bool
+}
+
+func (l *tempArchiveChatLauncher) PrepareChatMergeArchive(_ context.Context, _ domain.SessionRecord, _ bool) (func(context.Context) error, func(), error) {
+	if l.prepareErr != nil {
+		return nil, nil, l.prepareErr
+	}
+	stop := func(context.Context) error {
+		if l.stopErr != nil {
+			return l.stopErr
+		}
+		l.live = false
+		return nil
+	}
+	release := func() {
+		l.released = true
+	}
+	return stop, release, nil
+}
+
+func TestArchiveMergedChatSessionRecordsTempExitOnlyAfterConfirmedStop(t *testing.T) {
+	now := time.Now().UTC()
+	for _, tc := range []struct {
+		name       string
+		stopErr    error
+		wantExited bool
+		wantAction string
+	}{
+		{name: "confirmed controller stop", wantExited: true, wantAction: "removed"},
+		{name: "failed controller stop stays fail-closed", stopErr: errors.New("stop failed"), wantExited: false, wantAction: "skipped"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			launcher := &tempArchiveChatLauncher{
+				recordingLauncher: &recordingLauncher{live: true},
+				stopErr:           tc.stopErr,
+			}
+			manager, baseStore, _ := newChatManager(launcher)
+			baseStore.projects[string(chatTestProject)] = domain.ProjectRecord{
+				ID: string(chatTestProject), Path: "/repo", Kind: domain.ProjectKindSingleRepo, Config: testRoleAgents(),
+			}
+			id := domain.SessionID("chat-merge-archive")
+			rec := domain.SessionRecord{
+				ID: id, ProjectID: chatTestProject, Kind: domain.KindWorker,
+				Harness: domain.HarnessCodex, Mode: domain.SessionModeChat,
+				Activity: domain.Activity{State: domain.ActivityIdle, LastActivityAt: now},
+				Metadata: domain.SessionMetadata{WorkspacePath: "/ws/" + string(id), Branch: "feature/chat-archive"},
+			}
+			baseStore.sessions[id] = rec
+			store := &mergeArchiveTestStore{
+				fakeStore: baseStore,
+				prs: map[domain.SessionID][]domain.PullRequest{
+					id: {mergedPR(1)},
+				},
+			}
+			workspace := &mergeArchiveTestWorkspace{fakeWorkspace: manager.workspace.(*fakeWorkspace)}
+			manager.store = store
+			manager.workspace = workspace
+			manager.sessionTemps = sessiontemp.New(privateSessionTempRoot(t), time.Nanosecond)
+			manager.clock = func() time.Time { return now.Add(time.Hour) }
+			manager.killTeardown = time.Second
+
+			if _, err := manager.sessionTemps.Ensure(context.Background(), string(id)); err != nil {
+				t.Fatal(err)
+			}
+			freed, err := manager.ArchiveMergedSession(context.Background(), id)
+			if tc.wantExited && (err != nil || !freed) {
+				t.Fatalf("ArchiveMergedSession = freed %v err %v; want freed", freed, err)
+			}
+			if !tc.wantExited && err == nil {
+				t.Fatal("ArchiveMergedSession unexpectedly succeeded when stop failed")
+			}
+			if !launcher.released {
+				t.Fatal("PrepareChatMergeArchive release callback was not invoked")
+			}
+
+			dir, found, lookupErr := manager.sessionTemps.Lookup(context.Background(), string(id))
+			if lookupErr != nil || !found {
+				t.Fatalf("session temp lookup found=%v err=%v", found, lookupErr)
+			}
+			data, readErr := os.ReadFile(filepath.Join(dir, ".ao-session-temp.json"))
+			if readErr != nil {
+				t.Fatal(readErr)
+			}
+			var owner sessiontemp.Owner
+			if err := json.Unmarshal(data, &owner); err != nil {
+				t.Fatal(err)
+			}
+			if gotExited := !owner.ExitedAt.IsZero(); gotExited != tc.wantExited {
+				t.Fatalf("owner.ExitedAt = %v (exited=%v), want exited=%v", owner.ExitedAt, gotExited, tc.wantExited)
+			}
+
+			gc, gcErr := manager.CollectSessionTemp(context.Background(), false, 8)
+			if gcErr != nil {
+				t.Fatal(gcErr)
+			}
+			if len(gc.Entries) != 1 || gc.Entries[0].Action != tc.wantAction {
+				t.Fatalf("CollectSessionTemp entries = %+v, want action %q", gc.Entries, tc.wantAction)
+			}
+		})
+	}
+}
+
 func TestLaunchRuntimeEnvUsesPrivateSessionTempAcrossHandoffs(t *testing.T) {
 	manager := New(Deps{
 		TempRoot:      filepath.Join(t.TempDir(), "ao", "tmp"),

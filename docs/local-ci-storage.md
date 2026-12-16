@@ -1,0 +1,105 @@
+# Local CI storage lifecycle, ownership, and cleanup (#157)
+
+This document describes the ownership boundary, storage layout, cleanup triggers, cache/diagnostic retention policies, and operator remediation procedures for Local CI (`@redwoodjs/agent-ci` / `run-local-ci`).
+
+## Ownership boundary
+
+The local GitHub Actions runner (`@redwoodjs/agent-ci` / `run-local-ci`, `github.com/redwoodjs/local-ci`) is an external package. Rather than teaching AO's generic per-session temp GC (`backend/internal/sessiontemp`) to sweep arbitrary subdirectories inside active or unconfirmed sessions, cleanup and directory isolation live at the Local CI integration boundary:
+
+- **Repo launcher wrapper**: [scripts/local-ci.mjs](../scripts/local-ci.mjs) (`npm run local-ci -- ...`), referenced from [AGENTS.md](../AGENTS.md).
+- **Container UID/GID alignment**: [.github/local-ci/Dockerfile](../.github/local-ci/Dockerfile), which remaps the `runner` user/group in `ghcr.io/actions/actions-runner:latest` to match the unprivileged host `uid:gid` (without recursive overlayfs copy-ups).
+- **AO merged-chat exit marker**: `ArchiveMergedSession` (`kill(..., archiveOnMerge=true)`) in [backend/internal/session_manager/manager.go](../backend/internal/session_manager/manager.go) records `exitedAt` via `markSessionTempExited` once `stopArchiveChat` confirms the Chat controller is stopped/released, matching `ExitAgent` and non-archive `Kill`.
+
+## Why unbounded growth occurred
+
+1. **Per-session duplication in `$TMPDIR`**: Invoking `npx @redwoodjs/agent-ci` directly without `LOCAL_CI_WORKING_DIR` defaulted `run-local-ci` to `$TMPDIR/local-ci/run-local-ci`. Because AO assigns each session a private `TMPDIR`, every session duplicated `cache/` (~1.9 GiB) and `runner/` (~708 MiB) and accumulated `runs/` workspaces.
+2. **Container UID/GID mismatch (`EACCES`)**: Upstream `ghcr.io/actions/actions-runner:latest` runs as UID `1001:1001` (`runner`) with umask `0022`, and `container:` jobs (such as `mcr.microsoft.com/playwright:v1.60.0-noble`) run as `0:0` (`root`). Generated trees (`work/_actions`, `work/_PipelineMapping`, `work/_temp`, `frontend/node_modules`) were `0755` owned by `1001:1001` or `0:0`. `run-local-ci` only removed `work/` on passing jobs, silently swallowed `EACCES` in `catch {}`, and left failed/cancelled `work/` trees behind.
+3. **Missing `exitedAt` on merged Chat sessions**: `ArchiveMergedSession` did not call `markSessionTempExited`, leaving `exitedAt` at `0001-01-01T00:00:00Z` so `ao session temp-gc` skipped those sessions indefinitely (`chat controller exit is not durably confirmed`).
+
+## Storage layout and isolation
+
+`scripts/local-ci.mjs` separates disposable workspaces, shared caches, and retained logs/diagnostics:
+
+| Category | Default root (`AO_DATA_DIR` set) | Standalone default (`AO_DATA_DIR` unset) | Retention / cleanup owner |
+| --- | --- | --- | --- |
+| Disposable per-run workspaces | `$AO_DATA_DIR/local-ci/runs/<runId>` | `${XDG_STATE_HOME:-~/.local/state}/ao-local-ci/runs/<runId>` | Reclaimed immediately on run exit (pass, fail, signal) and by `gc` on orphan recovery |
+| Shared reusable caches + runner seed | `$AO_DATA_DIR/local-ci/cache-root/{cache,runner}` | `${XDG_CACHE_HOME:-~/.cache}/ao-local-ci/{cache,runner}` | Shared across runs; bounded by `pruneSharedCaches` when no run is active |
+| Logs, run results, retained diagnostics | `$AO_DATA_DIR/local-ci/state/logs` | `${XDG_STATE_HOME:-~/.local/state}/local-ci/logs` | Bounded by `LOCAL_CI_LOG_RETAIN_DAYS` (7d) and `LOCAL_CI_LOG_RETAIN_RUNS` (20) |
+| Go build cache (`GOCACHE`) | `~/.cache/go-build` (or `$GOCACHE`) | `~/.cache/go-build` (or `$GOCACHE`) | **External to Local CI and AO**; never inspected, modified, or cleared |
+
+Override roots with `AO_LOCAL_CI_ROOT`, `AO_LOCAL_CI_RUNS_DIR`, `AO_LOCAL_CI_CACHE_DIR`, `LOCAL_CI_STATE_DIR`, or `LOCAL_CI_LOG_DIR`.
+
+### Concurrency and symlink safety
+
+- Each run receives its own `LOCAL_CI_WORKING_DIR` (`runs/<runId>`) and atomic ownership manifest (`.ao-local-ci-run.json` recording `pid`, `pidStartTimeTicks`, `childPid`, `childPidStartTimeTicks`, `sessionId`, `dockerLabel`, `createdAt`, `exitedAt`, `status`).
+- `cacheRoot/runner` initialization is serialized with `.runner-seed.lock`; each run hardlink-clones `runner/` (`cp -al`, falling back to `cp -a --reflink=auto` across filesystems) so concurrent runs share disk blocks without interfering on `.runner`/`.credentials` or `cp -a`.
+- `cacheRoot/cache` is symlinked into `runs/<runId>/cache`. Cleanup walkers (`measureTreeBytes`, `retainRunDiagnostics`, `removeDisposableTree`) never follow symlinks and fail closed if a path escapes its owned root or crosses a filesystem mount boundary (`stat.dev`).
+
+## Cleanup triggers, liveness protection, and diagnostic retention
+
+1. **Completion, failure, and cancellation**: Before deleting `runs/<runId>`, `scripts/local-ci.mjs` updates `.ao-local-ci-run.json` (`exitedAt`, `status`, `exitCode`) and copies bounded diagnostics (`run-state.json`, `diag/**`, `test-results/**`, `playwright-report/**`, capped at 32 MiB total / 4 MiB per file, skipping symlinks) into `<logDir>/retained-diagnostics/<runId>/`.
+2. **Container-created dependency trees (no `sudo`)**: Unprivileged `fs.rmSync` runs first. With `.github/local-ci/Dockerfile`, standard runner jobs write files owned by host `uid:gid` and succeed directly. For `container:` jobs running as `0:0` or legacy `1001:1001` trees that fail with `EACCES`/`EPERM`, `removeDisposableTree` runs a strictly scoped Docker container (`--rm`, mounted only to that single validated `runDir` at `/cleanup-target:rw`) without `sudo` or broad `chmod`/`chown`. Failures are surfaced on stderr and persisted in `manifest.cleanupError` rather than swallowed.
+3. **Orphan / crash recovery (`gc`)**: Pre-run startup and `npm run local-ci -- gc` inspect `.ao-local-ci-run.json` manifests and require positive termination evidence:
+   - Launcher `pid` and runner `childPid` must be absent (or `/proc/<pid>/stat` `starttime` mismatched, detecting PID reuse).
+   - `docker ps -a` must report no running/paused/restarting containers matching `ao.local_ci_run=<runId>` or `local-ci.pid`. If `/proc` or `docker` is unavailable and `exitedAt` is unset, `gc` fails closed and skips the run.
+   - Unowned directories (missing `.ao-local-ci-run.json`) are always skipped.
+
+## Cache retention policy
+
+When no active or indeterminate Local CI run is present:
+
+- `cache/node-modules-v2/<repo>/<pm>/<lockfileHash>`: keeps the newest `LOCAL_CI_CACHE_RETAIN_SNAPSHOTS` (default `3`) complete lockfile hashes per repo/package manager and removes abandoned `.staging-*` / `.publish-lock` entries older than 24h.
+- Shared cache buckets (`remote-workflows`, `dtu`, `npm-cache`, `playwright`, `toolcache`): pruned when older than `LOCAL_CI_CACHE_RETAIN_DAYS` (default `14`) or oldest-first if total shared cache size exceeds `LOCAL_CI_CACHE_MAX_BYTES` (default `8 GiB`).
+- Retained diagnostics under `<logDir>/retained-diagnostics/`: pruned beyond `LOCAL_CI_LOG_RETAIN_RUNS` (`20`) and `LOCAL_CI_LOG_RETAIN_DAYS` (`7`).
+
+## Verification
+
+Inspect Local CI runs and shared caches read-only:
+
+```bash
+npm run local-ci -- status --json
+npm run local-ci -- gc --dry-run
+```
+
+Reclaim eligible orphaned runs (and optionally pruned caches):
+
+```bash
+npm run local-ci -- gc
+npm run local-ci -- gc --include-caches
+```
+
+Inspect AO per-session temp storage read-only:
+
+```bash
+ao session temp-gc --dry-run --limit 256
+```
+
+## Operator remediation for historical leftovers
+
+Historical sessions created before this fix may have left `local-ci/run-local-ci/runs/` trees inside `$AO_DATA_DIR/tmp/session-<hash>/` with `1001:1001` or `0:0` permissions and zero `exitedAt` markers. Do **not** run broad `chmod`/`chown` across `$AO_DATA_DIR`.
+
+1. **Inventory read-only first** (verify which sessions are terminated and inactive):
+   ```bash
+   ao session ls
+   ao session temp-gc --dry-run --limit 256
+   du -sh ~/.ao-orchestrator-test/data/tmp/session-*/local-ci/run-local-ci/* 2>/dev/null
+   ```
+2. **Confirm no active runner container or live session process** owns the target session:
+   ```bash
+   ao session get <session-id>
+   docker ps --filter "name=local-ci-" --filter "name=agent-ci-"
+   ```
+   Only proceed for sessions confirmed `terminated: true` with no live worker process or running `local-ci-*` container.
+3. **Reclaim only the disposable `runs/` subdirectory** of each confirmed-dead session via a path-scoped Docker mount (no `sudo` on AO data, preserving `.ao-session-temp.json`, `cache/`, `runner/`, SQLite, and session history):
+   ```bash
+   target="$HOME/.ao-orchestrator-test/data/tmp/session-<hash>/local-ci/run-local-ci/runs"
+   test -d "$target" && ! test -L "$target" && \
+     docker run --rm --user 0:0 -v "$target:/cleanup-target:rw" --entrypoint sh \
+       ghcr.io/actions/actions-runner:latest -c 'find /cleanup-target -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +'
+   ```
+4. **Verify reclaimed space** with `df -h` and `du -sh ~/.ao-orchestrator-test/data/tmp`.
+
+## Follow-ups
+
+- **Historical session exit markers**: Historical sessions archived/terminated before the `ArchiveMergedSession` fix still carry `exitedAt: "0001-01-01T00:00:00Z"` in `.ao-session-temp.json`. Reconciling pre-existing manifests or evaluating whether `ReconcileSessionTemp` should backfill exit timestamps for archived Chat sessions is left as a separate follow-up.
+- **Global disk-pressure admission controls / `~/.cache/go-build` sizing**: Bounding global Go build cache (`GOCACHE`) and daemon-wide disk-pressure admission controls are intentionally out of scope for Local CI storage ownership.
