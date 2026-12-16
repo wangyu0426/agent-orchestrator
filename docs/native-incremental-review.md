@@ -54,10 +54,12 @@ A baseline stops being usable when any condition above stops holding. This inclu
 
 ### Findings and obligations
 
-- An approved baseline carries nothing forward. The approved verdict is the reviewer's explicit, recorded declaration that its carried findings are repaired.
-- A changes-requested baseline carries every finding it inherited plus its own inline comments. If it posted no inline comment and inherited nothing, its body is the single body-level finding.
+Outstanding findings are tracked independently of whether a run may anchor incremental scope. A scope invalidation (policy label, harness, base, a legacy run in between) is not a resolution: the full fallback still carries every outstanding finding, with its ID and body, into the plan and the reviewer handoff.
+
+- AO derives the obligations by walking the PR's recorded runs from newest to oldest. An approved run clears them: that verdict is the reviewer's explicit, recorded declaration. A changes-requested run keeps everything it inherited and adds its own inline comments. A native run already folds in its history; older legacy runs are walked until an approved or native run is reached.
+- A changes-requested run with no inline comments adds its body as a body-level finding, even when other findings are already outstanding. Restating the same text does not duplicate it, because finding IDs are stable across runs.
 - **Omission never resolves a finding.** A later changes-requested run that mentions fewer findings still carries all earlier ones. A closed GitHub thread, a missing comment, or the reviewer's silence changes nothing.
-- Carried findings are shown to the reviewer with their IDs. A source-located finding forces its file into the incremental scope. A body-only finding cannot be scoped, so the run falls back to full.
+- A source-located finding forces its file into the incremental scope. A body-level finding cannot be scoped, so the run falls back to full (`active_finding_scope_unknown`).
 - If stored findings are unreadable or exceed the bound of 50, the trigger is refused rather than dropping obligations.
 
 ### Strict boundaries (unchanged)

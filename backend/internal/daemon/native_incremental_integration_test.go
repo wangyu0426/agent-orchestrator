@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -125,7 +126,8 @@ func TestDaemonProductionNativeIncrementalWithoutStrict(t *testing.T) {
 	}
 	assertReviewerSawText(t, rt, dataDir, plan2.Native.Carried[0].ID)
 	// A changes-requested incremental run keeps the finding outstanding.
-	submit(run2, domain.VerdictChangesRequested, githubreview.EventRequestChanges, "Still needs the validator.")
+	second := githubreview.Comment{Path: "backend/app.go", Line: 4, Side: "RIGHT", Body: "validToken is still missing a length bound."}
+	submit(run2, domain.VerdictChangesRequested, githubreview.EventRequestChanges, "Still needs work.", second)
 
 	head3SHA := commitStrictRepoHead(t, repoDir, guardSource("v != \"\" && validToken(v) && len(v) < 64"), "round 3")
 	pr.HeadSHA = head3SHA
@@ -138,7 +140,8 @@ func TestDaemonProductionNativeIncrementalWithoutStrict(t *testing.T) {
 	run3 := trig3.CreatedRuns[0]
 	plan3 := run3.ReviewPlan
 	if plan3 == nil || plan3.Mode != domain.ReviewPlanModeIncremental || plan3.BaselineRunID != run2.ID ||
-		len(plan3.Native.Carried) != 1 || plan3.Native.Carried[0].ID != plan2.Native.Carried[0].ID || plan3.Native.ChainDepth != 2 {
+		len(plan3.Native.Carried) != 2 || plan3.Native.ChainDepth != 2 ||
+		!containsCarried(plan3.Native.Carried, plan2.Native.Carried[0].ID) {
 		t.Fatalf("third plan = %+v, want the finding carried through a chain of incrementals", plan3)
 	}
 	// An approved verdict is the explicit, recorded declaration that clears it.
@@ -305,4 +308,118 @@ func TestDaemonNativeIncrementalOffLeavesLegacyRunsUnplanned(t *testing.T) {
 	if err != nil || len(out.CreatedRuns) != 1 || out.CreatedRuns[0].ReviewPlan != nil || out.CreatedRuns[0].StrictPlanDigest != "" {
 		t.Fatalf("toggle-off run = (%+v, %v), want an unplanned legacy run", out.CreatedRuns, err)
 	}
+}
+
+// TestDaemonNativeFindingsSurviveScopeInvalidationAndBodyOnlyRequests covers
+// continuity independent of scope eligibility: a recorded changes-requested
+// review whose scope contract no longer matches cannot anchor incremental
+// scope, yet its findings stay in the full-fallback plan and reviewer handoff,
+// and a later body-only request adds to them instead of replacing them.
+func TestDaemonNativeFindingsSurviveScopeInvalidationAndBodyOnlyRequests(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	repoDir := filepath.Join(t.TempDir(), "repo")
+	baseSHA, head1SHA := initStrictIntegrationGitRepo(t, repoDir)
+	const prURL = "https://github.com/acme/app/pull/10"
+	ghFake := newStrictFakeGitHubServer(t)
+	ghFake.setBase(10, baseSHA)
+	ghFake.setHead(10, head1SHA)
+	store, revSvc, rt, _ := startRealProductionStrictHarness(t, dataDir, repoDir, "unused-owner-token-32-characters-xx",
+		reviewauthority.StrictPilotConfig{}, config.StrictReviewReceiptConfig{}, ghFake, nil, nativeIncrementalOn)
+	defer func() { _ = store.Close() }()
+	pr := domain.PullRequest{URL: prURL, Provider: "github", Host: "github.com", Repo: "acme/app", HeadRepo: "acme/app",
+		Number: 10, BaseSHA: baseSHA, HeadSHA: head1SHA, Author: "worker-human"}
+	worker := seedDaemonWorkerAndPR(t, store, "proj-1", repoDir, pr, "rt-native-continuity")
+
+	trigger := func() domain.ReviewRun {
+		t.Helper()
+		out, err := revSvc.TriggerAutoWithOptions(ctx, worker, reviewcore.TriggerOptions{PRURL: prURL})
+		if err != nil || len(out.CreatedRuns) != 1 {
+			t.Fatalf("trigger = (%q, %v)", out.SkipReason, err)
+		}
+		return out.CreatedRuns[0]
+	}
+	submit := func(run domain.ReviewRun, body string, comments ...githubreview.Comment) {
+		t.Helper()
+		if _, err := revSvc.SubmitMany(ctx, worker, []reviewsvc.SubmittedReview{{
+			RunID: run.ID, Verdict: domain.VerdictChangesRequested, Event: githubreview.EventRequestChanges, Body: body, Comments: comments,
+		}}); err != nil {
+			t.Fatalf("submit %s: %v", run.ID, err)
+		}
+	}
+	newHead := func(body, msg string) {
+		t.Helper()
+		sha := commitStrictRepoHead(t, repoDir, guardSource(body), msg)
+		pr.HeadSHA = sha
+		ghFake.setHead(10, sha)
+		writePR(t, store, pr)
+	}
+
+	run1 := trigger()
+	findingA := githubreview.Comment{Path: "backend/app.go", Line: 4, Side: "RIGHT", Body: "Finding A: Guard must validate the token format."}
+	submit(run1, "Needs validation.", findingA)
+
+	// Invalidate scope eligibility: the recorded baseline now carries an older
+	// scope contract. That is not a resolution of finding A.
+	rawDB, err := sql.Open("sqlite", "file:"+filepath.Join(dataDir, "ao.db")+"?_pragma=busy_timeout(5000)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stored1, _, err := store.GetReviewRun(ctx, run1.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res, err := rawDB.ExecContext(ctx, `UPDATE review_run SET review_evidence_json = replace(review_evidence_json, ?, 'sha256:older-scope-contract') WHERE id = ?`,
+		stored1.ReviewPlan.PolicyHash, run1.ID); err != nil {
+		t.Fatal(err)
+	} else if n, _ := res.RowsAffected(); n != 1 {
+		t.Fatalf("scope invalidation touched %d rows", n)
+	}
+	_ = rawDB.Close()
+
+	newHead("v != \"\" && validToken(v)", "round 2")
+	run2 := trigger()
+	idA := nativeFindingIDFor(findingA)
+	if run2.ReviewPlan.Mode != domain.ReviewPlanModeFullFallback || run2.ReviewPlan.FallbackReason != "policy_changed" ||
+		len(run2.ReviewPlan.Native.Carried) != 1 || run2.ReviewPlan.Native.Carried[0].ID != idA ||
+		run2.ReviewPlan.Native.Carried[0].Body != findingA.Body {
+		t.Fatalf("run2 plan = %+v carried=%+v, want policy_changed fallback still carrying finding A", run2.ReviewPlan, run2.ReviewPlan.Native.Carried)
+	}
+	assertReviewerSawText(t, rt, dataDir, idA)
+	assertReviewerSawText(t, rt, dataDir, findingA.Body)
+
+	// A body-only request for a distinct finding B joins A instead of replacing it.
+	const bodyB = "Finding B: the retry path leaks the connection."
+	submit(run2, bodyB)
+	newHead("v != \"\" && validToken(v) && len(v) < 64", "round 3")
+	run3 := trigger()
+	if run3.ReviewPlan.Mode != domain.ReviewPlanModeIncremental && run3.ReviewPlan.Mode != domain.ReviewPlanModeFullFallback {
+		t.Fatalf("run3 plan = %+v", run3.ReviewPlan)
+	}
+	var sawA, sawB bool
+	for _, finding := range run3.ReviewPlan.Native.Carried {
+		sawA = sawA || finding.ID == idA
+		sawB = sawB || (finding.Path == "" && finding.Body == bodyB)
+	}
+	if !sawA || !sawB || len(run3.ReviewPlan.Native.Carried) != 2 {
+		t.Fatalf("run3 carried %+v, want A and body-only B", run3.ReviewPlan.Native.Carried)
+	}
+	// B cannot be scoped to a file, so the run is a full review.
+	if run3.ReviewPlan.Mode != domain.ReviewPlanModeFullFallback || run3.ReviewPlan.FallbackReason != "active_finding_scope_unknown" {
+		t.Fatalf("run3 plan = %+v, want the safe full fallback for an unscopable finding", run3.ReviewPlan)
+	}
+	assertReviewerSawText(t, rt, dataDir, bodyB)
+}
+
+func nativeFindingIDFor(c githubreview.Comment) string {
+	return reviewcore.NativeFindingID(c.Path, c.Line, c.Side, c.Body)
+}
+
+func containsCarried(carried []domain.NativeCarriedFinding, id string) bool {
+	for _, finding := range carried {
+		if finding.ID == id {
+			return true
+		}
+	}
+	return false
 }

@@ -216,8 +216,10 @@ type storedNativeComment struct {
 	Body string `json:"body"`
 }
 
-func nativeFindingID(runID, path string, line int, side, body string) string {
-	sum := sha256.Sum256([]byte(strings.Join([]string{"ao-native-finding/v1", runID, path, fmt.Sprint(line), side, body}, "\x00")))
+// nativeFindingID is stable across runs: restating the same finding keeps its
+// ID instead of adding a duplicate obligation.
+func nativeFindingID(path string, line int, side, body string) string {
+	sum := sha256.Sum256([]byte(strings.Join([]string{"ao-native-finding/v1", path, fmt.Sprint(line), side, body}, "\x00")))
 	return "nf-" + hex.EncodeToString(sum[:8])
 }
 
@@ -229,39 +231,79 @@ func clipNativeBody(body string) string {
 	return body
 }
 
-// nativeCarriedFindings derives the obligations a new run inherits from its
-// baseline. An approved baseline clears them: that verdict is the reviewer's
-// explicit, recorded declaration. A changes-requested baseline keeps every
-// finding it inherited and adds its own inline comments (or a body-level
-// finding when it posted none). Omission, a closed thread, or silence never
+// nativeRunFindings returns the obligations one recorded run leaves behind and
+// whether that list is complete history (a native run already folds in
+// everything it inherited). An approved run clears them: that verdict is the
+// reviewer's explicit, recorded declaration. A changes-requested run keeps what
+// it inherited and adds its inline comments, or its body as a body-level
+// finding when it posted none. Omission, a closed thread, or silence never
 // clears anything.
-func nativeCarriedFindings(baseline domain.ReviewRun) ([]domain.NativeCarriedFinding, error) {
-	if baseline.Verdict != domain.VerdictChangesRequested {
-		return nil, nil
+func nativeRunFindings(run domain.ReviewRun) (findings []domain.NativeCarriedFinding, complete bool, err error) {
+	if run.StrictPlanDigest != "" || run.AssessmentAuthority != nil {
+		return nil, false, fmt.Errorf("run %s is a strict run; native continuity cannot interpret its obligations", run.ID)
 	}
-	if baseline.ReviewPlan == nil || baseline.ReviewPlan.Native == nil {
-		return nil, errors.New("native baseline has no native plan")
+	if run.Verdict != domain.VerdictChangesRequested {
+		return nil, true, nil
 	}
-	carried := append([]domain.NativeCarriedFinding{}, baseline.ReviewPlan.Native.Carried...)
+	if run.ReviewPlan != nil && run.ReviewPlan.Native != nil {
+		findings = append(findings, run.ReviewPlan.Native.Carried...)
+		complete = true
+	}
 	var comments []storedNativeComment
-	if baseline.GithubReviewComments != "" {
-		if err := json.Unmarshal([]byte(baseline.GithubReviewComments), &comments); err != nil {
-			return nil, fmt.Errorf("native baseline %s findings are unreadable: %w", baseline.ID, err)
+	if run.GithubReviewComments != "" {
+		if err := json.Unmarshal([]byte(run.GithubReviewComments), &comments); err != nil {
+			return nil, false, fmt.Errorf("run %s findings are unreadable: %w", run.ID, err)
 		}
 	}
-	if len(comments) == 0 && len(carried) == 0 {
-		// A body-only request is the sole obligation when nothing else is open.
-		body := clipNativeBody(baseline.Body)
-		carried = append(carried, domain.NativeCarriedFinding{
-			ID: nativeFindingID(baseline.ID, "", 0, "", body), RunID: baseline.ID, HeadSHA: baseline.TargetSHA, Body: body,
+	if len(comments) == 0 {
+		body := clipNativeBody(run.Body)
+		if body == "" {
+			body = "(changes requested without a recorded body)"
+		}
+		findings = append(findings, domain.NativeCarriedFinding{
+			ID: nativeFindingID("", 0, "", body), RunID: run.ID, HeadSHA: run.TargetSHA, Body: body,
 		})
 	}
 	for _, comment := range comments {
 		body := clipNativeBody(comment.Body)
-		carried = append(carried, domain.NativeCarriedFinding{
-			ID:    nativeFindingID(baseline.ID, comment.Path, comment.Line, comment.Side, body),
-			RunID: baseline.ID, HeadSHA: baseline.TargetSHA, Path: comment.Path, Line: comment.Line, Side: comment.Side, Body: body,
+		findings = append(findings, domain.NativeCarriedFinding{
+			ID:    nativeFindingID(comment.Path, comment.Line, comment.Side, body),
+			RunID: run.ID, HeadSHA: run.TargetSHA, Path: comment.Path, Line: comment.Line, Side: comment.Side, Body: body,
 		})
+	}
+	return findings, complete, nil
+}
+
+// nativeContinuity derives the PR's outstanding findings from its recorded
+// runs, independently of whether any run may anchor incremental scope. A scope
+// invalidation (policy, harness, base, rollback to legacy runs) is not finding
+// resolution. It walks newest to oldest until an approved run or a native run
+// that already carries its history, and fails closed on unreadable or
+// oversized state.
+func nativeContinuity(runs []domain.ReviewRun, current domain.ReviewRun) ([]domain.NativeCarriedFinding, error) {
+	var recorded []domain.ReviewRun
+	for _, run := range runs {
+		if run.ID != current.ID && run.PRURL == current.PRURL &&
+			(run.Status == domain.ReviewRunComplete || run.Status == domain.ReviewRunDelivered) && run.Verdict.Valid() {
+			recorded = append(recorded, run)
+		}
+	}
+	sort.Slice(recorded, func(i, j int) bool {
+		if recorded[i].CreatedAt.Equal(recorded[j].CreatedAt) {
+			return recorded[i].ID > recorded[j].ID
+		}
+		return recorded[i].CreatedAt.After(recorded[j].CreatedAt)
+	})
+	var carried []domain.NativeCarriedFinding
+	for _, run := range recorded {
+		findings, complete, err := nativeRunFindings(run)
+		if err != nil {
+			return nil, err
+		}
+		carried = append(carried, findings...)
+		if complete || run.Verdict == domain.VerdictApproved {
+			break
+		}
 	}
 	seen := make(map[string]bool, len(carried))
 	unique := carried[:0]
@@ -273,7 +315,7 @@ func nativeCarriedFindings(baseline domain.ReviewRun) ([]domain.NativeCarriedFin
 	}
 	sort.Slice(unique, func(i, j int) bool { return unique[i].ID < unique[j].ID })
 	if len(unique) > domain.MaxNativeCarriedFindings {
-		return nil, fmt.Errorf("native baseline %s leaves %d outstanding findings, above the carryover bound of %d", baseline.ID, len(unique), domain.MaxNativeCarriedFindings)
+		return nil, fmt.Errorf("%d outstanding findings exceed the carryover bound of %d", len(unique), domain.MaxNativeCarriedFindings)
 	}
 	return unique, nil
 }
@@ -304,18 +346,20 @@ func nativeImpactLedger(carried []domain.NativeCarriedFinding) reviewledger.Ledg
 // closed instead of dropping obligations.
 func (e *Engine) planNativeReview(ctx stdctx.Context, workspacePath string, run *domain.ReviewRun, runs []domain.ReviewRun, explicitFull bool) error {
 	input := NativePlanInput{Run: *run, Evidence: run.EvidencePlan, ExplicitFull: explicitFull}
+	// Outstanding findings are trusted continuity of their own: they are kept
+	// on every plan, including full fallback, whether or not the latest run may
+	// anchor incremental scope.
+	carried, err := nativeContinuity(runs, *run)
+	if err != nil {
+		return fmt.Errorf("%w: native review continuity cannot be recovered safely: %w", ErrConflict, err)
+	}
+	input.Carried = carried
 	latest, found := latestRecordedRun(runs, *run)
 	if found {
 		input.Baseline = &latest
 		if reason := nativeBaselineRejection(latest); reason != "" {
-			// Keep the rejected run visible in the plan, but never use it.
+			// Keep the rejected run visible in the plan, but never use it as scope.
 			input.BaselineFallback = reason
-		} else {
-			carried, err := nativeCarriedFindings(latest)
-			if err != nil {
-				return fmt.Errorf("%w: %w", ErrConflict, err)
-			}
-			input.Carried = carried
 		}
 	}
 	if found && input.BaselineFallback == "" && !explicitFull {
@@ -371,4 +415,9 @@ func sameNativeEvidenceSource(current, baseline *domain.ReviewEvidencePlan) bool
 		current.MergeBaseSHA == baseline.MergeBaseSHA && current.GitlinksSHA256 == baseline.GitlinksSHA256 &&
 		strings.EqualFold(current.HeadRepository, baseline.HeadRepository) &&
 		strings.EqualFold(current.WorkspaceRepositoryPath, baseline.WorkspaceRepositoryPath)
+}
+
+// NativeFindingID exposes the stable finding identity for production-path tests.
+func NativeFindingID(path string, line int, side, body string) string {
+	return nativeFindingID(path, line, side, clipNativeBody(body))
 }

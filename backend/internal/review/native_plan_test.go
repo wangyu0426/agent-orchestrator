@@ -3,6 +3,7 @@ package review
 import (
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 )
@@ -23,7 +24,7 @@ func nativeEligibleInput(t *testing.T, verdict domain.ReviewVerdict) NativePlanI
 	current := plannedRun("current", "head-2", "base", "merge-base", nativeScopePolicyHash)
 	current.Harness = domain.ReviewerCodex
 	baseline := nativeBaselineRun("baseline", "head-1", verdict)
-	carried, err := nativeCarriedFindings(baseline)
+	carried, err := nativeContinuity([]domain.ReviewRun{baseline}, current)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -120,59 +121,97 @@ func TestSelectNativeReviewPlanFallsBackFull(t *testing.T) {
 	}
 }
 
-func TestNativeCarriedFindingsNeverInferResolution(t *testing.T) {
-	approved := nativeBaselineRun("approved", "head-1", domain.VerdictApproved)
-	if got, err := nativeCarriedFindings(approved); err != nil || len(got) != 0 {
+func TestNativeContinuityNeverInfersResolution(t *testing.T) {
+	current := plannedRun("current", "head-9", "base", "merge-base", "")
+	at := func(run domain.ReviewRun, offset int) domain.ReviewRun {
+		run.CreatedAt = run.CreatedAt.Add(time.Duration(offset))
+		return run
+	}
+	approved := at(nativeBaselineRun("approved", "head-1", domain.VerdictApproved), 1)
+	if got, err := nativeContinuity([]domain.ReviewRun{approved}, current); err != nil || len(got) != 0 {
 		t.Fatalf("approved baseline carried %+v, %v; want none", got, err)
 	}
 
-	first := nativeBaselineRun("first", "head-1", domain.VerdictChangesRequested)
+	first := at(nativeBaselineRun("first", "head-1", domain.VerdictChangesRequested), 1)
 	first.GithubReviewComments = `[{"path":"a.go","line":3,"side":"RIGHT","body":"fix a"},{"path":"b.go","line":9,"side":"LEFT","body":"fix b"}]`
-	carried, err := nativeCarriedFindings(first)
+	carried, err := nativeContinuity([]domain.ReviewRun{first}, current)
 	if err != nil || len(carried) != 2 {
 		t.Fatalf("first carried %+v, %v; want 2", carried, err)
 	}
 
 	// A later changes-requested run that mentions only one finding, or none,
 	// must not clear the other: omission is not resolution.
-	second := nativeBaselineRun("second", "head-2", domain.VerdictChangesRequested)
+	second := at(nativeBaselineRun("second", "head-2", domain.VerdictChangesRequested), 2)
 	second.ReviewPlan.Native.Carried = carried
 	second.GithubReviewComments = `[{"path":"c.go","line":1,"side":"RIGHT","body":"new"}]`
-	next, err := nativeCarriedFindings(second)
-	if err != nil || len(next) != 3 {
+	if next, err := nativeContinuity([]domain.ReviewRun{first, second}, current); err != nil || len(next) != 3 {
 		t.Fatalf("second carried %+v, %v; want 3", next, err)
 	}
-	second.GithubReviewComments = ""
-	if next, err = nativeCarriedFindings(second); err != nil || len(next) != 2 {
-		t.Fatalf("silent changes-requested run carried %+v, %v; want the 2 inherited findings", next, err)
-	}
 
-	// A body-only request is itself an obligation, and it has no source path,
-	// so the impact planner cannot scope it and the run falls back to full.
-	bodyOnly := nativeBaselineRun("body", "head-1", domain.VerdictChangesRequested)
-	bodyOnly.Body = "Please restructure the module."
-	bodyCarried, err := nativeCarriedFindings(bodyOnly)
-	if err != nil || len(bodyCarried) != 1 || bodyCarried[0].Path != "" {
-		t.Fatalf("body-only carried %+v, %v", bodyCarried, err)
+	// P2: inherited findings A (and A2) plus a body-only request for a distinct
+	// finding B must keep B; restating the same body adds nothing.
+	bodyOnly := at(nativeBaselineRun("body", "head-3", domain.VerdictChangesRequested), 3)
+	bodyOnly.ReviewPlan.Native.Carried = carried
+	bodyOnly.Body = "B: the retry path leaks the connection."
+	next, err := nativeContinuity([]domain.ReviewRun{first, bodyOnly}, current)
+	if err != nil || len(next) != 3 {
+		t.Fatalf("body-only run carried %+v, %v; want inherited A, A2 and body finding B", next, err)
 	}
-	if ledger := nativeImpactLedger(bodyCarried); ledger.Findings[bodyCarried[0].ID].EvidenceJSON != "" {
+	var bodyFinding domain.NativeCarriedFinding
+	for _, finding := range next {
+		if finding.Path == "" {
+			bodyFinding = finding
+		}
+	}
+	if bodyFinding.Body != bodyOnly.Body || bodyFinding.RunID != "body" {
+		t.Fatalf("body-level finding = %+v", bodyFinding)
+	}
+	restated := at(nativeBaselineRun("restated", "head-4", domain.VerdictChangesRequested), 4)
+	restated.ReviewPlan.Native.Carried = next
+	restated.Body = bodyOnly.Body
+	if again, err := nativeContinuity([]domain.ReviewRun{first, bodyOnly, restated}, current); err != nil || len(again) != 3 {
+		t.Fatalf("restated body carried %+v, %v; want no duplicate", again, err)
+	}
+	// Body-level findings have no source path, so the planner cannot scope them.
+	if ledger := nativeImpactLedger(next); ledger.Findings[bodyFinding.ID].EvidenceJSON != "" {
 		t.Fatal("body-level finding must have no scope evidence")
 	}
 
+	// P1: continuity is independent of scope eligibility. A baseline whose scope
+	// policy changed is rejected as scope authority, but its findings survive.
+	stale := at(nativeBaselineRun("stale", "head-1", domain.VerdictChangesRequested), 5)
+	stale.GithubReviewComments = first.GithubReviewComments
+	stale.ReviewPlan.PolicyHash = "sha256:older-scope-contract"
+	if reason := nativeBaselineRejection(stale); reason != "policy_changed" {
+		t.Fatalf("stale baseline rejection = %q", reason)
+	}
+	kept, err := nativeContinuity([]domain.ReviewRun{stale}, current)
+	if err != nil || len(kept) != 2 {
+		t.Fatalf("scope-ineligible baseline carried %+v, %v; want its 2 findings", kept, err)
+	}
+	// Legacy runs (flag was off) neither clear nor hide earlier obligations.
+	legacy := at(plannedRun("legacy", "head-6", "base", "merge-base", ""), 6)
+	legacy.ReviewPlan = nil
+	legacy.Verdict = domain.VerdictChangesRequested
+	legacy.Body = "legacy request"
+	withLegacy, err := nativeContinuity([]domain.ReviewRun{first, legacy}, current)
+	if err != nil || len(withLegacy) != 3 {
+		t.Fatalf("legacy interleave carried %+v, %v; want first's 2 plus the legacy body finding", withLegacy, err)
+	}
+
 	// Unreadable stored findings fail closed instead of dropping obligations.
-	broken := nativeBaselineRun("broken", "head-1", domain.VerdictChangesRequested)
+	broken := at(nativeBaselineRun("broken", "head-1", domain.VerdictChangesRequested), 7)
 	broken.GithubReviewComments = "{not json"
-	if _, err := nativeCarriedFindings(broken); err == nil {
+	if _, err := nativeContinuity([]domain.ReviewRun{broken}, current); err == nil {
 		t.Fatal("unreadable findings were accepted")
 	}
-	// Overflow fails closed too.
-	many := nativeBaselineRun("many", "head-1", domain.VerdictChangesRequested)
+	many := at(nativeBaselineRun("many", "head-1", domain.VerdictChangesRequested), 8)
 	var comments []string
 	for i := 0; i <= domain.MaxNativeCarriedFindings; i++ {
-		comments = append(comments, `{"path":"a.go","line":`+string(rune('1'+i%9))+`,"side":"RIGHT","body":"f`+strings.Repeat("x", i)+`"}`)
+		comments = append(comments, `{"path":"a.go","line":1,"side":"RIGHT","body":"f`+strings.Repeat("x", i)+`"}`)
 	}
 	many.GithubReviewComments = "[" + strings.Join(comments, ",") + "]"
-	if _, err := nativeCarriedFindings(many); err == nil {
+	if _, err := nativeContinuity([]domain.ReviewRun{many}, current); err == nil {
 		t.Fatal("carryover overflow was accepted")
 	}
 }
