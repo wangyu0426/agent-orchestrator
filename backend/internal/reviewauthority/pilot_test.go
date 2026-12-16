@@ -297,8 +297,19 @@ func TestStructuralOnlyPilotPinsDeterministicGitHubReceiptRequirements(t *testin
 	}
 
 	missing := NewPilot(owner, StrictPilotConfig{Enabled: true, Cohort: cohort,
-		QualificationProfile: reviewcontract.QualificationProfileStructuralOnly}, &memoryPilotControlStore{}, true, true)
+		QualificationProfile: reviewcontract.QualificationProfileStructuralOnly, IncrementalEnabled: true}, &memoryPilotControlStore{}, true, true).
+		WithReceiptReadiness(true, "", []domain.StrictReceiptProducerStatus{{
+			ID: "snapshot", Kind: "snapshot-verifier", Mode: "snapshot_verifier", Ready: true,
+		}})
 	if err := missing.ValidateLaunchReadiness(); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("missing deterministic producer readiness = %v, want ErrInvalid", err)
+	}
+	missingStatus := missing.InspectPR(ctx, "proj-1", prURL, false, "", false, nil)
+	if !missingStatus.IncrementalConfigured || missingStatus.IncrementalEnabled {
+		t.Fatalf("snapshot-only PR incremental status = %+v, want configured but ineffective", missingStatus)
+	}
+	missingSummary, err := missing.Summary(ctx)
+	if err != nil || !missingSummary.IncrementalConfigured || missingSummary.IncrementalEnabled {
+		t.Fatalf("snapshot-only pilot incremental status = %+v err=%v, want configured but ineffective", missingSummary, err)
 	}
 }

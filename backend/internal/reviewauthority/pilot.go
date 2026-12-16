@@ -208,14 +208,8 @@ func (p *Pilot) ValidateLaunchReadiness() error {
 		return fmt.Errorf("%w: trusted receipt source is not ready: %s", ErrInvalid, msg)
 	}
 	if profile == reviewcontract.QualificationProfileStructuralOnly {
-		requirements := p.deterministicReceiptRequirements()
-		if len(requirements) == 0 {
-			return fmt.Errorf("%w: structural-only qualification requires a configured github_checks producer with required checks and coverage units", ErrInvalid)
-		}
-		for _, producer := range p.ReceiptProducers {
-			if producer.Mode == "github_checks" && (!producer.Ready || len(producer.RequiredChecks) == 0 || len(producer.CoverageUnits) == 0) {
-				return fmt.Errorf("%w: required github_checks producer %q is not ready", ErrInvalid, producer.ID)
-			}
+		if err := p.structuralReceiptRequirementsError(); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -274,6 +268,19 @@ func (p *Pilot) deterministicReceiptRequirements() []reviewcontract.Deterministi
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].ProducerID < out[j].ProducerID })
 	return out
+}
+
+func (p *Pilot) structuralReceiptRequirementsError() error {
+	requirements := p.deterministicReceiptRequirements()
+	if len(requirements) == 0 {
+		return fmt.Errorf("%w: structural-only qualification requires a configured github_checks producer with required checks and coverage units", ErrInvalid)
+	}
+	for _, producer := range p.ReceiptProducers {
+		if producer.Mode == "github_checks" && (!producer.Ready || len(producer.RequiredChecks) == 0 || len(producer.CoverageUnits) == 0) {
+			return fmt.Errorf("%w: required github_checks producer %q is not ready", ErrInvalid, producer.ID)
+		}
+	}
+	return nil
 }
 
 // Stop disables new strict pilot enrollment immediately and across restarts
@@ -545,5 +552,5 @@ func (p *Pilot) InspectPR(
 func (p *Pilot) incrementalSelectionEffective() bool {
 	return p != nil && p.Config.Enabled && len(p.Config.Cohort) > 0 && p.Config.IncrementalEnabled &&
 		reviewcontract.EffectiveQualificationProfile(p.Config.QualificationProfile) == reviewcontract.QualificationProfileStructuralOnly &&
-		p.TrustedReceiptReady && p.ReceiptReadinessError == ""
+		p.TrustedReceiptReady && p.ReceiptReadinessError == "" && p.structuralReceiptRequirementsError() == nil
 }
