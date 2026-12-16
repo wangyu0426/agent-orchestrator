@@ -19,6 +19,14 @@ type acceptedReviewDecisionBasis struct {
 	Decision  reviewledger.FullDecision   `json:"Decision"`
 }
 
+func decodeAcceptedReviewDecisionBasis(encoded string) (acceptedReviewDecisionBasis, bool) {
+	var basis acceptedReviewDecisionBasis
+	if err := json.Unmarshal([]byte(encoded), &basis); err != nil {
+		return acceptedReviewDecisionBasis{}, false
+	}
+	return basis, true
+}
+
 // GetLatestAcceptedReviewBaseline finds the run that produced the ledger's
 // current accepted coverage revision. Structural-only baselines retain their
 // declared label and qualify only when the required exact-head CI receipts are
@@ -81,8 +89,8 @@ func (s *Store) GetLatestAcceptedReviewBaseline(ctx context.Context, ledger revi
 	if !found {
 		return domain.ReviewRun{}, false, fmt.Errorf("accepted review baseline %s is missing", runID)
 	}
-	var basis acceptedReviewDecisionBasis
-	if json.Unmarshal([]byte(decisionBasisJSON), &basis) != nil || !validAcceptedReviewBaseline(run, basis, submissionPolicyDigest) {
+	basis, validBasis := decodeAcceptedReviewDecisionBasis(decisionBasisJSON)
+	if !validBasis || !validAcceptedReviewBaseline(run, basis, submissionPolicyDigest) {
 		return domain.ReviewRun{}, false, nil
 	}
 	profile := reviewcontract.EffectiveQualificationProfile(basis.Authority.QualificationProfile)
