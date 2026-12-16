@@ -783,6 +783,105 @@ function shouldRetainDiagnosticRelPath(relPath) {
 	return false;
 }
 
+function ensureContainedDirectory(rootDir, targetDir, options = {}) {
+	const createDirs = options.createDirs !== false;
+	const rootResolved = path.resolve(rootDir);
+	const targetResolved = path.resolve(targetDir);
+	const rootRel = path.relative(rootResolved, targetResolved);
+	if (
+		rootRel !== "" &&
+		rootRel !== "." &&
+		!isSubPath(rootResolved, targetResolved)
+	) {
+		throw new Error(`retention destination escapes configured root: ${targetDir}`);
+	}
+
+	// If rootResolved itself does not exist yet (e.g. cold GC before logs dir exists),
+	// walk up to the nearest existing ancestor so every newly created segment is checked.
+	let existingRoot = rootResolved;
+	while (true) {
+		try {
+			fs.lstatSync(existingRoot);
+			break;
+		} catch (err) {
+			if (!err || err.code !== "ENOENT") {
+				throw err;
+			}
+			const parent = path.dirname(existingRoot);
+			if (parent === existingRoot) {
+				throw err;
+			}
+			existingRoot = parent;
+		}
+	}
+
+	const startStat = fs.lstatSync(existingRoot);
+	if (!startStat.isDirectory() || startStat.isSymbolicLink()) {
+		throw new Error(`retention root is not a real directory: ${existingRoot}`);
+	}
+	const startReal = fs.realpathSync(existingRoot);
+	const mountPoints = options.mountPoints ?? readMountPoints(options);
+	checkNoMountBoundaryInside(startReal, mountPoints);
+
+	const relFromStart = path.relative(existingRoot, targetResolved);
+	if (relFromStart === "" || relFromStart === ".") {
+		return { rootReal: startReal, targetReal: startReal, dev: startStat.dev };
+	}
+	if (relFromStart.startsWith(".." + path.sep) || relFromStart === ".." || path.isAbsolute(relFromStart)) {
+		throw new Error(`retention destination escapes configured root: ${targetDir}`);
+	}
+
+	let current = startReal;
+	let rootReal = existingRoot === rootResolved ? startReal : null;
+	const rootSegCount = existingRoot === rootResolved
+		? 0
+		: path.relative(existingRoot, rootResolved).split(path.sep).filter(Boolean).length;
+	const segments = relFromStart.split(path.sep).filter(Boolean);
+	for (let i = 0; i < segments.length; i++) {
+		const seg = segments[i];
+		if (seg === "." || seg === "..") {
+			throw new Error(`invalid path segment in retention destination: ${targetDir}`);
+		}
+		const next = path.join(current, seg);
+		let st = null;
+		try {
+			st = fs.lstatSync(next);
+		} catch (err) {
+			if (!err || err.code !== "ENOENT") {
+				throw err;
+			}
+		}
+		if (st) {
+			if (st.isSymbolicLink() || !st.isDirectory()) {
+				throw new Error(`refusing symlink or non-directory in retention destination: ${next}`);
+			}
+			if (st.dev !== startStat.dev) {
+				throw new Error(`retention destination crosses mount boundary: ${next}`);
+			}
+		} else {
+			if (!createDirs) {
+				return { rootReal, targetReal: null, dev: startStat.dev };
+			}
+			fs.mkdirSync(next, { mode: 0o700 });
+			const created = fs.lstatSync(next);
+			if (created.isSymbolicLink() || !created.isDirectory() || created.dev !== startStat.dev) {
+				throw new Error(`retention destination failed post-mkdir identity check: ${next}`);
+			}
+		}
+		const nextReal = fs.realpathSync(next);
+		if (!isSubPath(current, nextReal) || !isSubPath(rootReal ?? startReal, nextReal)) {
+			throw new Error(`retention destination escapes configured root: ${next}`);
+		}
+		checkNoMountBoundaryInside(nextReal, mountPoints);
+		current = nextReal;
+		if (!rootReal && i === rootSegCount - 1) {
+			rootReal = nextReal;
+		}
+	}
+
+	return { rootReal: rootReal ?? startReal, targetReal: current, dev: startStat.dev };
+}
+
 /**
  * Copy bounded diagnostic artifacts out of a disposable run workspace BEFORE
  * removing the workspace. Never follows symlinks and never crosses mount points.
@@ -806,6 +905,14 @@ export function retainRunDiagnostics(runDir, retainedRunDir, options = {}) {
 	}
 	const rootDev = rootStat.dev;
 	const mountPoints = readMountPoints(options);
+	const configuredRoot = options.retainedRoot ? path.resolve(options.retainedRoot) : path.dirname(path.resolve(retainedRunDir));
+	if (!isSubPath(configuredRoot, path.resolve(retainedRunDir))) {
+		throw new Error(`retention destination escapes configured root: ${retainedRunDir}`);
+	}
+	// Pre-validate any existing components of the destination (without creating empty directories yet)
+	// so symlinked roots/ancestors fail closed even when a run has no retained candidates.
+	ensureContainedDirectory(configuredRoot, retainedRunDir, { ...options, mountPoints, createDirs: false });
+
 	const candidates = [];
 	const stack = [runDir];
 	while (stack.length > 0) {
@@ -849,22 +956,33 @@ export function retainRunDiagnostics(runDir, retainedRunDir, options = {}) {
 		return summary;
 	}
 	candidates.sort((a, b) => a.rel.localeCompare(b.rel));
-	fs.mkdirSync(retainedRunDir, { recursive: true, mode: 0o700 });
-	const retainedReal = fs.realpathSync(retainedRunDir);
+	const { targetReal: retainedReal } = ensureContainedDirectory(configuredRoot, retainedRunDir, {
+		...options,
+		mountPoints,
+		createDirs: true,
+	});
 
 	for (const item of candidates) {
 		if (item.size > maxFileBytes || summary.retainedBytes + item.size > maxTotalBytes) {
 			summary.truncated = true;
 			continue;
 		}
-		const dest = path.join(retainedRunDir, item.rel);
-		fs.mkdirSync(path.dirname(dest), { recursive: true, mode: 0o700 });
-		const destDirReal = fs.realpathSync(path.dirname(dest));
-		if (destDirReal !== retainedReal && !isSubPath(retainedReal, destDirReal)) {
-			summary.errors.push(`escaped diagnostic target: ${dest}`);
-			continue;
-		}
+		const dest = path.join(retainedReal, item.rel);
 		try {
+			const destDir = path.dirname(dest);
+			if (destDir !== retainedReal) {
+				ensureContainedDirectory(retainedReal, destDir, { ...options, mountPoints, createDirs: true });
+			}
+			try {
+				const destStat = fs.lstatSync(dest);
+				if (destStat.isSymbolicLink()) {
+					throw new Error(`refusing symlink diagnostic target: ${dest}`);
+				}
+			} catch (lstatErr) {
+				if (!lstatErr || lstatErr.code !== "ENOENT") {
+					throw lstatErr;
+				}
+			}
 			fs.copyFileSync(item.full, dest);
 			summary.retainedFiles++;
 			summary.retainedBytes += item.size;
@@ -874,7 +992,7 @@ export function retainRunDiagnostics(runDir, retainedRunDir, options = {}) {
 		}
 	}
 
-	writeJsonAtomic(path.join(retainedRunDir, "retention-manifest.json"), {
+	writeJsonAtomic(path.join(retainedReal, "retention-manifest.json"), {
 		retainedAt: new Date().toISOString(),
 		sourceRunDir: runDir,
 		retainedFiles: summary.retainedFiles,
@@ -1170,7 +1288,7 @@ export function collectLocalCiRuns(options = {}) {
 				mf.manifest,
 				runDir,
 				path.join(layout.retainedDiagnosticsDir, mf.manifest.runId),
-				options,
+				{ ...options, retainedRoot: layout.logDir },
 			);
 			const removal = removeDisposableTree(layout.runsRoot, runDir, {
 				...options,
@@ -1944,7 +2062,7 @@ export async function runLocalCi(args, options = {}) {
 				manifest,
 				runDir,
 				path.join(layout.retainedDiagnosticsDir, runId),
-				options,
+				{ ...options, retainedRoot: layout.logDir },
 			);
 			const bytes = measureTreeBytes(runDir, options);
 			removeDisposableTree(layout.runsRoot, runDir, { ...options, expectedRunId: runId });

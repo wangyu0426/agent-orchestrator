@@ -760,6 +760,108 @@ test("retainRunDiagnostics enforces byte caps and skips symlinks", (t) => {
 	assert.equal(fs.existsSync(path.join(dest, "runs", "local-ci-9-j1", "diag", "leak.log")), false);
 });
 
+test("retainRunDiagnostics rejects symlinked destination, symlinked ancestor, nested dest symlinks, and root escapes", async (t) => {
+	const { base, env, layout } = makeTestLayout(t);
+	const { proc } = makeFakeProcTree(t);
+	const outsideRoot = path.join(base, "outside-retention");
+	fs.mkdirSync(outsideRoot, { recursive: true });
+	const outsideTargetFile = path.join(outsideRoot, "secret.txt");
+	fs.writeFileSync(outsideTargetFile, "untouched");
+
+	const srcRun = createFakeRun(layout, "run-dest-symlink", { pid: 999_996, exitedAt: "2026-12-16T00:00:00.000Z", status: "failed" }, (dir) => {
+		const diag = path.join(dir, "runs", "local-ci-1-j1", "diag");
+		fs.mkdirSync(diag, { recursive: true });
+		fs.writeFileSync(path.join(diag, "failure.log"), "sensitive-diag\n");
+	});
+
+	// 1. Preexisting symlink at retainedDiagnosticsDir (ancestor under logDir) is rejected before writing outside.
+	fs.symlinkSync(outsideRoot, layout.retainedDiagnosticsDir);
+	assert.throws(
+		() =>
+			retainRunDiagnostics(srcRun, path.join(layout.retainedDiagnosticsDir, "run-dest-symlink"), {
+				retainedRoot: layout.logDir,
+			}),
+		/symlink|not a real directory/,
+	);
+	assert.equal(fs.existsSync(path.join(outsideRoot, "run-dest-symlink")), false);
+
+	// Via collectLocalCiRuns, workspace deletion is aborted and diagnosticsRetained stays false.
+	const gcAncestor = collectLocalCiRuns({
+		layout,
+		dryRun: false,
+		procRoot: proc,
+		listDockerContainers: () => [],
+	});
+	assert.equal(gcAncestor.removed, 0);
+	assert.equal(fs.existsSync(srcRun), true);
+	assert.equal(fs.existsSync(path.join(outsideRoot, "run-dest-symlink")), false);
+	const ancestorManifest = JSON.parse(fs.readFileSync(path.join(srcRun, RUN_MANIFEST_NAME), "utf8"));
+	assert.equal(ancestorManifest.diagnosticsRetained, false);
+	fs.unlinkSync(layout.retainedDiagnosticsDir);
+
+	// 2. Preexisting symlink at retainedRunDir itself is rejected without copying or writing retention-manifest.json outside.
+	fs.mkdirSync(layout.retainedDiagnosticsDir, { recursive: true });
+	const symlinkDest = path.join(layout.retainedDiagnosticsDir, "run-dest-symlink");
+	fs.symlinkSync(outsideRoot, symlinkDest);
+	assert.throws(
+		() => retainRunDiagnostics(srcRun, symlinkDest, { retainedRoot: layout.logDir }),
+		/symlink/,
+	);
+	assert.equal(fs.existsSync(path.join(outsideRoot, "retention-manifest.json")), false);
+	assert.equal(fs.existsSync(path.join(outsideRoot, "runs")), false);
+
+	// Normal finalizer (runLocalCi) also refuses symlinked destination ancestor and retains workspace.
+	fs.unlinkSync(symlinkDest);
+	fs.rmSync(layout.retainedDiagnosticsDir, { recursive: true, force: true });
+	fs.symlinkSync(outsideRoot, layout.retainedDiagnosticsDir);
+	const exitCode = await runLocalCi(["run", "--quiet"], {
+		env: { ...process.env, ...env, AO_LOCAL_CI_BIN: "fake-ci", AO_SESSION_ID: "agent-orchestrator-symlink-dest" },
+		repoRoot: REPO_ROOT,
+		layout,
+		procRoot: proc,
+		buildRunnerImage: () => null,
+		listDockerContainers: () => [],
+		spawnChild: makeFakeSpawn({
+			exitCode: 1,
+			childPid: 999_997,
+			createArtifacts: (childEnv) => {
+				const diag = path.join(childEnv.LOCAL_CI_WORKING_DIR, "runs", "local-ci-2-j1", "diag");
+				fs.mkdirSync(diag, { recursive: true });
+				fs.writeFileSync(path.join(diag, "final.log"), "fail\n");
+			},
+		}),
+	});
+	assert.equal(exitCode, 1);
+	assert.equal(fs.readdirSync(outsideRoot).join(","), "secret.txt");
+	fs.unlinkSync(layout.retainedDiagnosticsDir);
+
+	// 3. Nested symlink inside a real retainedRunDir (sub-directory symlink or file symlink) cannot write outside.
+	fs.mkdirSync(layout.retainedDiagnosticsDir, { recursive: true });
+	const nestedSymlinkRun = path.join(layout.retainedDiagnosticsDir, "run-nested-symlink");
+	fs.mkdirSync(nestedSymlinkRun, { recursive: true });
+	fs.symlinkSync(outsideRoot, path.join(nestedSymlinkRun, "runs"));
+	const nestedSummary = retainRunDiagnostics(srcRun, nestedSymlinkRun, { retainedRoot: layout.logDir });
+	assert.ok(nestedSummary.errors.length > 0);
+	assert.equal(fs.existsSync(path.join(outsideRoot, "local-ci-1-j1")), false);
+
+	const fileSymlinkRun = path.join(layout.retainedDiagnosticsDir, "run-file-symlink");
+	const diagDestDir = path.join(fileSymlinkRun, "runs", "local-ci-1-j1", "diag");
+	fs.mkdirSync(diagDestDir, { recursive: true });
+	fs.symlinkSync(outsideTargetFile, path.join(diagDestDir, "failure.log"));
+	const fileSummary = retainRunDiagnostics(srcRun, fileSymlinkRun, { retainedRoot: layout.logDir });
+	assert.ok(fileSummary.errors.length > 0);
+	assert.equal(fs.readFileSync(outsideTargetFile, "utf8"), "untouched");
+
+	// 4. Lexical escape from configured retainedRoot is rejected.
+	assert.throws(
+		() =>
+			retainRunDiagnostics(srcRun, path.join(layout.logDir, "..", "escaped-diag"), {
+				retainedRoot: layout.logDir,
+			}),
+		/escapes configured root/,
+	);
+});
+
 test("diagnosticsRetained stays false when retention fails and retries on the next GC pass", async (t) => {
 	// 1. GC path: failing retention preserves diagnosticsRetained=false and workspace, then retries cleanly.
 	{
