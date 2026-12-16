@@ -45,6 +45,7 @@ type fakeTrigger struct {
 	calls   int
 	harness domain.ReviewerHarness
 	result  reviewcore.TriggerResult
+	reuse   bool
 }
 
 func (f *fakeTrigger) TriggerAuto(_ context.Context, _ domain.SessionID, harness domain.ReviewerHarness) (reviewcore.TriggerResult, error) {
@@ -54,6 +55,10 @@ func (f *fakeTrigger) TriggerAuto(_ context.Context, _ domain.SessionID, harness
 		return f.result, nil
 	}
 	return reviewcore.TriggerResult{Created: true}, nil
+}
+
+func (f *fakeTrigger) ReusesAutoReviewProcess(context.Context, domain.SessionID, reviewcore.TriggerOptions) (bool, error) {
+	return f.reuse, nil
 }
 
 func TestEvaluateSessionEligibility(t *testing.T) {

@@ -4,11 +4,13 @@ package autoreview
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"sync"
 	"time"
 
+	"github.com/aoagents/agent-orchestrator/backend/internal/capacity"
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	reviewcore "github.com/aoagents/agent-orchestrator/backend/internal/review"
 	"github.com/aoagents/agent-orchestrator/backend/internal/workerquota"
@@ -64,6 +66,12 @@ type EvidenceCaptureStateReader interface {
 	ListReviewEvidenceCaptureStatesBySession(context.Context, domain.SessionID) ([]domain.ReviewEvidenceCaptureState, error)
 }
 
+// ReuseClassifier reports whether a trigger can reuse its selected
+// reviewer process without spawning a replacement.
+type ReuseClassifier interface {
+	ReusesAutoReviewProcess(context.Context, domain.SessionID, reviewcore.TriggerOptions) (bool, error)
+}
+
 // Result describes whether an evaluation started a review and why it skipped
 // or triggered.
 type Result struct {
@@ -86,6 +94,7 @@ type Coordinator struct {
 	quotaFailures   func(context.Context, time.Time) ([]workerquota.Failure, error)
 	routeReady      func(context.Context, workerquota.Target) bool
 	projectDefaults domain.ProjectDefaults
+	capacity        *capacity.Gate
 
 	deferMu         sync.Mutex
 	deferredUntil   map[domain.SessionID]time.Time
@@ -103,6 +112,12 @@ type Config struct {
 	QuotaFailures   func(context.Context, time.Time) ([]workerquota.Failure, error)
 	RouteReady      func(context.Context, workerquota.Target) bool
 	ProjectDefaults domain.ProjectDefaults
+	// Capacity optionally bounds resident reviewer processes. A launch that
+	// increases resident usage while the cap is reached is deferred to the next
+	// sweep; idle other-harness replacements stay slot-neutral but still pass
+	// memory admission, and re-notifying the selected resident reviewer is not
+	// refused.
+	Capacity *capacity.Gate
 }
 
 // New constructs an auto-review coordinator.
@@ -118,6 +133,7 @@ func New(store Store, reviews Trigger, cfg Config) *Coordinator {
 		quotaFailures:   cfg.QuotaFailures,
 		routeReady:      cfg.RouteReady,
 		projectDefaults: cfg.ProjectDefaults,
+		capacity:        cfg.Capacity,
 		deferredUntil:   make(map[domain.SessionID]time.Time),
 		lastDeferralSig: make(map[domain.SessionID]string),
 		lastEvidenceSig: make(map[domain.SessionID]string),
@@ -337,16 +353,53 @@ func (c *Coordinator) EvaluateSession(ctx context.Context, id domain.SessionID) 
 			Detail:       detail,
 		}, nil
 	}
+	triggerOptions := reviewcore.TriggerOptions{Harness: harness, Source: domain.ReviewTriggerAuto}
+	if selectedRoute != nil {
+		triggerOptions.Config = domain.AgentConfig{Model: selectedRoute.Model, Effort: selectedRoute.Effort}
+		triggerOptions.InterfaceMode = domain.ReviewerInterfaceMode(selectedRoute.Mode)
+		triggerOptions.DeduplicateAcrossHarnesses = true
+	}
+	if c.capacity != nil {
+		request := capacity.Request{Role: capacity.RoleReviewer, ProjectID: string(session.ProjectID), Key: string(id), Automatic: true}
+		var reservation *capacity.Reservation
+		var capErr error
+		switch c.reviewerAdmissionFor(ctx, id, harness, runs) {
+		case reviewerAdmissionSelectedResident:
+			// Skip admission only when the engine confirms it will reuse the
+			// current live surface. A replacement of this row stays slot-neutral
+			// but still has to pass memory admission.
+			reuses := false
+			if classifier, ok := c.reviews.(ReuseClassifier); ok {
+				reuses, capErr = classifier.ReusesAutoReviewProcess(ctx, id, triggerOptions)
+			}
+			if capErr == nil && !reuses {
+				capErr = c.capacity.CheckMemory(request)
+			}
+		case reviewerAdmissionReplaceIdle:
+			// The engine releases an idle other-harness reviewer before launching
+			// this one. The resident count stays flat, but a new process still
+			// needs to pass the host-memory guard.
+			capErr = c.capacity.CheckMemory(request)
+		default:
+			reservation, capErr = c.capacity.Reserve(ctx, request)
+		}
+		var full *capacity.FullError
+		if errors.As(capErr, &full) {
+			c.logger.Info("auto-review: deferred for reviewer capacity",
+				"session_id", id, "scope", full.Scope, "limit", full.Limit, "used", full.Used, "reason", full.Reason)
+			return Result{Reason: "reviewer_capacity_deferred", Detail: full.Reason}, nil
+		}
+		if capErr != nil {
+			return Result{}, fmt.Errorf("reviewer capacity for %s: %w", id, capErr)
+		}
+		if reservation != nil {
+			defer reservation.Release()
+		}
+	}
 	var result reviewcore.TriggerResult
 	if selectedRoute != nil {
 		if optTrigger, ok := c.reviews.(OptionsTrigger); ok {
-			result, err = optTrigger.TriggerAutoWithOptions(ctx, id, reviewcore.TriggerOptions{
-				Harness:                    harness,
-				Config:                     domain.AgentConfig{Model: selectedRoute.Model, Effort: selectedRoute.Effort},
-				InterfaceMode:              domain.ReviewerInterfaceMode(selectedRoute.Mode),
-				Source:                     domain.ReviewTriggerAuto,
-				DeduplicateAcrossHarnesses: true,
-			})
+			result, err = optTrigger.TriggerAutoWithOptions(ctx, id, triggerOptions)
 		} else {
 			result, err = c.reviews.TriggerAuto(ctx, id, harness)
 		}
@@ -970,4 +1023,59 @@ func (c *Coordinator) Start(ctx context.Context) <-chan struct{} {
 		}
 	}()
 	return done
+}
+
+type reviewerAdmission uint8
+
+const (
+	reviewerAdmissionNeedsSlot reviewerAdmission = iota
+	reviewerAdmissionSelectedResident
+	reviewerAdmissionReplaceIdle
+)
+
+// reviewerAdmissionFor distinguishes a selected resident reviewer, an idle
+// other-harness reviewer the engine will replace, and a new resident reviewer.
+// Unknown residency is treated as needing a slot, so the cap errs strict.
+func (c *Coordinator) reviewerAdmissionFor(ctx context.Context, id domain.SessionID, harness domain.ReviewerHarness, runs []domain.ReviewRun) reviewerAdmission {
+	lister, ok := c.store.(interface {
+		ListReviewsBySession(context.Context, domain.SessionID) ([]domain.Review, error)
+	})
+	if !ok {
+		return reviewerAdmissionNeedsSlot
+	}
+	reviews, err := lister.ListReviewsBySession(ctx, id)
+	if err != nil {
+		return reviewerAdmissionNeedsSlot
+	}
+	replaceIdle := false
+	for _, r := range reviews {
+		if r.IsArchived || !reviewerHoldsResources(r) {
+			continue
+		}
+		if r.Harness == harness {
+			return reviewerAdmissionSelectedResident
+		}
+		if !reviewHasRunningRun(runs, r) {
+			replaceIdle = true
+		}
+	}
+	if replaceIdle {
+		return reviewerAdmissionReplaceIdle
+	}
+	return reviewerAdmissionNeedsSlot
+}
+
+func reviewerHoldsResources(r domain.Review) bool {
+	return (r.ReviewerHandleID != "" && r.ReviewerActivityState != domain.ActivityExited) ||
+		(r.InterfaceMode == domain.ReviewerInterfaceChat && r.ControllerGeneration != "")
+}
+
+// reviewHasRunningRun mirrors the engine's idle test for replacement.
+func reviewHasRunningRun(runs []domain.ReviewRun, r domain.Review) bool {
+	for _, run := range runs {
+		if run.Status == domain.ReviewRunRunning && (run.ReviewID == r.ID || run.Harness == r.Harness) {
+			return true
+		}
+	}
+	return false
 }

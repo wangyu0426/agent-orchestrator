@@ -90,6 +90,9 @@ type SpawnConfig struct {
 	// launch/replacement with no explicit overrides) into configured role quota
 	// failover without changing CreatedBy attribution.
 	AllowQuotaFailover bool
+	// CapacityOverride lets an explicit operator action exceed the resident
+	// worker caps. Automatic paths never set it.
+	CapacityOverride bool
 	// EnforceWorkerQuota forces worker quota evaluation even when explicit
 	// harness/model/effort overrides are provided (used by scheduled intake).
 	EnforceWorkerQuota bool

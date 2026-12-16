@@ -24,6 +24,7 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/adapters/agent/modelcatalog"
 	"github.com/aoagents/agent-orchestrator/backend/internal/agentlaunch"
 	"github.com/aoagents/agent-orchestrator/backend/internal/attachmentstore"
+	"github.com/aoagents/agent-orchestrator/backend/internal/capacity"
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 	aoprocess "github.com/aoagents/agent-orchestrator/backend/internal/process"
@@ -431,6 +432,7 @@ type conversationSettingsStore interface {
 // the outbound ports. User-facing read-model assembly lives in the service package.
 type Manager struct {
 	workerQuota       *workerquota.Policy
+	capacity          *capacity.Gate
 	orchestratorQuota *workerquota.Policy
 	projectDefaults   domain.ProjectDefaults
 	runtime           runtimeController
@@ -921,7 +923,9 @@ const (
 
 // Deps are the collaborators a Session Manager needs; New wires them together.
 type Deps struct {
-	WorkerQuota       *workerquota.Policy
+	WorkerQuota *workerquota.Policy
+	// Capacity optionally bounds resident worker processes. Nil disables it.
+	Capacity          *capacity.Gate
 	OrchestratorQuota *workerquota.Policy
 	Runtime           runtimeController
 	Agents            ports.AgentResolver
@@ -1011,6 +1015,7 @@ func New(d Deps) *Manager {
 	mergePolicyDefaults, _ := d.Defaults.(SessionMergePolicyDefaults)
 	m := &Manager{
 		workerQuota:                    d.WorkerQuota,
+		capacity:                       d.Capacity,
 		orchestratorQuota:              d.OrchestratorQuota,
 		runtime:                        d.Runtime,
 		agents:                         d.Agents,
@@ -1179,6 +1184,37 @@ func (m *Manager) Spawn(ctx context.Context, cfg ports.SpawnConfig) (result doma
 			return domain.SessionRecord{}, 0, 0, fmt.Errorf("spawn: %w", err)
 		}
 		cfg.AgentConfig.Permissions = permissions
+	}
+	// Admission: every worker launch holds one slot from here until Spawn
+	// returns, so concurrent spawns cannot overshoot the resident-process cap.
+	// The reservation is handed over as soon as the session row exists (the
+	// usage source counts that row, so holding both would count the launch
+	// twice) and is released on any earlier return.
+	// A retry of an automation run that already completed must adopt its
+	// session (idempotent recovery) rather than compete for a new slot.
+	if cfg.AutomationRunID != nil && m.capacity != nil {
+		if lookup, ok := m.store.(interface {
+			GetSessionByAutomationRunID(context.Context, domain.AutomationRunID) (domain.SessionRecord, bool, error)
+		}); ok {
+			if prior, found, err := lookup.GetSessionByAutomationRunID(ctx, *cfg.AutomationRunID); err != nil {
+				return domain.SessionRecord{}, 0, 0, fmt.Errorf("spawn: %w", err)
+			} else if found && prior.AutomationLaunchCompleted {
+				return prior, 0, 0, nil
+			}
+		}
+	}
+	var reservation *capacity.Reservation
+	defer func() { reservation.Release() }()
+	if cfg.Kind == domain.KindWorker {
+		var capErr error
+		reservation, capErr = m.capacity.Reserve(ctx, capacity.Request{
+			Role: capacity.RoleWorker, ProjectID: string(cfg.ProjectID), Key: string(cfg.IssueID),
+			Automatic: cfg.CreatedBy == domain.SessionCreatedByAutomation || cfg.AutomationRunID != nil,
+			Override:  cfg.CapacityOverride,
+		})
+		if capErr != nil {
+			return domain.SessionRecord{}, 0, 0, fmt.Errorf("spawn: %w", capErr)
+		}
 	}
 	quota, quotaErr := m.selectWorkerQuota(ctx, &cfg, &project)
 	if quotaErr != nil {
@@ -1414,6 +1450,12 @@ func (m *Manager) Spawn(ctx context.Context, cfg ports.SpawnConfig) (result doma
 		// the current resolved policy before it is promoted into a live session.
 		rec.TerminateOnPRMerge = *cfg.TerminateOnPRMerge
 	}
+	// A fresh row is durable and counted now; drop the in-flight reservation.
+	// A claimed preparation row is excluded from usage until it is promoted,
+	// so it keeps the reservation until promotion succeeds below.
+	if prep == nil {
+		reservation.Release()
+	}
 	id := rec.ID
 	if m.agentAccounts != nil || cfg.AgentAccountID != "" {
 		err := ports.ErrAgentAccountUnknown
@@ -1528,6 +1570,7 @@ func (m *Manager) Spawn(ctx context.Context, cfg ports.SpawnConfig) (result doma
 		// full-row UpdateSession leaves them alone, so persist the directory
 		// through the dedicated write.
 		rec.Metadata.ArtifactDir = artifactDir
+		reservation.Release() // promoted: now counted as a live worker
 		if _, err := m.store.UpdateSessionArtifactOutput(ctx, id, artifactDir, rec.OutputType); err != nil {
 			m.logger.Warn("persist artifact dir for prepared session", "session", id, "err", err)
 		}
