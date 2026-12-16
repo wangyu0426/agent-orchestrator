@@ -1355,6 +1355,153 @@ test("process liveness helper handles dead, active, and malformed proc entries",
 	assert.equal(dead.state, "exited");
 });
 
+test("resolveLocalCiLayout defaults all roots under ~/.ao (or AO_DATA_DIR) rather than XDG dirs", (t) => {
+	const fakeHome = fs.mkdtempSync(path.join(os.tmpdir(), "ao-home-test-"));
+	t.after(() => fs.rmSync(fakeHome, { recursive: true, force: true }));
+
+	const standalone = resolveLocalCiLayout({
+		homedir: fakeHome,
+		env: {
+			XDG_STATE_HOME: "/tmp/should-not-use-xdg-state",
+			XDG_CACHE_HOME: "/tmp/should-not-use-xdg-cache",
+		},
+	});
+	const expectedBase = path.join(fakeHome, ".ao", "local-ci");
+	assert.equal(standalone.runsRoot, path.join(expectedBase, "runs"));
+	assert.equal(standalone.cacheRoot, path.join(expectedBase, "cache-root"));
+	assert.equal(standalone.stateDir, path.join(expectedBase, "state"));
+	assert.equal(standalone.logDir, path.join(expectedBase, "state", "logs"));
+
+	const withDataDir = resolveLocalCiLayout({
+		homedir: fakeHome,
+		env: { AO_DATA_DIR: path.join(fakeHome, "custom-ao") },
+	});
+	assert.equal(withDataDir.runsRoot, path.join(fakeHome, "custom-ao", "local-ci", "runs"));
+	assert.equal(withDataDir.cacheRoot, path.join(fakeHome, "custom-ao", "local-ci", "cache-root"));
+	assert.equal(withDataDir.stateDir, path.join(fakeHome, "custom-ao", "local-ci", "state"));
+});
+
+test("inspectOwnedProcesses checks darwin descendant trees via ps and fails closed when full scan is unavailable", () => {
+	const baseManifest = {
+		runId: "run-nonlinux",
+		pid: 2001,
+		pgid: 2001,
+		childPid: 2002,
+	};
+	const deadCheck = () => ({ status: "dead" });
+
+	// macOS: surviving descendant matching pgid blocks cleanup.
+	const darwinPgidActive = inspectOwnedProcesses(baseManifest, null, {
+		platform: "darwin",
+		readProcStat: deadCheck,
+		processKill: () => {
+			const err = new Error("ESRCH");
+			err.code = "ESRCH";
+			throw err;
+		},
+		listDarwinProcesses: () => ({
+			tableRaw: "1 0 1\n3050 1 2001\n",
+			envRaw: "3050 /bin/sh worker.sh\n",
+		}),
+	});
+	assert.equal(darwinPgidActive.state, "active");
+
+	// macOS: surviving reparented descendant matching AO_LOCAL_CI_RUN_ID blocks cleanup.
+	const darwinEnvActive = inspectOwnedProcesses(baseManifest, null, {
+		platform: "darwin",
+		readProcStat: deadCheck,
+		processKill: () => {
+			const err = new Error("ESRCH");
+			err.code = "ESRCH";
+			throw err;
+		},
+		listDarwinProcesses: () => ({
+			tableRaw: "1 0 1\n4050 1 9999\n",
+			envRaw: "4050 /bin/sh worker.sh AO_LOCAL_CI_RUN_ID=run-nonlinux HOME=/tmp\n",
+		}),
+	});
+	assert.equal(darwinEnvActive.state, "active");
+
+	// macOS: exited when no PGID, PPID child, or AO_LOCAL_CI_RUN_ID process exists.
+	const darwinExited = inspectOwnedProcesses(baseManifest, null, {
+		platform: "darwin",
+		readProcStat: deadCheck,
+		processKill: () => {
+			const err = new Error("ESRCH");
+			err.code = "ESRCH";
+			throw err;
+		},
+		listDarwinProcesses: () => ({
+			tableRaw: "1 0 1\n500 1 500\n",
+			envRaw: "500 /bin/zsh\n",
+		}),
+	});
+	assert.equal(darwinExited.state, "exited");
+
+	// macOS: ps failure or empty table fails closed (unknown).
+	const darwinFailedPs = inspectOwnedProcesses(baseManifest, null, {
+		platform: "darwin",
+		readProcStat: deadCheck,
+		listDarwinProcesses: () => {
+			throw new Error("ps unavailable");
+		},
+	});
+	assert.equal(darwinFailedPs.state, "unknown");
+
+	// Windows / unsupported OS or skipProcScan fails closed (never returns exited).
+	const winCheck = inspectOwnedProcesses(baseManifest, null, {
+		platform: "win32",
+		readProcStat: deadCheck,
+	});
+	assert.equal(winCheck.state, "unknown");
+
+	const skippedCheck = inspectOwnedProcesses(baseManifest, null, {
+		platform: "linux",
+		skipProcScan: true,
+		readProcStat: deadCheck,
+	});
+	assert.equal(skippedCheck.state, "unknown");
+});
+
+test("runLocalCi rolls back partial runDir on admission failure so unowned directories never block cache pruning", async (t) => {
+	const { env, layout } = makeTestLayout(t);
+	const { proc } = makeFakeProcTree(t);
+
+	const sharedBucket = path.join(layout.sharedCacheDir, "npm-cache");
+	fs.mkdirSync(sharedBucket, { recursive: true });
+	fs.writeFileSync(path.join(sharedBucket, "entry.json"), "keep");
+	const ancient = new Date(Date.UTC(2020, 0, 1));
+	fs.utimesSync(sharedBucket, ancient, ancient);
+
+	await assert.rejects(
+		() =>
+			runLocalCi(["run", "--quiet"], {
+				env: { ...process.env, ...env, AO_LOCAL_CI_BIN: "fake-ci" },
+				repoRoot: REPO_ROOT,
+				layout,
+				procRoot: proc,
+				buildRunnerImage: () => null,
+				prepareRunnerSeedInRun: () => {
+					throw new Error("simulated runner copy failure");
+				},
+			}),
+		/simulated runner copy failure/,
+	);
+
+	// No partial unowned runDir or lease remains, sharedCacheDir is intact, and cache pruning is unblocked.
+	assert.deepEqual(fs.readdirSync(layout.runsRoot), []);
+	assert.deepEqual(fs.readdirSync(layout.leasesDir), []);
+	assert.equal(fs.readFileSync(path.join(sharedBucket, "entry.json"), "utf8"), "keep");
+
+	const prune = pruneSharedCaches({
+		layout,
+		dryRun: false,
+		procRoot: proc,
+		listDockerContainers: () => [],
+	});
+	assert.equal(prune.skipped, false);
+});
+
 test("CLI status --json and gc --dry-run --json work end-to-end", (t) => {
 	const { env, layout } = makeTestLayout(t);
 	createFakeRun(layout, "run-cli-orphan", { pid: 999_998, pidStartTimeTicks: "1", exitedAt: "2026-12-16T00:00:00.000Z" }, (dir) => {

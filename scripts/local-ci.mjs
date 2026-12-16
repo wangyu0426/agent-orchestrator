@@ -64,17 +64,11 @@ export function resolveLocalCiLayout(options = {}) {
 	const homedir = options.homedir ?? os.homedir();
 	const explicitRoot = env.AO_LOCAL_CI_ROOT?.trim();
 	const aoDataDir = env.AO_DATA_DIR?.trim();
-	const xdgCache = env.XDG_CACHE_HOME?.trim() || path.join(homedir, ".cache");
-	const xdgState = env.XDG_STATE_HOME?.trim() || path.join(homedir, ".local", "state");
+	const aoDataRoot = aoDataDir ? path.resolve(aoDataDir) : path.join(homedir, ".ao");
 
-	let defaultBase;
-	if (explicitRoot) {
-		defaultBase = path.resolve(explicitRoot);
-	} else if (aoDataDir) {
-		defaultBase = path.join(path.resolve(aoDataDir), "local-ci");
-	} else {
-		defaultBase = path.join(xdgState, "ao-local-ci");
-	}
+	const defaultBase = explicitRoot
+		? path.resolve(explicitRoot)
+		: path.join(aoDataRoot, "local-ci");
 
 	const runsRoot = env.AO_LOCAL_CI_RUNS_DIR?.trim()
 		? path.resolve(env.AO_LOCAL_CI_RUNS_DIR.trim())
@@ -82,15 +76,11 @@ export function resolveLocalCiLayout(options = {}) {
 
 	const cacheRoot = env.AO_LOCAL_CI_CACHE_DIR?.trim()
 		? path.resolve(env.AO_LOCAL_CI_CACHE_DIR.trim())
-		: explicitRoot || aoDataDir
-			? path.join(defaultBase, "cache-root")
-			: path.join(xdgCache, "ao-local-ci");
+		: path.join(defaultBase, "cache-root");
 
 	const stateDir = env.LOCAL_CI_STATE_DIR?.trim()
 		? path.resolve(env.LOCAL_CI_STATE_DIR.trim())
-		: explicitRoot || aoDataDir
-			? path.join(defaultBase, "state")
-			: path.join(xdgState, "local-ci");
+		: path.join(defaultBase, "state");
 
 	const logDir = env.LOCAL_CI_LOG_DIR?.trim()
 		? path.resolve(env.LOCAL_CI_LOG_DIR.trim())
@@ -441,10 +431,119 @@ function collectDetachedWorkerPids(runDir) {
 	return pids;
 }
 
+function hasMatchingPgidOrDescendant(records, targetPgid, rootPids) {
+	if (targetPgid) {
+		for (const rec of records) {
+			if (rec.pgid === targetPgid) {
+				return {
+					state: "active",
+					reason: `descendant process ${rec.pid} still running in pgid ${targetPgid}`,
+				};
+			}
+		}
+	}
+	if (rootPids.size > 0) {
+		const childrenByParent = new Map();
+		for (const rec of records) {
+			if (rec.ppid && rec.ppid > 0) {
+				let list = childrenByParent.get(rec.ppid);
+				if (!list) {
+					list = [];
+					childrenByParent.set(rec.ppid, list);
+				}
+				list.push(rec.pid);
+			}
+		}
+		const queue = [...rootPids];
+		const visited = new Set(rootPids);
+		while (queue.length > 0) {
+			const parentPid = queue.shift();
+			for (const childPid of childrenByParent.get(parentPid) ?? []) {
+				if (!visited.has(childPid)) {
+					return {
+						state: "active",
+						reason: `descendant process ${childPid} still running under ${parentPid}`,
+					};
+				}
+			}
+		}
+	}
+	return null;
+}
+
+function defaultListDarwinProcesses() {
+	const tableRaw = execFileSync("ps", ["-axo", "pid=,ppid=,pgid="], {
+		encoding: "utf8",
+		stdio: ["pipe", "pipe", "pipe"],
+	});
+	const envRaw = execFileSync("ps", ["-xeww", "-o", "pid=,command="], {
+		encoding: "utf8",
+		stdio: ["pipe", "pipe", "pipe"],
+	});
+	return { tableRaw, envRaw };
+}
+
+function inspectDarwinProcessTree(manifest, rootPids, options = {}) {
+	let snapshot;
+	try {
+		snapshot = (options.listDarwinProcesses ?? defaultListDarwinProcesses)();
+	} catch (err) {
+		return { state: "unknown", reason: `cannot inspect darwin process tree: ${err.message}` };
+	}
+	const records = [];
+	for (const line of String(snapshot?.tableRaw ?? "").split("\n")) {
+		const trimmed = line.trim();
+		if (!trimmed) {
+			continue;
+		}
+		const match = trimmed.match(/^(\d+)\s+(\d+)\s+(\d+)$/);
+		if (!match) {
+			continue;
+		}
+		const pid = Number.parseInt(match[1], 10);
+		if (options.ignorePid && pid === options.ignorePid) {
+			continue;
+		}
+		records.push({
+			pid,
+			ppid: Number.parseInt(match[2], 10),
+			pgid: Number.parseInt(match[3], 10),
+		});
+	}
+	if (records.length === 0) {
+		return { state: "unknown", reason: "darwin process table inspection returned no entries" };
+	}
+
+	const targetPgid = Number.isInteger(manifest.pgid) && manifest.pgid > 0 ? manifest.pgid : null;
+	const activeTree = hasMatchingPgidOrDescendant(records, targetPgid, rootPids);
+	if (activeTree) {
+		return activeTree;
+	}
+
+	const envNeedle = manifest.runId ? `AO_LOCAL_CI_RUN_ID=${manifest.runId}` : null;
+	if (envNeedle) {
+		for (const line of String(snapshot?.envRaw ?? "").split("\n")) {
+			const match = line.match(/^\s*(\d+)\s+(.*)$/);
+			if (!match) {
+				continue;
+			}
+			const pid = Number.parseInt(match[1], 10);
+			if (options.ignorePid && pid === options.ignorePid) {
+				continue;
+			}
+			if (match[2].split(/\s+/).includes(envNeedle)) {
+				return { state: "active", reason: `descendant process ${pid} still running for ${manifest.runId}` };
+			}
+		}
+	}
+
+	return { state: "exited", reason: "all tracked processes and run descendants have exited" };
+}
+
 /**
  * Verify no descendant or detached worker belonging to this run is alive.
  * Checks namespace match, tracked PIDs/PGID, detached.json markers, and
- * `/proc/<pid>/environ` (`AO_LOCAL_CI_RUN_ID=<runId>`).
+ * full OS descendant trees (Linux `/proc`, macOS `ps`), failing closed when unsupported.
  */
 export function inspectOwnedProcesses(manifest, runDir, options = {}) {
 	if (options.inspectOwnedProcesses) {
@@ -464,9 +563,22 @@ export function inspectOwnedProcesses(manifest, runDir, options = {}) {
 		}
 	}
 
+	if (options.skipProcScan) {
+		return { state: "unknown", reason: "full descendant process-tree scan was skipped" };
+	}
+
+	const rootPids = new Set(
+		[manifest.pid, manifest.childPid].filter((p) => Number.isInteger(p) && p > 0 && p !== options.ignorePid),
+	);
 	const platform = options.platform ?? process.platform;
-	if (platform !== "linux" || options.skipProcScan) {
-		return { state: "exited", reason: baseCheck.reason };
+	if (platform === "darwin") {
+		return inspectDarwinProcessTree(manifest, rootPids, options);
+	}
+	if (platform !== "linux") {
+		return {
+			state: "unknown",
+			reason: `cannot confirm full descendant process tree on unsupported platform ${platform}`,
+		};
 	}
 
 	const procRoot = options.procRoot ?? "/proc";
@@ -486,9 +598,6 @@ export function inspectOwnedProcesses(manifest, runDir, options = {}) {
 			: null;
 
 	const statRecords = [];
-	const rootPids = new Set(
-		[manifest.pid, manifest.childPid].filter((p) => Number.isInteger(p) && p > 0 && p !== options.ignorePid),
-	);
 	for (const entry of procEntries) {
 		if (!/^\d+$/.test(entry.name)) {
 			continue;
@@ -511,32 +620,19 @@ export function inspectOwnedProcesses(manifest, runDir, options = {}) {
 		if (parsed && targetPgid && parsed.pgid === targetPgid) {
 			return { state: "active", reason: `descendant process ${entry.name} still running in pgid ${targetPgid}` };
 		}
-		statRecords.push({ pid, name: entry.name, pDir, parsed });
+		statRecords.push({
+			pid,
+			name: entry.name,
+			pDir,
+			parsed,
+			ppid: parsed?.ppid ?? null,
+			pgid: parsed?.pgid ?? null,
+		});
 	}
 
-	// Check parent-child descendant chains rooted at manifest.pid / manifest.childPid.
-	if (rootPids.size > 0) {
-		const childrenByParent = new Map();
-		for (const rec of statRecords) {
-			if (rec.parsed?.ppid && rec.parsed.ppid > 0) {
-				let list = childrenByParent.get(rec.parsed.ppid);
-				if (!list) {
-					list = [];
-					childrenByParent.set(rec.parsed.ppid, list);
-				}
-				list.push(rec.pid);
-			}
-		}
-		const queue = [...rootPids];
-		const visited = new Set(rootPids);
-		while (queue.length > 0) {
-			const parentPid = queue.shift();
-			for (const childPid of childrenByParent.get(parentPid) ?? []) {
-				if (!visited.has(childPid)) {
-					return { state: "active", reason: `descendant process ${childPid} still running under ${parentPid}` };
-				}
-			}
-		}
+	const activeTree = hasMatchingPgidOrDescendant(statRecords, targetPgid, rootPids);
+	if (activeTree) {
+		return activeTree;
 	}
 
 	// Check /proc/<pid>/environ for reparented/setsid descendants started at or after launcher.
@@ -2263,15 +2359,28 @@ export async function runLocalCi(args, options = {}) {
 		cleanupError: null,
 	};
 
-	// Atomically register active run lease under cacheLockDir so pruneSharedCaches
-	// cannot race run admission.
+	// Atomically persist ownership before fallible admission setup, and roll back any partial runDir on failure.
 	const releaseAdmissionLock = acquireLockDir(layout.cacheLockDir, options);
 	try {
 		fs.mkdirSync(runDir, { recursive: true, mode: 0o700 });
-		fs.symlinkSync(layout.sharedCacheDir, path.join(runDir, "cache"));
-		prepareRunnerSeedInRun(layout, runDir, options);
 		writeJsonAtomic(manifestPath, manifest);
-		registerRunLeaseFile(layout, manifest);
+		try {
+			fs.symlinkSync(layout.sharedCacheDir, path.join(runDir, "cache"));
+			(options.prepareRunnerSeedInRun ?? prepareRunnerSeedInRun)(layout, runDir, options);
+			registerRunLeaseFile(layout, manifest);
+		} catch (err) {
+			try {
+				removeDisposableTree(layout.runsRoot, runDir, { ...options, expectedRunId: runId });
+			} catch {
+				// Ownership manifest was written first, so deferred GC can recover runDir if rollback fails.
+			}
+			try {
+				removeRunLeaseFile(layout, runId);
+			} catch {
+				// Best-effort lease cleanup.
+			}
+			throw err;
+		}
 	} finally {
 		releaseAdmissionLock();
 	}

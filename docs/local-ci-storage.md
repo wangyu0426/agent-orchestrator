@@ -20,11 +20,11 @@ The local GitHub Actions runner (`@redwoodjs/agent-ci` / `run-local-ci`, `github
 
 `scripts/local-ci.mjs` separates disposable workspaces, shared caches, and retained logs/diagnostics:
 
-| Category | Default root (`AO_DATA_DIR` set) | Standalone default (`AO_DATA_DIR` unset) | Retention / cleanup owner |
+| Category | Default root (`AO_DATA_DIR` set) | Default root (`AO_DATA_DIR` unset) | Retention / cleanup owner |
 | --- | --- | --- | --- |
-| Disposable per-run workspaces | `$AO_DATA_DIR/local-ci/runs/<runId>` | `${XDG_STATE_HOME:-~/.local/state}/ao-local-ci/runs/<runId>` | Reclaimed immediately on run exit (pass, fail, signal) and by `gc` on orphan recovery |
-| Shared reusable caches + runner seed | `$AO_DATA_DIR/local-ci/cache-root/{cache,runner}` | `${XDG_CACHE_HOME:-~/.cache}/ao-local-ci/{cache,runner}` | Shared across runs; bounded by `pruneSharedCaches` when no run is active |
-| Logs, run results, retained diagnostics | `$AO_DATA_DIR/local-ci/state/logs` | `${XDG_STATE_HOME:-~/.local/state}/local-ci/logs` | Bounded by `LOCAL_CI_LOG_RETAIN_DAYS` (7d) and `LOCAL_CI_LOG_RETAIN_RUNS` (20) |
+| Disposable per-run workspaces | `$AO_DATA_DIR/local-ci/runs/<runId>` | `~/.ao/local-ci/runs/<runId>` | Reclaimed immediately on run exit (pass, fail, signal) and by `gc` on orphan recovery |
+| Shared reusable caches + runner seed | `$AO_DATA_DIR/local-ci/cache-root/{cache,runner}` | `~/.ao/local-ci/cache-root/{cache,runner}` | Shared across runs; bounded by `pruneSharedCaches` when no run is active |
+| Logs, run results, retained diagnostics | `$AO_DATA_DIR/local-ci/state/logs` | `~/.ao/local-ci/state/logs` | Bounded by `LOCAL_CI_LOG_RETAIN_DAYS` (7d) and `LOCAL_CI_LOG_RETAIN_RUNS` (20) |
 | Go build cache (`GOCACHE`) | `~/.cache/go-build` (or `$GOCACHE`) | `~/.cache/go-build` (or `$GOCACHE`) | **External to Local CI and AO**; never inspected, modified, or cleared |
 
 Override roots with `AO_LOCAL_CI_ROOT`, `AO_LOCAL_CI_RUNS_DIR`, `AO_LOCAL_CI_CACHE_DIR`, `LOCAL_CI_STATE_DIR`, or `LOCAL_CI_LOG_DIR`.
@@ -75,13 +75,14 @@ ao session temp-gc --dry-run --limit 256
 
 ## Operator remediation for historical leftovers
 
-Historical sessions created before this fix may have left `local-ci/run-local-ci/runs/` trees inside `$AO_DATA_DIR/tmp/session-<hash>/` with `1001:1001` or `0:0` permissions and zero `exitedAt` markers. Do **not** run broad `chmod`/`chown` across `$AO_DATA_DIR`.
+Historical sessions created before this fix may have left `local-ci/run-local-ci/runs/` trees inside `$AO_DATA_DIR/tmp/session-<hash>/` (default `~/.ao/tmp/session-<hash>/` when `AO_DATA_DIR` is unset) with `1001:1001` or `0:0` permissions and zero `exitedAt` markers. Do **not** run broad `chmod`/`chown` across `$AO_DATA_DIR`.
 
 1. **Inventory read-only first** (verify which sessions are terminated and inactive):
    ```bash
+   data_dir="${AO_DATA_DIR:-$HOME/.ao}"
    ao session ls
    ao session temp-gc --dry-run --limit 256
-   du -sh ~/.ao-orchestrator-test/data/tmp/session-*/local-ci/run-local-ci/* 2>/dev/null
+   du -sh "$data_dir"/tmp/session-*/local-ci/run-local-ci/* 2>/dev/null
    ```
 2. **Confirm no active runner container or live session process** owns the target session:
    ```bash
@@ -89,14 +90,24 @@ Historical sessions created before this fix may have left `local-ci/run-local-ci
    docker ps --filter "name=local-ci-" --filter "name=agent-ci-"
    ```
    Only proceed for sessions confirmed `terminated: true` with no live worker process or running `local-ci-*` container.
-3. **Reclaim only the disposable `runs/` subdirectory** of each confirmed-dead session via a path-scoped Docker mount (no `sudo` on AO data, preserving `.ao-session-temp.json`, `cache/`, `runner/`, SQLite, and session history):
+3. **Reclaim only the disposable `runs/` subdirectory** of each confirmed-dead session using the same ownership, symlink, and mount-boundary guards as `removeDisposableTree` (no `sudo` on AO data, preserving `.ao-session-temp.json`, `cache/`, `runner/`, SQLite, and session history):
    ```bash
-   target="$HOME/.ao-orchestrator-test/data/tmp/session-<hash>/local-ci/run-local-ci/runs"
-   test -d "$target" && ! test -L "$target" && \
+   data_dir="${AO_DATA_DIR:-$HOME/.ao}"
+   session_dir="$data_dir/tmp/session-<hash>"
+   target="$session_dir/local-ci/run-local-ci/runs"
+   test -f "$session_dir/.ao-session-temp.json" && test -d "$target" && ! test -L "$target" && \
+     symlinks="$(find "$target" -xdev -type l)" && test -z "$symlinks" && \
+     awk -v p="$(readlink -f "$target")" '$5 == p || index($5, p "/") == 1 { exit 1 }' /proc/self/mountinfo && \
      docker run --rm --user 0:0 -v "$target:/cleanup-target:rw" --entrypoint sh \
-       ghcr.io/actions/actions-runner:latest -c 'find /cleanup-target -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +'
+       ghcr.io/actions/actions-runner:latest -c '
+         set -eu
+         if awk '\''$5 ~ /^\/cleanup-target\// { exit 1 }'\'' /proc/self/mountinfo; then :; else
+           echo "nested mount detected inside cleanup view" >&2; exit 2
+         fi
+         find -P /cleanup-target -xdev -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
+       '
    ```
-4. **Verify reclaimed space** with `df -h` and `du -sh ~/.ao-orchestrator-test/data/tmp`.
+4. **Verify reclaimed space** with `df -h` and `du -sh "${AO_DATA_DIR:-$HOME/.ao}/tmp"`.
 
 ## Follow-ups
 
