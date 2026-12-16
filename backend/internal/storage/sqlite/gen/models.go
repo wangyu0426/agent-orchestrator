@@ -817,6 +817,7 @@ type PRReviewFindingLedger struct {
 	OwnerRequestPayloadDigest string
 	LegacyHistoryUnknown      int64
 	UpdatedAt                 time.Time
+	VerifiedCoverageHeadSha   string
 }
 
 type PRReviewFindingOwnerDisposition struct {
