@@ -46,12 +46,13 @@ func toContractKanbanPRFacts(prs []domain.PRFacts, runs []domain.CurrentHeadRevi
 		facts.Running = facts.Running || run.Status == domain.ReviewRunRunning
 		facts.ChangesRequested = facts.ChangesRequested || run.Verdict == domain.VerdictChangesRequested
 		facts.Outcome = facts.Outcome || run.Verdict.Valid()
-		facts.Failed = facts.Failed || run.Status == domain.ReviewRunFailed
+		facts.Failed = facts.Failed || run.Status == domain.ReviewRunFailed || run.EvidenceCaptureFailed
 		facts.Cancelled = facts.Cancelled || run.Status == domain.ReviewRunCancelled
 		permanentAutoFailure := run.LatestFailedAutoBody != "" &&
 			domain.ClassifyAutoReviewFailure(domain.ReviewRun{Status: domain.ReviewRunFailed, Body: run.LatestFailedAutoBody}) == domain.AutoReviewFailurePermanent
 		facts.RetryExhausted = facts.RetryExhausted ||
-			(run.Status == domain.ReviewRunFailed && (run.AutoRetryBlocked || permanentAutoFailure))
+			(run.Status == domain.ReviewRunFailed && (run.AutoRetryBlocked || permanentAutoFailure)) ||
+			run.EvidenceCaptureBlocked
 		byPR[run.PRURL] = facts
 	}
 

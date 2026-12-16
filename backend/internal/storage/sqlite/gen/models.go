@@ -1084,6 +1084,21 @@ type Review struct {
 	IsArchived             bool
 }
 
+type ReviewEvidenceCaptureState struct {
+	SessionID      string
+	PRURL          string
+	TargetSha      string
+	BaseSha        string
+	Classification string
+	ReasonCode     string
+	Reason         string
+	AttemptCount   int64
+	Blocked        int64
+	NextRetryAt    sql.NullTime
+	LastFailedAt   time.Time
+	UpdatedAt      time.Time
+}
+
 type ReviewRun struct {
 	ID                             string
 	ReviewID                       string

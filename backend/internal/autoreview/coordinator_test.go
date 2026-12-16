@@ -342,3 +342,102 @@ func TestCoordinatorPeriodicallyEvaluatesPersistedFacts(t *testing.T) {
 	cancel()
 	<-done
 }
+
+type evidenceCaptureFakeStore struct {
+	*fakeStore
+	captures []domain.ReviewEvidenceCaptureState
+}
+
+func (s *evidenceCaptureFakeStore) ListReviewEvidenceCaptureStatesBySession(context.Context, domain.SessionID) ([]domain.ReviewEvidenceCaptureState, error) {
+	return s.captures, nil
+}
+
+func TestCoordinatorSkipsEvidenceBlockedPRsAndRespectsBackoff(t *testing.T) {
+	now := time.Date(2026, 8, 5, 12, 0, 0, 0, time.UTC)
+	baseSession := domain.SessionRecord{
+		ID: "s1", ProjectID: "p1", Kind: domain.KindWorker, Harness: domain.HarnessCodex,
+		AutoReviewEnabled: true, Activity: domain.Activity{State: domain.ActivityIdle, LastActivityAt: now.Add(-time.Minute)},
+	}
+
+	t.Run("deterministic block skips trigger without hot loop", func(t *testing.T) {
+		store := &evidenceCaptureFakeStore{
+			fakeStore: &fakeStore{
+				session: baseSession,
+				project: domain.ProjectRecord{ID: "p1"},
+				prs:     []domain.PullRequest{{URL: "https://github.com/o/r/pull/1", Number: 1, HeadSHA: "sha1", BaseSHA: "base1"}},
+			},
+			captures: []domain.ReviewEvidenceCaptureState{{
+				SessionID: "s1", PRURL: "https://github.com/o/r/pull/1", TargetSHA: "sha1", BaseSHA: "base1",
+				Classification: domain.EvidenceCaptureDeterministic, ReasonCode: "gitlink_changed",
+				Reason: "submodule changed", Blocked: true, AttemptCount: 1, LastFailedAt: now,
+			}},
+		}
+		trigger := &fakeTrigger{}
+		result, err := New(store, trigger, Config{Clock: func() time.Time { return now }}).EvaluateSession(context.Background(), "s1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if trigger.calls != 0 || result.Triggered || result.Reason != "evidence_capture_blocked" {
+			t.Fatalf("result=%+v calls=%d, want evidence_capture_blocked without trigger", result, trigger.calls)
+		}
+	})
+
+	t.Run("transient failure honors backoff then retries on expiry", func(t *testing.T) {
+		retryAt := now.Add(time.Minute)
+		store := &evidenceCaptureFakeStore{
+			fakeStore: &fakeStore{
+				session: baseSession,
+				project: domain.ProjectRecord{ID: "p1"},
+				prs:     []domain.PullRequest{{URL: "https://github.com/o/r/pull/1", Number: 1, HeadSHA: "sha1", BaseSHA: "base1"}},
+			},
+			captures: []domain.ReviewEvidenceCaptureState{{
+				SessionID: "s1", PRURL: "https://github.com/o/r/pull/1", TargetSHA: "sha1", BaseSHA: "base1",
+				Classification: domain.EvidenceCaptureTransient, Reason: "temp error",
+				Blocked: false, AttemptCount: 1, LastFailedAt: now, NextRetryAt: &retryAt,
+			}},
+		}
+		trigger := &fakeTrigger{}
+		result, err := New(store, trigger, Config{Clock: func() time.Time { return now }}).EvaluateSession(context.Background(), "s1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if trigger.calls != 0 || result.Triggered || result.Reason != "evidence_capture_retry_backoff" {
+			t.Fatalf("during backoff: result=%+v calls=%d, want evidence_capture_retry_backoff", result, trigger.calls)
+		}
+
+		// After backoff expires, evaluation triggers normally.
+		result, err = New(store, trigger, Config{Clock: func() time.Time { return retryAt.Add(time.Second) }}).EvaluateSession(context.Background(), "s1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if trigger.calls != 1 || !result.Triggered {
+			t.Fatalf("after backoff: result=%+v calls=%d, want Triggered=true", result, trigger.calls)
+		}
+	})
+
+	t.Run("skips blocked PR when another open PR is eligible", func(t *testing.T) {
+		store := &evidenceCaptureFakeStore{
+			fakeStore: &fakeStore{
+				session: baseSession,
+				project: domain.ProjectRecord{ID: "p1"},
+				prs: []domain.PullRequest{
+					{URL: "https://github.com/o/r/pull/1", Number: 1, HeadSHA: "sha1", BaseSHA: "base1"},
+					{URL: "https://github.com/o/r/pull/2", Number: 2, HeadSHA: "sha2", BaseSHA: "base2"},
+				},
+			},
+			captures: []domain.ReviewEvidenceCaptureState{{
+				SessionID: "s1", PRURL: "https://github.com/o/r/pull/1", TargetSHA: "sha1", BaseSHA: "base1",
+				Classification: domain.EvidenceCaptureDeterministic, ReasonCode: "gitlink_changed",
+				Reason: "submodule changed", Blocked: true, AttemptCount: 1, LastFailedAt: now,
+			}},
+		}
+		trigger := &fakeTrigger{}
+		result, err := New(store, trigger, Config{Clock: func() time.Time { return now }}).EvaluateSession(context.Background(), "s1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if trigger.calls != 1 || !result.Triggered {
+			t.Fatalf("multi-PR session with one blocked PR: result=%+v calls=%d, want Triggered=true", result, trigger.calls)
+		}
+	})
+}

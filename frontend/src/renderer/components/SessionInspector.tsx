@@ -2960,6 +2960,7 @@ function ReviewPanel({
 	const resolvedDefaultHarness = resolveDefaultReviewerHarness(config, session.provider);
 	const effectiveReviewerHarness = reviewerOverride || resolvedDefaultHarness;
 	const activeReviewerHarness = latest?.harness || effectiveReviewerHarness;
+	const evidenceCaptures = openReviewStates.filter((review) => Boolean(review.evidenceCapture));
 	const reviewFailure =
 		latestFailure && latestFailure.id !== dismissedFailureId ? latestFailure : null;
 	const hasReviewerSession = reviewerHandleId.trim() !== "" ||
@@ -2995,6 +2996,43 @@ function ReviewPanel({
 						{reviewFailure.body.trim()}
 					</p>
 				) : null}
+				{evidenceCaptures.map((review) => {
+					const capture = review.evidenceCapture!;
+					const titleKey = capture.blocked
+						? "inspector.review.evidenceBlockedTitle"
+						: "inspector.review.evidenceRetryingTitle";
+					return (
+						<div
+							className="flex items-start justify-between gap-2 rounded-md border border-error/28 bg-error/8 px-2.5 py-2 text-xs leading-normal text-error"
+							key={review.prUrl}
+							role="status"
+						>
+							<div className="min-w-0 flex-1">
+								<p className="m-0">
+									<span className="font-semibold">{t(titleKey, { number: review.prNumber })}</span>{" "}
+									{capture.reason}
+								</p>
+								{!capture.blocked && capture.nextRetryAt ? (
+									<p className="mb-0 mt-1 text-2xs opacity-85">
+										{t("inspector.review.nextRetryAt", { time: formatTimeCompact(capture.nextRetryAt) })}
+									</p>
+								) : null}
+							</div>
+							{readOnly ? null : (
+								<Button
+									className="shrink-0"
+									disabled={reviewRunning || isTriggering || isCancelling || isSwitchingReviewer}
+									onClick={onTrigger}
+									size="sm"
+									type="button"
+									variant="secondary"
+								>
+									{t("inspector.review.retry")}
+								</Button>
+							)}
+						</div>
+					);
+				})}
 				{notice ? (
 					<Tooltip>
 						<TooltipTrigger asChild>
@@ -3266,6 +3304,7 @@ function reviewRunHasOutcome(run: ReviewRunFacts | undefined): boolean {
 function triggeredReviewStatesFrom(openReviewStates: PRReviewState[], runs: ReviewRunFacts[]): PRReviewState[] {
 	return openReviewStates.filter(
 		(reviewState) =>
+			Boolean(reviewState.evidenceCapture) ||
 			reviewRunHasOutcome(reviewState.latestRun) ||
 			reviewRunHasOutcome(reviewState.previousRun) ||
 			runs.some((run) => run.prUrl === reviewState.prUrl && reviewRunHasOutcome(run)) ||
@@ -3275,6 +3314,15 @@ function triggeredReviewStatesFrom(openReviewStates: PRReviewState[], runs: Revi
 }
 
 function aoReviewMeta(reviewState: PRReviewState): string {
+	if (reviewState.evidenceCapture) {
+		if (reviewState.evidenceCapture.blocked) {
+			return appI18n.t("inspector.evidenceBlockedMeta", {
+				number: reviewState.prNumber,
+				reason: reviewState.evidenceCapture.reason,
+			});
+		}
+		return appI18n.t("inspector.evidenceRetryingMeta", { number: reviewState.prNumber });
+	}
 	if (
 		reviewState.status === "needs_review" &&
 		(!reviewState.latestRun ||
@@ -3304,6 +3352,11 @@ function reviewVerdict(reviewState: PRReviewState): {
 	label: string;
 	tone: "neutral" | "running" | "success" | "danger";
 } {
+	if (reviewState.evidenceCapture && (reviewState.status === "needs_review" || !reviewState.latestRun)) {
+		return reviewState.evidenceCapture.blocked
+			? { label: appI18n.t("inspector.review.blocked"), tone: "danger" }
+			: { label: appI18n.t("inspector.review.retrying"), tone: "running" };
+	}
 	if (reviewState.status === "needs_review") {
 		return { label: appI18n.t("inspector.review.needed"), tone: "neutral" };
 	}

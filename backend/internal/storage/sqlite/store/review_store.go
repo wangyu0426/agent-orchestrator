@@ -738,6 +738,11 @@ func (s *Store) ListCurrentHeadReviewRunsForSession(ctx context.Context, id doma
 			AutoRetryBlocked:     r.AutoRetryBlocked != 0 || permanent,
 		})
 	}
+	captureRows, err := s.qr.ListCurrentHeadEvidenceCaptureStatesBySession(ctx, string(id))
+	if err != nil {
+		return nil, fmt.Errorf("list current-head review evidence capture states for %s: %w", id, err)
+	}
+	out = mergeCurrentHeadEvidenceCaptureStates(out, captureRows)
 	return out, nil
 }
 
@@ -775,10 +780,178 @@ func (s *Store) ListCurrentHeadReviewRunsForSessions(ctx context.Context, ids []
 			AutoRetryBlocked:     r.AutoRetryBlocked != 0 || permanent,
 		})
 	}
+	captureRows, err := s.qr.ListCurrentHeadEvidenceCaptureStatesBySessions(ctx, string(encoded))
+	if err != nil {
+		return nil, fmt.Errorf("list current-head review evidence capture states for sessions: %w", err)
+	}
+	captureBySession := make(map[domain.SessionID][]gen.ReviewEvidenceCaptureState)
+	for _, row := range captureRows {
+		sid := domain.SessionID(row.SessionID)
+		captureBySession[sid] = append(captureBySession[sid], row)
+	}
+	for sid, rowsForSession := range captureBySession {
+		out[sid] = mergeCurrentHeadEvidenceCaptureStates(out[sid], rowsForSession)
+	}
 	for _, id := range ids {
 		if out[id] == nil {
 			out[id] = []domain.CurrentHeadReviewRun{}
 		}
+	}
+	return out, nil
+}
+
+func mergeCurrentHeadEvidenceCaptureStates(runs []domain.CurrentHeadReviewRun, captureRows []gen.ReviewEvidenceCaptureState) []domain.CurrentHeadReviewRun {
+	for _, state := range captureRows {
+		matched := false
+		for i := range runs {
+			if runs[i].PRURL == state.PRURL {
+				runs[i].EvidenceCaptureFailed = true
+				if state.Blocked != 0 {
+					runs[i].EvidenceCaptureBlocked = true
+					runs[i].AutoRetryBlocked = true
+				}
+				matched = true
+			}
+		}
+		if !matched {
+			runs = append(runs, domain.CurrentHeadReviewRun{
+				SessionID:              domain.SessionID(state.SessionID),
+				PRURL:                  state.PRURL,
+				Status:                 domain.ReviewRunFailed,
+				Body:                   state.Reason,
+				CreatedAt:              state.LastFailedAt,
+				AutoRetryBlocked:       state.Blocked != 0,
+				EvidenceCaptureFailed:  true,
+				EvidenceCaptureBlocked: state.Blocked != 0,
+			})
+		}
+	}
+	return runs
+}
+
+// UpsertReviewEvidenceCaptureState persists a failed immutable evidence capture
+// attempt for (session, PR) and increments attempt count while (targetSHA,
+// baseSHA, classification) remain unchanged.
+func (s *Store) UpsertReviewEvidenceCaptureState(ctx context.Context, state domain.ReviewEvidenceCaptureState) (domain.ReviewEvidenceCaptureState, error) {
+	if state.SessionID == "" || state.PRURL == "" || state.TargetSHA == "" || state.Reason == "" {
+		return domain.ReviewEvidenceCaptureState{}, errors.New("evidence capture state requires session id, PR URL, target sha, and reason")
+	}
+	classification := state.Classification
+	if classification != domain.EvidenceCaptureDeterministic && classification != domain.EvidenceCaptureTransient {
+		classification = domain.EvidenceCaptureTransient
+	}
+	lastFailedAt := state.LastFailedAt.UTC()
+	if lastFailedAt.IsZero() {
+		lastFailedAt = time.Now().UTC()
+	}
+	updatedAt := state.UpdatedAt.UTC()
+	if updatedAt.IsZero() {
+		updatedAt = lastFailedAt
+	}
+	var persisted domain.ReviewEvidenceCaptureState
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	err := s.reviewBudgetTx(ctx, "upsert review evidence capture state", func(tx *sql.Tx, q *gen.Queries) error {
+		attemptCount := int64(1)
+		existing, err := q.GetReviewEvidenceCaptureState(ctx, gen.GetReviewEvidenceCaptureStateParams{
+			SessionID: string(state.SessionID),
+			PRURL:     state.PRURL,
+		})
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if err == nil && existing.TargetSha == state.TargetSHA && existing.BaseSha == state.BaseSHA && existing.Classification == string(classification) {
+			attemptCount = existing.AttemptCount + 1
+		}
+		blocked := classification == domain.EvidenceCaptureDeterministic || int(attemptCount) > domain.AutoReviewEvidenceRetryLimit
+		var nextRetry sql.NullTime
+		var nextRetryPtr *time.Time
+		if !blocked {
+			retryAt := lastFailedAt.Add(domain.AutoReviewRetryBackoff(int(attemptCount)))
+			nextRetry = sql.NullTime{Time: retryAt, Valid: true}
+			nextRetryPtr = &retryAt
+		}
+		blockedInt := int64(0)
+		if blocked {
+			blockedInt = 1
+		}
+		if err := q.UpsertReviewEvidenceCaptureState(ctx, gen.UpsertReviewEvidenceCaptureStateParams{
+			SessionID:      string(state.SessionID),
+			PRURL:          state.PRURL,
+			TargetSha:      state.TargetSHA,
+			BaseSha:        state.BaseSHA,
+			Classification: string(classification),
+			ReasonCode:     state.ReasonCode,
+			Reason:         state.Reason,
+			AttemptCount:   attemptCount,
+			Blocked:        blockedInt,
+			NextRetryAt:    nextRetry,
+			LastFailedAt:   lastFailedAt,
+			UpdatedAt:      updatedAt,
+		}); err != nil {
+			return err
+		}
+		persisted = domain.ReviewEvidenceCaptureState{
+			SessionID:      state.SessionID,
+			PRURL:          state.PRURL,
+			TargetSHA:      state.TargetSHA,
+			BaseSHA:        state.BaseSHA,
+			Classification: classification,
+			ReasonCode:     state.ReasonCode,
+			Reason:         state.Reason,
+			AttemptCount:   int(attemptCount),
+			Blocked:        blocked,
+			NextRetryAt:    nextRetryPtr,
+			LastFailedAt:   lastFailedAt,
+			UpdatedAt:      updatedAt,
+		}
+		return nil
+	})
+	return persisted, err
+}
+
+// ClearReviewEvidenceCaptureState deletes any persisted capture failure for
+// (session, PR) after capture succeeds.
+func (s *Store) ClearReviewEvidenceCaptureState(ctx context.Context, sessionID domain.SessionID, prURL string) error {
+	if sessionID == "" || prURL == "" {
+		return nil
+	}
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	return s.qw.ClearReviewEvidenceCaptureState(ctx, gen.ClearReviewEvidenceCaptureStateParams{
+		SessionID: string(sessionID),
+		PRURL:     prURL,
+	})
+}
+
+// ListReviewEvidenceCaptureStatesBySession returns persisted evidence capture
+// failures for a worker session.
+func (s *Store) ListReviewEvidenceCaptureStatesBySession(ctx context.Context, sessionID domain.SessionID) ([]domain.ReviewEvidenceCaptureState, error) {
+	rows, err := s.qr.ListReviewEvidenceCaptureStatesBySession(ctx, string(sessionID))
+	if err != nil {
+		return nil, fmt.Errorf("list review evidence capture states for %s: %w", sessionID, err)
+	}
+	out := make([]domain.ReviewEvidenceCaptureState, 0, len(rows))
+	for _, r := range rows {
+		var nextRetry *time.Time
+		if r.NextRetryAt.Valid {
+			t := r.NextRetryAt.Time
+			nextRetry = &t
+		}
+		out = append(out, domain.ReviewEvidenceCaptureState{
+			SessionID:      domain.SessionID(r.SessionID),
+			PRURL:          r.PRURL,
+			TargetSHA:      r.TargetSha,
+			BaseSHA:        r.BaseSha,
+			Classification: domain.EvidenceCaptureClassification(r.Classification),
+			ReasonCode:     r.ReasonCode,
+			Reason:         r.Reason,
+			AttemptCount:   int(r.AttemptCount),
+			Blocked:        r.Blocked != 0,
+			NextRetryAt:    nextRetry,
+			LastFailedAt:   r.LastFailedAt,
+			UpdatedAt:      r.UpdatedAt,
+		})
 	}
 	return out, nil
 }

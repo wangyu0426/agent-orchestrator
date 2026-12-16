@@ -25024,6 +25024,8 @@ components:
       type: object
     PRReviewState:
       properties:
+        evidenceCapture:
+          $ref: '#/components/schemas/ReviewEvidenceCaptureState'
         latestRun:
           $ref: '#/components/schemas/ReviewRun'
         prNumber:
@@ -26230,6 +26232,52 @@ components:
       required:
       - id
       - digest
+      type: object
+    ReviewEvidenceCaptureState:
+      properties:
+        attemptCount:
+          type: integer
+        baseSha:
+          type: string
+        blocked:
+          type: boolean
+        classification:
+          enum:
+          - deterministic
+          - transient
+          type: string
+        lastFailedAt:
+          format: date-time
+          type: string
+        nextRetryAt:
+          format: date-time
+          type:
+          - "null"
+          - string
+        prUrl:
+          type: string
+        reason:
+          type: string
+        reasonCode:
+          type: string
+        sessionId:
+          type: string
+        targetSha:
+          type: string
+        updatedAt:
+          format: date-time
+          type: string
+      required:
+      - sessionId
+      - prUrl
+      - targetSha
+      - baseSha
+      - classification
+      - reason
+      - attemptCount
+      - blocked
+      - lastFailedAt
+      - updatedAt
       type: object
     ReviewEvidenceReference:
       properties:

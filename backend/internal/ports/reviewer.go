@@ -191,6 +191,9 @@ type ReviewTask struct {
 	SnapshotPath         string
 	PatchPath            string
 	BaselineSnapshotPath string
+	// Gitlinks lists unchanged opaque gitlinks bound to this run's evidence
+	// whose nested submodule contents are unavailable and not captured.
+	Gitlinks []domain.ReviewEvidenceGitlink
 }
 
 // ReviewCommandSpec is how to launch a reviewer: the argv, any extra env, and

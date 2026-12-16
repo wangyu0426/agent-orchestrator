@@ -73,3 +73,21 @@ func TestImpactScopeUnavailableHoldRecordsOutOfScopeEvidence(t *testing.T) {
 		t.Fatalf("allowed baseline hold reasons = %v", got)
 	}
 }
+
+func TestPathTargetsGitlinkMatchesRootAndNestedPaths(t *testing.T) {
+	links := []domain.ReviewEvidenceGitlink{{Path: "private/ao-cloud", Mode: "160000", ObjectType: "commit", ContentCaptured: false}}
+	for _, tc := range []struct {
+		path string
+		want bool
+	}{
+		{"private/ao-cloud", true},
+		{"./private/ao-cloud", true},
+		{"private/ao-cloud/sub/file.go", true},
+		{"private/ao-cloud-other/file.go", false},
+		{"src/main.go", false},
+	} {
+		if got := pathTargetsGitlink(tc.path, links); got != tc.want {
+			t.Fatalf("pathTargetsGitlink(%q) = %v, want %v", tc.path, got, tc.want)
+		}
+	}
+}

@@ -1248,3 +1248,46 @@ func TestReviewsHoldAndReceiptEndpointsEnforceOwnerBoundary(t *testing.T) {
 	b, st := doReq(http.MethodPost, "/api/v1/sessions/mer-1/reviews/hold/recover", `{"adjudicationId":"adj-1","expectedRevision":1,"targetSha":"abc","currentHeadSha":"abc","evidence":[],"reason":"stale"}`, ownerToken, "", false)
 	assertErrorCode(t, b, st, http.StatusConflict, "REVIEW_CONFLICT")
 }
+
+func TestReviewsControllerSurfacesEvidenceCaptureStateAndBlocked422(t *testing.T) {
+	now := time.Date(2026, 8, 5, 12, 0, 0, 0, time.UTC)
+	svc := &fakeReviewService{
+		triggerErr: fmt.Errorf("%w: git submodule \"private/ao-cloud\" changed", reviewsvc.ErrEvidenceBlocked),
+		list: reviewcore.SessionReviews{
+			Reviews: []reviewcore.PRReviewState{{
+				PRURL:     "https://github.com/acme/app/pull/10",
+				PRNumber:  10,
+				TargetSHA: "abc",
+				Status:    reviewcore.ReviewStateNeedsReview,
+				EvidenceCapture: &domain.ReviewEvidenceCaptureState{
+					SessionID:      "mer-1",
+					PRURL:          "https://github.com/acme/app/pull/10",
+					TargetSHA:      "abc",
+					BaseSHA:        "base",
+					Classification: domain.EvidenceCaptureDeterministic,
+					ReasonCode:     "gitlink_changed",
+					Reason:         "git submodule \"private/ao-cloud\" changed",
+					Blocked:        true,
+					AttemptCount:   1,
+					LastFailedAt:   now,
+					UpdatedAt:      now,
+				},
+			}},
+		},
+	}
+	srv := newReviewTestServer(t, svc)
+
+	body, status, _ := doRequest(t, srv, http.MethodGet, "/api/v1/sessions/mer-1/reviews", "")
+	if status != http.StatusOK {
+		t.Fatalf("GET reviews status = %d body=%s", status, body)
+	}
+	var got controllers.ListReviewsResponse
+	mustJSON(t, body, &got)
+	if len(got.Reviews) != 1 || got.Reviews[0].EvidenceCapture == nil ||
+		!got.Reviews[0].EvidenceCapture.Blocked || got.Reviews[0].EvidenceCapture.ReasonCode != "gitlink_changed" {
+		t.Fatalf("reviews evidenceCapture = %+v", got.Reviews)
+	}
+
+	trigBody, trigStatus, _ := doRequest(t, srv, http.MethodPost, "/api/v1/sessions/mer-1/reviews/trigger", `{}`)
+	assertErrorCode(t, trigBody, trigStatus, http.StatusUnprocessableEntity, "REVIEW_EVIDENCE_BLOCKED")
+}

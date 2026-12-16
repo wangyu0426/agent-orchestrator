@@ -4989,5 +4989,13 @@
 	"shell.deleteCloudProjectTitle": "删除项目",
 	"shell.deleteCloudProjectLead": "这将永久删除 {{name}}",
 	"shell.deleteCloudProjectConfirm": "永久删除",
-	"shell.cloudProjectDeleted": "已永久删除 {{name}}"
+	"shell.cloudProjectDeleted": "已永久删除 {{name}}",
+	"inspector.evidenceBlockedMeta": "#{{number}} · 审查已阻塞：{{reason}}",
+	"inspector.evidenceRetryingMeta": "#{{number}} · 正在重试捕获审查证据",
+	"inspector.review.blocked": "已阻塞",
+	"inspector.review.evidenceBlockedTitle": "PR #{{number}} 审查已阻塞：",
+	"inspector.review.evidenceRetryingTitle": "PR #{{number}} 正在重试捕获审查证据：",
+	"inspector.review.retry": "重试",
+	"inspector.review.retrying": "重试中",
+	"inspector.review.nextRetryAt": "下次重试：{{time}}"
 }

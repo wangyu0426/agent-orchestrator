@@ -7,6 +7,7 @@ package gen
 
 import (
 	"context"
+	"database/sql"
 	"time"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
@@ -122,6 +123,21 @@ func (q *Queries) ClearReviewChatController(ctx context.Context, arg ClearReview
 		return 0, err
 	}
 	return result.RowsAffected()
+}
+
+const clearReviewEvidenceCaptureState = `-- name: ClearReviewEvidenceCaptureState :exec
+DELETE FROM review_evidence_capture_state
+WHERE session_id = ? AND pr_url = ?
+`
+
+type ClearReviewEvidenceCaptureStateParams struct {
+	SessionID string
+	PRURL     string
+}
+
+func (q *Queries) ClearReviewEvidenceCaptureState(ctx context.Context, arg ClearReviewEvidenceCaptureStateParams) error {
+	_, err := q.db.ExecContext(ctx, clearReviewEvidenceCaptureState, arg.SessionID, arg.PRURL)
+	return err
 }
 
 const clearReviewerHandle = `-- name: ClearReviewerHandle :exec
@@ -381,6 +397,37 @@ func (q *Queries) GetReviewBySessionAndHarness(ctx context.Context, arg GetRevie
 	return i, err
 }
 
+const getReviewEvidenceCaptureState = `-- name: GetReviewEvidenceCaptureState :one
+SELECT session_id, pr_url, target_sha, base_sha, classification, reason_code, reason, attempt_count, blocked, next_retry_at, last_failed_at, updated_at
+FROM review_evidence_capture_state
+WHERE session_id = ? AND pr_url = ?
+`
+
+type GetReviewEvidenceCaptureStateParams struct {
+	SessionID string
+	PRURL     string
+}
+
+func (q *Queries) GetReviewEvidenceCaptureState(ctx context.Context, arg GetReviewEvidenceCaptureStateParams) (ReviewEvidenceCaptureState, error) {
+	row := q.db.QueryRowContext(ctx, getReviewEvidenceCaptureState, arg.SessionID, arg.PRURL)
+	var i ReviewEvidenceCaptureState
+	err := row.Scan(
+		&i.SessionID,
+		&i.PRURL,
+		&i.TargetSha,
+		&i.BaseSha,
+		&i.Classification,
+		&i.ReasonCode,
+		&i.Reason,
+		&i.AttemptCount,
+		&i.Blocked,
+		&i.NextRetryAt,
+		&i.LastFailedAt,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
 const getReviewRun = `-- name: GetReviewRun :one
 SELECT id, review_id, session_id, harness, pr_url, target_sha, status, verdict, body, created_at, github_review_id, delivered_at, batch_id, auto_inject_review, trigger_source, completed_at, github_review_state, github_review_author, github_review_commit_sha, github_review_error, github_review_request_fingerprint, github_review_event, github_review_comments, github_review_expected_actor, github_review_pr_author, worker_handoff, review_evidence_json
 FROM review_run WHERE id = ?
@@ -572,6 +619,102 @@ func (q *Queries) InsertReviewRun(ctx context.Context, arg InsertReviewRunParams
 		arg.ReviewEvidenceJson,
 	)
 	return err
+}
+
+const listCurrentHeadEvidenceCaptureStatesBySession = `-- name: ListCurrentHeadEvidenceCaptureStatesBySession :many
+SELECT s.session_id, s.pr_url, s.target_sha, s.base_sha, s.classification, s.reason_code, s.reason, s.attempt_count, s.blocked, s.next_retry_at, s.last_failed_at, s.updated_at
+FROM review_evidence_capture_state s
+JOIN pr ON pr.url = s.pr_url
+WHERE s.session_id = ?
+  AND pr.head_sha != ''
+  AND s.target_sha = pr.head_sha
+  AND s.base_sha = pr.base_sha
+`
+
+func (q *Queries) ListCurrentHeadEvidenceCaptureStatesBySession(ctx context.Context, sessionID string) ([]ReviewEvidenceCaptureState, error) {
+	rows, err := q.db.QueryContext(ctx, listCurrentHeadEvidenceCaptureStatesBySession, sessionID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ReviewEvidenceCaptureState{}
+	for rows.Next() {
+		var i ReviewEvidenceCaptureState
+		if err := rows.Scan(
+			&i.SessionID,
+			&i.PRURL,
+			&i.TargetSha,
+			&i.BaseSha,
+			&i.Classification,
+			&i.ReasonCode,
+			&i.Reason,
+			&i.AttemptCount,
+			&i.Blocked,
+			&i.NextRetryAt,
+			&i.LastFailedAt,
+			&i.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listCurrentHeadEvidenceCaptureStatesBySessions = `-- name: ListCurrentHeadEvidenceCaptureStatesBySessions :many
+WITH wanted_session AS (
+    SELECT CAST(j.value AS TEXT) AS session_id
+    FROM json_each(?) AS j
+)
+SELECT s.session_id, s.pr_url, s.target_sha, s.base_sha, s.classification, s.reason_code, s.reason, s.attempt_count, s.blocked, s.next_retry_at, s.last_failed_at, s.updated_at
+FROM review_evidence_capture_state s
+JOIN pr ON pr.url = s.pr_url
+JOIN wanted_session ON wanted_session.session_id = s.session_id
+WHERE pr.head_sha != ''
+  AND s.target_sha = pr.head_sha
+  AND s.base_sha = pr.base_sha
+`
+
+func (q *Queries) ListCurrentHeadEvidenceCaptureStatesBySessions(ctx context.Context, jsonEach interface{}) ([]ReviewEvidenceCaptureState, error) {
+	rows, err := q.db.QueryContext(ctx, listCurrentHeadEvidenceCaptureStatesBySessions, jsonEach)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ReviewEvidenceCaptureState{}
+	for rows.Next() {
+		var i ReviewEvidenceCaptureState
+		if err := rows.Scan(
+			&i.SessionID,
+			&i.PRURL,
+			&i.TargetSha,
+			&i.BaseSha,
+			&i.Classification,
+			&i.ReasonCode,
+			&i.Reason,
+			&i.AttemptCount,
+			&i.Blocked,
+			&i.NextRetryAt,
+			&i.LastFailedAt,
+			&i.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const listCurrentHeadReviewRunsBySession = `-- name: ListCurrentHeadReviewRunsBySession :many
@@ -1130,6 +1273,49 @@ func (q *Queries) ListReviewDiagnosticRunsBySessionPR(ctx context.Context, arg L
 			&i.TargetSha,
 			&i.Verdict,
 			&i.ReviewEvidenceJson,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listReviewEvidenceCaptureStatesBySession = `-- name: ListReviewEvidenceCaptureStatesBySession :many
+SELECT session_id, pr_url, target_sha, base_sha, classification, reason_code, reason, attempt_count, blocked, next_retry_at, last_failed_at, updated_at
+FROM review_evidence_capture_state
+WHERE session_id = ?
+ORDER BY updated_at DESC, pr_url ASC
+`
+
+func (q *Queries) ListReviewEvidenceCaptureStatesBySession(ctx context.Context, sessionID string) ([]ReviewEvidenceCaptureState, error) {
+	rows, err := q.db.QueryContext(ctx, listReviewEvidenceCaptureStatesBySession, sessionID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ReviewEvidenceCaptureState{}
+	for rows.Next() {
+		var i ReviewEvidenceCaptureState
+		if err := rows.Scan(
+			&i.SessionID,
+			&i.PRURL,
+			&i.TargetSha,
+			&i.BaseSha,
+			&i.Classification,
+			&i.ReasonCode,
+			&i.Reason,
+			&i.AttemptCount,
+			&i.Blocked,
+			&i.NextRetryAt,
+			&i.LastFailedAt,
+			&i.UpdatedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -1781,6 +1967,56 @@ func (q *Queries) UpsertReview(ctx context.Context, arg UpsertReviewParams) erro
 		arg.ControllerError,
 		arg.IsArchived,
 		arg.CreatedAt,
+		arg.UpdatedAt,
+	)
+	return err
+}
+
+const upsertReviewEvidenceCaptureState = `-- name: UpsertReviewEvidenceCaptureState :exec
+INSERT INTO review_evidence_capture_state (
+    session_id, pr_url, target_sha, base_sha, classification, reason_code, reason, attempt_count, blocked, next_retry_at, last_failed_at, updated_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT (session_id, pr_url) DO UPDATE SET
+    target_sha = excluded.target_sha,
+    base_sha = excluded.base_sha,
+    classification = excluded.classification,
+    reason_code = excluded.reason_code,
+    reason = excluded.reason,
+    attempt_count = excluded.attempt_count,
+    blocked = excluded.blocked,
+    next_retry_at = excluded.next_retry_at,
+    last_failed_at = excluded.last_failed_at,
+    updated_at = excluded.updated_at
+`
+
+type UpsertReviewEvidenceCaptureStateParams struct {
+	SessionID      string
+	PRURL          string
+	TargetSha      string
+	BaseSha        string
+	Classification string
+	ReasonCode     string
+	Reason         string
+	AttemptCount   int64
+	Blocked        int64
+	NextRetryAt    sql.NullTime
+	LastFailedAt   time.Time
+	UpdatedAt      time.Time
+}
+
+func (q *Queries) UpsertReviewEvidenceCaptureState(ctx context.Context, arg UpsertReviewEvidenceCaptureStateParams) error {
+	_, err := q.db.ExecContext(ctx, upsertReviewEvidenceCaptureState,
+		arg.SessionID,
+		arg.PRURL,
+		arg.TargetSha,
+		arg.BaseSha,
+		arg.Classification,
+		arg.ReasonCode,
+		arg.Reason,
+		arg.AttemptCount,
+		arg.Blocked,
+		arg.NextRetryAt,
+		arg.LastFailedAt,
 		arg.UpdatedAt,
 	)
 	return err

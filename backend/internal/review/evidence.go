@@ -24,7 +24,82 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/reviewledger"
 )
 
-const reviewEvidenceVersion = 1
+const (
+	reviewEvidenceVersion          = 1
+	gitlinkNestedContentDisclosure = "unchanged_gitlink_nested_content_unavailable"
+)
+
+type gitlinkEvidenceManifest struct {
+	Version  int                            `json:"version"`
+	Gitlinks []domain.ReviewEvidenceGitlink `json:"gitlinks"`
+}
+
+// EvidenceCaptureError classifies an immutable evidence capture failure so
+// callers can distinguish deterministic blockers from transient failures.
+type EvidenceCaptureError struct {
+	Classification domain.EvidenceCaptureClassification
+	Code           string
+	Message        string
+	Err            error
+}
+
+func (e *EvidenceCaptureError) Error() string {
+	if e == nil {
+		return ""
+	}
+	if e.Message != "" {
+		return e.Message
+	}
+	if e.Err != nil {
+		return e.Err.Error()
+	}
+	return "review evidence capture failed"
+}
+
+func (e *EvidenceCaptureError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
+
+func deterministicEvidenceError(code, format string, args ...any) error {
+	return &EvidenceCaptureError{
+		Classification: domain.EvidenceCaptureDeterministic,
+		Code:           code,
+		Message:        fmt.Sprintf(format, args...),
+	}
+}
+
+func transientEvidenceError(code string, err error, format string, args ...any) error {
+	return &EvidenceCaptureError{
+		Classification: domain.EvidenceCaptureTransient,
+		Code:           code,
+		Message:        fmt.Sprintf(format, args...),
+		Err:            err,
+	}
+}
+
+// ClassifyEvidenceCaptureError returns the durable classification, reason code,
+// and user-facing message for an evidence capture failure.
+func ClassifyEvidenceCaptureError(err error) (domain.EvidenceCaptureClassification, string, string) {
+	if err == nil {
+		return "", "", ""
+	}
+	var captureErr *EvidenceCaptureError
+	if errors.As(err, &captureErr) && captureErr != nil {
+		classification := captureErr.Classification
+		if classification != domain.EvidenceCaptureDeterministic && classification != domain.EvidenceCaptureTransient {
+			classification = domain.EvidenceCaptureTransient
+		}
+		code := captureErr.Code
+		if code == "" {
+			code = "evidence_capture_failed"
+		}
+		return classification, code, err.Error()
+	}
+	return domain.EvidenceCaptureTransient, "evidence_capture_failed", err.Error()
+}
 
 type impactEvidenceManifest struct {
 	ImpactDigest       string `json:"impactDigest"`
@@ -57,14 +132,14 @@ func NewGitReviewEvidenceStore(dataDir string) *GitReviewEvidenceStore {
 // asynchronous reviewer can run.
 func (s *GitReviewEvidenceStore) Capture(ctx context.Context, request EvidenceRequest) (domain.ReviewEvidencePlan, error) {
 	if strings.TrimSpace(s.root) == "" || strings.TrimSpace(request.RunID) == "" || strings.TrimSpace(request.RunPRURL) == "" || strings.TrimSpace(request.WorkspaceRoot) == "" {
-		return domain.ReviewEvidencePlan{}, errors.New("review evidence: store, run id, run PR URL and workspace root are required")
+		return domain.ReviewEvidencePlan{}, deterministicEvidenceError("invalid_request", "review evidence: store, run id, run PR URL and workspace root are required")
 	}
 	pr, err := reviewPRIdentity(request)
 	if err != nil {
-		return domain.ReviewEvidencePlan{}, err
+		return domain.ReviewEvidencePlan{}, deterministicEvidenceError("invalid_pr_identity", "%s", err.Error())
 	}
 	if !validGitOID(request.BaseSHA) || !validGitOID(request.TargetSHA) {
-		return domain.ReviewEvidencePlan{}, errors.New("review evidence: base and target must be full Git object ids")
+		return domain.ReviewEvidencePlan{}, deterministicEvidenceError("invalid_git_oid", "review evidence: base and target must be full Git object ids")
 	}
 	repoRoot, workspaceRepositoryPath, err := resolveReviewRepository(ctx, request, pr)
 	if err != nil {
@@ -72,19 +147,35 @@ func (s *GitReviewEvidenceStore) Capture(ctx context.Context, request EvidenceRe
 	}
 	baseSHA, err := gitText(ctx, repoRoot, "rev-parse", "--verify", request.BaseSHA+"^{commit}")
 	if err != nil || !strings.EqualFold(baseSHA, request.BaseSHA) {
-		return domain.ReviewEvidencePlan{}, fmt.Errorf("review evidence: pinned base object %q is unavailable in repository %s", request.BaseSHA, pr.Repository)
+		return domain.ReviewEvidencePlan{}, transientEvidenceError("pinned_object_unavailable", err, "review evidence: pinned base object %q is unavailable in repository %s", request.BaseSHA, pr.Repository)
 	}
 	targetSHA, err := gitText(ctx, repoRoot, "rev-parse", "--verify", request.TargetSHA+"^{commit}")
 	if err != nil || !strings.EqualFold(targetSHA, request.TargetSHA) {
-		return domain.ReviewEvidencePlan{}, fmt.Errorf("review evidence: pinned target object %q is unavailable in repository %s", request.TargetSHA, pr.Repository)
+		return domain.ReviewEvidencePlan{}, transientEvidenceError("pinned_object_unavailable", err, "review evidence: pinned target object %q is unavailable in repository %s", request.TargetSHA, pr.Repository)
 	}
 	targetTreeSHA, err := gitText(ctx, repoRoot, "rev-parse", "--verify", targetSHA+"^{tree}")
 	if err != nil || !validGitOID(targetTreeSHA) {
-		return domain.ReviewEvidencePlan{}, fmt.Errorf("review evidence: target tree for %q is unavailable", request.TargetSHA)
+		return domain.ReviewEvidencePlan{}, transientEvidenceError("pinned_object_unavailable", err, "review evidence: target tree for %q is unavailable", request.TargetSHA)
 	}
 	mergeBaseSHA, err := gitText(ctx, repoRoot, "merge-base", baseSHA, targetSHA)
 	if err != nil || !validGitOID(mergeBaseSHA) {
-		return domain.ReviewEvidencePlan{}, fmt.Errorf("review evidence: no immutable merge base is available for base %s and target %s", request.BaseSHA, request.TargetSHA)
+		return domain.ReviewEvidencePlan{}, classifyMergeBaseError(ctx, repoRoot, request.BaseSHA, request.TargetSHA, err)
+	}
+	mergeBaseTreeSHA, err := gitText(ctx, repoRoot, "rev-parse", "--verify", mergeBaseSHA+"^{tree}")
+	if err != nil || !validGitOID(mergeBaseTreeSHA) {
+		return domain.ReviewEvidencePlan{}, transientEvidenceError("pinned_object_unavailable", err, "review evidence: merge-base tree for %q is unavailable", mergeBaseSHA)
+	}
+	baseTreeMeta, err := inspectGitTreeGitlinks(ctx, repoRoot, mergeBaseTreeSHA)
+	if err != nil {
+		return domain.ReviewEvidencePlan{}, err
+	}
+	targetTreeMeta, err := inspectGitTreeGitlinks(ctx, repoRoot, targetTreeSHA)
+	if err != nil {
+		return domain.ReviewEvidencePlan{}, err
+	}
+	unchangedGitlinks, err := comparePinnedGitlinksAndModules(baseTreeMeta, targetTreeMeta)
+	if err != nil {
+		return domain.ReviewEvidencePlan{}, err
 	}
 	if err := os.MkdirAll(s.root, 0o700); err != nil {
 		return domain.ReviewEvidencePlan{}, fmt.Errorf("create review evidence root: %w", err)
@@ -96,7 +187,7 @@ func (s *GitReviewEvidenceStore) Capture(ctx context.Context, request EvidenceRe
 	defer func() { _ = os.RemoveAll(stage) }()
 
 	snapshotPath := filepath.Join(stage, "snapshot")
-	if err := materializeGitTree(ctx, repoRoot, targetTreeSHA, snapshotPath); err != nil {
+	if err := materializeGitTree(ctx, repoRoot, targetTreeSHA, snapshotPath, targetTreeMeta.gitlinks); err != nil {
 		return domain.ReviewEvidencePlan{}, fmt.Errorf("materialize pinned review tree: %w", err)
 	}
 
@@ -113,6 +204,21 @@ func (s *GitReviewEvidenceStore) Capture(ctx context.Context, request EvidenceRe
 	patchBytes := patch.Bytes()
 	if err := os.WriteFile(patchPath, patchBytes, 0o600); err != nil {
 		return domain.ReviewEvidencePlan{}, fmt.Errorf("write pinned review diff: %w", err)
+	}
+
+	var gitlinksSHA256 string
+	if len(unchangedGitlinks) > 0 {
+		gitlinksEncoded, err := json.Marshal(gitlinkEvidenceManifest{
+			Version:  reviewEvidenceVersion,
+			Gitlinks: unchangedGitlinks,
+		})
+		if err != nil {
+			return domain.ReviewEvidencePlan{}, fmt.Errorf("encode review gitlink manifest: %w", err)
+		}
+		if err := os.WriteFile(filepath.Join(stage, "gitlinks.json"), gitlinksEncoded, 0o600); err != nil {
+			return domain.ReviewEvidencePlan{}, fmt.Errorf("write review gitlink manifest: %w", err)
+		}
+		gitlinksSHA256 = digestHex(gitlinksEncoded)
 	}
 
 	snapshotSHA256, err := hashReviewTree(snapshotPath)
@@ -145,6 +251,7 @@ func (s *GitReviewEvidenceStore) Capture(ctx context.Context, request EvidenceRe
 		ArchiveSHA256:           archiveSHA256,
 		SnapshotSHA256:          snapshotSHA256,
 		PatchSHA256:             digestHex(patchBytes),
+		GitlinksSHA256:          gitlinksSHA256,
 	}
 	plan.EvidenceID, err = reviewEvidenceID(plan)
 	if err != nil {
@@ -209,10 +316,14 @@ func (s *GitReviewEvidenceStore) Resolve(ctx context.Context, plan domain.Review
 	if err != nil || snapshotSHA256 != plan.SnapshotSHA256 {
 		return EvidenceView{}, errors.New("review evidence: isolated source tree is missing or has changed")
 	}
+	gitlinks, err := verifyGitlinkManifest(directory, snapshotPath, plan.GitlinksSHA256)
+	if err != nil {
+		return EvidenceView{}, err
+	}
 	if err := checkReviewEvidenceReadOnly(directory); err != nil {
 		return EvidenceView{}, err
 	}
-	return EvidenceView{WorkspacePath: snapshotPath, PatchPath: patchPath}, nil
+	return EvidenceView{WorkspacePath: snapshotPath, PatchPath: patchPath, Gitlinks: gitlinks}, nil
 }
 
 // IsAncestor checks commit reachability in the registered repository that
@@ -292,6 +403,9 @@ func (s *GitReviewEvidenceStore) BuildImpactPlan(ctx context.Context, workspaceR
 		!strings.EqualFold(currentPlan.Repository, baselinePlan.Repository) || !strings.EqualFold(currentPlan.HeadRepository, baselinePlan.HeadRepository) {
 		return domain.ReviewImpactPlan{}, "source_repository_changed", nil
 	}
+	if currentPlan.GitlinksSHA256 != baselinePlan.GitlinksSHA256 {
+		return domain.ReviewImpactPlan{}, "gitlinks_changed", nil
+	}
 	repository, err := reviewRepositoryRoot(ctx, workspaceRoot, currentPlan)
 	if err != nil {
 		//nolint:nilerr // The caller records this reason and uses the existing full-input path.
@@ -320,6 +434,11 @@ func (s *GitReviewEvidenceStore) BuildImpactPlan(ctx context.Context, workspaceR
 	if err != nil {
 		//nolint:nilerr // The caller records this reason and uses the existing full-input path.
 		return domain.ReviewImpactPlan{}, "baseline_coverage_untrusted", nil
+	}
+	for _, changedPath := range changedPaths {
+		if pathTargetsGitlink(changedPath, currentView.Gitlinks) || pathTargetsGitlink(changedPath, baselineView.Gitlinks) {
+			return domain.ReviewImpactPlan{}, "gitlink_change", nil
+		}
 	}
 	selection, reason := selectImpactScope(currentView.WorkspacePath, baselineView.WorkspacePath, changedPaths, ledger)
 	if reason != "" {
@@ -679,18 +798,34 @@ func reviewPRIdentity(request EvidenceRequest) (domain.ChangeRequestReference, e
 	return ref, nil
 }
 
+func classifyMergeBaseError(ctx context.Context, repoRoot, baseSHA, targetSHA string, err error) error {
+	if ctx.Err() != nil {
+		return transientEvidenceError("context_cancelled", ctx.Err(), "review evidence: merge-base check interrupted for base %s and target %s: %v", baseSHA, targetSHA, ctx.Err())
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
+		shallow, shallowErr := gitText(ctx, repoRoot, "rev-parse", "--is-shallow-repository")
+		if shallowErr != nil || strings.EqualFold(strings.TrimSpace(shallow), "true") {
+			return transientEvidenceError("merge_base_unavailable", err, "review evidence: merge base for base %s and target %s is unavailable in incomplete or shallow history", baseSHA, targetSHA)
+		}
+		return deterministicEvidenceError("merge_base_unavailable", "review evidence: no immutable merge base is available for base %s and target %s", baseSHA, targetSHA)
+	}
+	return transientEvidenceError("merge_base_unavailable", err, "review evidence: merge base for base %s and target %s is temporarily unavailable", baseSHA, targetSHA)
+}
+
 func resolveReviewRepository(ctx context.Context, request EvidenceRequest, pr domain.ChangeRequestReference) (string, string, error) {
 	if len(request.Repositories) == 0 {
-		return "", "", errors.New("review evidence: no registered repository candidates are available")
+		return "", "", deterministicEvidenceError("repository_mismatch", "review evidence: no registered repository candidates are available")
 	}
 	root, err := filepath.Abs(request.WorkspaceRoot)
 	if err != nil {
-		return "", "", fmt.Errorf("review evidence: resolve workspace root: %w", err)
+		return "", "", transientEvidenceError("repository_unavailable", err, "review evidence: resolve workspace root: %v", err)
 	}
 	var matches []struct{ root, relativePath string }
+	var unavailableErr error
 	for _, candidate := range request.Repositories {
 		if err := ctx.Err(); err != nil {
-			return "", "", err
+			return "", "", transientEvidenceError("context_cancelled", err, "%s", err.Error())
 		}
 		relativePath := strings.ReplaceAll(filepath.Clean(filepath.FromSlash(candidate.RelativePath)), string(filepath.Separator), "/")
 		if candidate.RelativePath == "" || relativePath == "." {
@@ -706,10 +841,20 @@ func resolveReviewRepository(ctx context.Context, request EvidenceRequest, pr do
 		}
 		actualRoot, rootErr := gitText(ctx, candidatePath, "rev-parse", "--show-toplevel")
 		if rootErr != nil {
-			continue // non-repository children and unavailable worktrees are not candidates
+			if ctx.Err() != nil {
+				return "", "", transientEvidenceError("context_cancelled", ctx.Err(), "%s", ctx.Err().Error())
+			}
+			// Unavailable worktrees or temporary Git failures do not prove an identity mismatch.
+			if unavailableErr == nil {
+				unavailableErr = rootErr
+			}
+			continue
 		}
 		actualRoot, rootErr = filepath.Abs(actualRoot)
 		if rootErr != nil {
+			if unavailableErr == nil {
+				unavailableErr = rootErr
+			}
 			continue
 		}
 		if resolved, resolveErr := filepath.EvalSymlinks(actualRoot); resolveErr == nil {
@@ -720,10 +865,19 @@ func resolveReviewRepository(ctx context.Context, request EvidenceRequest, pr do
 			expectedRoot = resolved
 		}
 		if !sameReviewPath(actualRoot, expectedRoot) {
+			if unavailableErr == nil {
+				unavailableErr = fmt.Errorf("repository root %q does not match expected %q", actualRoot, expectedRoot)
+			}
 			continue
 		}
 		remotes, remoteErr := gitRepositoryIdentities(ctx, actualRoot)
 		if remoteErr != nil {
+			if ctx.Err() != nil {
+				return "", "", transientEvidenceError("context_cancelled", ctx.Err(), "%s", ctx.Err().Error())
+			}
+			if unavailableErr == nil {
+				unavailableErr = remoteErr
+			}
 			continue
 		}
 		if candidate.OriginURL != "" {
@@ -739,11 +893,14 @@ func resolveReviewRepository(ctx context.Context, request EvidenceRequest, pr do
 	}
 	switch len(matches) {
 	case 0:
-		return "", "", fmt.Errorf("review evidence: tracked repository %s is unavailable or does not match registered workspace remotes", pr.Repository)
+		if unavailableErr != nil {
+			return "", "", transientEvidenceError("repository_unavailable", unavailableErr, "review evidence: tracked repository %s is unavailable (%v)", pr.Repository, unavailableErr)
+		}
+		return "", "", deterministicEvidenceError("repository_mismatch", "review evidence: tracked repository %s does not match registered workspace remotes", pr.Repository)
 	case 1:
 		return matches[0].root, matches[0].relativePath, nil
 	default:
-		return "", "", fmt.Errorf("review evidence: repository %s matches multiple workspace repositories", pr.Repository)
+		return "", "", deterministicEvidenceError("repository_mismatch", "review evidence: repository %s matches multiple workspace repositories", pr.Repository)
 	}
 }
 
@@ -842,7 +999,229 @@ func validGitOID(value string) bool {
 	return err == nil && len(decoded)*2 == len(value)
 }
 
-func materializeGitTree(ctx context.Context, repoRoot, treeOID, destination string) error {
+type treeBlobEntry struct {
+	Mode string
+	OID  string
+}
+
+type inspectedGitTree struct {
+	gitlinks   map[string]domain.ReviewEvidenceGitlink
+	gitmodules *treeBlobEntry
+}
+
+func inspectGitTreeGitlinks(ctx context.Context, repoRoot, treeOID string) (inspectedGitTree, error) {
+	entries, err := gitOutput(ctx, repoRoot, "ls-tree", "-r", "-z", "--full-tree", treeOID)
+	if err != nil {
+		return inspectedGitTree{}, transientEvidenceError("pinned_object_unavailable", err, "review evidence: inspect Git tree %s: %v", treeOID, err)
+	}
+	out := inspectedGitTree{
+		gitlinks: make(map[string]domain.ReviewEvidenceGitlink),
+	}
+	nonGitlinks := make([]string, 0)
+	for _, record := range bytes.Split(entries, []byte{0}) {
+		if len(record) == 0 {
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			return inspectedGitTree{}, err
+		}
+		separator := bytes.IndexByte(record, '\t')
+		if separator < 0 {
+			return inspectedGitTree{}, deterministicEvidenceError("unsafe_tree_entry", "invalid git tree entry")
+		}
+		metadata := strings.Fields(string(record[:separator]))
+		if len(metadata) != 3 {
+			return inspectedGitTree{}, deterministicEvidenceError("unsafe_tree_entry", "invalid git tree entry metadata")
+		}
+		mode, objectType, oid := metadata[0], metadata[1], metadata[2]
+		name := string(record[separator+1:])
+		if !safeReviewTreePath(name) {
+			return inspectedGitTree{}, deterministicEvidenceError("unsafe_tree_entry", "unsafe path in Git tree: %q", name)
+		}
+		if !validGitOID(oid) {
+			return inspectedGitTree{}, deterministicEvidenceError("unsafe_tree_entry", "invalid object id in Git tree entry %q", name)
+		}
+		normalizedOID := strings.ToLower(oid)
+		if mode == "160000" || objectType == "commit" {
+			if mode != "160000" || objectType != "commit" {
+				return inspectedGitTree{}, deterministicEvidenceError("gitlink_malformed", "git tree entry %q has mismatched gitlink mode %s and type %s", name, mode, objectType)
+			}
+			if _, exists := out.gitlinks[name]; exists {
+				return inspectedGitTree{}, deterministicEvidenceError("gitlink_malformed", "duplicate gitlink entry %q in Git tree", name)
+			}
+			out.gitlinks[name] = domain.ReviewEvidenceGitlink{
+				Path:            name,
+				Mode:            "160000",
+				ObjectType:      "commit",
+				OID:             normalizedOID,
+				ContentCaptured: false,
+				Disclosure:      gitlinkNestedContentDisclosure,
+			}
+			continue
+		}
+		if objectType != "blob" || (mode != "100644" && mode != "100755" && mode != "120000") {
+			return inspectedGitTree{}, deterministicEvidenceError("unsafe_tree_entry", "unsupported Git tree entry mode %s type %s for %q", mode, objectType, name)
+		}
+		if name == ".gitmodules" {
+			if mode == "120000" {
+				return inspectedGitTree{}, deterministicEvidenceError("gitmodules_invalid", "%q cannot be a symlink in pinned review evidence", name)
+			}
+			out.gitmodules = &treeBlobEntry{Mode: mode, OID: normalizedOID}
+		}
+		nonGitlinks = append(nonGitlinks, name)
+	}
+	if len(out.gitlinks) > 0 {
+		gitlinkPaths := make([]string, 0, len(out.gitlinks))
+		for path := range out.gitlinks {
+			gitlinkPaths = append(gitlinkPaths, path)
+		}
+		sort.Strings(gitlinkPaths)
+		for i := 1; i < len(gitlinkPaths); i++ {
+			if strings.HasPrefix(gitlinkPaths[i], gitlinkPaths[i-1]+"/") {
+				return inspectedGitTree{}, deterministicEvidenceError("gitlink_malformed", "nested gitlink %q inside %q is unsupported", gitlinkPaths[i], gitlinkPaths[i-1])
+			}
+		}
+		for _, candidate := range nonGitlinks {
+			for _, gitlinkPath := range gitlinkPaths {
+				if candidate == gitlinkPath || strings.HasPrefix(candidate, gitlinkPath+"/") {
+					return inspectedGitTree{}, deterministicEvidenceError("gitlink_malformed", "tree entry %q conflicts with gitlink %q", candidate, gitlinkPath)
+				}
+			}
+		}
+	}
+	return out, nil
+}
+
+func comparePinnedGitlinksAndModules(baseTree, targetTree inspectedGitTree) ([]domain.ReviewEvidenceGitlink, error) {
+	switch {
+	case baseTree.gitmodules == nil && targetTree.gitmodules != nil:
+		return nil, deterministicEvidenceError("gitmodules_modified", "\".gitmodules\" was added between pinned base and head trees; submodule configuration changes cannot be verified without authorized submodule evidence")
+	case baseTree.gitmodules != nil && targetTree.gitmodules == nil:
+		return nil, deterministicEvidenceError("gitmodules_modified", "\".gitmodules\" was removed between pinned base and head trees; submodule configuration changes cannot be verified without authorized submodule evidence")
+	case baseTree.gitmodules != nil && targetTree.gitmodules != nil:
+		if baseTree.gitmodules.Mode != targetTree.gitmodules.Mode || baseTree.gitmodules.OID != targetTree.gitmodules.OID {
+			return nil, deterministicEvidenceError("gitmodules_modified", "\".gitmodules\" was modified between pinned base and head trees; submodule configuration changes cannot be verified without authorized submodule evidence")
+		}
+	}
+
+	allPaths := make(map[string]struct{}, len(baseTree.gitlinks)+len(targetTree.gitlinks))
+	for name := range baseTree.gitlinks {
+		allPaths[name] = struct{}{}
+	}
+	for name := range targetTree.gitlinks {
+		allPaths[name] = struct{}{}
+	}
+	sortedPaths := make([]string, 0, len(allPaths))
+	for name := range allPaths {
+		sortedPaths = append(sortedPaths, name)
+	}
+	sort.Strings(sortedPaths)
+
+	unchanged := make([]domain.ReviewEvidenceGitlink, 0, len(sortedPaths))
+	for _, name := range sortedPaths {
+		baseEntry, inBase := baseTree.gitlinks[name]
+		targetEntry, inTarget := targetTree.gitlinks[name]
+		switch {
+		case !inBase && inTarget:
+			return nil, deterministicEvidenceError("gitlink_added", "git submodule %q (%s) was added between pinned base and head trees; nested submodule contents cannot be captured or verified without authorized submodule evidence", name, targetEntry.OID)
+		case inBase && !inTarget:
+			return nil, deterministicEvidenceError("gitlink_deleted", "git submodule %q (%s) was removed or moved between pinned base and head trees; submodule changes cannot be verified as opaque unchanged gitlinks", name, baseEntry.OID)
+		case baseEntry.OID != targetEntry.OID:
+			return nil, deterministicEvidenceError("gitlink_changed", "git submodule %q changed from %s to %s; nested submodule contents cannot be captured or verified without authorized submodule evidence", name, baseEntry.OID, targetEntry.OID)
+		default:
+			unchanged = append(unchanged, targetEntry)
+		}
+	}
+	return unchanged, nil
+}
+
+func verifyGitlinkManifest(directory, snapshotPath, expectedSHA256 string) ([]domain.ReviewEvidenceGitlink, error) {
+	manifestPath := filepath.Join(directory, "gitlinks.json")
+	if expectedSHA256 == "" {
+		if _, err := os.Lstat(manifestPath); !errors.Is(err, os.ErrNotExist) {
+			return nil, errors.New("review evidence: unexpected gitlinks manifest")
+		}
+		return nil, nil
+	}
+	if !validSHA256Hex(expectedSHA256) {
+		return nil, errors.New("review evidence: persisted gitlinks digest is invalid")
+	}
+	raw, err := os.ReadFile(manifestPath)
+	if err != nil {
+		return nil, fmt.Errorf("review evidence: read gitlinks manifest: %w", err)
+	}
+	if digestHex(raw) != expectedSHA256 {
+		return nil, errors.New("review evidence: gitlinks manifest is missing or has changed")
+	}
+	var manifest gitlinkEvidenceManifest
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&manifest); err != nil {
+		return nil, errors.New("review evidence: gitlinks manifest is invalid")
+	}
+	if err := decoder.Decode(new(any)); err != io.EOF {
+		return nil, errors.New("review evidence: gitlinks manifest contains trailing data")
+	}
+	if manifest.Version != reviewEvidenceVersion || len(manifest.Gitlinks) == 0 {
+		return nil, errors.New("review evidence: gitlinks manifest is incomplete or unsupported")
+	}
+	for i, g := range manifest.Gitlinks {
+		if !safeReviewTreePath(g.Path) || (i > 0 && manifest.Gitlinks[i-1].Path >= g.Path) {
+			return nil, errors.New("review evidence: gitlinks manifest paths are invalid or unsorted")
+		}
+		if g.Mode != "160000" || g.ObjectType != "commit" || !validGitOID(g.OID) || g.OID != strings.ToLower(g.OID) {
+			return nil, errors.New("review evidence: gitlinks manifest contains an invalid entry")
+		}
+		if g.ContentCaptured || g.Disclosure != gitlinkNestedContentDisclosure {
+			return nil, errors.New("review evidence: gitlinks manifest disclosure is invalid")
+		}
+		if i > 0 && strings.HasPrefix(g.Path, manifest.Gitlinks[i-1].Path+"/") {
+			return nil, errors.New("review evidence: gitlinks manifest contains nested gitlinks")
+		}
+		if _, err := os.Lstat(filepath.Join(snapshotPath, filepath.FromSlash(g.Path))); !errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("review evidence: isolated source tree unexpectedly contains gitlink path %q", g.Path)
+		}
+	}
+	if err := filepath.WalkDir(snapshotPath, func(full string, entry fs.DirEntry, walkErr error) error {
+		if walkErr != nil || full == snapshotPath {
+			return walkErr
+		}
+		rel, err := filepath.Rel(snapshotPath, full)
+		if err != nil {
+			return err
+		}
+		if pathTargetsGitlink(filepath.ToSlash(rel), manifest.Gitlinks) {
+			return fmt.Errorf("review evidence: isolated source tree contains unverified path inside gitlink %q", filepath.ToSlash(rel))
+		}
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	return manifest.Gitlinks, nil
+}
+
+func pathTargetsGitlink(candidate string, gitlinks []domain.ReviewEvidenceGitlink) bool {
+	if candidate == "" || len(gitlinks) == 0 {
+		return false
+	}
+	cleaned := path.Clean(strings.TrimPrefix(filepath.ToSlash(candidate), "/"))
+	for _, g := range gitlinks {
+		if cleaned == g.Path || strings.HasPrefix(cleaned, g.Path+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+func validSHA256Hex(value string) bool {
+	if len(value) != 64 || strings.ToLower(value) != value {
+		return false
+	}
+	_, err := hex.DecodeString(value)
+	return err == nil
+}
+
+func materializeGitTree(ctx context.Context, repoRoot, treeOID, destination string, allowedGitlinks map[string]domain.ReviewEvidenceGitlink) error {
 	if err := os.Mkdir(destination, 0o700); err != nil {
 		return err
 	}
@@ -859,25 +1238,29 @@ func materializeGitTree(ctx context.Context, repoRoot, treeOID, destination stri
 		}
 		separator := bytes.IndexByte(record, '\t')
 		if separator < 0 {
-			return errors.New("invalid git tree entry")
+			return deterministicEvidenceError("unsafe_tree_entry", "invalid git tree entry")
 		}
 		metadata := strings.Fields(string(record[:separator]))
 		if len(metadata) != 3 {
-			return errors.New("invalid git tree entry metadata")
+			return deterministicEvidenceError("unsafe_tree_entry", "invalid git tree entry metadata")
 		}
 		mode, objectType, oid := metadata[0], metadata[1], metadata[2]
 		name := string(record[separator+1:])
 		if !safeReviewTreePath(name) {
-			return fmt.Errorf("unsafe path in Git tree: %q", name)
+			return deterministicEvidenceError("unsafe_tree_entry", "unsafe path in Git tree: %q", name)
 		}
 		if !validGitOID(oid) {
-			return fmt.Errorf("invalid object id in Git tree entry %q", name)
+			return deterministicEvidenceError("unsafe_tree_entry", "invalid object id in Git tree entry %q", name)
 		}
 		if mode == "160000" || objectType == "commit" {
-			return fmt.Errorf("git submodule %q cannot be materialized from this repository; review evidence is unavailable", name)
+			expected, ok := allowedGitlinks[name]
+			if mode != "160000" || objectType != "commit" || !ok || !strings.EqualFold(oid, expected.OID) {
+				return deterministicEvidenceError("gitlink_unverified", "git submodule %q cannot be materialized from this repository; review evidence is unavailable", name)
+			}
+			continue
 		}
 		if objectType != "blob" || (mode != "100644" && mode != "100755" && mode != "120000") {
-			return fmt.Errorf("unsupported Git tree entry mode %s type %s for %q", mode, objectType, name)
+			return deterministicEvidenceError("unsafe_tree_entry", "unsupported Git tree entry mode %s type %s for %q", mode, objectType, name)
 		}
 		blob, err := gitOutput(ctx, repoRoot, "cat-file", "blob", oid)
 		if err != nil {
@@ -885,7 +1268,7 @@ func materializeGitTree(ctx context.Context, repoRoot, treeOID, destination stri
 		}
 		full := filepath.Join(destination, filepath.FromSlash(name))
 		if !pathWithin(destination, full) {
-			return fmt.Errorf("unsafe path in Git tree: %q", name)
+			return deterministicEvidenceError("unsafe_tree_entry", "unsafe path in Git tree: %q", name)
 		}
 		if err := os.MkdirAll(filepath.Dir(full), 0o700); err != nil {
 			return err
@@ -893,7 +1276,7 @@ func materializeGitTree(ctx context.Context, repoRoot, treeOID, destination stri
 		if mode == "120000" {
 			linkTarget := string(blob)
 			if !safeReviewSymlinkTarget(name, linkTarget) {
-				return fmt.Errorf("unsafe symlink target in Git tree entry %q", name)
+				return deterministicEvidenceError("unsafe_tree_entry", "unsafe symlink target in Git tree entry %q", name)
 			}
 			if err := os.Symlink(linkTarget, full); err != nil {
 				return err

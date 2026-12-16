@@ -159,6 +159,13 @@ func reviewQueueText(spec LaunchSpec) string {
 		fmt.Fprintf(&b, "* %d. %s (repository %s/%s, source repository %s, workspace repository %s, PR %d, base %s, merge base %s, head commit %s, tree %s, evidence %s, run %s; source snapshot %s; pinned diff %s)\n",
 			i+1, task.PRURL, plan.Host, plan.Repository, plan.HeadRepository, plan.WorkspaceRepositoryPath, plan.PRNumber, plan.BaseSHA, plan.MergeBaseSHA, task.TargetSHA,
 			plan.TargetTreeSHA, plan.EvidenceID, task.RunID, task.SnapshotPath, task.PatchPath)
+		if len(task.Gitlinks) > 0 {
+			gitlinksText := make([]string, 0, len(task.Gitlinks))
+			for _, g := range task.Gitlinks {
+				gitlinksText = append(gitlinksText, fmt.Sprintf("%s (mode %s, %s %s)", g.Path, g.Mode, g.ObjectType, g.OID))
+			}
+			fmt.Fprintf(&b, "  Opaque unchanged gitlinks (nested submodule contents are unavailable and not captured in the snapshot; never represent them as reviewed files; if required by a clause, report incomplete/gap coverage): %s.\n", strings.Join(gitlinksText, ", "))
+		}
 		if task.ReviewPlan != nil {
 			reviewPlan := task.ReviewPlan
 			fmt.Fprintf(&b, "  AO review plan: mode %s; fallback reason %s; baseline run %s at %s; policy hash %s; coverage outcome %s.\n",

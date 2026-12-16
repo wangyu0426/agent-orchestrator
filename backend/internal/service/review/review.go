@@ -45,6 +45,7 @@ var (
 	ErrReviewAlreadyRunning   = reviewcore.ErrReviewAlreadyRunning
 	ErrHeadAlreadyReviewed    = reviewcore.ErrHeadAlreadyReviewed
 	ErrPROwnedElsewhere       = reviewcore.ErrPROwnedElsewhere
+	ErrEvidenceBlocked        = reviewcore.ErrEvidenceBlocked
 	ErrAgentBinaryNotFound    = ports.ErrAgentBinaryNotFound
 )
 
@@ -59,6 +60,8 @@ func reviewErrorKind(err error) string {
 	// *apierr.Error) would collapse every trigger failure to "internal" and the
 	// field could never say why a trigger failed. Classify the sentinels first.
 	switch {
+	case errors.Is(err, reviewcore.ErrEvidenceBlocked):
+		return "evidence_blocked"
 	case errors.Is(err, reviewcore.ErrInvalid):
 		return "invalid"
 	case errors.Is(err, reviewcore.ErrNotFound):
@@ -900,6 +903,15 @@ func (s *Service) triggerWithOptions(
 	createdOrRestarted := result.Created || len(result.CreatedRuns) > 0
 	if !createdOrRestarted {
 		return result, nil
+	}
+	if len(result.EvidenceErrors) > 0 {
+		for prURL, captureErr := range result.EvidenceErrors {
+			s.emit(ctx, "ao.reviews.trigger_failed", workerID, map[string]any{
+				"error_kind": reviewErrorKind(captureErr),
+				"trigger":    string(source),
+				"pr_url":     prURL,
+			})
+		}
 	}
 	triggeredPayload["created_runs"] = len(result.CreatedRuns)
 	s.emit(ctx, "ao.reviews.triggered", workerID, triggeredPayload)

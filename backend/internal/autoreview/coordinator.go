@@ -58,6 +58,12 @@ type OptionsTrigger interface {
 	TriggerAutoWithOptions(context.Context, domain.SessionID, reviewcore.TriggerOptions) (reviewcore.TriggerResult, error)
 }
 
+// EvidenceCaptureStateReader reads persisted evidence-capture blockers and
+// retry backoff deadlines so auto-review avoids hot-looping.
+type EvidenceCaptureStateReader interface {
+	ListReviewEvidenceCaptureStatesBySession(context.Context, domain.SessionID) ([]domain.ReviewEvidenceCaptureState, error)
+}
+
 // Result describes whether an evaluation started a review and why it skipped
 // or triggered.
 type Result struct {
@@ -84,6 +90,7 @@ type Coordinator struct {
 	deferMu         sync.Mutex
 	deferredUntil   map[domain.SessionID]time.Time
 	lastDeferralSig map[domain.SessionID]string
+	lastEvidenceSig map[domain.SessionID]string
 }
 
 // Config customizes coordinator timing, logging, and optional reviewer quota failover.
@@ -113,6 +120,7 @@ func New(store Store, reviews Trigger, cfg Config) *Coordinator {
 		projectDefaults: cfg.ProjectDefaults,
 		deferredUntil:   make(map[domain.SessionID]time.Time),
 		lastDeferralSig: make(map[domain.SessionID]string),
+		lastEvidenceSig: make(map[domain.SessionID]string),
 	}
 	if c.clock == nil {
 		c.clock = time.Now
@@ -161,13 +169,24 @@ func (c *Coordinator) EvaluateSession(ctx context.Context, id domain.SessionID) 
 	if err != nil {
 		return Result{}, err
 	}
+	var evidenceStates []domain.ReviewEvidenceCaptureState
+	if er, ok := c.store.(EvidenceCaptureStateReader); ok {
+		evidenceStates, err = er.ListReviewEvidenceCaptureStatesBySession(ctx, id)
+		if err != nil {
+			return Result{}, err
+		}
+	}
+	if allBlocked, evResult := allNeedsReviewBlockedByEvidence(prs, runs, evidenceStates, now); allBlocked {
+		c.logEvidenceBlockDecision(id, evResult)
+		return evResult, nil
+	}
 	harness := effectiveReviewerHarnessWithDefaults(session, project.Config, c.projectDefaults)
 	var selectedRoute *workerquota.Target
 	if c.quota != nil && session.ReviewerHarness == "" {
 		// Always evaluate current routes and fresh quota evidence so positive
 		// quota recovery or newly configured fallbacks can wake a deferred HEAD.
 		deferredRetryAt, hasActiveDeferral := c.activeDeferral(ctx, id, prs, now)
-		decision := c.selectReviewerRoute(ctx, id, project, harness, prs, runs, now, hasActiveDeferral)
+		decision := c.selectReviewerRoute(ctx, id, project, harness, prs, runs, evidenceStates, now, hasActiveDeferral)
 		if decision.reason != "" {
 			if decision.reason == "reviewer_quota_deferred" {
 				c.persistDeferrals(ctx, id, prs, decision.retryAt, decision.reason, now)
@@ -278,6 +297,13 @@ func (c *Coordinator) EvaluateSession(ctx context.Context, id domain.SessionID) 
 				reason = dec.Reason
 				blockedDecision = dec
 				continue
+			}
+			if pr, ok := findPullRequestByURL(prs, state.PRURL); ok {
+				if blocked, evDec := evidenceCaptureDecisionForPR(evidenceStates, pr, now); blocked {
+					reason = evDec.Reason
+					blockedDecision = evDec
+					continue
+				}
 			}
 			// When quota failover selects a different reviewer harness, never
 			// duplicate a review that is already running or decided on this HEAD.
@@ -398,6 +424,7 @@ func (c *Coordinator) persistDeferrals(ctx context.Context, id domain.SessionID,
 func (c *Coordinator) clearDeferrals(ctx context.Context, id domain.SessionID, prs []domain.PullRequest) {
 	c.deferMu.Lock()
 	delete(c.lastDeferralSig, id)
+	delete(c.lastEvidenceSig, id)
 	c.deferMu.Unlock()
 	if ds, ok := c.store.(DeferralStore); ok {
 		for _, pr := range prs {
@@ -535,7 +562,7 @@ func (c *Coordinator) logDeferralDecision(id domain.SessionID, d routeDecision, 
 	}
 }
 
-func (c *Coordinator) selectReviewerRoute(ctx context.Context, sessionID domain.SessionID, project domain.ProjectRecord, projectHarness domain.ReviewerHarness, prs []domain.PullRequest, runs []domain.ReviewRun, now time.Time, requireFreshPositive bool) routeDecision {
+func (c *Coordinator) selectReviewerRoute(ctx context.Context, sessionID domain.SessionID, project domain.ProjectRecord, projectHarness domain.ReviewerHarness, prs []domain.PullRequest, runs []domain.ReviewRun, evidenceStates []domain.ReviewEvidenceCaptureState, now time.Time, requireFreshPositive bool) routeDecision {
 	var primaryModel, primaryEffort string
 	if len(project.Config.Reviewers) > 0 && project.Config.Reviewers[0].Harness == projectHarness {
 		primaryModel = project.Config.Reviewers[0].AgentConfig.Model
@@ -606,7 +633,7 @@ func (c *Coordinator) selectReviewerRoute(ctx context.Context, sessionID domain.
 		// If this route's harness is permanently blocked or currently in retry
 		// backoff on every pending PR, yield to the next eligible fallback route
 		// instead of stranding the pending HEAD.
-		if routeBlocked, headDec := allPendingPRsBlockedForRoute(prs, runs, domain.ReviewerHarness(route.Harness), now); routeBlocked {
+		if routeBlocked, headDec := allPendingPRsBlockedForRoute(prs, runs, evidenceStates, domain.ReviewerHarness(route.Harness), now); routeBlocked {
 			decision.retryCappedRoutes++
 			if headDec.Reason == "auto_review_retry_backoff" {
 				if bestBackoff.Reason == "" || (!headDec.RetryAt.IsZero() && (bestBackoff.RetryAt.IsZero() || headDec.RetryAt.Before(bestBackoff.RetryAt))) {
@@ -662,7 +689,7 @@ func (c *Coordinator) selectReviewerRoute(ctx context.Context, sessionID domain.
 	return decision
 }
 
-func allPendingPRsBlockedForRoute(prs []domain.PullRequest, runs []domain.ReviewRun, harness domain.ReviewerHarness, now time.Time) (bool, domain.AutoReviewHeadDecision) {
+func allPendingPRsBlockedForRoute(prs []domain.PullRequest, runs []domain.ReviewRun, evidenceStates []domain.ReviewEvidenceCaptureState, harness domain.ReviewerHarness, now time.Time) (bool, domain.AutoReviewHeadDecision) {
 	pending := 0
 	blocked := 0
 	var earliestBackoff domain.AutoReviewHeadDecision
@@ -672,6 +699,9 @@ func allPendingPRsBlockedForRoute(prs []domain.PullRequest, runs []domain.Review
 			continue
 		}
 		if crossHarnessHeadReason(runs, pr.URL, pr.HeadSHA) != "" {
+			continue
+		}
+		if evBlocked, _ := evidenceCaptureDecisionForPR(evidenceStates, pr, now); evBlocked {
 			continue
 		}
 		pending++
@@ -749,6 +779,103 @@ func triggerResultReason(prs []domain.PullRequest, result reviewcore.TriggerResu
 		}
 	}
 	return "planner_up_to_date"
+}
+
+func findPullRequestByURL(prs []domain.PullRequest, prURL string) (domain.PullRequest, bool) {
+	for _, pr := range prs {
+		if pr.URL == prURL {
+			return pr, true
+		}
+	}
+	return domain.PullRequest{}, false
+}
+
+func evidenceCaptureDecisionForPR(states []domain.ReviewEvidenceCaptureState, pr domain.PullRequest, now time.Time) (bool, domain.AutoReviewHeadDecision) {
+	for _, state := range states {
+		if state.PRURL != pr.URL || pr.HeadSHA == "" || state.TargetSHA != pr.HeadSHA || state.BaseSHA != pr.BaseSHA {
+			continue
+		}
+		blocked, reason, retryAt := domain.IsAutoReviewEvidenceCaptureBlocked(state, pr, now)
+		if !blocked {
+			return false, domain.AutoReviewHeadDecision{}
+		}
+		return true, domain.AutoReviewHeadDecision{
+			Blocked:      true,
+			Permanent:    reason == "evidence_capture_blocked",
+			Reason:       reason,
+			RetryAt:      retryAt,
+			AttemptCount: state.AttemptCount,
+			Detail:       state.Reason,
+		}
+	}
+	return false, domain.AutoReviewHeadDecision{}
+}
+
+func allNeedsReviewBlockedByEvidence(prs []domain.PullRequest, runs []domain.ReviewRun, evidenceStates []domain.ReviewEvidenceCaptureState, now time.Time) (bool, Result) {
+	if len(evidenceStates) == 0 {
+		return false, Result{}
+	}
+	pendingCount := 0
+	blockedCount := 0
+	var earliestBackoff domain.AutoReviewHeadDecision
+	var firstDeterministic domain.AutoReviewHeadDecision
+	for _, pr := range prs {
+		if pr.URL == "" || pr.HeadSHA == "" || pr.Draft || pr.Merged || pr.Closed {
+			continue
+		}
+		if crossHarnessHeadReason(runs, pr.URL, pr.HeadSHA) != "" {
+			return false, Result{}
+		}
+		pendingCount++
+		blocked, dec := evidenceCaptureDecisionForPR(evidenceStates, pr, now)
+		if !blocked {
+			return false, Result{}
+		}
+		blockedCount++
+		if dec.Reason == "evidence_capture_retry_backoff" {
+			if earliestBackoff.Reason == "" || (!dec.RetryAt.IsZero() && (earliestBackoff.RetryAt.IsZero() || dec.RetryAt.Before(earliestBackoff.RetryAt))) {
+				earliestBackoff = dec
+			}
+		} else if firstDeterministic.Reason == "" {
+			firstDeterministic = dec
+		}
+	}
+	if pendingCount == 0 || blockedCount != pendingCount {
+		return false, Result{}
+	}
+	if earliestBackoff.Reason != "" {
+		return true, Result{
+			Reason:       earliestBackoff.Reason,
+			RetryAt:      earliestBackoff.RetryAt,
+			AttemptCount: earliestBackoff.AttemptCount,
+			Detail:       earliestBackoff.Detail,
+		}
+	}
+	return true, Result{
+		Reason:       firstDeterministic.Reason,
+		AttemptCount: firstDeterministic.AttemptCount,
+		Detail:       firstDeterministic.Detail,
+	}
+}
+
+func (c *Coordinator) logEvidenceBlockDecision(id domain.SessionID, res Result) {
+	sig := fmt.Sprintf("%s|%s|%d|%s", res.Reason, res.RetryAt.UTC().Format(time.RFC3339), res.AttemptCount, res.Detail)
+	c.deferMu.Lock()
+	changed := c.lastEvidenceSig[id] != sig
+	c.lastEvidenceSig[id] = sig
+	c.deferMu.Unlock()
+	args := []any{
+		"session_id", id,
+		"reason", res.Reason,
+		"retry_at", res.RetryAt,
+		"attempt_count", res.AttemptCount,
+		"detail", res.Detail,
+	}
+	if changed {
+		c.logger.Info("auto-review: evidence capture blocked or deferred", args...)
+	} else {
+		c.logger.Debug("auto-review: evidence capture blocked or deferred", args...)
+	}
 }
 
 func existingHeadDecision(runs []domain.ReviewRun, prURL, targetSHA string, now time.Time, quotaManaged ...bool) domain.AutoReviewHeadDecision {

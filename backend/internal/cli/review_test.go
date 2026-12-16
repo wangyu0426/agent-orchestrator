@@ -1213,3 +1213,40 @@ func TestReviewStrictPilotAndAuthorityCommandsEnforceOwnerTokenAndForwardRequest
 		}
 	})
 }
+
+func TestReviewListSurfacesEvidenceCaptureState(t *testing.T) {
+	cfg := setReviewEnv(t)
+	srv, _ := reviewServer(t, http.StatusOK, `{
+		"reviews":[{
+			"prUrl":"https://github.com/o/r/pull/10",
+			"prNumber":10,
+			"title":"Blocked PR",
+			"targetSha":"abc",
+			"status":"needs_review",
+			"evidenceCapture":{
+				"sessionId":"mer-1",
+				"prUrl":"https://github.com/o/r/pull/10",
+				"targetSha":"abc",
+				"baseSha":"base",
+				"classification":"deterministic",
+				"reasonCode":"gitlink_changed",
+				"reason":"git submodule private/ao-cloud changed",
+				"blocked":true,
+				"attemptCount":1,
+				"lastFailedAt":"2026-08-05T12:00:00Z",
+				"updatedAt":"2026-08-05T12:00:00Z"
+			}
+		}]
+	}`)
+	writeRunFileFor(t, cfg, srv)
+
+	out, errOut, err := executeCLI(t, aliveDeps(), "review", "ls", "mer-1")
+	if err != nil {
+		t.Fatalf("unexpected error: %v\nstderr=%s", err, errOut)
+	}
+	for _, want := range []string{"evidence_blocked", "#10 evidence: state=blocked classification=deterministic attempts=1 code=gitlink_changed reason=git submodule private/ao-cloud changed"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("review ls out missing %q:\n%s", want, out)
+		}
+	}
+}

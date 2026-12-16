@@ -829,6 +829,8 @@ var schemaNames = map[string]string{ //nolint:gosec // Public OpenAPI type names
 	"DomainStrictReviewStatus":            "StrictReviewStatus",
 	"DomainStrictPilotSummary":            "StrictPilotSummary",
 	"DomainStrictPilotCohortStatus":       "StrictPilotCohortStatus",
+	"DomainReviewEvidenceCaptureState":    "ReviewEvidenceCaptureState",
+	"DomainEvidenceCaptureClassification": "EvidenceCaptureClassification",
 	"ReviewPRReviewState":                 "PRReviewState",
 	"SessionimportCandidate":              "SessionImportCandidate",
 	"SessionimportPreview":                "SessionImportPreview",
