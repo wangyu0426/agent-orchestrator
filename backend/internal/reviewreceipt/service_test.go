@@ -4,8 +4,10 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/sha1" //nolint:gosec // Git blob object digests use SHA-1 to match git hash-object.
+	"database/sql"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -456,4 +458,181 @@ printf '{"coverageUnitIds":["cu-lint"]}\n'
 			t.Fatalf("partial GitHub check observation still produced gh-checks receipt: %+v", r)
 		}
 	}
+}
+
+func TestGitHubChecksMissingBaseSHAFailsClosed(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	s := sqlitetest.MustOpenAt(t, dataDir)
+	pol, _ := testPolicyWithProducers(
+		reviewcontract.EvidenceProducer{ID: "gh-checks", Kind: "github-checks", Description: "GitHub Checks"},
+	)
+	_, run, snapRoot, _ := writeSnapshotAndPinRun(t, dataDir, pol, []string{"cu-ci"})
+	wsPath := filepath.Join(snapRoot, "workspace")
+	patchPath := filepath.Join(snapRoot, "diff.patch")
+	seedReceiptTestRun(ctx, t, s, "missing-base", run)
+
+	checkObs := &fakeCheckObserver{
+		obs: ports.SCMObservation{
+			Fetched: true,
+			PR: ports.SCMPRObservation{
+				HeadSHA: run.TargetSHA,
+				BaseSHA: "", // Missing BaseSHA must fail closed!
+			},
+			CI: ports.SCMCIObservation{
+				HeadSHA: run.TargetSHA,
+				Checks: []ports.SCMCheckObservation{{
+					Name:   "ci/unit",
+					Status: string(domain.PRCheckPassed),
+				}},
+			},
+		},
+	}
+
+	svc, err := reviewreceipt.NewService(reviewreceipt.Deps{
+		Config: reviewreceipt.Config{Producers: []reviewreceipt.ProducerConfig{{
+			ID: "gh-checks", Kind: "github-checks", Mode: reviewreceipt.ModeGitHubChecks,
+			RequiredChecks: []string{"ci/unit"}, CoverageUnits: []string{"cu-ci"},
+		}}},
+		DataDir:       dataDir,
+		Store:         s,
+		Evidence:      fakeEvidenceResolver{wsPath: wsPath, patchPath: patchPath},
+		CheckObserver: checkObs,
+	})
+	if err != nil || !svc.Ready() {
+		t.Fatalf("NewService = (%v, %v)", svc, err)
+	}
+	if err := svc.ProduceForRun(ctx, run); err != nil {
+		t.Fatalf("ProduceForRun err = %v", err)
+	}
+	refs, err := svc.ListRunReceiptRefs(ctx, run.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(refs) != 0 {
+		t.Fatalf("missing BaseSHA produced receipts unexpectedly: %+v", refs)
+	}
+
+	// Mismatched BaseSHA must also produce 0 receipts.
+	checkObs.obs.PR.BaseSHA = strings.Repeat("f", 40)
+	if err := svc.ProduceForRun(ctx, run); err != nil {
+		t.Fatalf("ProduceForRun(mismatched base) err = %v", err)
+	}
+	if refs, err := svc.ListRunReceiptRefs(ctx, run.ID); err != nil || len(refs) != 0 {
+		t.Fatalf("mismatched BaseSHA produced receipts = (%+v, %v), want 0", refs, err)
+	}
+}
+
+func TestSnapshotVerifierFailClosedCasesAndAtomicPersistence(t *testing.T) {
+	ctx := context.Background()
+	pol, _ := testPolicyWithProducers(
+		reviewcontract.EvidenceProducer{ID: "snap-verifier", Kind: "verifier", Description: "Snapshot Verifier"},
+	)
+
+	cases := []struct {
+		name   string
+		script string
+	}{
+		{name: "empty stdout", script: "#!/bin/sh\nexit 0\n"},
+		{name: "non-json stdout", script: "#!/bin/sh\nprintf 'PASS\\n'\n"},
+		{name: "empty json object", script: "#!/bin/sh\nprintf '{}\\n'\n"},
+		{name: "empty coverageUnitIds", script: "#!/bin/sh\nprintf '{\"coverageUnitIds\":[]}\\n'\n"},
+		{name: "trailing data", script: "#!/bin/sh\nprintf '{\"coverageUnitIds\":[\"cu-lint\"]} trailing\\n'\n"},
+		{name: "unknown field", script: "#!/bin/sh\nprintf '{\"coverageUnitIds\":[\"cu-lint\"],\"unexpected\":true}\\n'\n"},
+		{name: "unauthorized coverage unit", script: "#!/bin/sh\nprintf '{\"coverageUnitIds\":[\"cu-other\"]}\\n'\n"},
+		{
+			name: "invalid finding span after valid coverage",
+			script: `#!/bin/sh
+cat <<'EOF'
+{"coverageUnitIds":["cu-lint"],"findings":[{"finding":{"id":"f1","ruleId":"correctness"},"spans":[{"id":"bad-span","kind":"pinned_source_span","role":"entry","headSha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","path":"backend/check.go","blobSha":"` + strings.Repeat("0", 40) + `","startLine":1,"endLine":1,"contentSha256":"` + reviewcontract.TextDigest("tampered") + `"}]}]}
+EOF
+`,
+		},
+	}
+
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dataDir := t.TempDir()
+			s := sqlitetest.MustOpenAt(t, dataDir)
+			_, run, snapRoot, _ := writeSnapshotAndPinRun(t, dataDir, pol, []string{"cu-lint", "cu-sec"})
+			wsPath := filepath.Join(snapRoot, "workspace")
+			patchPath := filepath.Join(snapRoot, "diff.patch")
+			seedReceiptTestRun(ctx, t, s, fmt.Sprintf("fail-%d", i), run)
+
+			scriptPath := filepath.Join(t.TempDir(), "verify.sh")
+			if err := os.WriteFile(scriptPath, []byte(tc.script), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			svc, err := reviewreceipt.NewService(reviewreceipt.Deps{
+				Config: reviewreceipt.Config{Producers: []reviewreceipt.ProducerConfig{{
+					ID: "snap-verifier", Kind: "verifier", Mode: reviewreceipt.ModeSnapshotVerifier,
+					Command: []string{scriptPath}, CoverageUnits: []string{"cu-lint", "cu-sec"},
+				}}},
+				DataDir:  dataDir,
+				Store:    s,
+				Evidence: fakeEvidenceResolver{wsPath: wsPath, patchPath: patchPath},
+			})
+			if err != nil || !svc.Ready() {
+				t.Fatalf("NewService = (%v, %v)", svc, err)
+			}
+			if err := svc.ProduceForRun(ctx, run); err != nil {
+				t.Fatalf("ProduceForRun err = %v", err)
+			}
+			refs, err := svc.ListRunReceiptRefs(ctx, run.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(refs) != 0 {
+				t.Fatalf("case %q left %d partial/invalid receipts: %+v", tc.name, len(refs), refs)
+			}
+		})
+	}
+
+	t.Run("partial persistence failure rolls back whole batch", func(t *testing.T) {
+		dataDir := t.TempDir()
+		s := sqlitetest.MustOpenAt(t, dataDir)
+		_, run, snapRoot, _ := writeSnapshotAndPinRun(t, dataDir, pol, []string{"cu-lint", "cu-sec"})
+		wsPath := filepath.Join(snapRoot, "workspace")
+		patchPath := filepath.Join(snapRoot, "diff.patch")
+		seedReceiptTestRun(ctx, t, s, "atomic-fail", run)
+
+		// Inject a SQLite trigger that aborts on the second receipt row in the batch.
+		raw, err := sql.Open("sqlite", "file:"+filepath.Join(dataDir, "ao.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = raw.Close() }()
+		if _, err := raw.ExecContext(ctx, `CREATE TRIGGER abort_second_receipt BEFORE INSERT ON pr_review_trusted_receipt
+			WHEN (SELECT COUNT(*) FROM pr_review_trusted_receipt WHERE run_id = NEW.run_id) >= 1
+			BEGIN SELECT RAISE(ABORT, 'injected second-row failure'); END`); err != nil {
+			t.Fatal(err)
+		}
+
+		scriptPath := filepath.Join(t.TempDir(), "verify-two.sh")
+		if err := os.WriteFile(scriptPath, []byte("#!/bin/sh\nprintf '{\"coverageUnitIds\":[\"cu-lint\",\"cu-sec\"]}\\n'\n"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		svc, err := reviewreceipt.NewService(reviewreceipt.Deps{
+			Config: reviewreceipt.Config{Producers: []reviewreceipt.ProducerConfig{{
+				ID: "snap-verifier", Kind: "verifier", Mode: reviewreceipt.ModeSnapshotVerifier,
+				Command: []string{scriptPath}, CoverageUnits: []string{"cu-lint", "cu-sec"},
+			}}},
+			DataDir:  dataDir,
+			Store:    s,
+			Evidence: fakeEvidenceResolver{wsPath: wsPath, patchPath: patchPath},
+		})
+		if err != nil || !svc.Ready() {
+			t.Fatalf("NewService = (%v, %v)", svc, err)
+		}
+		if err := svc.ProduceForRun(ctx, run); err != nil {
+			t.Fatalf("ProduceForRun err = %v", err)
+		}
+		refs, err := svc.ListRunReceiptRefs(ctx, run.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(refs) != 0 {
+			t.Fatalf("atomic batch rollback failed: %d receipts persisted after second-row abort: %+v", len(refs), refs)
+		}
+	})
 }

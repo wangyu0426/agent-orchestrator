@@ -32,6 +32,7 @@ const defaultVerifierTimeout = 60 * time.Second
 type Store interface {
 	GetReviewRun(context.Context, string) (domain.ReviewRun, bool, error)
 	RecordTrustedReviewReceipt(context.Context, RecordedReceipt) (replay bool, err error)
+	RecordTrustedReviewReceipts(context.Context, []RecordedReceipt) error
 	GetTrustedReviewReceipt(ctx context.Context, runID, producerID, receiptSHA256 string) (RecordedReceipt, bool, error)
 	ListTrustedReviewReceiptsByRun(ctx context.Context, runID string) ([]RecordedReceipt, error)
 }
@@ -510,7 +511,9 @@ func (s *Service) produceGitHubChecks(ctx context.Context, run domain.ReviewRun,
 	if obs.PR.Closed || obs.PR.Merged {
 		return errors.New("PR is closed or merged")
 	}
-	if !strings.EqualFold(obs.PR.HeadSHA, run.TargetSHA) || (obs.PR.BaseSHA != "" && !strings.EqualFold(obs.PR.BaseSHA, run.EvidencePlan.BaseSHA)) {
+	if obs.PR.HeadSHA == "" || obs.PR.BaseSHA == "" ||
+		!strings.EqualFold(obs.PR.HeadSHA, run.TargetSHA) ||
+		!strings.EqualFold(obs.PR.BaseSHA, run.EvidencePlan.BaseSHA) {
 		return fmt.Errorf("PR head/base (%s/%s) does not match pinned run (%s/%s)", obs.PR.HeadSHA, obs.PR.BaseSHA, run.TargetSHA, run.EvidencePlan.BaseSHA)
 	}
 	if obs.CI.Partial {
@@ -530,7 +533,11 @@ func (s *Service) produceGitHubChecks(ctx context.Context, run domain.ReviewRun,
 			return fmt.Errorf("required GitHub check %q is missing or not passed on %s", required, run.TargetSHA)
 		}
 	}
-	return s.attestCoverageUnits(ctx, run, policyDigest, cp, run.AssessmentAuthority.RequiredCoverage, SourceGitHubChecks)
+	recs, err := s.buildCoverageReceipts(run, policyDigest, cp, run.AssessmentAuthority.RequiredCoverage, true, SourceGitHubChecks)
+	if err != nil {
+		return err
+	}
+	return translateStoreErr(s.store.RecordTrustedReviewReceipts(ctx, recs))
 }
 
 type verifierOutput struct {
@@ -581,24 +588,33 @@ func (s *Service) produceSnapshotVerifier(ctx context.Context, run domain.Review
 		return fmt.Errorf("snapshot verifier command failed: %w (%s)", err, strings.TrimSpace(stderr.String()))
 	}
 
-	attestedUnits := run.AssessmentAuthority.RequiredCoverage
-	var out verifierOutput
-	if raw := bytes.TrimSpace(stdout.Bytes()); len(raw) > 0 && raw[0] == '{' {
-		dec := json.NewDecoder(bytes.NewReader(raw))
-		dec.DisallowUnknownFields()
-		if err := dec.Decode(&out); err != nil {
-			return fmt.Errorf("decode snapshot verifier output: %w", err)
-		}
-		if len(out.CoverageUnitIDs) > 0 {
-			attestedUnits = out.CoverageUnitIDs
-		}
+	raw := bytes.TrimSpace(stdout.Bytes())
+	if len(raw) == 0 {
+		return errors.New("snapshot verifier produced empty output")
 	}
-	if err := s.attestCoverageUnits(ctx, run, policyDigest, cp, attestedUnits, SourceSnapshotVerifier); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	var out verifierOutput
+	if err := dec.Decode(&out); err != nil {
+		return fmt.Errorf("decode snapshot verifier output: %w", err)
+	}
+	if err := dec.Decode(new(any)); err != io.EOF {
+		return errors.New("decode snapshot verifier output: trailing data")
+	}
+	if len(out.CoverageUnitIDs) == 0 {
+		return errors.New("snapshot verifier output omitted coverageUnitIds")
+	}
+
+	recs, err := s.buildCoverageReceipts(run, policyDigest, cp, out.CoverageUnitIDs, false, SourceSnapshotVerifier)
+	if err != nil {
 		return err
 	}
-	for _, item := range out.Findings {
+	for i, item := range out.Findings {
+		if len(item.Spans) == 0 {
+			return fmt.Errorf("verifier finding[%d] requires at least one pinned source span", i)
+		}
 		for _, span := range item.Spans {
-			if !reviewcore.VerifyPinnedSpan(view.WorkspacePath, run.TargetSHA, span) {
+			if span.Kind != reviewcontract.EvidenceSourceSpan || !reviewcore.VerifyPinnedSpan(view.WorkspacePath, run.TargetSHA, span) {
 				return fmt.Errorf("verifier finding span %q failed snapshot verification", span.ID)
 			}
 		}
@@ -623,22 +639,43 @@ func (s *Service) produceSnapshotVerifier(ctx context.Context, run domain.Review
 			VerifiedSpans:  item.Spans,
 			IssuedAt:       s.now().UTC(),
 		}
-		if err := s.signAndRecordDaemonReceipt(ctx, run, payload, SourceSnapshotVerifier); err != nil {
+		rec, err := s.signDaemonReceipt(run, payload, SourceSnapshotVerifier)
+		if err != nil {
 			return err
 		}
+		recs = append(recs, rec)
 	}
-	return nil
+	return translateStoreErr(s.store.RecordTrustedReviewReceipts(ctx, recs))
 }
 
-func (s *Service) attestCoverageUnits(ctx context.Context, run domain.ReviewRun, policyDigest string, cp configuredProducer, candidateUnits []string, sourceKind string) error {
+func (s *Service) buildCoverageReceipts(run domain.ReviewRun, policyDigest string, cp configuredProducer, candidateUnits []string, filterToAllowed bool, sourceKind string) ([]RecordedReceipt, error) {
 	requiredSet := make(map[string]bool, len(run.AssessmentAuthority.RequiredCoverage))
 	for _, id := range run.AssessmentAuthority.RequiredCoverage {
 		requiredSet[id] = true
 	}
+	seen := make(map[string]bool, len(candidateUnits))
+	records := make([]RecordedReceipt, 0, len(candidateUnits))
 	for _, unitID := range candidateUnits {
-		if !requiredSet[unitID] || !cp.allowedCu[unitID] {
-			continue
+		trimmed := strings.TrimSpace(unitID)
+		if trimmed == "" || trimmed != unitID {
+			return nil, fmt.Errorf("%w: coverage unit id %q must be non-empty without surrounding whitespace", ErrInvalid, unitID)
 		}
+		if filterToAllowed {
+			if !requiredSet[unitID] || !cp.allowedCu[unitID] || seen[unitID] {
+				continue
+			}
+		} else {
+			if seen[unitID] {
+				return nil, fmt.Errorf("%w: duplicate coverage unit id %q in verifier output", ErrInvalid, unitID)
+			}
+			if !cp.allowedCu[unitID] {
+				return nil, fmt.Errorf("%w: verifier claimed unauthorized coverage unit %q", ErrInvalid, unitID)
+			}
+			if !requiredSet[unitID] {
+				return nil, fmt.Errorf("%w: verifier claimed coverage unit %q outside required run coverage", ErrInvalid, unitID)
+			}
+		}
+		seen[unitID] = true
 		evidenceID := CanonicalCoverageEvidenceID(cp.cfg.ID, unitID)
 		subjSHA := CoverageSubjectDigest(run.ID, run.PRURL, run.TargetSHA, run.StrictPlanDigest, policyDigest, unitID, []string{evidenceID})
 		payload := ReceiptPayload{
@@ -657,28 +694,25 @@ func (s *Service) attestCoverageUnits(ctx context.Context, run domain.ReviewRun,
 			EvidenceIDs:     []string{evidenceID},
 			IssuedAt:        s.now().UTC(),
 		}
-		if err := s.signAndRecordDaemonReceipt(ctx, run, payload, sourceKind); err != nil {
-			return err
+		rec, err := s.signDaemonReceipt(run, payload, sourceKind)
+		if err != nil {
+			return nil, err
 		}
+		records = append(records, rec)
 	}
-	return nil
+	return records, nil
 }
 
-func (s *Service) signAndRecordDaemonReceipt(ctx context.Context, run domain.ReviewRun, payload ReceiptPayload, sourceKind string) error {
+func (s *Service) signDaemonReceipt(run domain.ReviewRun, payload ReceiptPayload, sourceKind string) (RecordedReceipt, error) {
 	signed, receiptSHA256, err := SignReceipt(payload, DaemonKeyID, s.daemonPriv)
 	if err != nil {
-		return err
+		return RecordedReceipt{}, err
 	}
 	canonical, err := CanonicalPayloadBytes(signed.Payload)
 	if err != nil {
-		return err
+		return RecordedReceipt{}, err
 	}
-	rec, err := buildRecordedReceipt(run, signed, receiptSHA256, canonical, sourceKind)
-	if err != nil {
-		return err
-	}
-	_, err = s.store.RecordTrustedReviewReceipt(ctx, rec)
-	return translateStoreErr(err)
+	return buildRecordedReceipt(run, signed, receiptSHA256, canonical, sourceKind)
 }
 
 func buildRecordedReceipt(run domain.ReviewRun, signed SignedReceipt, receiptSHA256 string, canonical []byte, sourceKind string) (RecordedReceipt, error) {

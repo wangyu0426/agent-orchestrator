@@ -1384,7 +1384,19 @@ func TestDaemonProductionStrictReceiptsAndOwnerHoldAdjudication(t *testing.T) {
 	extPub := extPriv.Public().(ed25519.PublicKey)
 
 	verifierScript := filepath.Join(t.TempDir(), "strict-verifier.sh")
-	if err := os.WriteFile(verifierScript, []byte("#!/bin/sh\nset -eu\ntest -n \"$AO_REVIEW_RUN_ID\"\nprintf '{\"coverageUnitIds\":[\"rule:api_architecture_contract\",\"rule:essential_test_coverage\",\"rule:mandatory_project_rule\",\"supported-input:backend\",\"excluded-input:release\"]}\\n'\n"), 0o700); err != nil {
+	verifierSrc := `#!/bin/sh
+set -eu
+test -n "$AO_REVIEW_RUN_ID"
+test -s "$AO_REVIEW_SNAPSHOT_DIR/backend/app.go"
+test -s "$AO_REVIEW_PATCH_PATH"
+grep -q '^package app$' backend/app.go
+grep -q 'func Guard(v string) bool' backend/app.go
+if command -v gofmt >/dev/null 2>&1; then
+  test -z "$(gofmt -l backend/app.go)"
+fi
+printf '{"coverageUnitIds":["rule:api_architecture_contract","rule:essential_test_coverage","rule:mandatory_project_rule","supported-input:backend","excluded-input:release"]}\n'
+`
+	if err := os.WriteFile(verifierScript, []byte(verifierSrc), 0o700); err != nil {
 		t.Fatal(err)
 	}
 
