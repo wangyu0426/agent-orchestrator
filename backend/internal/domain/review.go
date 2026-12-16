@@ -414,6 +414,7 @@ type ReviewEvidenceGitlink struct {
 // blockers from transient failures eligible for bounded retry/backoff.
 type EvidenceCaptureClassification string
 
+// Evidence capture failure classifications.
 const (
 	EvidenceCaptureDeterministic EvidenceCaptureClassification = "deterministic"
 	EvidenceCaptureTransient     EvidenceCaptureClassification = "transient"

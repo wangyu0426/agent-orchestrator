@@ -2019,7 +2019,7 @@ func (e *Engine) reviewQueue(ctx stdctx.Context, runs []domain.ReviewRun) ([]por
 			Evidence:   plan, AssessmentContext: assessmentContext,
 			AvailableReceipts: availableReceipts,
 			SnapshotPath:      view.WorkspacePath, PatchPath: view.PatchPath, BaselineSnapshotPath: view.BaselineWorkspacePath,
-			Gitlinks:          viewGitlinks,
+			Gitlinks: viewGitlinks,
 		})
 	}
 	return queue, nil
