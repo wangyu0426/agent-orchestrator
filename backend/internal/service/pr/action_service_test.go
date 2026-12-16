@@ -586,3 +586,25 @@ func TestActionServiceResolveComments_NothingToResolve(t *testing.T) {
 		t.Fatalf("writes=%d resolves=%d, want 0", writer.writeCalls, scm.resolveCalls)
 	}
 }
+
+func TestReadyToMergeRequiresExactHeadCI(t *testing.T) {
+	obs := ports.SCMObservation{
+		PR:           ports.SCMPRObservation{HeadSHA: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+		CI:           ports.SCMCIObservation{HeadSHA: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", Summary: string(domain.CIPassing)},
+		Mergeability: ports.SCMMergeabilityObservation{State: string(domain.MergeMergeable)},
+	}
+	review := ports.SCMReviewObservation{Decision: string(domain.ReviewApproved)}
+	if !readyToMerge(obs, review, false) {
+		t.Fatal("same-head passing CI with approval must be merge-ready")
+	}
+	stale := obs
+	stale.CI.HeadSHA = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	if readyToMerge(stale, review, false) {
+		t.Fatal("CI for another head must not make the PR merge-ready, even when approved")
+	}
+	pending := obs
+	pending.CI.Summary = string(domain.CIPending)
+	if readyToMerge(pending, review, false) {
+		t.Fatal("pending CI must block merge readiness despite approval")
+	}
+}

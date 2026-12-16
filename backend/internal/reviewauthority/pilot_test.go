@@ -281,10 +281,8 @@ func TestStructuralOnlyPilotPinsDeterministicGitHubReceiptRequirements(t *testin
 		selection.QualificationProfile != reviewcontract.QualificationProfileStructuralOnly {
 		t.Fatalf("structural selection = (%+v, %v, %v)", selection, selected, err)
 	}
-	if len(selection.RequiredReceiptRequirements) != 1 || selection.RequiredReceiptRequirements[0].ProducerID != producer.ID ||
-		selection.RequiredReceiptRequirements[0].ProducerKind != producer.Kind ||
-		len(selection.RequiredReceiptRequirements[0].Coverage) != 1 || selection.RequiredReceiptRequirements[0].Coverage[0] != "acceptance:AC-1" {
-		t.Fatalf("deterministic requirements = %+v", selection.RequiredReceiptRequirements)
+	if len(selection.RequiredReceiptRequirements) != 0 {
+		t.Fatalf("structural-only selection must pin no CI receipt requirement: %+v", selection.RequiredReceiptRequirements)
 	}
 	status := pilot.InspectPR(ctx, "proj-1", prURL, false, "", false, nil)
 	if status.QualificationProfile != reviewcontract.QualificationProfileStructuralOnly || !strings.Contains(status.QualificationNote, "declared") ||
@@ -296,20 +294,35 @@ func TestStructuralOnlyPilotPinsDeterministicGitHubReceiptRequirements(t *testin
 		t.Fatalf("structural-only pilot incremental status = %+v err=%v", summary, err)
 	}
 
-	missing := NewPilot(owner, StrictPilotConfig{Enabled: true, Cohort: cohort,
-		QualificationProfile: reviewcontract.QualificationProfileStructuralOnly, IncrementalEnabled: true}, &memoryPilotControlStore{}, true, true).
-		WithReceiptReadiness(true, "", []domain.StrictReceiptProducerStatus{{
-			ID: "snapshot", Kind: "snapshot-verifier", Mode: "snapshot_verifier", Ready: true,
-		}})
-	if err := missing.ValidateLaunchReadiness(); !errors.Is(err, ErrInvalid) {
-		t.Fatalf("missing deterministic producer readiness = %v, want ErrInvalid", err)
+	// With no github_checks producer at all (or a broken one), structural-only
+	// review stays launchable and incremental stays effective: CI is not a
+	// review prerequisite.
+	for name, p := range map[string]*Pilot{
+		"snapshot-only": NewPilot(owner, StrictPilotConfig{Enabled: true, Cohort: cohort,
+			QualificationProfile: reviewcontract.QualificationProfileStructuralOnly, IncrementalEnabled: true}, &memoryPilotControlStore{}, true, true).
+			WithReceiptReadiness(true, "", []domain.StrictReceiptProducerStatus{{ID: "snapshot", Kind: "snapshot-verifier", Mode: "snapshot_verifier", Ready: true}}),
+		"no-producers": NewPilot(owner, StrictPilotConfig{Enabled: true, Cohort: cohort,
+			QualificationProfile: reviewcontract.QualificationProfileStructuralOnly, IncrementalEnabled: true}, &memoryPilotControlStore{}, true, false),
+		"broken-ci-producer": NewPilot(owner, StrictPilotConfig{Enabled: true, Cohort: cohort,
+			QualificationProfile: reviewcontract.QualificationProfileStructuralOnly, IncrementalEnabled: true}, &memoryPilotControlStore{}, true, false).
+			WithReceiptReadiness(false, "github unavailable", []domain.StrictReceiptProducerStatus{producer}),
+	} {
+		if err := p.ValidateLaunchReadiness(); err != nil {
+			t.Fatalf("%s: ValidateLaunchReadiness() = %v, want nil", name, err)
+		}
+		st := p.InspectPR(ctx, "proj-1", prURL, false, "", false, nil)
+		if st.EnrollmentState != "enrolled" || !st.IncrementalEnabled {
+			t.Fatalf("%s: PR status = %+v, want enrolled with incremental effective", name, st)
+		}
+		sel, selected, err := p.Selector()(ctx, "proj-1", prURL)
+		if err != nil || !selected || len(sel.RequiredReceiptRequirements) != 0 {
+			t.Fatalf("%s: selection = (%+v, %v, %v)", name, sel, selected, err)
+		}
 	}
-	missingStatus := missing.InspectPR(ctx, "proj-1", prURL, false, "", false, nil)
-	if !missingStatus.IncrementalConfigured || missingStatus.IncrementalEnabled {
-		t.Fatalf("snapshot-only PR incremental status = %+v, want configured but ineffective", missingStatus)
-	}
-	missingSummary, err := missing.Summary(ctx)
-	if err != nil || !missingSummary.IncrementalConfigured || missingSummary.IncrementalEnabled {
-		t.Fatalf("snapshot-only pilot incremental status = %+v err=%v, want configured but ineffective", missingSummary, err)
+	// receipt_qualified keeps requiring a ready receipt source.
+	rq := NewPilot(owner, StrictPilotConfig{Enabled: true, Cohort: cohort}, &memoryPilotControlStore{}, true, false).
+		WithReceiptReadiness(false, "github unavailable", nil)
+	if err := rq.ValidateLaunchReadiness(); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("receipt_qualified readiness = %v, want ErrInvalid", err)
 	}
 }

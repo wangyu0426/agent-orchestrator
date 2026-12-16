@@ -458,7 +458,9 @@ func (s *Service) RecoverHold(ctx context.Context, workerID domain.SessionID, re
 	if req.ExpectedRevision <= 0 || strings.TrimSpace(req.TargetSHA) == "" || strings.TrimSpace(req.CurrentHeadSHA) == "" {
 		return RecoverHoldResult{}, fmt.Errorf("%w: expectedRevision, targetSha, and currentHeadSha are required", ErrInvalid)
 	}
-	if s.strictPilot == nil || !s.strictPilot.NativeTransportReady || !s.strictPilot.TrustedReceiptReady {
+	if s.strictPilot == nil || !s.strictPilot.NativeTransportReady ||
+		(!s.strictPilot.TrustedReceiptReady &&
+			reviewcontract.EffectiveQualificationProfile(s.strictPilot.Config.QualificationProfile) != reviewcontract.QualificationProfileStructuralOnly) {
 		return RecoverHoldResult{}, fmt.Errorf("%w: strict review runtime is not ready for hold recovery", ErrInvalid)
 	}
 	if err := s.strictPilot.ValidateLaunchReadiness(); err != nil {

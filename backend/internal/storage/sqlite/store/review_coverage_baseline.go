@@ -67,8 +67,13 @@ func (s *Store) GetLatestAcceptedReviewBaseline(ctx context.Context, ledger revi
 			AND json_extract(t.decision_basis_json, '$.Record.QualificationVersion') = 1
 			AND COALESCE(json_extract(t.decision_basis_json, '$.Record.QualificationDigest'), '') != ''
 			AND json_extract(t.decision_basis_json, '$.Record.PolicyDigest') = s.policy_digest
-			AND json_type(t.decision_basis_json, '$.Record.VerifiedCoverage') = 'array'
-			AND json_array_length(t.decision_basis_json, '$.Record.VerifiedCoverage') > 0
+			AND (
+				(json_type(t.decision_basis_json, '$.Record.VerifiedCoverage') = 'array'
+					AND json_array_length(t.decision_basis_json, '$.Record.VerifiedCoverage') > 0)
+				OR (COALESCE(json_extract(t.decision_basis_json, '$.Authority.qualificationProfile'), '') = 'structural_only'
+					AND COALESCE(json_array_length(t.decision_basis_json, '$.Authority.requiredReceiptRequirements'), 0) = 0
+					AND COALESCE(json_array_length(t.decision_basis_json, '$.Record.VerifiedCoverage'), 0) = 0)
+			)
 			AND COALESCE(json_array_length(t.decision_basis_json, '$.Record.HoldReasons'), 0) = 0
 			AND json_extract(t.decision_basis_json, '$.Decision.Verdict') = s.result_verdict
 		ORDER BY CASE WHEN s.ledger_revision = ? AND s.target_sha = ? THEN 0 ELSE 1 END,
@@ -143,7 +148,7 @@ func validAcceptedReviewBaseline(run domain.ReviewRun, basis acceptedReviewDecis
 
 func (s *Store) structuralBaselineReceiptsValid(ctx context.Context, run domain.ReviewRun, basis acceptedReviewDecisionBasis) bool {
 	requirements := basis.Authority.RequiredReceiptRequirements
-	if len(requirements) == 0 || len(basis.Authority.RequiredCoverage) == 0 || basis.Record.DeclaredCoverage == nil {
+	if len(basis.Authority.RequiredCoverage) == 0 || basis.Record.DeclaredCoverage == nil {
 		return false
 	}
 	declared := stringSet(basis.Record.DeclaredCoverage)

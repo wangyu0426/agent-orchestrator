@@ -436,8 +436,9 @@ func ValidQualificationProfile(profile QualificationProfile) bool {
 }
 
 // DeterministicReceiptRequirement pins the daemon-owned producer and exact
-// coverage units whose independently verified receipts remain mandatory in a
-// structural-only review.
+// coverage units whose independently verified receipts are mandatory in a
+// structural-only review. New runs carry none (CI is a merge gate, not a review
+// gate); the field remains so already-pinned runs keep their original contract.
 type DeterministicReceiptRequirement struct {
 	ProducerID   string   `json:"producerId"`
 	ProducerKind string   `json:"producerKind"`
@@ -530,9 +531,9 @@ func validateRequiredReceiptRequirements(authority RunAuthority, profile Qualifi
 		}
 		return nil
 	}
-	if len(authority.RequiredReceiptRequirements) == 0 {
-		return invalid(CodeAuthorityMismatch, "run.requiredReceiptRequirements", "structural-only qualification requires at least one deterministic receipt requirement")
-	}
+	// Zero requirements is valid: CI/check receipts are a merge gate, not a
+	// review prerequisite. Runs pinned before this change keep their non-empty
+	// requirements and are validated (and enforced) exactly as before.
 	requiredCoverage := make(map[string]bool, len(authority.RequiredCoverage))
 	for _, id := range authority.RequiredCoverage {
 		requiredCoverage[id] = true

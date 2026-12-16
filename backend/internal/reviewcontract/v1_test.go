@@ -1281,3 +1281,24 @@ func assertCode(t *testing.T, err error, want ValidationCode) {
 func ptr[T any](value T) *T {
 	return &value
 }
+
+// CI/check receipts are a merge gate, not a review prerequisite: a structural-only
+// authority with zero deterministic receipt requirements is valid, while a
+// requirement carried by an already-pinned run is still validated.
+func TestStructuralOnlyAuthorityDoesNotRequireCIReceipts(t *testing.T) {
+	authority := testAuthority()
+	authority.QualificationProfile = QualificationProfileStructuralOnly
+	if _, err := authority.ReviewerContext(); err != nil {
+		t.Fatalf("structural-only authority without receipt requirements = %v, want valid", err)
+	}
+	authority.RequiredReceiptRequirements = []DeterministicReceiptRequirement{{
+		ProducerID: "not-in-policy", ProducerKind: "github-checks", Coverage: []string{"acceptance:AC-1"},
+	}}
+	if got := ErrorCode(func() error { _, err := authority.ReviewerContext(); return err }()); got != CodeAuthorityMismatch {
+		t.Fatalf("pinned requirement with unknown producer code = %q, want authority mismatch", got)
+	}
+	authority.QualificationProfile = QualificationProfileReceiptQualified
+	if got := ErrorCode(func() error { _, err := authority.ReviewerContext(); return err }()); got != CodeAuthorityMismatch {
+		t.Fatalf("receipt-qualified authority with receipt requirements code = %q, want authority mismatch", got)
+	}
+}

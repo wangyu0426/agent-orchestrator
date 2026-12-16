@@ -204,13 +204,11 @@ func (p *Pilot) ValidateLaunchReadiness() error {
 	if !reviewcontract.ValidQualificationProfile(profile) {
 		return fmt.Errorf("%w: unsupported strict qualification profile %q", ErrInvalid, p.Config.QualificationProfile)
 	}
+	if profile == reviewcontract.QualificationProfileStructuralOnly {
+		return nil
+	}
 	if msg := strings.TrimSpace(p.ReceiptReadinessError); msg != "" {
 		return fmt.Errorf("%w: trusted receipt source is not ready: %s", ErrInvalid, msg)
-	}
-	if profile == reviewcontract.QualificationProfileStructuralOnly {
-		if err := p.structuralReceiptRequirementsError(); err != nil {
-			return err
-		}
 	}
 	return nil
 }
@@ -244,43 +242,11 @@ func (p *Pilot) Selector() FullReviewSourceSelector {
 			return FullReviewSelection{}, true, fmt.Errorf("%w: unsupported strict qualification profile %q", ErrInvalid, profile)
 		}
 		selection := FullReviewSelection{SourceID: entry.SourceID, QualificationProfile: profile}
-		if profile == reviewcontract.QualificationProfileStructuralOnly {
-			selection.RequiredReceiptRequirements = p.deterministicReceiptRequirements()
-		}
+		// structural_only deliberately pins no deterministic receipt
+		// requirement: exact-head CI is a merge-eligibility gate, not a
+		// precondition for recording a review verdict.
 		return selection, true, nil
 	}
-}
-
-func (p *Pilot) deterministicReceiptRequirements() []reviewcontract.DeterministicReceiptRequirement {
-	if p == nil {
-		return nil
-	}
-	var out []reviewcontract.DeterministicReceiptRequirement
-	for _, producer := range p.ReceiptProducers {
-		if producer.Mode != "github_checks" || len(producer.CoverageUnits) == 0 {
-			continue
-		}
-		coverage := append([]string(nil), producer.CoverageUnits...)
-		sort.Strings(coverage)
-		out = append(out, reviewcontract.DeterministicReceiptRequirement{
-			ProducerID: producer.ID, ProducerKind: producer.Kind, Coverage: coverage,
-		})
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].ProducerID < out[j].ProducerID })
-	return out
-}
-
-func (p *Pilot) structuralReceiptRequirementsError() error {
-	requirements := p.deterministicReceiptRequirements()
-	if len(requirements) == 0 {
-		return fmt.Errorf("%w: structural-only qualification requires a configured github_checks producer with required checks and coverage units", ErrInvalid)
-	}
-	for _, producer := range p.ReceiptProducers {
-		if producer.Mode == "github_checks" && (!producer.Ready || len(producer.RequiredChecks) == 0 || len(producer.CoverageUnits) == 0) {
-			return fmt.Errorf("%w: required github_checks producer %q is not ready", ErrInvalid, producer.ID)
-		}
-	}
-	return nil
 }
 
 // Stop disables new strict pilot enrollment immediately and across restarts
@@ -331,18 +297,12 @@ func (p *Pilot) Summary(ctx context.Context) (domain.StrictPilotSummary, error) 
 		out.ReceiptProducers = append([]domain.StrictReceiptProducerStatus(nil), p.ReceiptProducers...)
 	}
 	switch {
+	case out.QualificationProfile == reviewcontract.QualificationProfileStructuralOnly:
+		out.QualificationNote = "structural_only accepts structurally validated reviewer findings without independent semantic adjudication; checked coverage is declared, and no CI/check receipt is required for a review verdict (exact-head CI remains a merge-eligibility gate)"
 	case p.ReceiptReadinessError != "":
 		out.QualificationNote = "configured trusted receipt producer is not ready: " + p.ReceiptReadinessError
 	case !p.TrustedReceiptReady:
 		out.QualificationNote = strictNoReceiptQualificationNote
-	case out.QualificationProfile == reviewcontract.QualificationProfileStructuralOnly:
-		out.QualificationNote = "structural_only accepts structurally validated reviewer findings without independent semantic adjudication; checked coverage is declared, and only configured deterministic receipt units are independently verified"
-	}
-	if out.QualificationProfile == reviewcontract.QualificationProfileStructuralOnly {
-		for _, requirement := range p.deterministicReceiptRequirements() {
-			out.RequiredReceiptCoverage = append(out.RequiredReceiptCoverage, requirement.Coverage...)
-		}
-		out.RequiredReceiptCoverage = sortedUniqueStrings(out.RequiredReceiptCoverage)
 	}
 	if p.Control != nil {
 		ctrl, err := p.Control.GetStrictPilotControl(ctx)
@@ -429,12 +389,12 @@ func (p *Pilot) InspectPR(
 		status.QualificationProfile = reviewcontract.EffectiveQualificationProfile(p.Config.QualificationProfile)
 		status.TrustedReceiptSourceReady = p.TrustedReceiptReady
 		switch {
+		case status.QualificationProfile == reviewcontract.QualificationProfileStructuralOnly:
+			status.QualificationNote = "structural_only: checked coverage is declared; no CI/check receipt is required for a review verdict"
 		case p.ReceiptReadinessError != "":
 			status.QualificationNote = "configured trusted receipt producer is not ready: " + p.ReceiptReadinessError
 		case !p.TrustedReceiptReady:
 			status.QualificationNote = strictNoReceiptQualificationNote
-		case status.QualificationProfile == reviewcontract.QualificationProfileStructuralOnly:
-			status.QualificationNote = "structural_only: checked coverage is declared; only listed deterministic receipt units are independently verified"
 		}
 	}
 
@@ -516,7 +476,7 @@ func (p *Pilot) InspectPR(
 		status.RefusalReason = transportErr.Error()
 		return status
 	}
-	if msg := strings.TrimSpace(p.ReceiptReadinessError); msg != "" {
+	if msg := strings.TrimSpace(p.ReceiptReadinessError); msg != "" && status.QualificationProfile != reviewcontract.QualificationProfileStructuralOnly {
 		status.EnrollmentState = "blocked"
 		status.EffectiveMode = "blocked"
 		status.RefusalReason = "trusted receipt source is not ready: " + msg
@@ -552,5 +512,5 @@ func (p *Pilot) InspectPR(
 func (p *Pilot) incrementalSelectionEffective() bool {
 	return p != nil && p.Config.Enabled && len(p.Config.Cohort) > 0 && p.Config.IncrementalEnabled &&
 		reviewcontract.EffectiveQualificationProfile(p.Config.QualificationProfile) == reviewcontract.QualificationProfileStructuralOnly &&
-		p.TrustedReceiptReady && p.ReceiptReadinessError == "" && p.structuralReceiptRequirementsError() == nil
+		true
 }

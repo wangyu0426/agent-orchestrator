@@ -1991,77 +1991,46 @@ func TestDaemonProductionStructuralOnlyQualificationAndProfileContinuity(t *test
 	}
 	if pilotStatus.Pilot.QualificationProfile != reviewcontract.QualificationProfileStructuralOnly ||
 		!pilotStatus.Pilot.TrustedReceiptReady || !pilotStatus.Pilot.IncrementalConfigured || !pilotStatus.Pilot.IncrementalEnabled ||
-		!reflect.DeepEqual(pilotStatus.Pilot.RequiredReceiptCoverage, []string{"acceptance:AC-1"}) {
+		len(pilotStatus.Pilot.RequiredReceiptCoverage) != 0 {
 		t.Fatalf("structural-only pilot status = %+v", pilotStatus.Pilot)
 	}
 
-	// Missing exact-head CI receipt must leave a durable hold and publish no verdict or handoff.
+	// CI is a merge gate, not a review gate: with no CI receipt for the head a
+	// valid approved assessment is still recorded and published exactly once.
 	trig1, err := revSvc.TriggerAutoWithOptions(ctx, worker, reviewcore.TriggerOptions{PRURL: prURL})
 	if err != nil || len(trig1.CreatedRuns) != 1 {
 		t.Fatalf("missing-CI launch = (%+v, %v)", trig1, err)
 	}
 	run1 := trig1.CreatedRuns[0]
 	if run1.AssessmentAuthority.QualificationProfile != reviewcontract.QualificationProfileStructuralOnly ||
-		len(run1.AssessmentAuthority.RequiredReceiptRequirements) != 1 {
-		t.Fatalf("run authority did not pin structural-only CI requirement: %+v", run1.AssessmentAuthority)
+		len(run1.AssessmentAuthority.RequiredReceiptRequirements) != 0 {
+		t.Fatalf("structural-only run must pin no CI receipt requirement: %+v", run1.AssessmentAuthority)
 	}
 	assessment1 := buildStructuralOnlyAssessment(t, run1, repoDir, nil, nil, false)
-	holdResult, err := revSvc.SubmitMany(ctx, worker, []reviewsvc.SubmittedReview{{
+	result1, err := revSvc.SubmitMany(ctx, worker, []reviewsvc.SubmittedReview{{
 		RunID: run1.ID, Verdict: domain.VerdictApproved, Event: githubreview.EventApprove, Assessment: &assessment1,
 	}})
-	if err != nil || len(holdResult) != 1 || holdResult[0].Verdict != domain.VerdictNone {
-		t.Fatalf("missing-CI assessment = (%+v, %v), want held", holdResult, err)
+	if err != nil || len(result1) != 1 || result1[0].Verdict != domain.VerdictApproved || result1[0].GithubReviewID == "" {
+		t.Fatalf("missing-CI assessment = (%+v, %v), want recorded approval", result1, err)
 	}
-	if posts, _ := ghFake.totalReviews(); posts != 0 || len(rt.messages()) != 0 {
-		t.Fatalf("missing-CI hold caused effects: posts=%d handoffs=%d", posts, len(rt.messages()))
-	}
-	missingCIBudget, err := store.GetStoredAutoReviewRoundBudget(ctx, prURL, head1SHA)
-	if err != nil || missingCIBudget.RoundsUsed != 0 {
-		t.Fatalf("missing-CI hold debited the round budget: %+v err=%v", missingCIBudget, err)
-	}
-	holdRaw, status := doRouterJSON(t, router, http.MethodGet,
-		fmt.Sprintf("/api/v1/sessions/%s/reviews/hold?prUrl=%s", worker, prURL), "", ownerToken)
-	if status != http.StatusOK {
-		t.Fatalf("inspect missing-CI hold = %d body=%s", status, holdRaw)
-	}
-	var hold controllers.ReviewHoldInspectionResponse
-	if err := json.Unmarshal(holdRaw, &hold); err != nil || !hold.HoldActive || !strings.Contains(hold.HoldReason, "receipt") {
-		t.Fatalf("missing-CI hold inspection = %+v err=%v", hold, err)
+	if posts, _ := ghFake.totalReviews(); posts != 1 {
+		t.Fatalf("missing-CI approval posts = %d, want 1", posts)
 	}
 	missingCILedger, found, err := store.GetReviewFindingLedger(ctx, prURL)
-	if err != nil || !found || !missingCILedger.HoldActive {
-		t.Fatalf("read missing-CI ledger = %+v found=%v err=%v", missingCILedger, found, err)
+	if err != nil || !found || missingCILedger.HoldActive {
+		t.Fatalf("read missing-CI ledger = %+v found=%v err=%v, want no hold", missingCILedger, found, err)
 	}
-	if baseline, found, err := store.GetLatestAcceptedReviewBaseline(ctx, missingCILedger); err != nil || found {
-		t.Fatalf("missing-CI assessment became a baseline = (%+v, %v, %v), want no baseline", baseline, found, err)
+	if baseline, found, err := store.GetLatestAcceptedReviewBaseline(ctx, missingCILedger); err != nil || !found || baseline.ID != run1.ID {
+		t.Fatalf("missing-CI approval baseline = (%+v, %v, %v), want run %s", baseline, found, err, run1.ID)
 	}
 
-	// Push a new head with real test-double CI success and owner-authorize recovery using an exact source span.
-	head2SHA := commitStrictRepoHead(t, repoDir, "package app\n\nfunc Guard(v string) bool {\n\treturn true // validation fix is still under review\n}\n", "structural pilot recovery head")
+	// New head, CI still pending (no checks reported): review proceeds regardless.
+	head2SHA := commitStrictRepoHead(t, repoDir, "package app\n\nfunc Guard(v string) bool {\n\treturn true // validation fix is still under review\n}\n", "structural pilot second head")
 	pr.HeadSHA = head2SHA
 	ghFake.setHead(10, head2SHA)
-	ghFake.setPassedChecks(head2SHA, "ci/unit")
 	if err := store.WriteSCMObservation(ctx, pr, nil, nil, nil, nil, ports.ReviewWritePreserve); err != nil {
 		t.Fatal(err)
 	}
-	head2Bytes, err := os.ReadFile(filepath.Join(repoDir, "backend", "app.go"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	recoveryEvidence := makeSpanRef(t, "structural-recovery", head2SHA, "backend/app.go", head2Bytes, 1, strictSourceLineCount(head2Bytes), reviewcontract.EvidenceRepair)
-	recoveryBody, _ := json.Marshal(map[string]any{
-		"adjudicationId": "structural-recover-1", "expectedRevision": hold.Revision,
-		"expectedHoldReason": hold.HoldReason, "targetSha": head1SHA, "currentHeadSha": head2SHA,
-		"evidence": []reviewcontract.EvidenceReference{recoveryEvidence}, "reason": "new head has exact-head CI and owner authorizes re-review",
-	})
-	recoveryPath := fmt.Sprintf("/api/v1/sessions/%s/reviews/hold/recover", worker)
-	if raw, status := doRouterJSON(t, router, http.MethodPost, recoveryPath, string(recoveryBody), ownerToken); status != http.StatusOK || !strings.Contains(string(raw), `"holdActive":false`) {
-		t.Fatalf("structural hold recovery = %d body=%s", status, raw)
-	}
-	if raw, status := doRouterJSON(t, router, http.MethodPost, recoveryPath, string(recoveryBody), ownerToken); status != http.StatusOK || !strings.Contains(string(raw), `"replay":true`) {
-		t.Fatalf("structural hold recovery replay = %d body=%s", status, raw)
-	}
-
 	if err := store.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -2076,8 +2045,8 @@ func TestDaemonProductionStructuralOnlyQualificationAndProfileContinuity(t *test
 		t.Fatalf("CI-qualified structural launch = (%+v, %v)", trig2, err)
 	}
 	run2 := trig2.CreatedRuns[0]
-	if run2.ReviewPlan == nil || run2.ReviewPlan.Mode == domain.ReviewPlanModeIncremental {
-		t.Fatalf("first CI-qualified structural review plan = %+v, want full review", run2.ReviewPlan)
+	if run2.ReviewPlan == nil || run2.ReviewPlan.Mode != domain.ReviewPlanModeIncremental || run2.ReviewPlan.BaselineRunID != run1.ID {
+		t.Fatalf("CI-less structural baseline must support an incremental plan: %+v", run2.ReviewPlan)
 	}
 	receiptRaw, status := doRouterJSON(t, router, http.MethodGet,
 		fmt.Sprintf("/api/v1/sessions/%s/reviews/runs/%s/receipts", worker, run2.ID), "", ownerToken)
@@ -2085,12 +2054,10 @@ func TestDaemonProductionStructuralOnlyQualificationAndProfileContinuity(t *test
 		t.Fatalf("list structural run receipts = %d body=%s", status, receiptRaw)
 	}
 	var receiptList controllers.ListTrustedReviewReceiptsResponse
-	if err := json.Unmarshal(receiptRaw, &receiptList); err != nil || len(receiptList.Receipts) != 1 ||
-		receiptList.Receipts[0].ProducerID != "gh-checks" || len(receiptList.Receipts[0].CoverageUnitIDs) != 1 ||
-		receiptList.Receipts[0].CoverageUnitIDs[0] != "acceptance:AC-1" {
-		t.Fatalf("structural CI receipts = %+v err=%v", receiptList.Receipts, err)
+	if err := json.Unmarshal(receiptRaw, &receiptList); err != nil || len(receiptList.Receipts) != 0 {
+		t.Fatalf("pending-CI head must have no receipts, got %+v err=%v", receiptList.Receipts, err)
 	}
-	assessment2 := buildStructuralOnlyAssessment(t, run2, repoDir, receiptList.Receipts, nil, true)
+	assessment2 := buildStructuralOnlyAssessment(t, run2, repoDir, nil, nil, true)
 	result2, err := revSvc.SubmitMany(ctx, worker, []reviewsvc.SubmittedReview{{
 		RunID: run2.ID, Verdict: domain.VerdictChangesRequested, Event: githubreview.EventRequestChanges,
 		Body: "A bounded, source-backed blocker remains.", Assessment: &assessment2,
@@ -2098,8 +2065,8 @@ func TestDaemonProductionStructuralOnlyQualificationAndProfileContinuity(t *test
 	if err != nil || len(result2) != 1 || result2[0].Verdict != domain.VerdictChangesRequested || result2[0].GithubReviewID == "" {
 		t.Fatalf("structural changes-requested result = (%+v, %v)", result2, err)
 	}
-	if posts, _ := ghFake.totalReviews(); posts != 1 || len(rt.messages()) != 1 {
-		t.Fatalf("structural publication/handoff = posts:%d handoffs:%d, want 1 each", posts, len(rt.messages()))
+	if posts, _ := ghFake.totalReviews(); posts != 2 || len(rt.messages()) != 1 {
+		t.Fatalf("structural publication/handoff = posts:%d handoffs:%d, want 2 posts and 1 handoff", posts, len(rt.messages()))
 	}
 	ledger, found, err := store.GetReviewFindingLedger(ctx, prURL)
 	if err != nil || !found || ledger.QualificationProfile != reviewcontract.QualificationProfileStructuralOnly || len(ledger.Findings) != 1 || ledger.VerifiedCoverageHeadSHA != "" {
@@ -2124,7 +2091,7 @@ func TestDaemonProductionStructuralOnlyQualificationAndProfileContinuity(t *test
 	if err != nil || diagnostics.QualificationProfile != reviewcontract.QualificationProfileStructuralOnly ||
 		diagnostics.CoverageOutcome != domain.ReviewPlanCoverageDeclared || diagnostics.CoverageEvidenceState != "recorded" ||
 		!reflect.DeepEqual(diagnostics.DeclaredCoverage, wantDeclaredCoverage) ||
-		!reflect.DeepEqual(diagnostics.VerifiedCoverage, []string{"acceptance:AC-1"}) {
+		len(diagnostics.VerifiedCoverage) != 0 {
 		t.Fatalf("structural convergence diagnostics = %+v err=%v", diagnostics, err)
 	}
 	baseline2, found, err := store.GetLatestAcceptedReviewBaseline(ctx, ledger)
@@ -2135,8 +2102,8 @@ func TestDaemonProductionStructuralOnlyQualificationAndProfileContinuity(t *test
 		t.Fatalf("structural declared coverage was relabeled as verified at %q", ledger.VerifiedCoverageHeadSHA)
 	}
 	budget2, err := store.GetStoredAutoReviewRoundBudget(ctx, prURL, head2SHA)
-	if err != nil || budget2.RoundsUsed != 1 {
-		t.Fatalf("structural run debit = %+v err=%v, want one round on the recovered head", budget2, err)
+	if err != nil || budget2.RoundsUsed != 2 {
+		t.Fatalf("structural run debit = %+v err=%v, want two rounds (CI-less approval + changes-requested)", budget2, err)
 	}
 
 	// Restart and replay: publication and round debit stay exactly once.
@@ -2155,7 +2122,7 @@ func TestDaemonProductionStructuralOnlyQualificationAndProfileContinuity(t *test
 	if err != nil || len(replay2) != 1 || replay2[0].GithubReviewID != result2[0].GithubReviewID {
 		t.Fatalf("structural replay after restart = (%+v, %v)", replay2, err)
 	}
-	if posts, _ := ghFake.totalReviews(); posts != 1 || len(rt.messages()) != 0 {
+	if posts, _ := ghFake.totalReviews(); posts != 2 || len(rt.messages()) != 0 {
 		t.Fatalf("structural replay duplicated effects: posts=%d new handoffs=%d", posts, len(rt.messages()))
 	}
 	budgetAfterReplay, err := store.GetStoredAutoReviewRoundBudget(ctx, prURL, head2SHA)
@@ -2219,8 +2186,8 @@ func TestDaemonProductionStructuralOnlyQualificationAndProfileContinuity(t *test
 	if err != nil || !found || baseline3.ID != run3.ID || baseline3.ReviewPlan == nil || baseline3.ReviewPlan.Mode != domain.ReviewPlanModeIncremental {
 		t.Fatalf("accepted structural delta did not advance baseline = (%+v, %v, %v)", baseline3, found, err)
 	}
-	if posts, _ := ghFake.totalReviews(); posts != 2 || len(rt.messages()) != 1 {
-		t.Fatalf("repeat structural effects = posts:%d handoffs:%d, want 2 each", posts, len(rt.messages()))
+	if posts, _ := ghFake.totalReviews(); posts != 3 || len(rt.messages()) != 1 {
+		t.Fatalf("repeat structural effects = posts:%d handoffs:%d, want 3 posts and 1 handoff", posts, len(rt.messages()))
 	}
 
 	// Resolve the stable prior finding on a new head; declared coverage remains distinct from the verified baseline.
@@ -2260,7 +2227,7 @@ func TestDaemonProductionStructuralOnlyQualificationAndProfileContinuity(t *test
 	if err != nil || !found || ledger.Findings[findingID].State != "resolved" || ledger.VerifiedCoverageHeadSHA != "" {
 		t.Fatalf("structural resolution ledger = %+v found=%v err=%v", ledger, found, err)
 	}
-	if posts, _ := ghFake.totalReviews(); posts != 3 {
+	if posts, _ := ghFake.totalReviews(); posts != 4 {
 		t.Fatalf("structural native publication count = %d, want one per distinct completed run", posts)
 	}
 	budgetBeforeProfileChange, err := store.GetStoredAutoReviewRoundBudget(ctx, prURL, head4SHA)
@@ -2355,7 +2322,7 @@ func TestDaemonProductionStructuralOnlyQualificationAndProfileContinuity(t *test
 	if _, err := revSvc.TriggerAutoWithOptions(ctx, worker, reviewcore.TriggerOptions{PRURL: prURL}); err == nil {
 		t.Fatal("profile change from structural_only to receipt_qualified was accepted")
 	}
-	if posts, _ := ghFake.totalReviews(); posts != 4 {
+	if posts, _ := ghFake.totalReviews(); posts != 5 {
 		t.Fatalf("rejected profile transition caused native publication: %d", posts)
 	}
 	budgetAfterProfileChange, err := store.GetStoredAutoReviewRoundBudget(ctx, prURL, head6SHA)
@@ -2388,9 +2355,11 @@ func TestDaemonProductionStructuralOnlyQualificationAndProfileContinuity(t *test
 		t.Fatal(err)
 	}
 	store = reopened
+	// CI receipts are not part of a structural review baseline: losing one
+	// must not invalidate the recorded review verdict.
 	baselineWithoutReceipt, found, err := store.GetLatestAcceptedReviewBaseline(ctx, acceptedLedger5)
-	if err != nil || found {
-		t.Fatalf("structural baseline without its exact-head CI receipt = (%+v, %v, %v), want no baseline", baselineWithoutReceipt, found, err)
+	if err != nil || !found || baselineWithoutReceipt.ID != run5.ID {
+		t.Fatalf("structural baseline after CI receipt removal = (%+v, %v, %v), want run %s retained", baselineWithoutReceipt, found, err, run5.ID)
 	}
 }
 
