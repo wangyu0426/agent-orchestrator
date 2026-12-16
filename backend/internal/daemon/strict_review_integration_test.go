@@ -1272,7 +1272,7 @@ func startRealProductionStrictHarness(
 	// Invoke the actual production startSession constructor with zero fake receipt injection.
 	sessSvc, revSvc, _, err := startSession(
 		context.Background(), cfg, ghAuth, rt, store, lcm, nil, messenger, telemetryadapter.NoopSink{},
-		&strictFakeNotifications{}, agents, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, &strictFakeThreadRefresher{}, log,
+		&strictFakeNotifications{}, agents, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, &strictFakeThreadRefresher{}, nil, log,
 	)
 	if err != nil {
 		t.Fatalf("startSession: %v", err)
