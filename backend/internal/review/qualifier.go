@@ -76,6 +76,16 @@ type TrustedReceiptProvider interface {
 	ResolveTrustedReceipt(context.Context, ReceiptQuery) (TrustedReceipt, bool, error)
 }
 
+// StrictReceiptRef aliases domain.StrictReceiptRef for review engine usage.
+type StrictReceiptRef = domain.StrictReceiptRef
+
+// StrictReceiptProducer runs configured daemon-owned receipt producers for a
+// pinned strict review run and lists verified receipt coordinates for a run.
+type StrictReceiptProducer interface {
+	ProduceForRun(context.Context, domain.ReviewRun) error
+	ListRunReceiptRefs(context.Context, string) ([]StrictReceiptRef, error)
+}
+
 // FullQualificationInput contains typed values read from server-owned stores.
 // Assessment remains reviewer-authored and is accepted only after validation
 // against Authority.
@@ -463,11 +473,25 @@ func fullQualification(in FullQualificationInput, record reviewledger.FullRecord
 }
 
 func verifyPinnedSpan(root, targetSHA string, ref reviewcontract.EvidenceReference) bool {
+	return VerifyPinnedSpan(root, targetSHA, ref)
+}
+
+// VerifyPinnedSpan verifies that ref matches an immutable regular file inside root
+// pinned to targetSHA, checking its Git blob OID and exact line span SHA-256.
+func VerifyPinnedSpan(root, targetSHA string, ref reviewcontract.EvidenceReference) bool {
 	if root == "" || ref.HeadSHA != targetSHA || !safeQualificationPath(ref.Path) {
 		return false
 	}
 	content, err := readRegularRepoFile(root, ref.Path)
 	if err != nil {
+		return false
+	}
+	return VerifySourceSpanContent(content, targetSHA, ref)
+}
+
+// VerifySourceSpanContent checks ref against already-read immutable blob bytes.
+func VerifySourceSpanContent(content []byte, targetSHA string, ref reviewcontract.EvidenceReference) bool {
+	if ref.HeadSHA != targetSHA || !safeQualificationPath(ref.Path) || len(content) > maxQualificationSourceFileBytes {
 		return false
 	}
 	blob, ok := gitBlobOID(content, len(ref.BlobSHA))
@@ -561,13 +585,19 @@ func qualifyCoverage(in FullQualificationInput, refs map[string]reviewcontract.E
 }
 
 func coverageSubjectDigest(in FullQualificationInput, unit reviewcontract.CoverageUnit) string {
-	ids := append([]string(nil), unit.EvidenceIDs...)
+	return CoverageSubjectDigest(in.Run.ID, in.Run.PRURL, in.Run.TargetSHA, in.Run.StrictPlanDigest, in.Assessment.Policy.Digest, unit.ID, unit.EvidenceIDs)
+}
+
+// CoverageSubjectDigest computes the canonical SHA-256 subject digest binding
+// a coverage unit to its exact run, PR, target head, plan, policy, and evidence IDs.
+func CoverageSubjectDigest(runID, prURL, targetSHA, planDigest, policyDigest, unitID string, evidenceIDs []string) string {
+	ids := append([]string(nil), evidenceIDs...)
 	sort.Strings(ids)
 	data := struct {
 		RunID, PRURL, TargetSHA, PlanDigest, PolicyDigest, UnitID string
 		EvidenceIDs                                               []string
 	}{
-		in.Run.ID, in.Run.PRURL, in.Run.TargetSHA, in.Run.StrictPlanDigest, in.Assessment.Policy.Digest, unit.ID, ids,
+		runID, prURL, targetSHA, planDigest, policyDigest, unitID, ids,
 	}
 	return reviewcontract.TextDigest(string(mustJSON(data)))
 }
@@ -725,6 +755,11 @@ func safeWorkspaceRepositoryPath(value string) bool {
 	if value == "." {
 		return true
 	}
+	return safeQualificationPath(value)
+}
+
+// SafeQualificationPath validates that value is a normalized relative repository path.
+func SafeQualificationPath(value string) bool {
 	return safeQualificationPath(value)
 }
 

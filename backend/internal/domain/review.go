@@ -753,17 +753,80 @@ type StrictPilotCohortStatus struct {
 	Error          string `json:"error,omitempty"`
 }
 
+// StrictReceiptProducerStatus summarizes one configured trusted receipt producer
+// and its runtime readiness.
+type StrictReceiptProducerStatus struct {
+	ID             string   `json:"id"`
+	Kind           string   `json:"kind"`
+	Mode           string   `json:"mode"`
+	Ready          bool     `json:"ready"`
+	CoverageUnits  []string `json:"coverageUnits,omitempty"`
+	RequiredChecks []string `json:"requiredChecks,omitempty"`
+	Error          string   `json:"error,omitempty"`
+}
+
+// StrictReceiptRef describes the read-only reference coordinates of a verified
+// trusted producer receipt stored by the daemon for a strict review run.
+type StrictReceiptRef struct {
+	EvidenceID       string   `json:"evidenceId,omitempty"`
+	EvidenceIDs      []string `json:"evidenceIds,omitempty"`
+	ProducerID       string   `json:"producerId"`
+	ProducerKind     string   `json:"producerKind"`
+	ReceiptSHA256    string   `json:"receiptSha256"`
+	SubjectSHA256    string   `json:"subjectSha256"`
+	FindingDigest    string   `json:"findingDigest,omitempty"`
+	ComparisonDigest string   `json:"comparisonDigest,omitempty"`
+	CoverageUnitIDs  []string `json:"coverageUnitIds,omitempty"`
+	SourceKind       string   `json:"sourceKind,omitempty"`
+	CreatedAt        string   `json:"createdAt,omitempty"`
+}
+
 // StrictPilotSummary exposes daemon-level strict full-review pilot activation,
 // owner-controlled enrollment pause state, transport readiness, and cohort status.
 type StrictPilotSummary struct {
-	Enabled              bool                      `json:"enabled"`
-	EnrollmentPaused     bool                      `json:"enrollmentPaused"`
-	PauseReason          string                    `json:"pauseReason,omitempty"`
-	PauseActor           string                    `json:"pauseActor,omitempty"`
-	UpdatedAt            *time.Time                `json:"updatedAt,omitempty"`
-	IncrementalEnabled   bool                      `json:"incrementalEnabled"`
-	NativeTransportReady bool                      `json:"nativeTransportReady"`
-	TrustedReceiptReady  bool                      `json:"trustedReceiptReady"`
-	QualificationNote    string                    `json:"qualificationNote,omitempty"`
-	Cohort               []StrictPilotCohortStatus `json:"cohort"`
+	Enabled               bool                          `json:"enabled"`
+	EnrollmentPaused      bool                          `json:"enrollmentPaused"`
+	PauseReason           string                        `json:"pauseReason,omitempty"`
+	PauseActor            string                        `json:"pauseActor,omitempty"`
+	UpdatedAt             *time.Time                    `json:"updatedAt,omitempty"`
+	IncrementalEnabled    bool                          `json:"incrementalEnabled"`
+	NativeTransportReady  bool                          `json:"nativeTransportReady"`
+	TrustedReceiptReady   bool                          `json:"trustedReceiptReady"`
+	ReceiptReadinessError string                        `json:"receiptReadinessError,omitempty"`
+	ReceiptProducers      []StrictReceiptProducerStatus `json:"receiptProducers,omitempty"`
+	QualificationNote     string                        `json:"qualificationNote,omitempty"`
+	Cohort                []StrictPilotCohortStatus     `json:"cohort"`
+}
+
+// TrustedReviewReceiptRecord is the durable SQLite storage representation of
+// a cryptographically verified receipt bound to one strict review run.
+type TrustedReviewReceiptRecord struct {
+	RunID                string
+	Provider             string
+	Host                 string
+	Repository           string
+	PRNumber             int
+	PRURL                string
+	BaseSHA              string
+	TargetSHA            string
+	PlanDigest           string
+	PolicyDigest         string
+	EvidencePlanID       string
+	ProducerID           string
+	ProducerKind         string
+	KeyID                string
+	ReceiptSHA256        string
+	SubjectSHA256        string
+	FindingDigest        string
+	ComparisonDigest     string
+	CoverageUnitIDsJSON  string
+	VerifiedEvidenceJSON string
+	EvidenceIDsJSON      string
+	ActiveExposure       bool
+	Contained            bool
+	SignatureAlg         string
+	SignatureBase64      string
+	PayloadJSON          string
+	SourceKind           string
+	CreatedAt            string
 }

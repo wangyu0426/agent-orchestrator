@@ -25,6 +25,7 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/reviewauthority"
 	"github.com/aoagents/agent-orchestrator/backend/internal/reviewcontract"
 	"github.com/aoagents/agent-orchestrator/backend/internal/reviewledger"
+	"github.com/aoagents/agent-orchestrator/backend/internal/reviewreceipt"
 	"github.com/aoagents/agent-orchestrator/backend/internal/service/githubreview"
 	"github.com/aoagents/agent-orchestrator/backend/internal/telemetrymeta"
 )
@@ -107,6 +108,7 @@ type Service struct {
 	evidence           reviewcore.EvidenceStore
 	policyAuthority    PolicyRunProvider
 	receiptProvider    reviewcore.TrustedReceiptProvider
+	strictReceiptMgr   StrictReceiptManager
 	strictPilot        *reviewauthority.Pilot
 	handoff            NativeReviewHandoff
 	submitLockMu       sync.Mutex
@@ -248,6 +250,19 @@ func WithReviewPolicyRunProvider(provider PolicyRunProvider) Option {
 // coverage remain unqualified and the reducer holds.
 func WithTrustedReviewReceiptProvider(provider reviewcore.TrustedReceiptProvider) Option {
 	return func(s *Service) { s.receiptProvider = provider }
+}
+
+// StrictReceiptManager verifies, stores, and lists authenticated strict review
+// receipts on behalf of daemon-owned producers and owner HTTP/CLI calls.
+type StrictReceiptManager interface {
+	RecordSignedReceipt(context.Context, string, reviewreceipt.SignedReceipt) (domain.StrictReceiptRef, bool, error)
+	ListRunReceiptRefs(context.Context, string) ([]domain.StrictReceiptRef, error)
+}
+
+// WithStrictReceiptManager attaches the daemon's strict receipt manager for
+// authenticated external receipt ingestion and per-run receipt inspection.
+func WithStrictReceiptManager(manager StrictReceiptManager) Option {
+	return func(s *Service) { s.strictReceiptMgr = manager }
 }
 
 // WithStrictPilot attaches the daemon-owned strict full-review pilot coordinator

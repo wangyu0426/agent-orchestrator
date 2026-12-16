@@ -1137,4 +1137,79 @@ func TestReviewStrictPilotAndAuthorityCommandsEnforceOwnerTokenAndForwardRequest
 			t.Fatalf("revoke out = %q", out)
 		}
 	})
+
+	t.Run("hold inspect dispose recover and receipt ls submit", func(t *testing.T) {
+		cfg := setReviewEnv(t)
+		t.Setenv("AO_REVIEW_POLICY_OWNER_TOKEN", ownerToken)
+
+		// Managed session caller is rejected without dialing daemon.
+		t.Setenv("AO_SESSION_ID", "worker-1")
+		srvManaged, capManaged := reviewServer(t, http.StatusOK, `{}`)
+		writeRunFileFor(t, cfg, srvManaged)
+		for _, args := range [][]string{
+			{"review", "hold", "inspect", "mer-1"},
+			{"review", "receipt", "ls", "mer-1", "--run", "run-1"},
+		} {
+			if _, _, err := executeCLI(t, aliveDeps(), args...); err == nil || ExitCode(err) != 2 || capManaged.method != "" {
+				t.Fatalf("managed %v = %v cap=%+v", args, err, capManaged)
+			}
+		}
+
+		t.Setenv("AO_SESSION_ID", "")
+		// Strict pilot status surfaces receipt producer readiness errors.
+		srvStatus, _ := reviewServer(t, http.StatusOK, `{"pilot":{"enabled":true,"enrollmentPaused":false,"incrementalEnabled":false,"nativeTransportReady":true,"trustedReceiptReady":false,"receiptReadinessError":"gh: GitHub SCM check observer is unavailable","receiptProducers":[{"id":"gh","kind":"github-checks","mode":"github_checks","ready":false,"error":"GitHub SCM check observer is unavailable"}],"cohort":[]}}`)
+		writeRunFileFor(t, cfg, srvStatus)
+		out, errOut, err := executeCLI(t, aliveDeps(), "review", "strict-pilot", "status")
+		if err != nil || !strings.Contains(out, "GitHub SCM check observer is unavailable") {
+			t.Fatalf("strict-pilot status out=%q errOut=%q err=%v", out, errOut, err)
+		}
+
+		// Hold inspect.
+		srvHold, capHold := reviewServer(t, http.StatusOK, `{"pullRequestUrl":"https://github.com/acme/app/pull/10","holdActive":true,"holdReason":"trusted_receipt_unavailable","revision":2,"targetSha":"aaa","currentHeadSha":"aaa","outstandingFindings":1,"heldFindings":1,"findings":[{"id":"f-1","ruleId":"correctness","origin":"first_pass","state":"held","disposition":"hold","latestRunId":"run-1"}]}`)
+		writeRunFileFor(t, cfg, srvHold)
+		out, errOut, err = executeCLI(t, aliveDeps(), "review", "hold", "inspect", "mer-1", "--pr", "https://github.com/acme/app/pull/10")
+		if err != nil || !strings.Contains(out, "Hold active: true") || capHold.authorization != "Bearer "+ownerToken {
+			t.Fatalf("hold inspect out=%q errOut=%q err=%v cap=%+v", out, errOut, err, capHold)
+		}
+
+		evFile := filepath.Join(t.TempDir(), "evidence.json")
+		if err := os.WriteFile(evFile, []byte(`[{"id":"e1","kind":"pinned_source_span","role":"repair","headSha":"aaa","path":"a.go","blobSha":"`+strings.Repeat("b", 40)+`","startLine":1,"endLine":1,"contentSha256":"sha256:`+strings.Repeat("c", 64)+`"}]`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		// Hold dispose.
+		srvDisp, capDisp := reviewServer(t, http.StatusOK, `{"pullRequestUrl":"https://github.com/acme/app/pull/10","ledgerRevision":4,"holdActive":true,"heldFindings":0,"disposition":{"dispositionId":"disp-1","findingId":"f-1","disposition":"confirmed","ledgerRevision":4}}`)
+		writeRunFileFor(t, cfg, srvDisp)
+		out, errOut, err = executeCLI(t, aliveDeps(), "review", "hold", "dispose", "mer-1", "--disposition-id", "disp-1", "--finding", "f-1", "--disposition", "confirmed", "--expected-revision", "2", "--target-sha", "aaa", "--evidence", evFile, "--reason", "confirmed")
+		if err != nil || !strings.Contains(out, "Disposed finding f-1 (confirmed)") || !strings.Contains(capDisp.body, `"confirmed"`) {
+			t.Fatalf("hold dispose out=%q errOut=%q err=%v cap=%+v", out, errOut, err, capDisp)
+		}
+
+		// Hold recover.
+		srvRec, capRec := reviewServer(t, http.StatusOK, `{"pullRequestUrl":"https://github.com/acme/app/pull/10","holdActive":false,"adjudication":{"adjudicationId":"adj-1","ledgerRevision":5,"action":"recover_for_rereview","currentHeadSha":"bbb"}}`)
+		writeRunFileFor(t, cfg, srvRec)
+		out, errOut, err = executeCLI(t, aliveDeps(), "review", "hold", "recover", "mer-1", "--adjudication-id", "adj-1", "--expected-revision", "4", "--target-sha", "aaa", "--current-head-sha", "bbb", "--evidence", evFile, "--reason", "new commit fixed")
+		if err != nil || !strings.Contains(out, "Recovered hold adj-1") || !strings.Contains(capRec.body, `"adj-1"`) {
+			t.Fatalf("hold recover out=%q errOut=%q err=%v cap=%+v", out, errOut, err, capRec)
+		}
+
+		// Receipt submit & ls.
+		rcptFile := filepath.Join(t.TempDir(), "receipt.json")
+		if err := os.WriteFile(rcptFile, []byte(`{"payload":{"version":1}}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		srvSub, capSub := reviewServer(t, http.StatusCreated, `{"receipt":{"producerId":"ext-1","producerKind":"attestor","receiptSha256":"sha256:111","subjectSha256":"sha256:222"},"replay":false}`)
+		writeRunFileFor(t, cfg, srvSub)
+		out, errOut, err = executeCLI(t, aliveDeps(), "review", "receipt", "submit", "--run", "run-1", "--file", rcptFile)
+		if err != nil || !strings.Contains(out, "Recorded trusted receipt producer=ext-1") || capSub.path != "/api/v1/reviews/runs/run-1/receipts" {
+			t.Fatalf("receipt submit out=%q errOut=%q err=%v cap=%+v", out, errOut, err, capSub)
+		}
+
+		srvLs, capLs := reviewServer(t, http.StatusOK, `{"runId":"run-1","receipts":[{"producerId":"gh","producerKind":"github-checks","sourceKind":"github_checks","receiptSha256":"sha256:333","subjectSha256":"sha256:444","coverageUnitIds":["cu-1"]}]}`)
+		writeRunFileFor(t, cfg, srvLs)
+		out, errOut, err = executeCLI(t, aliveDeps(), "review", "receipt", "ls", "mer-1", "--run", "run-1")
+		if err != nil || !strings.Contains(out, "github_checks") || capLs.path != "/api/v1/sessions/mer-1/reviews/runs/run-1/receipts" {
+			t.Fatalf("receipt ls out=%q errOut=%q err=%v cap=%+v", out, errOut, err, capLs)
+		}
+	})
 }

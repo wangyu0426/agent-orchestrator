@@ -32,6 +32,7 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 	reviewcore "github.com/aoagents/agent-orchestrator/backend/internal/review"
 	"github.com/aoagents/agent-orchestrator/backend/internal/reviewauthority"
+	"github.com/aoagents/agent-orchestrator/backend/internal/reviewreceipt"
 	chatsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/chat"
 	reviewsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/review"
 	sessionsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/session"
@@ -466,6 +467,40 @@ func startSessionWithReviewReceipts(ctx context.Context, cfg config.Config, ghAu
 	reviewEvidence := reviewcore.NewGitReviewEvidenceStore(cfg.DataDir)
 	reviewPolicyProvider := reviewauthority.NewProvider(store, nil)
 	strictPilot := reviewauthority.NewPilot(reviewPolicyProvider, cfg.StrictFullReview, store, ghAuth.nativeReviewer != nil, trustedReceipts != nil)
+	var strictReceiptProducer reviewcore.StrictReceiptProducer
+	var strictReceiptManager reviewsvc.StrictReceiptManager
+	if trustedReceipts != nil {
+		if p, ok := trustedReceipts.(reviewcore.StrictReceiptProducer); ok {
+			strictReceiptProducer = p
+		}
+		if m, ok := trustedReceipts.(reviewsvc.StrictReceiptManager); ok {
+			strictReceiptManager = m
+		}
+	} else if len(cfg.StrictReviewReceipts.Producers) > 0 {
+		var checkObserver reviewreceipt.CheckObserver
+		if scmProvider != nil {
+			checkObserver = scmProvider
+		}
+		receiptSvc, receiptErr := reviewreceipt.NewService(reviewreceipt.Deps{
+			Config:        cfg.StrictReviewReceipts,
+			DataDir:       cfg.DataDir,
+			Store:         store,
+			Evidence:      reviewEvidence,
+			CheckObserver: checkObserver,
+			Logger:        log,
+		})
+		if receiptErr != nil {
+			return nil, nil, nil, fmt.Errorf("strict review receipt service: %w", receiptErr)
+		}
+		if receiptSvc != nil {
+			strictPilot.WithReceiptReadiness(receiptSvc.Ready(), receiptSvc.ReadinessError(), receiptSvc.ProducerStatuses())
+			strictReceiptManager = receiptSvc
+			if receiptSvc.Ready() {
+				trustedReceipts = receiptSvc
+				strictReceiptProducer = receiptSvc
+			}
+		}
+	}
 	reviewEngine := reviewcore.New(reviewcore.Deps{
 		// The manager's installer gate is bound after the installer is built.
 		HarnessUse:              mgr,
@@ -480,6 +515,7 @@ func startSessionWithReviewReceipts(ctx context.Context, cfg config.Config, ghAu
 		// paused, while keeping incremental selection off.
 		FullReviewAdmission:             reviewauthority.NewFullReviewPlanProvider(reviewPolicyProvider, strictPilot.Selector()),
 		StrictReviewInspector:           strictPilot,
+		StrictReceiptProducer:           strictReceiptProducer,
 		AllowIncrementalReviewSelection: false,
 		Launcher: reviewcore.NewLauncher(reviewers, runtime, cfg.DataDir,
 			reviewcore.WithRunFilePath(cfg.RunFilePath),
@@ -501,6 +537,9 @@ func startSessionWithReviewReceipts(ctx context.Context, cfg config.Config, ghAu
 	}
 	if trustedReceipts != nil {
 		reviewOpts = append(reviewOpts, reviewsvc.WithTrustedReviewReceiptProvider(trustedReceipts))
+	}
+	if strictReceiptManager != nil {
+		reviewOpts = append(reviewOpts, reviewsvc.WithStrictReceiptManager(strictReceiptManager))
 	}
 	if ghAuth.nativeReviewer != nil {
 		reviewOpts = append(reviewOpts, reviewsvc.WithNativeReviewSubmitter(ghAuth.nativeReviewer),

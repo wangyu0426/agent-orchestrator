@@ -72,17 +72,43 @@ type strictPilotCohortStatus struct {
 	Error          string `json:"error,omitempty"`
 }
 
+type strictReceiptProducerStatus struct {
+	ID             string   `json:"id"`
+	Kind           string   `json:"kind"`
+	Mode           string   `json:"mode"`
+	Ready          bool     `json:"ready"`
+	CoverageUnits  []string `json:"coverageUnits,omitempty"`
+	RequiredChecks []string `json:"requiredChecks,omitempty"`
+	Error          string   `json:"error,omitempty"`
+}
+
+type strictReceiptRef struct {
+	EvidenceID       string   `json:"evidenceId,omitempty"`
+	EvidenceIDs      []string `json:"evidenceIds,omitempty"`
+	ProducerID       string   `json:"producerId"`
+	ProducerKind     string   `json:"producerKind"`
+	ReceiptSHA256    string   `json:"receiptSha256"`
+	SubjectSHA256    string   `json:"subjectSha256"`
+	FindingDigest    string   `json:"findingDigest,omitempty"`
+	ComparisonDigest string   `json:"comparisonDigest,omitempty"`
+	CoverageUnitIDs  []string `json:"coverageUnitIds,omitempty"`
+	SourceKind       string   `json:"sourceKind,omitempty"`
+	CreatedAt        string   `json:"createdAt,omitempty"`
+}
+
 type strictPilotSummary struct {
-	Enabled              bool                      `json:"enabled"`
-	EnrollmentPaused     bool                      `json:"enrollmentPaused"`
-	PauseReason          string                    `json:"pauseReason,omitempty"`
-	PauseActor           string                    `json:"pauseActor,omitempty"`
-	UpdatedAt            *time.Time                `json:"updatedAt,omitempty"`
-	IncrementalEnabled   bool                      `json:"incrementalEnabled"`
-	NativeTransportReady bool                      `json:"nativeTransportReady"`
-	TrustedReceiptReady  bool                      `json:"trustedReceiptReady"`
-	QualificationNote    string                    `json:"qualificationNote,omitempty"`
-	Cohort               []strictPilotCohortStatus `json:"cohort"`
+	Enabled               bool                          `json:"enabled"`
+	EnrollmentPaused      bool                          `json:"enrollmentPaused"`
+	PauseReason           string                        `json:"pauseReason,omitempty"`
+	PauseActor            string                        `json:"pauseActor,omitempty"`
+	UpdatedAt             *time.Time                    `json:"updatedAt,omitempty"`
+	IncrementalEnabled    bool                          `json:"incrementalEnabled"`
+	NativeTransportReady  bool                          `json:"nativeTransportReady"`
+	TrustedReceiptReady   bool                          `json:"trustedReceiptReady"`
+	ReceiptReadinessError string                        `json:"receiptReadinessError,omitempty"`
+	ReceiptProducers      []strictReceiptProducerStatus `json:"receiptProducers,omitempty"`
+	QualificationNote     string                        `json:"qualificationNote,omitempty"`
+	Cohort                []strictPilotCohortStatus     `json:"cohort"`
 }
 
 type strictPilotStatusResponse struct {
@@ -326,6 +352,8 @@ func newReviewCommand(ctx *commandContext) *cobra.Command {
 	cmd.AddCommand(newReviewConvergenceCommand(ctx))
 	cmd.AddCommand(newReviewStrictPilotCommand(ctx))
 	cmd.AddCommand(newReviewAuthorityCommand(ctx))
+	cmd.AddCommand(newReviewHoldCommand(ctx))
+	cmd.AddCommand(newReviewReceiptCommand(ctx))
 	return cmd
 }
 
@@ -1039,6 +1067,25 @@ func newReviewStrictPilotStatusCommand(ctx *commandContext) *cobra.Command {
 					return err
 				}
 			}
+			if p.ReceiptReadinessError != "" {
+				if _, err := fmt.Fprintf(out, "Receipt readiness error: %s\n", p.ReceiptReadinessError); err != nil {
+					return err
+				}
+			}
+			if len(p.ReceiptProducers) > 0 {
+				ptw := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
+				if _, err := fmt.Fprintln(ptw, "PRODUCER\tKIND\tMODE\tREADY\tERROR"); err != nil {
+					return err
+				}
+				for _, rp := range p.ReceiptProducers {
+					if _, err := fmt.Fprintf(ptw, "%s\t%s\t%s\t%t\t%s\n", rp.ID, rp.Kind, rp.Mode, rp.Ready, rp.Error); err != nil {
+						return err
+					}
+				}
+				if err := ptw.Flush(); err != nil {
+					return err
+				}
+			}
 			if len(p.Cohort) == 0 {
 				_, err := fmt.Fprintln(out, "Cohort: empty (default off)")
 				return err
@@ -1289,4 +1336,409 @@ func readReviewInput(cmd *cobra.Command, path, description string) ([]byte, erro
 		return nil, usageError{fmt.Errorf("read %s: %w", description, err)}
 	}
 	return raw, nil
+}
+
+type reviewHoldInspectionResponse struct {
+	PullRequestURL      string              `json:"pullRequestUrl"`
+	CurrentHeadSHA      string              `json:"currentHeadSha,omitempty"`
+	LedgerExists        bool                `json:"ledgerExists"`
+	HoldActive          bool                `json:"holdActive"`
+	HoldReason          string              `json:"holdReason,omitempty"`
+	Revision            int64               `json:"revision"`
+	TargetSHA           string              `json:"targetSha,omitempty"`
+	CoverageRevision    int64               `json:"coverageRevision"`
+	PlanDigest          string              `json:"planDigest,omitempty"`
+	PolicyOwnerID       string              `json:"policyOwnerId,omitempty"`
+	PolicyRevision      string              `json:"policyRevision,omitempty"`
+	PolicyDigest        string              `json:"policyDigest,omitempty"`
+	FindingCount        int                 `json:"findingCount"`
+	HeldFindings        int                 `json:"heldFindings"`
+	OutstandingFindings int                 `json:"outstandingFindings"`
+	Findings            []reviewHoldFinding `json:"findings"`
+	StrictStatus        *strictReviewStatus `json:"strictStatus,omitempty"`
+	Receipts            []strictReceiptRef  `json:"receipts,omitempty"`
+	RoundBudget         *reviewRoundBudget  `json:"roundBudget,omitempty"`
+	Adjudications       []json.RawMessage   `json:"adjudications,omitempty"`
+	Transitions         []json.RawMessage   `json:"transitions,omitempty"`
+}
+
+type reviewHoldFinding struct {
+	ID              string `json:"id"`
+	RuleID          string `json:"ruleId"`
+	Origin          string `json:"origin"`
+	State           string `json:"state"`
+	Disposition     string `json:"disposition"`
+	RecurrenceCount int    `json:"recurrenceCount"`
+	LatestRunID     string `json:"latestRunId"`
+	LatestHeadSHA   string `json:"latestHeadSha"`
+}
+
+type submitTrustedReceiptResponse struct {
+	Receipt strictReceiptRef `json:"receipt"`
+	Replay  bool             `json:"replay"`
+}
+
+type listTrustedReceiptsResponse struct {
+	RunID    string             `json:"runId"`
+	Receipts []strictReceiptRef `json:"receipts"`
+}
+
+type disposeReviewHoldResponse struct {
+	PullRequestURL string `json:"pullRequestUrl"`
+	Replay         bool   `json:"replay"`
+	LedgerRevision int64  `json:"ledgerRevision"`
+	HoldActive     bool   `json:"holdActive"`
+	HeldFindings   int    `json:"heldFindings"`
+	Disposition    struct {
+		ID             string `json:"dispositionId"`
+		FindingID      string `json:"findingId"`
+		Disposition    string `json:"disposition"`
+		LedgerRevision int64  `json:"ledgerRevision"`
+		RequestDigest  string `json:"requestDigest"`
+	} `json:"disposition"`
+}
+
+type recoverReviewHoldResponse struct {
+	PullRequestURL string `json:"pullRequestUrl"`
+	Replay         bool   `json:"replay"`
+	HoldActive     bool   `json:"holdActive"`
+	Adjudication   struct {
+		ID             string `json:"adjudicationId"`
+		LedgerRevision int64  `json:"ledgerRevision"`
+		Action         string `json:"action"`
+		CurrentHeadSHA string `json:"currentHeadSha"`
+		RequestDigest  string `json:"requestDigest"`
+	} `json:"adjudication"`
+}
+
+func newReviewHoldCommand(ctx *commandContext) *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "hold",
+		Short: "Inspect and adjudicate owner-controlled Strict Full Review holds",
+	}
+	cmd.AddCommand(newReviewHoldInspectCommand(ctx))
+	cmd.AddCommand(newReviewHoldDisposeCommand(ctx))
+	cmd.AddCommand(newReviewHoldRecoverCommand(ctx))
+	return cmd
+}
+
+func newReviewHoldInspectCommand(ctx *commandContext) *cobra.Command {
+	var prURL string
+	var asJSON bool
+	cmd := &cobra.Command{
+		Use:   "inspect <worker-session-id>",
+		Short: "Inspect the durable strict finding ledger, holds, findings, and receipts for a PR",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			token, err := requireReviewPolicyOwnerToken()
+			if err != nil {
+				return err
+			}
+			session := strings.TrimSpace(args[0])
+			if session == "" {
+				return usageError{errors.New("worker session id is required")}
+			}
+			path := "/api/v1/sessions/" + url.PathEscape(session) + "/reviews/hold"
+			if trimmedPR := strings.TrimSpace(prURL); trimmedPR != "" {
+				path += "?prUrl=" + url.QueryEscape(trimmedPR)
+			}
+			var res reviewHoldInspectionResponse
+			if err := ctx.doJSONPathWithHeadersAndTimeout(cmd.Context(), http.MethodGet, path, nil, &res,
+				map[string]string{"Authorization": "Bearer " + token}, commandTimeout, true); err != nil {
+				return err
+			}
+			if asJSON {
+				return writeJSON(cmd.OutOrStdout(), res)
+			}
+			out := cmd.OutOrStdout()
+			if _, err := fmt.Fprintf(out, "PR: %s\nHold active: %t\nHold reason: %s\nRevision: %d\nTarget SHA: %s\nCurrent head SHA: %s\nOutstanding: %d (held: %d)\n",
+				res.PullRequestURL, res.HoldActive, res.HoldReason, res.Revision, res.TargetSHA, res.CurrentHeadSHA, res.OutstandingFindings, res.HeldFindings); err != nil {
+				return err
+			}
+			if len(res.Findings) > 0 {
+				tw := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
+				if _, err := fmt.Fprintln(tw, "FINDING\tRULE\tORIGIN\tSTATE\tDISPOSITION\tRUN"); err != nil {
+					return err
+				}
+				for _, f := range res.Findings {
+					if _, err := fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n", f.ID, f.RuleID, f.Origin, f.State, f.Disposition, f.LatestRunID); err != nil {
+						return err
+					}
+				}
+				return tw.Flush()
+			}
+			return nil
+		},
+	}
+	cmd.Flags().StringVar(&prURL, "pr", "", "Tracked pull request URL (optional when session tracks one PR)")
+	cmd.Flags().BoolVar(&asJSON, "json", false, "Output hold state as JSON")
+	return cmd
+}
+
+func newReviewHoldDisposeCommand(ctx *commandContext) *cobra.Command {
+	var (
+		prURL, dispositionID, findingID, disposition, targetSHA string
+		evidencePath, basisJSON, reason                         string
+		deferPolicyID, deferPredicate, containment, deferExpiry string
+		accountableRole, expiresAtStr                           string
+		expectedRevision, requestRevision                       int64
+		asJSON                                                  bool
+	)
+	cmd := &cobra.Command{
+		Use:   "dispose <worker-session-id>",
+		Short: "Record an evidence-verified owner disposition on a held finding",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			token, err := requireReviewPolicyOwnerToken()
+			if err != nil {
+				return err
+			}
+			session := strings.TrimSpace(args[0])
+			if session == "" || strings.TrimSpace(dispositionID) == "" || strings.TrimSpace(findingID) == "" ||
+				strings.TrimSpace(disposition) == "" || expectedRevision <= 0 ||
+				strings.TrimSpace(targetSHA) == "" || strings.TrimSpace(evidencePath) == "" || strings.TrimSpace(reason) == "" {
+				return usageError{errors.New("session, --disposition-id, --finding, --disposition, --expected-revision, --target-sha, --evidence, and --reason are required")}
+			}
+			rawEvidence, err := readReviewInput(cmd, evidencePath, "evidence JSON array")
+			if err != nil {
+				return err
+			}
+			var evidence []reviewcontract.EvidenceReference
+			if err := json.Unmarshal(rawEvidence, &evidence); err != nil {
+				return usageError{fmt.Errorf("decode evidence JSON array: %w", err)}
+			}
+			var expiresAt *time.Time
+			if trimmedExp := strings.TrimSpace(expiresAtStr); trimmedExp != "" {
+				parsed, parseErr := time.Parse(time.RFC3339, trimmedExp)
+				if parseErr != nil {
+					return usageError{fmt.Errorf("parse --expires-at RFC3339 timestamp: %w", parseErr)}
+				}
+				expiresAt = &parsed
+			}
+			body := map[string]any{
+				"prUrl":             strings.TrimSpace(prURL),
+				"dispositionId":     strings.TrimSpace(dispositionID),
+				"findingId":         strings.TrimSpace(findingID),
+				"disposition":       strings.TrimSpace(disposition),
+				"expectedRevision":  expectedRevision,
+				"targetSha":         strings.TrimSpace(targetSHA),
+				"evidence":          evidence,
+				"reason":            strings.TrimSpace(reason),
+				"decisionBasisJson": strings.TrimSpace(basisJSON),
+			}
+			if requestRevision > 0 {
+				body["requestRevision"] = requestRevision
+			}
+			if strings.TrimSpace(deferPolicyID) != "" {
+				body["deferralPolicyId"] = strings.TrimSpace(deferPolicyID)
+				body["deferralPredicate"] = strings.TrimSpace(deferPredicate)
+				body["containment"] = strings.TrimSpace(containment)
+				body["deferralExpiry"] = strings.TrimSpace(deferExpiry)
+				body["accountableRole"] = strings.TrimSpace(accountableRole)
+				body["expiresAt"] = expiresAt
+			}
+			path := "/api/v1/sessions/" + url.PathEscape(session) + "/reviews/hold/dispose"
+			var res disposeReviewHoldResponse
+			if err := ctx.doJSONPathWithHeadersAndTimeout(cmd.Context(), http.MethodPost, path, body, &res,
+				map[string]string{"Authorization": "Bearer " + token}, commandTimeout, true); err != nil {
+				return err
+			}
+			if asJSON {
+				return writeJSON(cmd.OutOrStdout(), res)
+			}
+			_, err = fmt.Fprintf(cmd.OutOrStdout(), "Disposed finding %s (%s) revision=%d heldRemaining=%d replay=%t\n",
+				res.Disposition.FindingID, res.Disposition.Disposition, res.LedgerRevision, res.HeldFindings, res.Replay)
+			return err
+		},
+	}
+	cmd.Flags().StringVar(&prURL, "pr", "", "Tracked pull request URL")
+	cmd.Flags().StringVar(&dispositionID, "disposition-id", "", "Idempotent disposition id (required)")
+	cmd.Flags().StringVar(&findingID, "finding", "", "Held finding id (required)")
+	cmd.Flags().StringVar(&disposition, "disposition", "", "Owner disposition: confirmed|rejected|resolved|deferred (required)")
+	cmd.Flags().Int64Var(&expectedRevision, "expected-revision", 0, "Expected ledger revision CAS token (required)")
+	cmd.Flags().Int64Var(&requestRevision, "request-revision", 0, "Existing grouped owner request revision (optional)")
+	cmd.Flags().StringVar(&targetSHA, "target-sha", "", "Exact held commit SHA (required)")
+	cmd.Flags().StringVar(&evidencePath, "evidence", "", "Path to JSON array of EvidenceReference, or - for stdin (required)")
+	cmd.Flags().StringVar(&basisJSON, "basis-json", "", "Optional JSON object describing decision basis")
+	cmd.Flags().StringVar(&reason, "reason", "", "Required owner adjudication reason")
+	cmd.Flags().StringVar(&deferPolicyID, "deferral-policy-id", "", "Deferral policy id (when --disposition=deferred)")
+	cmd.Flags().StringVar(&deferPredicate, "deferral-predicate", "", "Deferral predicate")
+	cmd.Flags().StringVar(&containment, "containment", "", "Deferral containment")
+	cmd.Flags().StringVar(&deferExpiry, "deferral-expiry", "", "Deferral expiry policy clause")
+	cmd.Flags().StringVar(&accountableRole, "accountable-role", "", "Accountable role for deferral")
+	cmd.Flags().StringVar(&expiresAtStr, "expires-at", "", "Deferral RFC3339 expiry timestamp")
+	cmd.Flags().BoolVar(&asJSON, "json", false, "Output result as JSON")
+	return cmd
+}
+
+func newReviewHoldRecoverCommand(ctx *commandContext) *cobra.Command {
+	var (
+		prURL, adjudicationID, expectedHoldReason, targetSHA, currentHeadSHA string
+		evidencePath, basisJSON, reason                                      string
+		expectedRevision                                                     int64
+		ackExposure, asJSON                                                  bool
+	)
+	cmd := &cobra.Command{
+		Use:   "recover <worker-session-id>",
+		Short: "Clear an active strict hold solely to permit a fresh strict full re-review",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			token, err := requireReviewPolicyOwnerToken()
+			if err != nil {
+				return err
+			}
+			session := strings.TrimSpace(args[0])
+			if session == "" || strings.TrimSpace(adjudicationID) == "" || expectedRevision <= 0 ||
+				strings.TrimSpace(targetSHA) == "" || strings.TrimSpace(currentHeadSHA) == "" ||
+				strings.TrimSpace(evidencePath) == "" || strings.TrimSpace(reason) == "" {
+				return usageError{errors.New("session, --adjudication-id, --expected-revision, --target-sha, --current-head-sha, --evidence, and --reason are required")}
+			}
+			rawEvidence, err := readReviewInput(cmd, evidencePath, "evidence JSON array")
+			if err != nil {
+				return err
+			}
+			var evidence []reviewcontract.EvidenceReference
+			if err := json.Unmarshal(rawEvidence, &evidence); err != nil {
+				return usageError{fmt.Errorf("decode evidence JSON array: %w", err)}
+			}
+			body := map[string]any{
+				"prUrl":                     strings.TrimSpace(prURL),
+				"adjudicationId":            strings.TrimSpace(adjudicationID),
+				"expectedRevision":          expectedRevision,
+				"expectedHoldReason":        strings.TrimSpace(expectedHoldReason),
+				"targetSha":                 strings.TrimSpace(targetSHA),
+				"currentHeadSha":            strings.TrimSpace(currentHeadSHA),
+				"evidence":                  evidence,
+				"decisionBasisJson":         strings.TrimSpace(basisJSON),
+				"reason":                    strings.TrimSpace(reason),
+				"acknowledgeActiveExposure": ackExposure,
+			}
+			path := "/api/v1/sessions/" + url.PathEscape(session) + "/reviews/hold/recover"
+			var res recoverReviewHoldResponse
+			if err := ctx.doJSONPathWithHeadersAndTimeout(cmd.Context(), http.MethodPost, path, body, &res,
+				map[string]string{"Authorization": "Bearer " + token}, commandTimeout, true); err != nil {
+				return err
+			}
+			if asJSON {
+				return writeJSON(cmd.OutOrStdout(), res)
+			}
+			_, err = fmt.Fprintf(cmd.OutOrStdout(), "Recovered hold %s for re-review at head=%s revision=%d holdActive=%t replay=%t\n",
+				res.Adjudication.ID, res.Adjudication.CurrentHeadSHA, res.Adjudication.LedgerRevision, res.HoldActive, res.Replay)
+			return err
+		},
+	}
+	cmd.Flags().StringVar(&prURL, "pr", "", "Tracked pull request URL")
+	cmd.Flags().StringVar(&adjudicationID, "adjudication-id", "", "Idempotent adjudication id (required)")
+	cmd.Flags().Int64Var(&expectedRevision, "expected-revision", 0, "Expected ledger revision CAS token (required)")
+	cmd.Flags().StringVar(&expectedHoldReason, "expected-hold-reason", "", "Expected hold reason (optional CAS guard)")
+	cmd.Flags().StringVar(&targetSHA, "target-sha", "", "Held ledger target commit SHA (required)")
+	cmd.Flags().StringVar(&currentHeadSHA, "current-head-sha", "", "Current PR head SHA on provider (required)")
+	cmd.Flags().StringVar(&evidencePath, "evidence", "", "Path to JSON array of EvidenceReference, or - for stdin (required)")
+	cmd.Flags().StringVar(&basisJSON, "basis-json", "", "Optional JSON object describing decision basis")
+	cmd.Flags().StringVar(&reason, "reason", "", "Required owner recovery reason")
+	cmd.Flags().BoolVar(&ackExposure, "acknowledge-exposure", false, "Explicitly acknowledge verified active exposure hold")
+	cmd.Flags().BoolVar(&asJSON, "json", false, "Output result as JSON")
+	return cmd
+}
+
+func newReviewReceiptCommand(ctx *commandContext) *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "receipt",
+		Short: "Submit or inspect authenticated trusted receipts for strict review runs",
+	}
+	cmd.AddCommand(newReviewReceiptListCommand(ctx))
+	cmd.AddCommand(newReviewReceiptSubmitCommand(ctx))
+	return cmd
+}
+
+func newReviewReceiptListCommand(ctx *commandContext) *cobra.Command {
+	var runID string
+	var asJSON bool
+	cmd := &cobra.Command{
+		Use:   "ls <worker-session-id>",
+		Short: "List verified trusted receipts recorded for one review run",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			token, err := requireReviewPolicyOwnerToken()
+			if err != nil {
+				return err
+			}
+			session := strings.TrimSpace(args[0])
+			trimmedRun := strings.TrimSpace(runID)
+			if session == "" || trimmedRun == "" {
+				return usageError{errors.New("worker session id and --run are required")}
+			}
+			path := "/api/v1/sessions/" + url.PathEscape(session) + "/reviews/runs/" + url.PathEscape(trimmedRun) + "/receipts"
+			var res listTrustedReceiptsResponse
+			if err := ctx.doJSONPathWithHeadersAndTimeout(cmd.Context(), http.MethodGet, path, nil, &res,
+				map[string]string{"Authorization": "Bearer " + token}, commandTimeout, true); err != nil {
+				return err
+			}
+			if asJSON {
+				return writeJSON(cmd.OutOrStdout(), res)
+			}
+			out := cmd.OutOrStdout()
+			if len(res.Receipts) == 0 {
+				_, err := fmt.Fprintln(out, "No trusted receipts recorded.")
+				return err
+			}
+			tw := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
+			if _, err := fmt.Fprintln(tw, "PRODUCER\tKIND\tSOURCE\tRECEIPT_SHA256\tSUBJECT_SHA256\tCOVERAGE"); err != nil {
+				return err
+			}
+			for _, r := range res.Receipts {
+				if _, err := fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n",
+					r.ProducerID, r.ProducerKind, r.SourceKind, r.ReceiptSHA256, r.SubjectSHA256, strings.Join(r.CoverageUnitIDs, ",")); err != nil {
+					return err
+				}
+			}
+			return tw.Flush()
+		},
+	}
+	cmd.Flags().StringVar(&runID, "run", "", "Review run id (required)")
+	cmd.Flags().BoolVar(&asJSON, "json", false, "Output receipts as JSON")
+	return cmd
+}
+
+func newReviewReceiptSubmitCommand(ctx *commandContext) *cobra.Command {
+	var runID, filePath string
+	var asJSON bool
+	cmd := &cobra.Command{
+		Use:   "submit",
+		Short: "Submit an externally signed Ed25519 trusted receipt for a strict review run",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			token, err := requireReviewPolicyOwnerToken()
+			if err != nil {
+				return err
+			}
+			trimmedRun := strings.TrimSpace(runID)
+			if trimmedRun == "" || strings.TrimSpace(filePath) == "" {
+				return usageError{errors.New("--run and --file are required")}
+			}
+			raw, err := readReviewInput(cmd, filePath, "signed receipt JSON")
+			if err != nil {
+				return err
+			}
+			if !json.Valid(raw) {
+				return usageError{errors.New("decode signed receipt JSON: invalid JSON")}
+			}
+			path := "/api/v1/reviews/runs/" + url.PathEscape(trimmedRun) + "/receipts"
+			var res submitTrustedReceiptResponse
+			if err := ctx.doJSONPathWithHeadersAndTimeout(cmd.Context(), http.MethodPost, path, json.RawMessage(raw), &res,
+				map[string]string{"Authorization": "Bearer " + token}, commandTimeout, true); err != nil {
+				return err
+			}
+			if asJSON {
+				return writeJSON(cmd.OutOrStdout(), res)
+			}
+			_, err = fmt.Fprintf(cmd.OutOrStdout(), "Recorded trusted receipt producer=%s sha256=%s subject=%s replay=%t\n",
+				res.Receipt.ProducerID, res.Receipt.ReceiptSHA256, res.Receipt.SubjectSHA256, res.Replay)
+			return err
+		},
+	}
+	cmd.Flags().StringVar(&runID, "run", "", "Review run id (required)")
+	cmd.Flags().StringVar(&filePath, "file", "", "Path to signed receipt JSON file, or - for stdin (required)")
+	cmd.Flags().BoolVar(&asJSON, "json", false, "Output receipt response as JSON")
+	return cmd
 }

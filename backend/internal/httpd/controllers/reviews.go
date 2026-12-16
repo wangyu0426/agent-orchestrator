@@ -23,6 +23,7 @@ import (
 	reviewcore "github.com/aoagents/agent-orchestrator/backend/internal/review"
 	"github.com/aoagents/agent-orchestrator/backend/internal/reviewauthority"
 	"github.com/aoagents/agent-orchestrator/backend/internal/reviewcontract"
+	"github.com/aoagents/agent-orchestrator/backend/internal/reviewreceipt"
 	"github.com/aoagents/agent-orchestrator/backend/internal/service/githubreview"
 	reviewsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/review"
 )
@@ -156,9 +157,14 @@ func (c *ReviewsController) Register(r chi.Router) {
 	r.Get("/reviews/strict-pilot", c.strictPilotStatus)
 	r.Post("/reviews/strict-pilot/stop", c.stopStrictPilot)
 	r.Post("/reviews/strict-pilot/resume", c.resumeStrictPilot)
+	r.Post("/reviews/runs/{runId}/receipts", c.submitTrustedReceipt)
 	r.Post("/reviews/{reviewSessionID}/activity", c.activity)
 	r.Get("/sessions/{sessionId}/reviews", c.list)
 	r.Get("/sessions/{sessionId}/reviews/convergence", c.convergenceDiagnostics)
+	r.Get("/sessions/{sessionId}/reviews/hold", c.inspectHold)
+	r.Post("/sessions/{sessionId}/reviews/hold/dispose", c.disposeHoldFinding)
+	r.Post("/sessions/{sessionId}/reviews/hold/recover", c.recoverHold)
+	r.Get("/sessions/{sessionId}/reviews/runs/{runId}/receipts", c.listRunReceipts)
 	r.Put("/sessions/{sessionId}/reviews/round-budget", c.authorizeRoundBudget)
 	r.Post("/sessions/{sessionId}/reviews/trigger", c.trigger)
 	r.Post("/sessions/{sessionId}/reviews/rerequest", c.rerequest)
@@ -283,6 +289,278 @@ func (c *ReviewsController) mutateStrictPilot(
 		return
 	}
 	envelope.WriteJSON(w, http.StatusOK, StrictPilotControlResponse{Control: control})
+}
+
+type strictHoldAndReceiptManager interface {
+	RecordRunReceipt(context.Context, string, reviewreceipt.SignedReceipt) (domain.StrictReceiptRef, bool, error)
+	ListRunReceipts(context.Context, domain.SessionID, string) ([]domain.StrictReceiptRef, error)
+	InspectHold(context.Context, domain.SessionID, string) (reviewsvc.HoldInspection, error)
+	DisposeHoldFinding(context.Context, domain.SessionID, reviewsvc.DisposeHoldFindingRequest) (reviewsvc.DisposeHoldFindingResult, error)
+	RecoverHold(context.Context, domain.SessionID, reviewsvc.RecoverHoldRequest) (reviewsvc.RecoverHoldResult, error)
+}
+
+func (c *ReviewsController) submitTrustedReceipt(w http.ResponseWriter, r *http.Request) {
+	const path = "/api/v1/reviews/runs/{runId}/receipts"
+	if c.Svc == nil {
+		apispec.NotImplemented(w, r, http.MethodPost, path)
+		return
+	}
+	if !authorizeReviewOwnerCapability(w, r, c.ReviewPolicyOwnerDigest, "strict review receipt submission") {
+		return
+	}
+	mgr, ok := c.Svc.(strictHoldAndReceiptManager)
+	if !ok {
+		apispec.NotImplemented(w, r, http.MethodPost, path)
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxOwnerReviewPolicyBytes)
+	var in SubmitTrustedReviewReceiptRequest
+	if err := decodeJSONStrict(r, &in); err != nil {
+		envelope.WriteAPIError(w, r, http.StatusBadRequest, "bad_request", "INVALID_JSON", "Invalid JSON body", nil)
+		return
+	}
+	runID := chi.URLParam(r, "runId")
+	ref, replay, err := mgr.RecordRunReceipt(r.Context(), runID, in)
+	if err != nil {
+		writeReviewError(w, r, err)
+		return
+	}
+	status := http.StatusCreated
+	if replay {
+		status = http.StatusOK
+	}
+	envelope.WriteJSON(w, status, SubmitTrustedReviewReceiptResponse{Receipt: ref, Replay: replay})
+}
+
+func (c *ReviewsController) listRunReceipts(w http.ResponseWriter, r *http.Request) {
+	const path = "/api/v1/sessions/{sessionId}/reviews/runs/{runId}/receipts"
+	if c.Svc == nil {
+		apispec.NotImplemented(w, r, http.MethodGet, path)
+		return
+	}
+	if !authorizeReviewOwnerCapability(w, r, c.ReviewPolicyOwnerDigest, "strict review receipt inspection") {
+		return
+	}
+	mgr, ok := c.Svc.(strictHoldAndReceiptManager)
+	if !ok {
+		apispec.NotImplemented(w, r, http.MethodGet, path)
+		return
+	}
+	runID := chi.URLParam(r, "runId")
+	refs, err := mgr.ListRunReceipts(r.Context(), sessionID(r), runID)
+	if err != nil {
+		writeReviewError(w, r, err)
+		return
+	}
+	if refs == nil {
+		refs = []domain.StrictReceiptRef{}
+	}
+	envelope.WriteJSON(w, http.StatusOK, ListTrustedReviewReceiptsResponse{RunID: runID, Receipts: refs})
+}
+
+func (c *ReviewsController) inspectHold(w http.ResponseWriter, r *http.Request) {
+	const path = "/api/v1/sessions/{sessionId}/reviews/hold"
+	if c.Svc == nil {
+		apispec.NotImplemented(w, r, http.MethodGet, path)
+		return
+	}
+	if !authorizeReviewOwnerCapability(w, r, c.ReviewPolicyOwnerDigest, "strict review hold inspection") {
+		return
+	}
+	mgr, ok := c.Svc.(strictHoldAndReceiptManager)
+	if !ok {
+		apispec.NotImplemented(w, r, http.MethodGet, path)
+		return
+	}
+	res, err := mgr.InspectHold(r.Context(), sessionID(r), r.URL.Query().Get("prUrl"))
+	if err != nil {
+		writeReviewError(w, r, err)
+		return
+	}
+	findings := make([]ReviewHoldFindingSummary, 0, len(res.Findings))
+	for _, f := range res.Findings {
+		findings = append(findings, ReviewHoldFindingSummary{
+			ID:              f.ID,
+			RuleID:          f.RuleID,
+			Origin:          f.Origin,
+			State:           string(f.State),
+			Disposition:     f.Disposition,
+			RecurrenceCount: f.RecurrenceCount,
+			OriginRunID:     f.OriginRunID,
+			OriginHeadSHA:   f.OriginHeadSHA,
+			LatestRunID:     f.LatestRunID,
+			LatestHeadSHA:   f.LatestHeadSHA,
+		})
+	}
+	var decReq *ReviewHoldDecisionRequestSummary
+	if res.DecisionRequest != nil {
+		decReq = &ReviewHoldDecisionRequestSummary{
+			Revision:         res.DecisionRequest.Revision,
+			ExpectedRevision: res.DecisionRequest.ExpectedRevision,
+			LedgerRevision:   res.DecisionRequest.LedgerRevision,
+			FindingIDs:       res.DecisionRequest.FindingIDs,
+			TargetSHA:        res.DecisionRequest.TargetSHA,
+			PolicyOwnerID:    res.DecisionRequest.PolicyOwnerID,
+			PolicyRevision:   res.DecisionRequest.PolicyRevision,
+			PolicyDigest:     res.DecisionRequest.PolicyDigest,
+			CoverageRevision: res.DecisionRequest.CoverageRevision,
+			PlanDigest:       res.DecisionRequest.PlanDigest,
+			PayloadDigest:    res.DecisionRequest.PayloadDigest,
+		}
+	}
+	transitions := make([]ReviewHoldTransitionSummary, 0, len(res.Transitions))
+	for _, tr := range res.Transitions {
+		transitions = append(transitions, ReviewHoldTransitionSummary{
+			ID:             tr.ID,
+			LedgerRevision: tr.LedgerRevision,
+			Ordinal:        tr.Ordinal,
+			FindingID:      tr.FindingID,
+			Kind:           tr.Kind,
+			RunID:          tr.RunID,
+			Actor:          tr.Actor,
+			HeadSHA:        tr.HeadSHA,
+			FromState:      tr.FromState,
+			ToState:        tr.ToState,
+			Reason:         tr.Reason,
+			CreatedAt:      tr.CreatedAt,
+		})
+	}
+	envelope.WriteJSON(w, http.StatusOK, ReviewHoldInspectionResponse{
+		PullRequestURL:      res.PullRequestURL,
+		CurrentHeadSHA:      res.CurrentHeadSHA,
+		LedgerExists:        res.LedgerExists,
+		HoldActive:          res.HoldActive,
+		HoldReason:          res.HoldReason,
+		Revision:            res.Revision,
+		TargetSHA:           res.TargetSHA,
+		CoverageRevision:    res.CoverageRevision,
+		PlanDigest:          res.PlanDigest,
+		PolicyOwnerID:       res.PolicyOwnerID,
+		PolicyRevision:      res.PolicyRevision,
+		PolicyDigest:        res.PolicyDigest,
+		FindingCount:        res.FindingCount,
+		HeldFindings:        res.HeldFindings,
+		OutstandingFindings: res.OutstandingFindings,
+		Findings:            findings,
+		DecisionRequest:     decReq,
+		Transitions:         transitions,
+		Adjudications:       res.Adjudications,
+		StrictStatus:        res.StrictStatus,
+		Receipts:            res.Receipts,
+		RoundBudget:         res.RoundBudget,
+	})
+}
+
+func (c *ReviewsController) disposeHoldFinding(w http.ResponseWriter, r *http.Request) {
+	const path = "/api/v1/sessions/{sessionId}/reviews/hold/dispose"
+	if c.Svc == nil {
+		apispec.NotImplemented(w, r, http.MethodPost, path)
+		return
+	}
+	if !authorizeReviewOwnerCapability(w, r, c.ReviewPolicyOwnerDigest, "strict review hold adjudication") {
+		return
+	}
+	mgr, ok := c.Svc.(strictHoldAndReceiptManager)
+	if !ok {
+		apispec.NotImplemented(w, r, http.MethodPost, path)
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxOwnerReviewPolicyBytes)
+	var in DisposeReviewHoldFindingRequest
+	if err := decodeJSONStrict(r, &in); err != nil {
+		envelope.WriteAPIError(w, r, http.StatusBadRequest, "bad_request", "INVALID_JSON", "Invalid JSON body", nil)
+		return
+	}
+	svcReq := reviewsvc.DisposeHoldFindingRequest{
+		PRURL:             in.PRURL,
+		DispositionID:     in.DispositionID,
+		FindingID:         in.FindingID,
+		Disposition:       in.Disposition,
+		ExpectedRevision:  in.ExpectedRevision,
+		RequestRevision:   in.RequestRevision,
+		TargetSHA:         in.TargetSHA,
+		Evidence:          in.Evidence,
+		DecisionBasisJSON: in.DecisionBasisJSON,
+		Reason:            in.Reason,
+		Actor:             "owner_capability",
+		DeferralPolicyID:  in.DeferralPolicyID,
+		DeferralPredicate: in.DeferralPredicate,
+		Containment:       in.Containment,
+		DeferralExpiry:    in.DeferralExpiry,
+		AccountableRole:   in.AccountableRole,
+	}
+	if in.ExpiresAt != nil {
+		svcReq.ExpiresAt = *in.ExpiresAt
+	}
+	res, err := mgr.DisposeHoldFinding(r.Context(), sessionID(r), svcReq)
+	if err != nil {
+		writeReviewError(w, r, err)
+		return
+	}
+	envelope.WriteJSON(w, http.StatusOK, DisposeReviewHoldFindingResponse{
+		PullRequestURL: res.PullRequestURL,
+		Disposition: ReviewHoldDispositionSummary{
+			ID:               res.Disposition.ID,
+			FindingID:        res.Disposition.FindingID,
+			RequestRevision:  res.Disposition.RequestRevision,
+			ExpectedRevision: res.Disposition.ExpectedRevision,
+			LedgerRevision:   res.Disposition.LedgerRevision,
+			TargetSHA:        res.Disposition.TargetSHA,
+			Disposition:      res.Disposition.Disposition,
+			Reason:           res.Disposition.Reason,
+			Actor:            res.Disposition.Actor,
+			RequestDigest:    res.Disposition.RequestDigest,
+		},
+		Replay:         res.Replay,
+		LedgerRevision: res.LedgerRevision,
+		HoldActive:     res.HoldActive,
+		HeldFindings:   res.HeldFindings,
+	})
+}
+
+func (c *ReviewsController) recoverHold(w http.ResponseWriter, r *http.Request) {
+	const path = "/api/v1/sessions/{sessionId}/reviews/hold/recover"
+	if c.Svc == nil {
+		apispec.NotImplemented(w, r, http.MethodPost, path)
+		return
+	}
+	if !authorizeReviewOwnerCapability(w, r, c.ReviewPolicyOwnerDigest, "strict review hold recovery") {
+		return
+	}
+	mgr, ok := c.Svc.(strictHoldAndReceiptManager)
+	if !ok {
+		apispec.NotImplemented(w, r, http.MethodPost, path)
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxOwnerReviewPolicyBytes)
+	var in RecoverReviewHoldRequest
+	if err := decodeJSONStrict(r, &in); err != nil {
+		envelope.WriteAPIError(w, r, http.StatusBadRequest, "bad_request", "INVALID_JSON", "Invalid JSON body", nil)
+		return
+	}
+	res, err := mgr.RecoverHold(r.Context(), sessionID(r), reviewsvc.RecoverHoldRequest{
+		PRURL:                     in.PRURL,
+		AdjudicationID:            in.AdjudicationID,
+		ExpectedRevision:          in.ExpectedRevision,
+		ExpectedHoldReason:        in.ExpectedHoldReason,
+		TargetSHA:                 in.TargetSHA,
+		CurrentHeadSHA:            in.CurrentHeadSHA,
+		Evidence:                  in.Evidence,
+		DecisionBasisJSON:         in.DecisionBasisJSON,
+		Reason:                    in.Reason,
+		Actor:                     "owner_capability",
+		AcknowledgeActiveExposure: in.AcknowledgeActiveExposure,
+	})
+	if err != nil {
+		writeReviewError(w, r, err)
+		return
+	}
+	envelope.WriteJSON(w, http.StatusOK, RecoverReviewHoldResponse{
+		PullRequestURL: res.PullRequestURL,
+		Adjudication:   res.Adjudication,
+		Replay:         res.Replay,
+		HoldActive:     res.HoldActive,
+	})
 }
 
 func (c *ReviewsController) activity(w http.ResponseWriter, r *http.Request) {

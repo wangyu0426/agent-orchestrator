@@ -207,6 +207,9 @@ type Deps struct {
 	// StrictReviewInspector exposes read-only enrollment, effective mode, and
 	// refusal/hold status through review inspection APIs.
 	StrictReviewInspector StrictReviewInspector
+	// StrictReceiptProducer materializes daemon-owned trusted receipts for
+	// pinned strict full-review runs and surfaces verified receipt references.
+	StrictReceiptProducer StrictReceiptProducer
 	// AllowIncrementalReviewSelection is a test/qualification capability fence.
 	// Production wiring leaves it false until a separate owner-approved rollout.
 	AllowIncrementalReviewSelection bool
@@ -233,6 +236,7 @@ type Engine struct {
 	nativeReviewSubmission bool
 	fullReviewAdmission    reviewadmission.Provider
 	strictInspector        StrictReviewInspector
+	strictReceiptProducer  StrictReceiptProducer
 	allowIncrementalReview bool
 
 	chatRecoveryDone <-chan struct{}
@@ -273,6 +277,7 @@ func New(d Deps) *Engine {
 		nativeReviewSubmission: d.NativeReviewSubmissions,
 		fullReviewAdmission:    d.FullReviewAdmission,
 		strictInspector:        d.StrictReviewInspector,
+		strictReceiptProducer:  d.StrictReceiptProducer,
 		allowIncrementalReview: d.AllowIncrementalReviewSelection,
 	}
 }
@@ -716,6 +721,13 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 						return TriggerResult{}, errors.Join(err, failErr)
 					}
 				}
+				if readinessChecker, ok := e.strictInspector.(interface{ ValidateLaunchReadiness() error }); ok {
+					if readyErr := readinessChecker.ValidateLaunchReadiness(); readyErr != nil {
+						err := fmt.Errorf("%w: %w", ErrInvalid, readyErr)
+						failErr := e.failRunningRestoredRuns(ctx, append(append([]domain.ReviewRun{}, restarted...), created...), err.Error())
+						return TriggerResult{}, errors.Join(err, failErr)
+					}
+				}
 				if !ledgerStoreOK {
 					err := fmt.Errorf("%w: full review finding ledger is unavailable", ErrInvalid)
 					failErr := e.failRunningRestoredRuns(ctx, append(append([]domain.ReviewRun{}, restarted...), created...), err.Error())
@@ -945,6 +957,25 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 		if err := e.fullReviewAdmission.Pin(ctx, string(worker.ProjectID), run); err != nil {
 			failErr := e.failRunningRestoredRuns(ctx, queueRuns, err.Error())
 			return TriggerResult{}, errors.Join(fmt.Errorf("pin strict review authority before launch: %w", err), failErr)
+		}
+		if e.strictReceiptProducer != nil {
+			if err := e.strictReceiptProducer.ProduceForRun(ctx, run); err != nil {
+				failErr := e.failRunningRestoredRuns(ctx, queueRuns, err.Error())
+				return TriggerResult{}, errors.Join(fmt.Errorf("produce strict review receipts before launch: %w", err), failErr)
+			}
+		}
+	}
+	for _, run := range restarted {
+		if run.StrictPlanDigest == "" || e.strictReceiptProducer == nil {
+			continue
+		}
+		existingRefs, err := e.strictReceiptProducer.ListRunReceiptRefs(ctx, run.ID)
+		if err == nil && len(existingRefs) > 0 {
+			continue
+		}
+		if err := e.strictReceiptProducer.ProduceForRun(ctx, run); err != nil {
+			failErr := e.failRunningRestoredRuns(ctx, queueRuns, err.Error())
+			return TriggerResult{}, errors.Join(fmt.Errorf("produce strict review receipts before launch: %w", err), failErr)
 		}
 	}
 	queue, queueErr := e.reviewQueue(ctx, queueRuns)
@@ -1913,11 +1944,20 @@ func (e *Engine) reviewQueue(ctx stdctx.Context, runs []domain.ReviewRun) ([]por
 			}
 			assessmentContext = &context
 		}
+		var availableReceipts []domain.StrictReceiptRef
+		if run.StrictPlanDigest != "" && e.strictReceiptProducer != nil {
+			refs, err := e.strictReceiptProducer.ListRunReceiptRefs(ctx, run.ID)
+			if err != nil {
+				return nil, fmt.Errorf("review assessment: load trusted receipts for run %s: %w", run.ID, err)
+			}
+			availableReceipts = refs
+		}
 		queue = append(queue, ports.ReviewTask{
 			RunID: run.ID, PRURL: run.PRURL, TargetSHA: run.TargetSHA,
 			ReviewPlan: run.ReviewPlan,
 			Evidence:   plan, AssessmentContext: assessmentContext,
-			SnapshotPath: view.WorkspacePath, PatchPath: view.PatchPath, BaselineSnapshotPath: view.BaselineWorkspacePath,
+			AvailableReceipts: availableReceipts,
+			SnapshotPath:      view.WorkspacePath, PatchPath: view.PatchPath, BaselineSnapshotPath: view.BaselineWorkspacePath,
 		})
 	}
 	return queue, nil

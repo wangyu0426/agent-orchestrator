@@ -1,19 +1,55 @@
-# Strict Full Review Bounded Pilot Runbook (#246)
+# Strict Full Review Bounded Pilot Runbook (#246 / #248)
 
-Operator guide for wiring, verifying, stopping, and rolling back owner-controlled **Strict Full Review** on a self-hosted evaluation daemon without enabling global strict review or incremental selection.
+Operator guide for configuring, verifying, adjudicating holds on, stopping, and rolling back owner-controlled **Strict Full Review** on a self-hosted evaluation daemon without enabling global strict review or incremental selection.
 
 ## Release boundary and current limits
 
-- **Default-off**: `AO_STRICT_FULL_REVIEW_ENABLED` defaults to `off`, `AO_STRICT_FULL_REVIEW_COHORT` defaults to empty, and incremental selection (`AllowIncrementalReviewSelection`) remains hardcoded `false` in daemon wiring.
-- **No silent legacy fallback**: Enrolled PRs (and PRs with prior strict continuity or active holds) fail closed on missing/revoked owner authority, missing native GitHub App transport, unsupported reviewer harness/transport, stale head/policy, or manual/agent bypass triggers.
-- **Current production qualification blocker (`TrustedReceiptProvider`)**: Production daemon wiring passes `trustedReceipts = nil` into the review engine because no authenticated external receipt producer is wired yet. In live production runs with `strict_full` enabled, submitted assessments fail closed into a durable hold (`coverageOutcome=held`, `holdReason` / qualification note `trusted_receipt_unavailable`), emitting **no** verdict, **no** GitHub review, **no** round-budget debit, and **no** worker handoff until an authenticated receipt producer and hold-adjudication workflow are added.
-- **Evaluation boundary**: Deterministic daemon integration tests use synthetic fixtures and fake transports to prove admission, pinning, fail-closed qualification, idempotent replay, round budgets, and rollback invariants. They do **not** prove semantic recall or cost savings; broad rollout and incremental review remain owner-gated on [#244](review-qualification.md).
+- **Default-off**: `AO_STRICT_FULL_REVIEW_ENABLED` defaults to `off`, `AO_STRICT_FULL_REVIEW_COHORT` and `AO_STRICT_REVIEW_RECEIPT_*` default to empty, and incremental selection (`AllowIncrementalReviewSelection`) remains hardcoded `false` in daemon wiring.
+- **No silent legacy fallback**: Enrolled PRs (and PRs with prior strict continuity or active holds) fail closed on missing/revoked owner authority, missing native GitHub App transport, unready configured receipt dependencies, unsupported reviewer harness/transport, stale head/policy, or manual/agent bypass triggers.
+- **Authenticated trusted receipts (`#248`)**: When configured, the production daemon (`startSession`) wires `reviewreceipt.Service` (Ed25519 daemon signing key under `$AO_DATA_DIR/strict-receipt-key.json` + configured external Ed25519 public keys, `github_checks` via live SCM observation, and `snapshot_verifier` over an isolated temporary copy of the immutable snapshot). Missing, forged, stale, mismatched, or partial evidence withholds passing receipts and fails closed into a durable hold (`trusted_receipt_unavailable` / `trusted_receipt_unverified`). When unconfigured (`len(Producers) == 0`), `trustedReceiptReady` remains `false` and strict submissions hold with zero external side effects.
+- **Evaluation boundary (verified vs pending)**: Automated integration tests exercise the real production `startSession` daemon constructor, real `GitReviewEvidenceStore` snapshots, SQLite ledger/budget/audit triggers, Ed25519 signing/verification, GitHub checks/review HTTP flows, and owner hold adjudication/recovery using local deterministic test doubles for GitHub APIs and model reviewers. Comparative semantic recall and token/cost savings remain deferred under [#244](review-qualification.md) / `#217`, and live end-to-end eval smoke execution remains owner-gated after deployment.
 
 ## Prerequisites
 
 1. **Daemon-owned native GitHub App transport**: Configure separate Reviewer and Worker GitHub Apps (`AO_GITHUB_APP_ENABLED=on`, `AO_GITHUB_APP_WORKER_APP_ENABLED=on`, `AO_GITHUB_APP_WORKER_BROKER_ENABLED=on`) so `NativeTransportReady=true`. See [github-review-identities.md](github-review-identities.md).
-2. **Owner capability token**: Set the same shared secret (`AO_REVIEW_POLICY_OWNER_TOKEN`, >= 32 characters) in the daemon environment and local operator shell. Managed worker/reviewer sessions (`AO_SESSION_ID`) are rejected by all owner authority and pilot control endpoints and CLI commands.
-3. **Owner-approved policy source**: Author a valid `reviewcontract.Policy` JSON document with `sourceKind: "owner_config"` and a specific `sourceId`. Do not modify repo files or edit completed #177 YAML manifests.
+2. **Owner capability token**: Set the same shared secret (`AO_REVIEW_POLICY_OWNER_TOKEN`, >= 32 characters) in the daemon environment and local operator shell. Loopback-only (`127.0.0.1`), and managed worker/reviewer sessions (`AO_SESSION_ID`) are rejected by all owner authority, strict-pilot, receipt submission/listing, and hold adjudication/recovery routes and CLI commands.
+3. **Owner-approved policy source**: Author a valid `reviewcontract.Policy` JSON document with `sourceKind: "owner_config"`, explicit `sourceId`, and `evidenceProducers` matching the configured receipt producers below. Do not modify repo files or edit completed #177 YAML manifests.
+4. **Trusted receipt producer configuration** (required for qualifying coverage/findings beyond hold mode): Configure at least one concrete producer (no wildcards `*`) via:
+   - `AO_STRICT_REVIEW_RECEIPT_CONFIG_PATH=/path/to/receipt-producers.json`
+   - `AO_STRICT_REVIEW_RECEIPT_CONFIG='{"producers":[...]}'`
+   - `AO_STRICT_REVIEW_RECEIPT_PRODUCERS='<id>:<kind>:<keyId>=ed25519:<base64-pubkey>,...'`
+
+   Example `receipt-producers.json`:
+
+   ```json
+   {
+     "producers": [
+       {
+         "id": "gh-checks",
+         "kind": "github-checks",
+         "mode": "github_checks",
+         "requiredChecks": ["ci/test"],
+         "coverageUnits": ["component:backend"]
+       },
+       {
+         "id": "snap-verifier",
+         "kind": "verifier",
+         "mode": "snapshot_verifier",
+         "command": ["/opt/ao/bin/verify-strict-snapshot.sh"],
+         "coverageUnits": ["component:static-checks"]
+       },
+       {
+         "id": "ext-attestor",
+         "kind": "finding-attestor",
+         "mode": "external_ed25519",
+         "keyId": "ci-key-2026",
+         "publicKey": "ed25519:<base64-public-key>"
+       }
+     ]
+   }
+   ```
+
+   If a configured `github_checks` producer lacks SCM credentials or a `snapshot_verifier` executable is missing/non-executable, the daemon marks `trustedReceiptReady=false`, surfaces the exact cause in `receiptReadinessError` / `receiptProducers`, and **refuses** new strict launches (`blocked`) while leaving unrelated legacy PRs untouched.
 
 ## Eval-instance configuration (not applied to running hosts)
 
@@ -23,20 +59,21 @@ Set in the isolated evaluation daemon service environment (alongside an isolated
 export AO_STRICT_FULL_REVIEW_ENABLED=on
 # Narrow cohort syntax (no wildcards): <project-id>[@<canonical-github-pr-url>]=<source-id>
 export AO_STRICT_FULL_REVIEW_COHORT="eval-project@https://github.com/owner/repo/pull/123=pilot-policy-v1"
+export AO_STRICT_REVIEW_RECEIPT_CONFIG_PATH="/etc/ao-eval/receipt-producers.json"
 export AO_REVIEW_POLICY_OWNER_TOKEN="<32+-char-owner-secret>"
 ```
 
 Exact `(projectID, canonicalPRURL)` entries take precedence over project-level `<project-id>=<source-id>` entries. Unlisted projects and PRs stay on `legacy` review.
 
-## Activation & smoke workflow
+## Activation & bounded live-smoke workflow
 
-1. **Confirm daemon defaults before registering cohort/enabling** (from local operator shell with `AO_REVIEW_POLICY_OWNER_TOKEN` set):
+1. **Confirm daemon defaults & receipt readiness before enabling**:
 
    ```bash
    ao review strict-pilot status --json
    ```
 
-   Confirm `"enabled": false` (before enabling), `"incrementalEnabled": false`, and check `"nativeTransportReady"`.
+   Confirm `"enabled": false` (before enabling), `"incrementalEnabled": false`, `"nativeTransportReady": true`, and once receipt producers are configured, `"trustedReceiptReady": true` with each entry in `"receiptProducers"` reporting `"ready": true` and empty `"receiptReadinessError"`.
 
 2. **Register owner policy revision**:
 
@@ -53,29 +90,82 @@ Exact `(projectID, canonicalPRURL)` entries take precedence over project-level `
    ao review authority inspect eval-project --source pilot-policy-v1
    ```
 
-3. **Start/restart eval daemon with `AO_STRICT_FULL_REVIEW_ENABLED=on` and `AO_STRICT_FULL_REVIEW_COHORT=...`**, then inspect readiness:
+3. **Restart the isolated eval daemon with strict & receipt env vars enabled**, then inspect readiness and PR enrollment:
 
    ```bash
    ao review strict-pilot status
    ao review ls <worker-session-id>
    ```
 
-   Confirm `StrictReview` shows `enrollmentState=enrolled`, `effectiveMode=strict_full`, `incrementalEnabled=false`, and `authorityState=active`. Unrelated PRs in the same project show `effectiveMode=legacy`.
+   Confirm `StrictReview` on PR `#123` shows `enrollmentState=enrolled`, `effectiveMode=strict_full`, `trustedReceiptSourceReady=true`, `incrementalEnabled=false`, and `authorityState=active`. Unrelated PRs in the same project show `effectiveMode=legacy`.
 
-4. **Inspect strict run behavior & convergence diagnostics**:
+4. **Verify daemon receipts, verdict, native publication, and convergence diagnostics**:
 
    ```bash
+   ao review ls <worker-session-id> --json
+   ao review receipt ls <worker-session-id> --run <run-id>
    ao review convergence <worker-session-id> --pr https://github.com/owner/repo/pull/123
    ```
 
-   Inspect `mode`, `coverageOutcome`, `reviewHoldActive`, `holdReason`, `outstandingFindings`, and round numbers. Without a wired `TrustedReceiptProvider`, `ao review ls` reports `trustedReceiptSourceReady=false` and submitted strict assessments enter `coverageOutcome=held` with zero external side effects.
+   Expected healthy smoke diagnostics:
+   - `ao review receipt ls` lists daemon-signed (`github_checks` / `snapshot_verifier`) and/or external Ed25519 receipts matching `coverageUnitIds`, `runId`, `targetSha`, `planDigest`, and `policyDigest`.
+   - `ao review convergence` shows `mode=strict_full`, `coverageOutcome=complete` (or `held` on missing/incomplete checks), `reviewHoldActive=false`, `verdict=approved|changes_requested`, non-empty `githubReviewId`, and clean #57 round budget increment.
+
+   For CI workflows submitting an external Ed25519 signed receipt before assessment submission:
+
+   ```bash
+   ao review receipt submit --run <run-id> --file /path/to/signed-receipt.json
+   ```
+
+## Owner Hold Inspection, Adjudication & Safe Recovery
+
+When a strict run fails closed into `reviewHoldActive=true`, new strict launches for that PR are fenced until an owner adjudicates from the loopback operator shell:
+
+1. **Inspect durable hold state, current ledger revision, held findings, and receipts**:
+
+   ```bash
+   ao review hold inspect <worker-session-id> --pr https://github.com/owner/repo/pull/123 --json
+   ```
+
+   Note `revision`, `targetSha`, `currentHeadSha`, `holdReason`, any findings in `state=held`, and the exact immutable commit/snapshot spans.
+
+2. **Adjudicate held findings on the exact held commit** (required before recovering on the same commit; omitted for new-head pushes where prior `held` findings stay as mandatory `PriorFindings`):
+
+   ```bash
+   ao review hold dispose <worker-session-id> \
+     --pr https://github.com/owner/repo/pull/123 \
+     --disposition-id owner-disp-001 \
+     --finding <finding-id> \
+     --disposition confirmed \
+     --expected-revision <ledger-revision> \
+     --target-sha <held-target-sha> \
+     --evidence /path/to/verified-evidence.json \
+     --reason "Confirmed blocking issue; track resolution on next commit"
+   ```
+
+   Every `EvidenceReference` in `--evidence` is verified byte-for-byte against the immutable pinned snapshot / Git commit object or daemon trusted receipt store before mutating the ledger. Supported dispositions are `confirmed`, `rejected`, `resolved`, and `deferred` (only when allowed by the pinned policy with containment + accountable role + future expiry).
+
+3. **Authorize fresh strict re-review clearance** (never clears unresolved `confirmed`/`open`/`deferred` obligations, round budgets, or publication receipts, and never forces a verdict):
+
+   ```bash
+   ao review hold recover <worker-session-id> \
+     --pr https://github.com/owner/repo/pull/123 \
+     --adjudication-id owner-recover-001 \
+     --expected-revision <current-ledger-revision> \
+     --expected-hold-reason "<exact-hold-reason>" \
+     --target-sha <held-target-sha> \
+     --current-head-sha <provider-current-head-sha> \
+     --evidence /path/to/current-head-evidence.json \
+     --reason "Author pushed fix commit and CI checks passed; permit fresh strict re-review"
+   ```
+
+   If `holdReason` is `verified active exposure`, `--acknowledge-exposure` is required explicitly. Stale revisions, head mismatches, unverified spans, revoked policies, unready receipt dependencies, and unpermitted bypasses are rejected (`409` / `422`).
 
 ## Stop gates
 
 Immediately stop new enrollment if any of the following occur:
 
-- Unexpected refusal/blocked state on a target cohort PR (`ao review ls` shows `effectiveMode=blocked` for a reason other than the expected `trustedReceiptSourceReady=false` hold boundary).
-- Policy drift or stale-authority error (`ao review strict-pilot status` reports `authorityState=revoked|missing|invalid`).
+- Unexpected refusal/blocked state on a target cohort PR (`ao review strict-pilot status` reports non-empty `receiptReadinessError`, `ready=false`, or `authorityState=revoked|missing|invalid`).
 - Round budget exhaustion (`Needs owner action` in `ao review ls`).
 - Any unexpected duplicate review submission, handoff failure, or daemon crash during review recovery.
 
@@ -96,7 +186,7 @@ ao review strict-pilot status
 What this guarantees:
 - Durable SQLite state (`strict_review_pilot_control.enrollment_paused = 1`) takes effect immediately and persists across restarts.
 - New/unrelated PRs stop enrolling in strict review and fall back to `legacy`.
-- Active owner policy revisions, pinned in-flight runs, finding ledgers, holds, allowances, and round-budget receipts are **preserved**.
+- Active owner policy revisions, pinned in-flight runs, finding ledgers, holds, immutable adjudication audit records, trusted receipts, allowances, and round-budget receipts are **preserved**.
 - Existing PRs with prior strict continuity or active holds show `enrollmentState=continuity_locked` / `blocked` and still refuse legacy manual/agent bypasses.
 
 ### 2. Full configuration rollback
@@ -106,6 +196,9 @@ Update the eval daemon env back to:
 ```bash
 export AO_STRICT_FULL_REVIEW_ENABLED=off
 unset AO_STRICT_FULL_REVIEW_COHORT
+unset AO_STRICT_REVIEW_RECEIPT_PRODUCERS
+unset AO_STRICT_REVIEW_RECEIPT_CONFIG
+unset AO_STRICT_REVIEW_RECEIPT_CONFIG_PATH
 ```
 
 Restart the eval daemon and verify `ao review strict-pilot status` shows `"enabled": false` and `"incrementalEnabled": false`.
@@ -118,7 +211,7 @@ ao review authority revoke eval-project \
   --reason "Revoke pilot policy source"
 ```
 
-Revocation intentionally invalidates future strict launches and revalidation against that source (`ErrRevoked`) while preserving historical snapshots for audit.
+Revocation intentionally invalidates future strict launches, hold recoveries, and revalidation against that source (`ErrRevoked`) while preserving historical snapshots and audit records.
 
 ### 4. Re-enabling after a pause
 

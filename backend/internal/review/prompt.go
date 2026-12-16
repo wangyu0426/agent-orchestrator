@@ -188,6 +188,11 @@ func reviewQueueText(spec LaunchSpec) string {
 				fmt.Fprintf(&b, "  Strict assessment context (AO-issued; echo identity values exactly): %s\n", raw)
 			}
 		}
+		if len(task.AvailableReceipts) > 0 {
+			if raw, err := json.Marshal(task.AvailableReceipts); err == nil {
+				fmt.Fprintf(&b, "  AO-verified trusted receipts (cite matching evidenceId/producerId/producerKind/receiptSha256 when referencing receipt evidence): %s\n", raw)
+			}
+		}
 	}
 	return b.String()
 }

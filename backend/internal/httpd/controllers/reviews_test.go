@@ -23,6 +23,7 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/reviewauthority"
 	"github.com/aoagents/agent-orchestrator/backend/internal/reviewcontract"
 	"github.com/aoagents/agent-orchestrator/backend/internal/reviewledger"
+	"github.com/aoagents/agent-orchestrator/backend/internal/reviewreceipt"
 	"github.com/aoagents/agent-orchestrator/backend/internal/service/githubreview"
 	reviewsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/review"
 	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite"
@@ -79,6 +80,14 @@ type fakeReviewService struct {
 	pilotStopReason   string
 	pilotResumeReason string
 	pilotErr          error
+	receiptRefs       []domain.StrictReceiptRef
+	receiptSubmitRef  domain.StrictReceiptRef
+	receiptReplay     bool
+	receiptErr        error
+	holdInspection    reviewsvc.HoldInspection
+	holdDisposeRes    reviewsvc.DisposeHoldFindingResult
+	holdRecoverRes    reviewsvc.RecoverHoldResult
+	holdErr           error
 }
 
 func (*fakeReviewService) RecoverChatReviewers(context.Context) error { return nil }
@@ -250,6 +259,41 @@ func (f *fakeReviewService) ResumeStrictPilot(_ context.Context, reason string) 
 	}
 	f.pilotControl = reviewauthority.StrictPilotControl{EnrollmentPaused: false, Actor: "owner_capability", Reason: reason}
 	return f.pilotControl, nil
+}
+
+func (f *fakeReviewService) RecordRunReceipt(context.Context, string, reviewreceipt.SignedReceipt) (domain.StrictReceiptRef, bool, error) {
+	if f.receiptErr != nil {
+		return domain.StrictReceiptRef{}, false, f.receiptErr
+	}
+	return f.receiptSubmitRef, f.receiptReplay, nil
+}
+
+func (f *fakeReviewService) ListRunReceipts(context.Context, domain.SessionID, string) ([]domain.StrictReceiptRef, error) {
+	if f.receiptErr != nil {
+		return nil, f.receiptErr
+	}
+	return f.receiptRefs, nil
+}
+
+func (f *fakeReviewService) InspectHold(context.Context, domain.SessionID, string) (reviewsvc.HoldInspection, error) {
+	if f.holdErr != nil {
+		return reviewsvc.HoldInspection{}, f.holdErr
+	}
+	return f.holdInspection, nil
+}
+
+func (f *fakeReviewService) DisposeHoldFinding(context.Context, domain.SessionID, reviewsvc.DisposeHoldFindingRequest) (reviewsvc.DisposeHoldFindingResult, error) {
+	if f.holdErr != nil {
+		return reviewsvc.DisposeHoldFindingResult{}, f.holdErr
+	}
+	return f.holdDisposeRes, nil
+}
+
+func (f *fakeReviewService) RecoverHold(context.Context, domain.SessionID, reviewsvc.RecoverHoldRequest) (reviewsvc.RecoverHoldResult, error) {
+	if f.holdErr != nil {
+		return reviewsvc.RecoverHoldResult{}, f.holdErr
+	}
+	return f.holdRecoverRes, nil
 }
 
 func newReviewTestServer(t *testing.T, svc reviewsvc.Manager) *httptest.Server {
@@ -1085,4 +1129,122 @@ func TestReviewsListIncludesStrictReviewStatus(t *testing.T) {
 	if len(got.Reviews) != 1 || got.Reviews[0].StrictReview == nil || got.Reviews[0].StrictReview.EffectiveMode != "strict_full" {
 		t.Fatalf("reviews strict status = %+v", got.Reviews)
 	}
+}
+
+func TestReviewsHoldAndReceiptEndpointsEnforceOwnerBoundary(t *testing.T) {
+	const ownerToken = "strict-hold-owner-capability-token-32ch"
+	ownerDigest := sha256.Sum256([]byte(ownerToken))
+	svc := &fakeReviewService{
+		receiptSubmitRef: domain.StrictReceiptRef{
+			ProducerID:    "ext-1",
+			ProducerKind:  "attestor",
+			ReceiptSHA256: "sha256:" + strings.Repeat("a", 64),
+			SubjectSHA256: "sha256:" + strings.Repeat("b", 64),
+		},
+		receiptRefs: []domain.StrictReceiptRef{{
+			ProducerID:    "gh-checks",
+			ProducerKind:  "github-checks",
+			ReceiptSHA256: "sha256:" + strings.Repeat("c", 64),
+			SubjectSHA256: "sha256:" + strings.Repeat("d", 64),
+		}},
+		holdInspection: reviewsvc.HoldInspection{
+			PullRequestURL: "https://github.com/acme/app/pull/10",
+			LedgerExists:   true,
+			HoldActive:     true,
+			HoldReason:     "trusted_receipt_unavailable",
+			Revision:       3,
+		},
+		holdDisposeRes: reviewsvc.DisposeHoldFindingResult{
+			PullRequestURL: "https://github.com/acme/app/pull/10",
+			LedgerRevision: 5,
+			HoldActive:     true,
+			HeldFindings:   0,
+			Disposition: reviewledger.OwnerDisposition{
+				ID:             "disp-1",
+				FindingID:      "f-1",
+				Disposition:    "confirmed",
+				LedgerRevision: 5,
+			},
+		},
+		holdRecoverRes: reviewsvc.RecoverHoldResult{
+			PullRequestURL: "https://github.com/acme/app/pull/10",
+			HoldActive:     false,
+			Adjudication: reviewledger.HoldAdjudication{
+				ID:             "adj-1",
+				LedgerRevision: 6,
+				Action:         reviewledger.ActionRecoverForRereview,
+			},
+		},
+	}
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	router := httpd.NewRouterWithControl(config.Config{}, log, nil, httpd.APIDeps{
+		Reviews:                 svc,
+		ReviewPolicyOwnerDigest: ownerDigest,
+	}, httpd.ControlDeps{})
+
+	doReq := func(method, path, body, token, sessionCaller string, lan bool) ([]byte, int) {
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		if sessionCaller != "" {
+			req.Header.Set(caller.Header, sessionCaller)
+		}
+		if lan {
+			req = req.WithContext(requestscope.WithLAN(req.Context()))
+		}
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		return rec.Body.Bytes(), rec.Code
+	}
+
+	for _, endpoint := range []struct {
+		method string
+		path   string
+		body   string
+	}{
+		{http.MethodGet, "/api/v1/sessions/mer-1/reviews/hold", ""},
+		{http.MethodPost, "/api/v1/sessions/mer-1/reviews/hold/dispose", `{}`},
+		{http.MethodPost, "/api/v1/sessions/mer-1/reviews/hold/recover", `{}`},
+		{http.MethodGet, "/api/v1/sessions/mer-1/reviews/runs/run-1/receipts", ""},
+		{http.MethodPost, "/api/v1/reviews/runs/run-1/receipts", `{}`},
+	} {
+		b, st := doReq(endpoint.method, endpoint.path, endpoint.body, "", "", false)
+		assertErrorCode(t, b, st, http.StatusForbidden, "REVIEW_POLICY_OWNER_REQUIRED")
+
+		b, st = doReq(endpoint.method, endpoint.path, endpoint.body, "wrong-token", "", false)
+		assertErrorCode(t, b, st, http.StatusForbidden, "REVIEW_POLICY_OWNER_REQUIRED")
+
+		b, st = doReq(endpoint.method, endpoint.path, endpoint.body, ownerToken, "mer-1", false)
+		assertErrorCode(t, b, st, http.StatusForbidden, "REVIEW_POLICY_OWNER_REQUIRED")
+
+		b, st = doReq(endpoint.method, endpoint.path, endpoint.body, ownerToken, "", true)
+		assertErrorCode(t, b, st, http.StatusForbidden, "LOOPBACK_ONLY")
+	}
+
+	// Authorized loopback owner calls succeed.
+	validReceipt := `{"payload":{"version":1,"producerId":"ext-1","producerKind":"attestor","runId":"run-1","prUrl":"https://github.com/acme/app/pull/10","baseSha":"` + strings.Repeat("b", 40) + `","targetSha":"` + strings.Repeat("a", 40) + `","planDigest":"sha256:` + strings.Repeat("1", 64) + `","policyDigest":"sha256:` + strings.Repeat("2", 64) + `","evidencePlanId":"ev-1","subjectSha256":"sha256:` + strings.Repeat("b", 64) + `","issuedAt":"2026-12-15T00:00:00Z"},"keyId":"k1","signatureAlg":"ed25519","signature":"AAAA"}`
+	if b, st := doReq(http.MethodPost, "/api/v1/reviews/runs/run-1/receipts", validReceipt, ownerToken, "", false); st != http.StatusCreated {
+		t.Fatalf("POST receipts = %d body=%s", st, b)
+	}
+	if b, st := doReq(http.MethodGet, "/api/v1/sessions/mer-1/reviews/runs/run-1/receipts", "", ownerToken, "", false); st != http.StatusOK || !strings.Contains(string(b), "gh-checks") {
+		t.Fatalf("GET receipts = %d body=%s", st, b)
+	}
+	if b, st := doReq(http.MethodGet, "/api/v1/sessions/mer-1/reviews/hold", "", ownerToken, "", false); st != http.StatusOK || !strings.Contains(string(b), "trusted_receipt_unavailable") {
+		t.Fatalf("GET hold = %d body=%s", st, b)
+	}
+	if b, st := doReq(http.MethodPost, "/api/v1/sessions/mer-1/reviews/hold/dispose", `{"dispositionId":"disp-1","findingId":"f-1","disposition":"confirmed","expectedRevision":3,"targetSha":"abc","evidence":[],"reason":"ok"}`, ownerToken, "", false); st != http.StatusOK || !strings.Contains(string(b), `"heldFindings":0`) {
+		t.Fatalf("POST hold/dispose = %d body=%s", st, b)
+	}
+	if b, st := doReq(http.MethodPost, "/api/v1/sessions/mer-1/reviews/hold/recover", `{"adjudicationId":"adj-1","expectedRevision":5,"targetSha":"abc","currentHeadSha":"abc","evidence":[],"reason":"re-review"}`, ownerToken, "", false); st != http.StatusOK || !strings.Contains(string(b), `"holdActive":false`) {
+		t.Fatalf("POST hold/recover = %d body=%s", st, b)
+	}
+
+	// Conflict error from service maps cleanly to 409 REVIEW_CONFLICT.
+	svc.holdErr = fmt.Errorf("%w: stale revision", reviewsvc.ErrConflict)
+	b, st := doReq(http.MethodPost, "/api/v1/sessions/mer-1/reviews/hold/recover", `{"adjudicationId":"adj-1","expectedRevision":1,"targetSha":"abc","currentHeadSha":"abc","evidence":[],"reason":"stale"}`, ownerToken, "", false)
+	assertErrorCode(t, b, st, http.StatusConflict, "REVIEW_CONFLICT")
 }
