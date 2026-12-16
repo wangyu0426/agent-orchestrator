@@ -173,6 +173,13 @@ plan fields. The task-file count matches the launcher's newline handling. The
 system-file count includes the immutable-task-file instruction appended by the
 launcher. Counts are UTF-8 bytes; they are not model tokens.
 
+These rows measure the generated task and system files. When `Notify` sends a
+task to an existing or restored reviewer, it also includes the current
+mode-specific system policy inline before the immutable task-file reference;
+that delivery copy is covered by launcher tests but is excluded from the
+stored-file byte totals. Neither measurement describes the full provider
+conversation context or model token usage.
+
 The delta rows render the existing AO impact plan text for measurement. They do
 not enable incremental review or change full/fallback selection.
 
