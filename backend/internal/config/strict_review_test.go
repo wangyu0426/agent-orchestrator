@@ -6,12 +6,15 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/aoagents/agent-orchestrator/backend/internal/reviewcontract"
 )
 
 func TestStrictFullReviewPilotConfigDefaultsOff(t *testing.T) {
 	t.Setenv("AO_DATA_DIR", t.TempDir())
 	t.Setenv(StrictFullReviewEnabledEnv, "")
 	t.Setenv(StrictFullReviewCohortEnv, "")
+	t.Setenv(StrictFullReviewQualificationProfileEnv, "")
 
 	cfg, err := Load()
 	if err != nil {
@@ -22,6 +25,27 @@ func TestStrictFullReviewPilotConfigDefaultsOff(t *testing.T) {
 	}
 	if len(cfg.StrictFullReview.Cohort) != 0 {
 		t.Fatalf("StrictFullReview.Cohort = %+v, want empty", cfg.StrictFullReview.Cohort)
+	}
+	if cfg.StrictFullReview.QualificationProfile != reviewcontract.QualificationProfileReceiptQualified {
+		t.Fatalf("StrictFullReview.QualificationProfile = %q, want default receipt_qualified", cfg.StrictFullReview.QualificationProfile)
+	}
+}
+
+func TestStrictFullReviewQualificationProfileIsExplicitAndClosed(t *testing.T) {
+	t.Setenv("AO_DATA_DIR", t.TempDir())
+	t.Setenv(StrictFullReviewEnabledEnv, "on")
+	t.Setenv(StrictFullReviewCohortEnv, "proj-1=owner-v1")
+	t.Setenv(StrictFullReviewQualificationProfileEnv, "structural_only")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load() with structural_only profile: %v", err)
+	}
+	if cfg.StrictFullReview.QualificationProfile != reviewcontract.QualificationProfileStructuralOnly {
+		t.Fatalf("qualification profile = %q, want structural_only", cfg.StrictFullReview.QualificationProfile)
+	}
+	t.Setenv(StrictFullReviewQualificationProfileEnv, "unknown")
+	if _, err := Load(); err == nil {
+		t.Fatal("Load() accepted an unknown qualification profile")
 	}
 }
 

@@ -239,9 +239,10 @@ func TestServiceQualifyFullAssessmentFailsClosedWithoutFreshOpenPR(t *testing.T)
 
 func TestServiceQualifyFullAssessmentFailsClosedForUntrustedClaims(t *testing.T) {
 	tests := []struct {
-		name   string
-		mutate func(*fullQualifierFixture)
-		want   string
+		name                          string
+		mutate                        func(*fullQualifierFixture)
+		want                          string
+		assertReceiptQualifiedFinding bool
 	}{
 		{
 			name: "forged span hash",
@@ -285,7 +286,8 @@ func TestServiceQualifyFullAssessmentFailsClosedForUntrustedClaims(t *testing.T)
 			want: "coverage_unverified",
 		},
 		{
-			name: "confident reviewer blocker with real spans but no trusted claim receipt",
+			name:                          "receipt-qualified profile holds blocker without semantic receipt",
+			assertReceiptQualifiedFinding: true,
 			mutate: func(f *fullQualifierFixture) {
 				f.assessment.Evidence = append(f.assessment.Evidence,
 					reviewcontract.EvidenceReference{ID: "static-branch", Kind: reviewcontract.EvidenceSourceSpan, Role: reviewcontract.EvidenceBranch, HeadSHA: f.run.TargetSHA, Path: qualifierPath, BlobSHA: f.assessment.Evidence[0].BlobSHA, StartLine: 1, EndLine: 3, ContentSHA256: f.assessment.Evidence[0].ContentSHA256},
@@ -351,7 +353,11 @@ func TestServiceQualifyFullAssessmentFailsClosedForUntrustedClaims(t *testing.T)
 			if !containsString(got.Record.HoldReasons, test.want) {
 				t.Fatalf("hold reasons %v do not include %q", got.Record.HoldReasons, test.want)
 			}
-			if strings.HasPrefix(test.name, "confident reviewer blocker") {
+			if test.assertReceiptQualifiedFinding {
+				if reviewcontract.EffectiveQualificationProfile(f.authority.QualificationProfile) != reviewcontract.QualificationProfileReceiptQualified ||
+					got.Record.QualificationProfile != reviewcontract.QualificationProfileReceiptQualified {
+					t.Fatalf("semantic-attestation requirement was not evaluated under receipt-qualified profile: authority=%q record=%q", f.authority.QualificationProfile, got.Record.QualificationProfile)
+				}
 				if got.Record.Witnesses[0].Material || !got.Record.Witnesses[0].Disputed {
 					t.Fatalf("reviewer claim gained semantic authority from the valid span: %+v", got.Record.Witnesses[0])
 				}
@@ -360,6 +366,80 @@ func TestServiceQualifyFullAssessmentFailsClosedForUntrustedClaims(t *testing.T)
 				t.Fatalf("untrusted assertion reached approval: prepared=%+v err=%v", prepared, evalErr)
 			}
 		})
+	}
+}
+
+func TestServiceQualifyFullAssessmentProfileSourceSpanRequirements(t *testing.T) {
+	f := newFullQualifierFixture(t, false)
+
+	semanticReceiptSHA := receiptDigest("receipt-only-advisory")
+	semanticSubjectSHA := digestText("trusted semantic finding")
+	semanticReceiptRef := reviewcontract.EvidenceReference{
+		ID: "receipt-advisory", Kind: reviewcontract.EvidenceReceipt, Role: reviewcontract.EvidenceOther,
+		HeadSHA: f.run.TargetSHA, ProducerID: "coverage-producer", ReceiptSHA256: semanticReceiptSHA,
+		SubjectSHA256: semanticSubjectSHA,
+	}
+	f.assessment.Evidence = append(f.assessment.Evidence, semanticReceiptRef)
+	finding := reviewcontract.Finding{
+		ID: "receipt-only-advisory", RuleID: reviewcontract.RuleCorrectness,
+		CoverageUnitID: "component:implementation", Origin: reviewcontract.OriginFirstPass,
+		Disposition: reviewcontract.ApprovalAdvisory, RepairAuthorization: reviewcontract.RepairNone,
+		OwnerAttention: reviewcontract.AttentionNone, Obligation: reviewcontract.ObligationOptionalGoal,
+		Consequence: reviewcontract.ConsequenceS1, Reachability: reviewcontract.ReachSupported,
+		EvidenceStrength: reviewcontract.EvidenceTrustedObservation, Urgency: reviewcontract.UrgencyNone,
+		Deferrability: reviewcontract.DeferralForbidden,
+		Claim:         reviewcontract.SemanticClaim{Title: "A trusted observation identifies an advisory issue."},
+		EvidenceIDs:   []string{semanticReceiptRef.ID},
+	}
+	f.assessment.Findings = []reviewcontract.Finding{finding}
+	f.provider.receipts[semanticReceiptSHA] = reviewcore.TrustedReceipt{
+		RunID: f.run.ID, PRURL: f.run.PRURL, TargetSHA: f.run.TargetSHA,
+		PlanDigest: f.run.StrictPlanDigest, PolicyDigest: f.assessment.Policy.Digest,
+		ProducerID: semanticReceiptRef.ProducerID, ProducerKind: "test-observer",
+		ReceiptSHA256: semanticReceiptSHA, SubjectSHA256: semanticSubjectSHA,
+		FindingDigest: digestText(string(marshalQualifier(finding))),
+	}
+	f.saveAssessment(t)
+
+	receiptQualified, err := f.qualify()
+	if err != nil {
+		t.Fatalf("qualify receipt-backed advisory: %v", err)
+	}
+	if receiptQualified.Record.QualificationProfile != reviewcontract.QualificationProfileReceiptQualified ||
+		len(receiptQualified.Record.HoldReasons) != 0 ||
+		receiptQualified.Record.Witnesses[0].Disputed {
+		t.Fatalf("valid semantic receipt did not preserve receipt-qualified advisory handling: %+v", receiptQualified.Record)
+	}
+
+	f.authority.QualificationProfile = reviewcontract.QualificationProfileStructuralOnly
+	f.authority.RequiredReceiptRequirements = []reviewcontract.DeterministicReceiptRequirement{{
+		ProducerID: "coverage-producer", ProducerKind: "test-observer",
+		Coverage: []string{"acceptance:AC-1", "component:implementation"},
+	}}
+	policyPin, err := f.authority.Policy.Pin()
+	if err != nil {
+		t.Fatalf("pin structural-only policy: %v", err)
+	}
+	f.run.ReviewPlan = &domain.ReviewPlan{
+		Version: 1, Mode: domain.ReviewPlanModeFull, BaseSHA: f.run.EvidencePlan.BaseSHA,
+		MergeBaseSHA: f.run.EvidencePlan.MergeBaseSHA, TargetSHA: f.run.TargetSHA,
+		PolicyHash: policyPin.Digest, CoverageOutcome: domain.ReviewPlanCoveragePending,
+		QualificationProfile: reviewcontract.QualificationProfileStructuralOnly,
+	}
+	f.repinForLedger(t)
+	semanticReceipt := f.provider.receipts[semanticReceiptSHA]
+	semanticReceipt.PlanDigest = f.run.StrictPlanDigest
+	f.provider.receipts[semanticReceiptSHA] = semanticReceipt
+	f.saveAssessment(t)
+
+	structuralOnly, err := f.qualify()
+	if err != nil {
+		t.Fatalf("qualify structural-only receipt-backed advisory: %v", err)
+	}
+	if structuralOnly.Record.QualificationProfile != reviewcontract.QualificationProfileStructuralOnly ||
+		!containsString(structuralOnly.Record.HoldReasons, "finding_semantics_unverified") ||
+		!structuralOnly.Record.Witnesses[0].Disputed {
+		t.Fatalf("structural-only profile accepted a finding without verified current-head source evidence: %+v", structuralOnly.Record)
 	}
 }
 

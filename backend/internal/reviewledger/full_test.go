@@ -510,6 +510,84 @@ func TestPrepareUnqualifiedAcceptedDoesNotAdvanceVerifiedCoverage(t *testing.T) 
 	require.Equal(t, repairHeadA, prepB.VerifiedCoverageHeadSHA)
 }
 
+func TestStructuralOnlyRequiresPinnedReceiptButDoesNotAdvanceVerifiedBaseline(t *testing.T) {
+	in := fullFixture(t, false)
+	profile := c.QualificationProfileStructuralOnly
+	in.Authority.QualificationProfile = profile
+	in.Authority.RequiredReceiptRequirements = []c.DeterministicReceiptRequirement{{
+		ProducerID: "go-tests", ProducerKind: "go_test", Coverage: []string{"acceptance:AC-1"},
+	}}
+	policyPin, err := in.Authority.Policy.Pin()
+	require.NoError(t, err)
+	in.Run.ReviewPlan = &domain.ReviewPlan{
+		Version: 1, Mode: domain.ReviewPlanModeFull, BaseSHA: in.Run.EvidencePlan.BaseSHA,
+		MergeBaseSHA: in.Run.EvidencePlan.MergeBaseSHA, TargetSHA: in.Run.TargetSHA,
+		PolicyHash: policyPin.Digest, CoverageOutcome: domain.ReviewPlanCoveragePending,
+		QualificationProfile: profile,
+	}
+	in.Full.QualificationProfile = profile
+	pinFull(t, &in)
+	in.Full.DeclaredCoverage = append([]string(nil), in.Authority.RequiredCoverage...)
+	in.Full.VerifiedCoverage = []string{"acceptance:AC-1"}
+	unit := &in.Assessment.Coverage[0]
+	unit.EvidenceIDs = []string{"ci-receipt"}
+	receipt := c.EvidenceReference{
+		ID: "ci-receipt", Kind: c.EvidenceReceipt, Role: c.EvidenceOther,
+		HeadSHA: in.Run.TargetSHA, ProducerID: "go-tests",
+		ReceiptSHA256: c.TextDigest("real deterministic CI receipt"),
+	}
+	receipt.SubjectSHA256 = fullCoverageSubjectDigest(in, *unit)
+	in.Assessment.Evidence = append(in.Assessment.Evidence, receipt)
+	in.Full.VerifiedAssessment = c.TextDigest(marshalString(in.Assessment))
+	in.Full.VerifiedEvidence = make([]EvidenceQualification, 0, len(in.Assessment.Evidence))
+	for _, ref := range in.Assessment.Evidence {
+		in.Full.VerifiedEvidence = append(in.Full.VerifiedEvidence, EvidenceQualification{ID: ref.ID, Digest: c.TextDigest(marshalString(ref))})
+	}
+	in.Full = ptrFullRecord(SealFullRecord(*in.Full))
+	in.Run.AssessmentAuthority = &in.Authority
+	in.ExpectedRevision, in.CoverageRevision = 0, 1
+	in.Run.TriggerSource = domain.ReviewTriggerAuto
+	in.LatestHeadSHA = in.Run.TargetSHA
+	in.CurrentPolicyRevision, in.CurrentPolicyDigest = in.Authority.Policy.Revision, policyPin.Digest
+	in.AutoInjectReview = true
+	in.RequestDigest, err = SubmissionDigest(in)
+	require.NoError(t, err)
+
+	prepared, err := EvaluateFull(Ledger{}, in, Usage{RoundsLeft: 2})
+	require.NoError(t, err)
+	require.False(t, prepared.HoldActive)
+	require.Equal(t, domain.VerdictChangesRequested, prepared.Decision.Verdict)
+	require.Equal(t, int64(0), prepared.VerifiedCoverageRevision)
+	require.Empty(t, prepared.VerifiedCoverageHeadSHA)
+
+	missingReceipt := in
+	missingRecord := *in.Full
+	missingRecord.VerifiedCoverage = nil
+	missingReceipt.Full = ptrFullRecord(SealFullRecord(missingRecord))
+	missingReceipt.RequestDigest, err = SubmissionDigest(missingReceipt)
+	require.NoError(t, err)
+	missing, err := EvaluateFull(Ledger{}, missingReceipt, Usage{RoundsLeft: 2})
+	require.NoError(t, err)
+	require.True(t, missing.HoldActive)
+	require.Empty(t, missing.Verdict)
+	require.Contains(t, missing.HoldReason, "deterministic receipt")
+
+	forged := in
+	forgedAssessment, err := cloneAssessment(in.Assessment)
+	require.NoError(t, err)
+	forged.Assessment = forgedAssessment
+	forged.Assessment.Evidence = forged.Assessment.Evidence[:len(forged.Assessment.Evidence)-1]
+	forged.Assessment.Coverage[0].EvidenceIDs = []string{"entry"}
+	forgedRecord := *in.Full
+	forgedRecord.VerifiedAssessment = c.TextDigest(marshalString(forged.Assessment))
+	forgedRecord.VerifiedEvidence = forgedRecord.VerifiedEvidence[:len(forgedRecord.VerifiedEvidence)-1]
+	forged.Full = ptrFullRecord(SealFullRecord(forgedRecord))
+	forged.RequestDigest, err = SubmissionDigest(forged)
+	require.NoError(t, err)
+	_, err = EvaluateFull(Ledger{}, forged, Usage{RoundsLeft: 2})
+	require.ErrorIs(t, err, ErrInvalid)
+}
+
 func TestEvaluateFullHoldReasonDeterministicAcrossMapOrders(t *testing.T) {
 	runCase := func(deferredID, openID string, insertDeferredFirst bool) Prepared {
 		in := fullFixture(t, false)

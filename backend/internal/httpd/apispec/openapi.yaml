@@ -26872,6 +26872,7 @@ components:
           enum:
           - pending
           - complete
+          - declared
           - held
           - unqualified
           - failed
@@ -26890,6 +26891,11 @@ components:
           - full_fallback
           type: string
         policyHash:
+          type: string
+        qualificationProfile:
+          enum:
+          - receipt_qualified
+          - structural_only
           type: string
         targetSha:
           type: string
@@ -27240,15 +27246,27 @@ components:
           type: string
         blockingFindings:
           type: integer
+        coverageEvidenceState:
+          enum:
+          - recorded
+          - missing
+          - unreadable
+          - oversized
+          type: string
         coverageOutcome:
           enum:
           - pending
           - complete
+          - declared
           - held
           - unqualified
           - failed
           - cancelled
           type: string
+        declaredCoverage:
+          items:
+            type: string
+          type: array
         escalationReason:
           type: string
         executionContextMissingReasons:
@@ -27302,6 +27320,11 @@ components:
           type: string
         policyDigest:
           type: string
+        qualificationProfile:
+          enum:
+          - receipt_qualified
+          - structural_only
+          type: string
         reviewHoldActive:
           type: boolean
         reviewedHeadSha:
@@ -27327,6 +27350,10 @@ components:
           - approved
           - changes_requested
           type: string
+        verifiedCoverage:
+          items:
+            type: string
+          type: array
         version:
           type: integer
       required:
@@ -27336,6 +27363,9 @@ components:
       - executionContextState
       - executionContextMissingReasons
       - reviewedHeadSha
+      - coverageEvidenceState
+      - declaredCoverage
+      - verifiedCoverage
       - assessmentState
       - ruleIds
       - transitions
@@ -30508,11 +30538,17 @@ components:
           type: string
         projectId:
           type: string
+        qualificationProfile:
+          enum:
+          - receipt_qualified
+          - structural_only
+          type: string
         sourceId:
           type: string
       required:
       - projectId
       - sourceId
+      - qualificationProfile
       - authorityState
       type: object
     StrictPilotControl:
@@ -30572,12 +30608,21 @@ components:
           type: string
         qualificationNote:
           type: string
+        qualificationProfile:
+          enum:
+          - receipt_qualified
+          - structural_only
+          type: string
         receiptProducers:
           items:
             $ref: '#/components/schemas/StrictReceiptProducerStatus'
           type: array
         receiptReadinessError:
           type: string
+        requiredReceiptCoverage:
+          items:
+            type: string
+          type: array
         trustedReceiptReady:
           type: boolean
         updatedAt:
@@ -30587,6 +30632,8 @@ components:
           - string
       required:
       - enabled
+      - qualificationProfile
+      - requiredReceiptCoverage
       - enrollmentPaused
       - incrementalEnabled
       - nativeTransportReady
@@ -30683,6 +30730,11 @@ components:
           type: string
         qualificationNote:
           type: string
+        qualificationProfile:
+          enum:
+          - receipt_qualified
+          - structural_only
+          type: string
         refusalReason:
           type: string
         sourceId:
@@ -30693,6 +30745,7 @@ components:
       - enrolled
       - enrollmentState
       - effectiveMode
+      - qualificationProfile
       - trustedReceiptSourceReady
       - incrementalEnabled
       type: object

@@ -559,12 +559,12 @@ func TestAutoNativeReviewAdmissionPinsFullPlanBeforeLaunchAndSurvivesRestart(t *
 		t.Fatalf("register owner review policy: %v", err)
 	}
 	selectorCalls := 0
-	admission := reviewauthority.NewFullReviewPlanProvider(owner, func(_ context.Context, projectID, prURL string) (string, bool, error) {
+	admission := reviewauthority.NewFullReviewPlanProvider(owner, func(_ context.Context, projectID, prURL string) (reviewauthority.FullReviewSelection, bool, error) {
 		selectorCalls++
 		if projectID != string(worker.ProjectID) || prURL != pr.URL {
 			t.Fatalf("full review selector got project=%q PR=%q", projectID, prURL)
 		}
-		return policy.SourceID, true, nil
+		return reviewauthority.FullReviewSelection{SourceID: policy.SourceID, QualificationProfile: reviewcontract.QualificationProfileReceiptQualified}, true, nil
 	})
 	launcher := &fakeLauncher{handle: "reviewer-pane"}
 	spawnObserved := false

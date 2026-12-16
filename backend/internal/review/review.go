@@ -786,6 +786,13 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 				return TriggerResult{}, errors.Join(err, failErr)
 			}
 			if selected {
+				profile := reviewcontract.EffectiveQualificationProfile(authority.QualificationProfile)
+				if !reviewcontract.ValidQualificationProfile(profile) {
+					err := fmt.Errorf("%w: full review provider returned an unsupported qualification profile", ErrInvalid)
+					failErr := e.failRunningRestoredRuns(ctx, append(append([]domain.ReviewRun{}, restarted...), created...), err.Error())
+					return TriggerResult{}, errors.Join(err, failErr)
+				}
+				authority.QualificationProfile = profile
 				if !e.nativeReviewSubmission {
 					err := fmt.Errorf("%w: strict full review requires daemon-owned GitHub App native review transport", ErrInvalid)
 					failErr := e.failRunningRestoredRuns(ctx, append(append([]domain.ReviewRun{}, restarted...), created...), err.Error())
@@ -885,6 +892,7 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 					BaselineIsAncestor: baselineIsAncestor, MissingObjects: missingObjects, ImpactUncertain: ancestryUnknown,
 					ImpactPlan: impactPlan, ImpactFallbackReason: impactFallbackReason,
 				})
+				reviewPlan.QualificationProfile = profile
 				run.ReviewPlan = &reviewPlan
 				if reviewPlan.Mode == domain.ReviewPlanModeIncremental && reviewPlan.Impact != nil {
 					authority.PriorFindings = impactPriorAuthority(ledger, authority.PriorFindings, reviewPlan.Impact.RelevantResolvedIDs)

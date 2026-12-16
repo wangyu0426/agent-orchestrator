@@ -18,19 +18,21 @@ type DiagnosticTransition struct {
 // DiagnosticsInput contains persisted, server-observed facts. Missing inputs
 // stay explicit; the reducer does not infer a clean outcome from absent rows.
 type DiagnosticsInput struct {
-	Run                     domain.ReviewRun
-	Assessment              *reviewcontract.Assessment
-	Ledger                  *Ledger
-	LedgerFindingStates     *domain.ReviewFindingStateCounts
-	LegacyHistoryUnknown    bool
-	LedgerMissingReason     string
-	Transitions             []DiagnosticTransition
-	PlanMissingReason       string
-	AssessmentMissingReason string
-	RoundNumber             int
-	EscalationReason        string
-	UsageState              string
-	UsageMissingReason      string
+	Run                      domain.ReviewRun
+	Assessment               *reviewcontract.Assessment
+	QualificationRecord      *FullRecord
+	QualificationRecordState string
+	Ledger                   *Ledger
+	LedgerFindingStates      *domain.ReviewFindingStateCounts
+	LegacyHistoryUnknown     bool
+	LedgerMissingReason      string
+	Transitions              []DiagnosticTransition
+	PlanMissingReason        string
+	AssessmentMissingReason  string
+	RoundNumber              int
+	EscalationReason         string
+	UsageState               string
+	UsageMissingReason       string
 }
 
 // BuildDiagnostics creates a stable API summary from one run's durable facts.
@@ -44,6 +46,27 @@ func BuildDiagnostics(in DiagnosticsInput) domain.ReviewRunDiagnostics {
 		EscalationReason:     in.EscalationReason,
 		LegacyHistoryUnknown: in.LegacyHistoryUnknown,
 		UsageEvidence:        domain.ReviewUsageEvidence{State: in.UsageState, MissingReason: in.UsageMissingReason},
+	}
+	if in.Run.AssessmentAuthority != nil {
+		out.QualificationProfile = reviewcontract.EffectiveQualificationProfile(in.Run.AssessmentAuthority.QualificationProfile)
+	} else if in.Run.ReviewPlan != nil {
+		out.QualificationProfile = reviewcontract.EffectiveQualificationProfile(in.Run.ReviewPlan.QualificationProfile)
+	}
+	out.CoverageEvidenceState = in.QualificationRecordState
+	if out.CoverageEvidenceState == "" {
+		out.CoverageEvidenceState = "missing"
+	}
+	out.DeclaredCoverage = []string{}
+	out.VerifiedCoverage = []string{}
+	if in.QualificationRecord != nil && ValidFullRecordDigest(*in.QualificationRecord) {
+		out.CoverageEvidenceState = "recorded"
+		out.DeclaredCoverage = append([]string(nil), in.QualificationRecord.DeclaredCoverage...)
+		out.VerifiedCoverage = append([]string(nil), in.QualificationRecord.VerifiedCoverage...)
+		if len(out.DeclaredCoverage) == 0 && out.QualificationProfile == reviewcontract.QualificationProfileReceiptQualified {
+			out.DeclaredCoverage = append([]string(nil), out.VerifiedCoverage...)
+		}
+		sort.Strings(out.DeclaredCoverage)
+		sort.Strings(out.VerifiedCoverage)
 	}
 	if in.Run.Harness == "" {
 		out.ExecutionContextState = "missing"

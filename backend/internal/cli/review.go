@@ -51,6 +51,7 @@ type strictReviewStatus struct {
 	Enrolled                  bool   `json:"enrolled"`
 	EnrollmentState           string `json:"enrollmentState"`
 	EffectiveMode             string `json:"effectiveMode"`
+	QualificationProfile      string `json:"qualificationProfile,omitempty"`
 	SourceID                  string `json:"sourceId,omitempty"`
 	PolicyRevision            string `json:"policyRevision,omitempty"`
 	PolicyDigest              string `json:"policyDigest,omitempty"`
@@ -63,13 +64,14 @@ type strictReviewStatus struct {
 }
 
 type strictPilotCohortStatus struct {
-	ProjectID      string `json:"projectId"`
-	PRURL          string `json:"prUrl,omitempty"`
-	SourceID       string `json:"sourceId"`
-	AuthorityState string `json:"authorityState"`
-	PolicyRevision string `json:"policyRevision,omitempty"`
-	PolicyDigest   string `json:"policyDigest,omitempty"`
-	Error          string `json:"error,omitempty"`
+	ProjectID            string `json:"projectId"`
+	PRURL                string `json:"prUrl,omitempty"`
+	SourceID             string `json:"sourceId"`
+	QualificationProfile string `json:"qualificationProfile,omitempty"`
+	AuthorityState       string `json:"authorityState"`
+	PolicyRevision       string `json:"policyRevision,omitempty"`
+	PolicyDigest         string `json:"policyDigest,omitempty"`
+	Error                string `json:"error,omitempty"`
 }
 
 type strictReceiptProducerStatus struct {
@@ -97,18 +99,20 @@ type strictReceiptRef struct {
 }
 
 type strictPilotSummary struct {
-	Enabled               bool                          `json:"enabled"`
-	EnrollmentPaused      bool                          `json:"enrollmentPaused"`
-	PauseReason           string                        `json:"pauseReason,omitempty"`
-	PauseActor            string                        `json:"pauseActor,omitempty"`
-	UpdatedAt             *time.Time                    `json:"updatedAt,omitempty"`
-	IncrementalEnabled    bool                          `json:"incrementalEnabled"`
-	NativeTransportReady  bool                          `json:"nativeTransportReady"`
-	TrustedReceiptReady   bool                          `json:"trustedReceiptReady"`
-	ReceiptReadinessError string                        `json:"receiptReadinessError,omitempty"`
-	ReceiptProducers      []strictReceiptProducerStatus `json:"receiptProducers,omitempty"`
-	QualificationNote     string                        `json:"qualificationNote,omitempty"`
-	Cohort                []strictPilotCohortStatus     `json:"cohort"`
+	Enabled                 bool                          `json:"enabled"`
+	EnrollmentPaused        bool                          `json:"enrollmentPaused"`
+	PauseReason             string                        `json:"pauseReason,omitempty"`
+	PauseActor              string                        `json:"pauseActor,omitempty"`
+	UpdatedAt               *time.Time                    `json:"updatedAt,omitempty"`
+	IncrementalEnabled      bool                          `json:"incrementalEnabled"`
+	QualificationProfile    string                        `json:"qualificationProfile,omitempty"`
+	RequiredReceiptCoverage []string                      `json:"requiredReceiptCoverage"`
+	NativeTransportReady    bool                          `json:"nativeTransportReady"`
+	TrustedReceiptReady     bool                          `json:"trustedReceiptReady"`
+	ReceiptReadinessError   string                        `json:"receiptReadinessError,omitempty"`
+	ReceiptProducers        []strictReceiptProducerStatus `json:"receiptProducers,omitempty"`
+	QualificationNote       string                        `json:"qualificationNote,omitempty"`
+	Cohort                  []strictPilotCohortStatus     `json:"cohort"`
 }
 
 type strictPilotStatusResponse struct {
@@ -152,29 +156,33 @@ type ownerReviewPolicyResponse struct {
 }
 
 type reviewRunDiagnostics struct {
-	Version             int      `json:"version"`
-	RunID               string   `json:"runId"`
-	PlanState           string   `json:"planState"`
-	PlanMissingReason   string   `json:"planMissingReason,omitempty"`
-	PolicyDigest        string   `json:"policyDigest,omitempty"`
-	ReviewerHarness     string   `json:"reviewerHarness,omitempty"`
-	ReviewedHeadSHA     string   `json:"reviewedHeadSha"`
-	Mode                string   `json:"mode,omitempty"`
-	CoverageOutcome     string   `json:"coverageOutcome,omitempty"`
-	FallbackReason      string   `json:"fallbackReason,omitempty"`
-	Verdict             string   `json:"verdict,omitempty"`
-	AssessmentState     string   `json:"assessmentState"`
-	AssessmentReason    string   `json:"assessmentMissingReason,omitempty"`
-	LedgerState         string   `json:"ledgerState"`
-	OutstandingFindings int      `json:"outstandingFindings"`
-	ReviewHoldActive    bool     `json:"reviewHoldActive"`
-	HoldReason          string   `json:"holdReason,omitempty"`
-	BlockingFindings    int      `json:"blockingFindings"`
-	AdvisoryFindings    int      `json:"advisoryFindings"`
-	HeldFindings        int      `json:"heldFindings"`
-	RoundNumber         int      `json:"roundNumber"`
-	EscalationReason    string   `json:"escalationReason,omitempty"`
-	RuleIDs             []string `json:"ruleIds"`
+	Version               int      `json:"version"`
+	RunID                 string   `json:"runId"`
+	PlanState             string   `json:"planState"`
+	PlanMissingReason     string   `json:"planMissingReason,omitempty"`
+	PolicyDigest          string   `json:"policyDigest,omitempty"`
+	ReviewerHarness       string   `json:"reviewerHarness,omitempty"`
+	ReviewedHeadSHA       string   `json:"reviewedHeadSha"`
+	Mode                  string   `json:"mode,omitempty"`
+	CoverageOutcome       string   `json:"coverageOutcome,omitempty"`
+	QualificationProfile  string   `json:"qualificationProfile,omitempty"`
+	CoverageEvidenceState string   `json:"coverageEvidenceState,omitempty"`
+	DeclaredCoverage      []string `json:"declaredCoverage"`
+	VerifiedCoverage      []string `json:"verifiedCoverage"`
+	FallbackReason        string   `json:"fallbackReason,omitempty"`
+	Verdict               string   `json:"verdict,omitempty"`
+	AssessmentState       string   `json:"assessmentState"`
+	AssessmentReason      string   `json:"assessmentMissingReason,omitempty"`
+	LedgerState           string   `json:"ledgerState"`
+	OutstandingFindings   int      `json:"outstandingFindings"`
+	ReviewHoldActive      bool     `json:"reviewHoldActive"`
+	HoldReason            string   `json:"holdReason,omitempty"`
+	BlockingFindings      int      `json:"blockingFindings"`
+	AdvisoryFindings      int      `json:"advisoryFindings"`
+	HeldFindings          int      `json:"heldFindings"`
+	RoundNumber           int      `json:"roundNumber"`
+	EscalationReason      string   `json:"escalationReason,omitempty"`
+	RuleIDs               []string `json:"ruleIds"`
 }
 
 type reviewConvergenceDiagnosticsResponse struct {
@@ -924,8 +932,8 @@ func writeReviewList(cmd *cobra.Command, session string, res listReviewsResponse
 			return err
 		}
 		if s := review.StrictReview; s != nil && (s.Enrolled || s.EnrollmentState != "disabled" || s.HoldActive || s.RefusalReason != "") {
-			note := fmt.Sprintf("#%d strict: state=%s mode=%s receiptReady=%t incremental=%t",
-				review.PRNumber, s.EnrollmentState, mode, s.TrustedReceiptSourceReady, s.IncrementalEnabled)
+			note := fmt.Sprintf("#%d strict: state=%s mode=%s profile=%s receiptReady=%t incremental=%t",
+				review.PRNumber, s.EnrollmentState, mode, emptyDash(s.QualificationProfile), s.TrustedReceiptSourceReady, s.IncrementalEnabled)
 			if s.SourceID != "" {
 				note += " source=" + s.SourceID
 			}
@@ -1029,7 +1037,7 @@ func newReviewConvergenceCommand(ctx *commandContext) *cobra.Command {
 				return err
 			}
 			tw := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
-			if _, err := fmt.Fprintln(tw, "RUN\tROUND\tMODE\tCOVERAGE\tVERDICT\tHOLD\tOUTSTANDING\tBLOCKING\tHEAD"); err != nil {
+			if _, err := fmt.Fprintln(tw, "RUN\tROUND\tMODE\tPROFILE\tCOVERAGE\tDECLARED\tVERIFIED\tVERDICT\tHOLD\tOUTSTANDING\tBLOCKING\tHEAD"); err != nil {
 				return err
 			}
 			for _, item := range res.Items {
@@ -1052,8 +1060,10 @@ func newReviewConvergenceCommand(ctx *commandContext) *cobra.Command {
 						hold = item.HoldReason
 					}
 				}
-				if _, err := fmt.Fprintf(tw, "%s\t%d\t%s\t%s\t%s\t%s\t%d\t%d\t%s\n",
-					item.RunID, item.RoundNumber, mode, coverage, verdict, hold, item.OutstandingFindings, item.BlockingFindings, item.ReviewedHeadSHA); err != nil {
+				if _, err := fmt.Fprintf(tw, "%s\t%d\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%d\t%d\t%s\n",
+					item.RunID, item.RoundNumber, mode, emptyDash(item.QualificationProfile), coverage,
+					coverageIDs(item.DeclaredCoverage), coverageIDs(item.VerifiedCoverage), verdict, hold,
+					item.OutstandingFindings, item.BlockingFindings, item.ReviewedHeadSHA); err != nil {
 					return err
 				}
 			}
@@ -1065,6 +1075,13 @@ func newReviewConvergenceCommand(ctx *commandContext) *cobra.Command {
 	cmd.Flags().StringVar(&before, "before", "", "Return runs before this run id")
 	cmd.Flags().BoolVar(&asJSON, "json", false, "Output diagnostics as JSON")
 	return cmd
+}
+
+func coverageIDs(ids []string) string {
+	if len(ids) == 0 {
+		return "-"
+	}
+	return strings.Join(ids, ",")
 }
 
 func newReviewStrictPilotCommand(ctx *commandContext) *cobra.Command {
@@ -1099,8 +1116,8 @@ func newReviewStrictPilotStatusCommand(ctx *commandContext) *cobra.Command {
 			}
 			p := res.Pilot
 			out := cmd.OutOrStdout()
-			if _, err := fmt.Fprintf(out, "Strict pilot enabled: %t\nEnrollment paused: %t\nIncremental selection: %t\nNative transport ready: %t\nTrusted receipt source ready: %t\n",
-				p.Enabled, p.EnrollmentPaused, p.IncrementalEnabled, p.NativeTransportReady, p.TrustedReceiptReady); err != nil {
+			if _, err := fmt.Fprintf(out, "Strict pilot enabled: %t\nQualification profile: %s\nRequired deterministic receipt coverage: %s\nEnrollment paused: %t\nIncremental selection: %t\nNative transport ready: %t\nTrusted receipt source ready: %t\n",
+				p.Enabled, emptyDash(p.QualificationProfile), coverageIDs(p.RequiredReceiptCoverage), p.EnrollmentPaused, p.IncrementalEnabled, p.NativeTransportReady, p.TrustedReceiptReady); err != nil {
 				return err
 			}
 			if p.PauseReason != "" {

@@ -154,8 +154,12 @@ type ReviewPlanCoverageOutcome string
 
 // Review plan coverage outcomes are updated with the durable run result.
 const (
-	ReviewPlanCoveragePending     ReviewPlanCoverageOutcome = "pending"
-	ReviewPlanCoverageComplete    ReviewPlanCoverageOutcome = "complete"
+	ReviewPlanCoveragePending  ReviewPlanCoverageOutcome = "pending"
+	ReviewPlanCoverageComplete ReviewPlanCoverageOutcome = "complete"
+	// ReviewPlanCoverageDeclared means all required coverage was structurally
+	// accepted from reviewer declarations, while only pinned deterministic
+	// receipt units were independently verified.
+	ReviewPlanCoverageDeclared    ReviewPlanCoverageOutcome = "declared"
 	ReviewPlanCoverageHeld        ReviewPlanCoverageOutcome = "held"
 	ReviewPlanCoverageUnqualified ReviewPlanCoverageOutcome = "unqualified"
 	ReviewPlanCoverageFailed      ReviewPlanCoverageOutcome = "failed"
@@ -167,17 +171,18 @@ const (
 // inspection responses. CoverageOutcome is updated atomically with the
 // authoritative assessment result; the other fields are immutable for a run.
 type ReviewPlan struct {
-	Version         int                       `json:"version"`
-	Mode            ReviewPlanMode            `json:"mode" enum:"full,incremental,full_fallback"`
-	BaselineRunID   string                    `json:"baselineRunId,omitempty"`
-	BaselineSHA     string                    `json:"baselineSha,omitempty"`
-	BaseSHA         string                    `json:"baseSha"`
-	MergeBaseSHA    string                    `json:"mergeBaseSha"`
-	TargetSHA       string                    `json:"targetSha"`
-	PolicyHash      string                    `json:"policyHash,omitempty"`
-	FallbackReason  string                    `json:"fallbackReason,omitempty"`
-	CoverageOutcome ReviewPlanCoverageOutcome `json:"coverageOutcome" enum:"pending,complete,held,unqualified,failed,cancelled"`
-	Impact          *ReviewImpactPlan         `json:"impact,omitempty"`
+	Version              int                                 `json:"version"`
+	Mode                 ReviewPlanMode                      `json:"mode" enum:"full,incremental,full_fallback"`
+	BaselineRunID        string                              `json:"baselineRunId,omitempty"`
+	BaselineSHA          string                              `json:"baselineSha,omitempty"`
+	BaseSHA              string                              `json:"baseSha"`
+	MergeBaseSHA         string                              `json:"mergeBaseSha"`
+	TargetSHA            string                              `json:"targetSha"`
+	PolicyHash           string                              `json:"policyHash,omitempty"`
+	FallbackReason       string                              `json:"fallbackReason,omitempty"`
+	CoverageOutcome      ReviewPlanCoverageOutcome           `json:"coverageOutcome" enum:"pending,complete,declared,held,unqualified,failed,cancelled"`
+	QualificationProfile reviewcontract.QualificationProfile `json:"qualificationProfile,omitempty" enum:"receipt_qualified,structural_only"`
+	Impact               *ReviewImpactPlan                   `json:"impact,omitempty"`
 }
 
 // ReviewRunDiagnostics is a bounded, read-only summary derived from one
@@ -187,41 +192,45 @@ type ReviewRunDiagnostics struct {
 	Version int    `json:"version"`
 	RunID   string `json:"runId"`
 
-	PlanState                      string                        `json:"planState" enum:"recorded,missing"`
-	PlanMissingReason              string                        `json:"planMissingReason,omitempty"`
-	PolicyDigest                   string                        `json:"policyDigest,omitempty"`
-	ReviewerHarness                ReviewerHarness               `json:"reviewerHarness,omitempty"`
-	ExecutionContextState          string                        `json:"executionContextState" enum:"observed,partial,missing"`
-	ExecutionContextMissingReasons []string                      `json:"executionContextMissingReasons"`
-	BaselineRunID                  string                        `json:"baselineRunId,omitempty"`
-	BaselineSHA                    string                        `json:"baselineSha,omitempty"`
-	BaseSHA                        string                        `json:"baseSha,omitempty"`
-	MergeBaseSHA                   string                        `json:"mergeBaseSha,omitempty"`
-	ReviewedHeadSHA                string                        `json:"reviewedHeadSha"`
-	Mode                           ReviewPlanMode                `json:"mode,omitempty" enum:"full,incremental,full_fallback"`
-	CoverageOutcome                ReviewPlanCoverageOutcome     `json:"coverageOutcome,omitempty" enum:"pending,complete,held,unqualified,failed,cancelled"`
-	FallbackReason                 string                        `json:"fallbackReason,omitempty"`
-	Verdict                        ReviewVerdict                 `json:"verdict,omitempty" enum:"approved,changes_requested"`
-	AssessmentState                string                        `json:"assessmentState" enum:"recorded,missing"`
-	AssessmentReason               string                        `json:"assessmentMissingReason,omitempty"`
-	RuleIDs                        []string                      `json:"ruleIds"`
-	Transitions                    ReviewFindingTransitionCounts `json:"transitions"`
-	TransitionStates               ReviewFindingStateCounts      `json:"transitionStates"`
-	LedgerState                    string                        `json:"ledgerState" enum:"recorded,missing"`
-	LedgerMissingReason            string                        `json:"ledgerMissingReason,omitempty"`
-	LedgerRevision                 int64                         `json:"ledgerRevision"`
-	FindingStates                  ReviewFindingStateCounts      `json:"findingStates"`
-	OutstandingFindings            int                           `json:"outstandingFindings"`
-	FindingHistoryTruncated        bool                          `json:"findingHistoryTruncated"`
-	LegacyHistoryUnknown           bool                          `json:"legacyHistoryUnknown"`
-	ReviewHoldActive               bool                          `json:"reviewHoldActive"`
-	HoldReason                     string                        `json:"holdReason,omitempty"`
-	BlockingFindings               int                           `json:"blockingFindings"`
-	AdvisoryFindings               int                           `json:"advisoryFindings"`
-	HeldFindings                   int                           `json:"heldFindings"`
-	RoundNumber                    int                           `json:"roundNumber"`
-	EscalationReason               string                        `json:"escalationReason,omitempty"`
-	UsageEvidence                  ReviewUsageEvidence           `json:"usageEvidence"`
+	PlanState                      string                              `json:"planState" enum:"recorded,missing"`
+	PlanMissingReason              string                              `json:"planMissingReason,omitempty"`
+	PolicyDigest                   string                              `json:"policyDigest,omitempty"`
+	ReviewerHarness                ReviewerHarness                     `json:"reviewerHarness,omitempty"`
+	ExecutionContextState          string                              `json:"executionContextState" enum:"observed,partial,missing"`
+	ExecutionContextMissingReasons []string                            `json:"executionContextMissingReasons"`
+	BaselineRunID                  string                              `json:"baselineRunId,omitempty"`
+	BaselineSHA                    string                              `json:"baselineSha,omitempty"`
+	BaseSHA                        string                              `json:"baseSha,omitempty"`
+	MergeBaseSHA                   string                              `json:"mergeBaseSha,omitempty"`
+	ReviewedHeadSHA                string                              `json:"reviewedHeadSha"`
+	Mode                           ReviewPlanMode                      `json:"mode,omitempty" enum:"full,incremental,full_fallback"`
+	CoverageOutcome                ReviewPlanCoverageOutcome           `json:"coverageOutcome,omitempty" enum:"pending,complete,declared,held,unqualified,failed,cancelled"`
+	QualificationProfile           reviewcontract.QualificationProfile `json:"qualificationProfile,omitempty" enum:"receipt_qualified,structural_only"`
+	CoverageEvidenceState          string                              `json:"coverageEvidenceState" enum:"recorded,missing,unreadable,oversized"`
+	DeclaredCoverage               []string                            `json:"declaredCoverage"`
+	VerifiedCoverage               []string                            `json:"verifiedCoverage"`
+	FallbackReason                 string                              `json:"fallbackReason,omitempty"`
+	Verdict                        ReviewVerdict                       `json:"verdict,omitempty" enum:"approved,changes_requested"`
+	AssessmentState                string                              `json:"assessmentState" enum:"recorded,missing"`
+	AssessmentReason               string                              `json:"assessmentMissingReason,omitempty"`
+	RuleIDs                        []string                            `json:"ruleIds"`
+	Transitions                    ReviewFindingTransitionCounts       `json:"transitions"`
+	TransitionStates               ReviewFindingStateCounts            `json:"transitionStates"`
+	LedgerState                    string                              `json:"ledgerState" enum:"recorded,missing"`
+	LedgerMissingReason            string                              `json:"ledgerMissingReason,omitempty"`
+	LedgerRevision                 int64                               `json:"ledgerRevision"`
+	FindingStates                  ReviewFindingStateCounts            `json:"findingStates"`
+	OutstandingFindings            int                                 `json:"outstandingFindings"`
+	FindingHistoryTruncated        bool                                `json:"findingHistoryTruncated"`
+	LegacyHistoryUnknown           bool                                `json:"legacyHistoryUnknown"`
+	ReviewHoldActive               bool                                `json:"reviewHoldActive"`
+	HoldReason                     string                              `json:"holdReason,omitempty"`
+	BlockingFindings               int                                 `json:"blockingFindings"`
+	AdvisoryFindings               int                                 `json:"advisoryFindings"`
+	HeldFindings                   int                                 `json:"heldFindings"`
+	RoundNumber                    int                                 `json:"roundNumber"`
+	EscalationReason               string                              `json:"escalationReason,omitempty"`
+	UsageEvidence                  ReviewUsageEvidence                 `json:"usageEvidence"`
 }
 
 // ReviewFindingTransitionCounts reports only transitions attributed to this
@@ -790,30 +799,32 @@ type ReviewerHandle struct {
 // StrictReviewStatus exposes the effective strict full-review enrollment,
 // authority readiness, and actionable refusal or hold reasons for one PR.
 type StrictReviewStatus struct {
-	Enrolled                  bool   `json:"enrolled"`
-	EnrollmentState           string `json:"enrollmentState" enum:"disabled,enrolled,paused,blocked,continuity_locked"`
-	EffectiveMode             string `json:"effectiveMode" enum:"legacy,strict_full,blocked"`
-	SourceID                  string `json:"sourceId,omitempty"`
-	PolicyRevision            string `json:"policyRevision,omitempty"`
-	PolicyDigest              string `json:"policyDigest,omitempty"`
-	HoldActive                bool   `json:"holdActive,omitempty"`
-	HoldReason                string `json:"holdReason,omitempty"`
-	RefusalReason             string `json:"refusalReason,omitempty"`
-	TrustedReceiptSourceReady bool   `json:"trustedReceiptSourceReady"`
-	QualificationNote         string `json:"qualificationNote,omitempty"`
-	IncrementalEnabled        bool   `json:"incrementalEnabled"`
+	Enrolled                  bool                                `json:"enrolled"`
+	EnrollmentState           string                              `json:"enrollmentState" enum:"disabled,enrolled,paused,blocked,continuity_locked"`
+	EffectiveMode             string                              `json:"effectiveMode" enum:"legacy,strict_full,blocked"`
+	QualificationProfile      reviewcontract.QualificationProfile `json:"qualificationProfile" enum:"receipt_qualified,structural_only"`
+	SourceID                  string                              `json:"sourceId,omitempty"`
+	PolicyRevision            string                              `json:"policyRevision,omitempty"`
+	PolicyDigest              string                              `json:"policyDigest,omitempty"`
+	HoldActive                bool                                `json:"holdActive,omitempty"`
+	HoldReason                string                              `json:"holdReason,omitempty"`
+	RefusalReason             string                              `json:"refusalReason,omitempty"`
+	TrustedReceiptSourceReady bool                                `json:"trustedReceiptSourceReady"`
+	QualificationNote         string                              `json:"qualificationNote,omitempty"`
+	IncrementalEnabled        bool                                `json:"incrementalEnabled"`
 }
 
 // StrictPilotCohortStatus summarizes one configured strict pilot cohort entry
 // and its resolved owner policy authority state.
 type StrictPilotCohortStatus struct {
-	ProjectID      string `json:"projectId"`
-	PRURL          string `json:"prUrl,omitempty"`
-	SourceID       string `json:"sourceId"`
-	AuthorityState string `json:"authorityState" enum:"active,missing,revoked,invalid,error"`
-	PolicyRevision string `json:"policyRevision,omitempty"`
-	PolicyDigest   string `json:"policyDigest,omitempty"`
-	Error          string `json:"error,omitempty"`
+	ProjectID            string                              `json:"projectId"`
+	PRURL                string                              `json:"prUrl,omitempty"`
+	SourceID             string                              `json:"sourceId"`
+	QualificationProfile reviewcontract.QualificationProfile `json:"qualificationProfile" enum:"receipt_qualified,structural_only"`
+	AuthorityState       string                              `json:"authorityState" enum:"active,missing,revoked,invalid,error"`
+	PolicyRevision       string                              `json:"policyRevision,omitempty"`
+	PolicyDigest         string                              `json:"policyDigest,omitempty"`
+	Error                string                              `json:"error,omitempty"`
 }
 
 // StrictReceiptProducerStatus summarizes one configured trusted receipt producer
@@ -847,18 +858,20 @@ type StrictReceiptRef struct {
 // StrictPilotSummary exposes daemon-level strict full-review pilot activation,
 // owner-controlled enrollment pause state, transport readiness, and cohort status.
 type StrictPilotSummary struct {
-	Enabled               bool                          `json:"enabled"`
-	EnrollmentPaused      bool                          `json:"enrollmentPaused"`
-	PauseReason           string                        `json:"pauseReason,omitempty"`
-	PauseActor            string                        `json:"pauseActor,omitempty"`
-	UpdatedAt             *time.Time                    `json:"updatedAt,omitempty"`
-	IncrementalEnabled    bool                          `json:"incrementalEnabled"`
-	NativeTransportReady  bool                          `json:"nativeTransportReady"`
-	TrustedReceiptReady   bool                          `json:"trustedReceiptReady"`
-	ReceiptReadinessError string                        `json:"receiptReadinessError,omitempty"`
-	ReceiptProducers      []StrictReceiptProducerStatus `json:"receiptProducers,omitempty"`
-	QualificationNote     string                        `json:"qualificationNote,omitempty"`
-	Cohort                []StrictPilotCohortStatus     `json:"cohort"`
+	Enabled                 bool                                `json:"enabled"`
+	QualificationProfile    reviewcontract.QualificationProfile `json:"qualificationProfile" enum:"receipt_qualified,structural_only"`
+	RequiredReceiptCoverage []string                            `json:"requiredReceiptCoverage"`
+	EnrollmentPaused        bool                                `json:"enrollmentPaused"`
+	PauseReason             string                              `json:"pauseReason,omitempty"`
+	PauseActor              string                              `json:"pauseActor,omitempty"`
+	UpdatedAt               *time.Time                          `json:"updatedAt,omitempty"`
+	IncrementalEnabled      bool                                `json:"incrementalEnabled"`
+	NativeTransportReady    bool                                `json:"nativeTransportReady"`
+	TrustedReceiptReady     bool                                `json:"trustedReceiptReady"`
+	ReceiptReadinessError   string                              `json:"receiptReadinessError,omitempty"`
+	ReceiptProducers        []StrictReceiptProducerStatus       `json:"receiptProducers,omitempty"`
+	QualificationNote       string                              `json:"qualificationNote,omitempty"`
+	Cohort                  []StrictPilotCohortStatus           `json:"cohort"`
 }
 
 // TrustedReviewReceiptRecord is the durable SQLite storage representation of

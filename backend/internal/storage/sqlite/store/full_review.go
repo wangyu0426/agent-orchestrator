@@ -89,7 +89,7 @@ func validateReviewPlan(run domain.ReviewRun) error {
 		return fmt.Errorf("review run %s has an unknown review-plan mode", run.ID)
 	}
 	switch plan.CoverageOutcome {
-	case domain.ReviewPlanCoveragePending, domain.ReviewPlanCoverageComplete, domain.ReviewPlanCoverageHeld,
+	case domain.ReviewPlanCoveragePending, domain.ReviewPlanCoverageComplete, domain.ReviewPlanCoverageDeclared, domain.ReviewPlanCoverageHeld,
 		domain.ReviewPlanCoverageUnqualified, domain.ReviewPlanCoverageFailed, domain.ReviewPlanCoverageCancelled:
 	default:
 		return fmt.Errorf("review run %s has an unknown coverage outcome", run.ID)
@@ -97,6 +97,13 @@ func validateReviewPlan(run domain.ReviewRun) error {
 	if run.StrictPlanDigest != "" {
 		if run.AssessmentAuthority == nil || plan.PolicyHash == "" {
 			return fmt.Errorf("strict review run %s has no review-plan policy authority", run.ID)
+		}
+		profile := reviewcontract.EffectiveQualificationProfile(run.AssessmentAuthority.QualificationProfile)
+		if !reviewcontract.ValidQualificationProfile(profile) || reviewcontract.EffectiveQualificationProfile(plan.QualificationProfile) != profile {
+			return fmt.Errorf("strict review run %s has a mismatched qualification profile", run.ID)
+		}
+		if _, err := run.AssessmentAuthority.ReviewerContext(); err != nil {
+			return fmt.Errorf("strict review run %s has an invalid qualification authority: %w", run.ID, err)
 		}
 		pin, err := run.AssessmentAuthority.Policy.Pin()
 		if err != nil || pin.Digest != plan.PolicyHash {
@@ -276,7 +283,11 @@ func commitFull(ctx context.Context, tx *sql.Tx, q *gen.Queries, run domain.Revi
 			}
 		}
 	}
-	return persistReviewPlanOutcomeTx(ctx, tx, run, domain.ReviewPlanCoverageComplete)
+	outcome := domain.ReviewPlanCoverageComplete
+	if reviewcontract.EffectiveQualificationProfile(in.Authority.QualificationProfile) == reviewcontract.QualificationProfileStructuralOnly {
+		outcome = domain.ReviewPlanCoverageDeclared
+	}
+	return persistReviewPlanOutcomeTx(ctx, tx, run, outcome)
 }
 
 // FullReviewFeedback checks the durable decision is still current before either effect.
