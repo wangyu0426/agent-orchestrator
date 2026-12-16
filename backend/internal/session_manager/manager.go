@@ -3299,6 +3299,7 @@ func (m *Manager) kill(ctx context.Context, id domain.SessionID, backgroundClean
 			if err := stopArchiveChat(ctx); err != nil {
 				return KillResult{}, fmt.Errorf("archive merged session %s: stop chat controller: %w", id, err)
 			}
+			m.markSessionTempExited(ctx, id)
 		} else {
 			m.stopChatBestEffort(ctx, id)
 		}

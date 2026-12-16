@@ -22,7 +22,7 @@ npm run lint                         # backend go test ./... + golangci-lint v2.
 npm run frontend:typecheck           # frontend TypeScript check
 npm run sqlc                         # regenerate backend/internal/storage/sqlite/gen from queries/schema
 npm run api                          # regenerate OpenAPI spec + frontend TS types (see API contract changes below)
-npx @redwoodjs/agent-ci run --all    # local workflow validation; requires Docker socket
+npm run local-ci -- run --all       # local workflow validation (isolated workspaces, bounded caches, cleanup); requires Docker socket
 ```
 
 Backend-specific checks:
