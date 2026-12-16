@@ -9297,6 +9297,10 @@ export interface components {
         };
         ReviewPlan: {
             baseSha: string;
+            /** @enum {string} */
+            baselineCoverageOutcome?: "complete" | "declared";
+            /** @enum {string} */
+            baselineQualificationProfile?: "receipt_qualified" | "structural_only";
             baselineRunId?: string;
             baselineSha?: string;
             /** @enum {string} */
@@ -9430,6 +9434,10 @@ export interface components {
             /** @enum {string} */
             assessmentState: "recorded" | "missing";
             baseSha?: string;
+            /** @enum {string} */
+            baselineCoverageOutcome?: "complete" | "declared";
+            /** @enum {string} */
+            baselineQualificationProfile?: "receipt_qualified" | "structural_only";
             baselineRunId?: string;
             baselineSha?: string;
             blockingFindings: number;
@@ -10713,6 +10721,7 @@ export interface components {
             cohort: components["schemas"]["StrictPilotCohortStatus"][];
             enabled: boolean;
             enrollmentPaused: boolean;
+            incrementalConfigured: boolean;
             incrementalEnabled: boolean;
             nativeTransportReady: boolean;
             pauseActor?: string;
@@ -10757,6 +10766,7 @@ export interface components {
             enrollmentState: "disabled" | "enrolled" | "paused" | "blocked" | "continuity_locked";
             holdActive?: boolean;
             holdReason?: string;
+            incrementalConfigured: boolean;
             incrementalEnabled: boolean;
             policyDigest?: string;
             policyRevision?: string;

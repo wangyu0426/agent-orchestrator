@@ -223,8 +223,8 @@ type Deps struct {
 	// StrictReceiptProducer materializes daemon-owned trusted receipts for
 	// pinned strict full-review runs and surfaces verified receipt references.
 	StrictReceiptProducer StrictReceiptProducer
-	// AllowIncrementalReviewSelection is a test/qualification capability fence.
-	// Production wiring leaves it false until a separate owner-approved rollout.
+	// AllowIncrementalReviewSelection is the owner-configured capability fence
+	// for incremental selection within the structural-only strict cohort.
 	AllowIncrementalReviewSelection bool
 
 	// Clock and NewID are injectable for deterministic tests.
@@ -864,8 +864,8 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 				}
 				var impactPlan *domain.ReviewImpactPlan
 				impactFallbackReason := ""
-				if e.allowIncrementalReview && baseline != nil && baselineIsAncestor && !missingObjects &&
-					!ancestryUnknown && !ledger.HoldActive && incrementalBaselineCandidate(run, *baseline, policyPin.Digest) {
+				if e.allowIncrementalReview && profile == reviewcontract.QualificationProfileStructuralOnly && baseline != nil && baselineIsAncestor && !missingObjects &&
+					!ancestryUnknown && !ledger.HoldActive && incrementalBaselineCandidate(run, *baseline, policyPin.Digest, profile) {
 					planner, ok := e.evidence.(reviewImpactPlanner)
 					if !ok {
 						impactFallbackReason = "impact_analyzer_unavailable"
@@ -886,7 +886,8 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 				}
 				reviewPlan := SelectReviewPlan(PlanSelectionInput{
 					Run: run, Evidence: run.EvidencePlan, PolicyHash: policyPin.Digest, Baseline: baseline,
-					BaselineExpected: baselineExpected, BaselineLookupFailed: baselineLookupFailed,
+					QualificationProfile: profile,
+					BaselineExpected:     baselineExpected, BaselineLookupFailed: baselineLookupFailed,
 					ExplicitFull:    opts.ForceFullReview,
 					OutstandingHold: ledger.HoldActive, IncrementalEnabled: e.allowIncrementalReview,
 					BaselineIsAncestor: baselineIsAncestor, MissingObjects: missingObjects, ImpactUncertain: ancestryUnknown,

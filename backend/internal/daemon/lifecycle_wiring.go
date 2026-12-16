@@ -32,6 +32,7 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 	reviewcore "github.com/aoagents/agent-orchestrator/backend/internal/review"
 	"github.com/aoagents/agent-orchestrator/backend/internal/reviewauthority"
+	"github.com/aoagents/agent-orchestrator/backend/internal/reviewcontract"
 	"github.com/aoagents/agent-orchestrator/backend/internal/reviewreceipt"
 	chatsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/chat"
 	reviewsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/review"
@@ -511,12 +512,13 @@ func startSessionWithReviewReceipts(ctx context.Context, cfg config.Config, ghAu
 		WorkspaceRepos:          store,
 		Evidence:                reviewEvidence,
 		NativeReviewSubmissions: ghAuth.nativeReviewer != nil,
-		// Daemon-owned bounded opt-in selector; default-off when disabled or
-		// paused, while keeping incremental selection off.
-		FullReviewAdmission:             reviewauthority.NewFullReviewPlanProvider(reviewPolicyProvider, strictPilot.Selector()),
-		StrictReviewInspector:           strictPilot,
-		StrictReceiptProducer:           strictReceiptProducer,
-		AllowIncrementalReviewSelection: false,
+		// Incremental selection is default-off and requires the owner toggle plus
+		// the bounded structural-only strict profile.
+		FullReviewAdmission:   reviewauthority.NewFullReviewPlanProvider(reviewPolicyProvider, strictPilot.Selector()),
+		StrictReviewInspector: strictPilot,
+		StrictReceiptProducer: strictReceiptProducer,
+		AllowIncrementalReviewSelection: cfg.StrictFullReview.Enabled && cfg.StrictFullReview.IncrementalEnabled &&
+			reviewcontract.EffectiveQualificationProfile(cfg.StrictFullReview.QualificationProfile) == reviewcontract.QualificationProfileStructuralOnly,
 		Launcher: reviewcore.NewLauncher(reviewers, runtime, cfg.DataDir,
 			reviewcore.WithRunFilePath(cfg.RunFilePath),
 			reviewcore.WithAgentAuth(reviewerAgentAuth{readiness: agentReadiness}),

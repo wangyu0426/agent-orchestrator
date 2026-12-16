@@ -317,9 +317,6 @@ func validateIncrementalPlanScope(ledger Ledger, in CommitInput) error {
 		}
 		return nil
 	}
-	if c.EffectiveQualificationProfile(in.Authority.QualificationProfile) == c.QualificationProfileStructuralOnly {
-		return fmt.Errorf("%w: structural-only qualification cannot use an incremental review plan", ErrInvalid)
-	}
 	if plan.Impact == nil || !domain.ValidReviewImpactPlan(*plan.Impact) || in.Run.EvidencePlan == nil ||
 		plan.Impact.BaselineRunID != plan.BaselineRunID || plan.Impact.BaselineSHA != plan.BaselineSHA ||
 		plan.Impact.CurrentEvidenceID != in.Run.EvidencePlan.EvidenceID || plan.Impact.TargetSHA != in.Run.TargetSHA ||

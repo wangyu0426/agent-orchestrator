@@ -1,13 +1,14 @@
 # Strict Full Review Bounded Pilot Runbook (#246 / #248)
 
-Operator guide for configuring, verifying, adjudicating holds on, stopping, and rolling back owner-controlled **Strict Full Review** on a self-hosted evaluation daemon without enabling global strict review or incremental selection.
+Operator guide for configuring, verifying, adjudicating holds on, stopping, and rolling back owner-controlled **Strict Full Review** on a self-hosted evaluation daemon without enabling global strict review. Incremental selection is a separate, default-off owner opt-in limited to the structural-only cohort described below.
 
 ## Release boundary and current limits
 
-- **Default-off**: `AO_STRICT_FULL_REVIEW_ENABLED` defaults to `off`, `AO_STRICT_FULL_REVIEW_COHORT` and `AO_STRICT_REVIEW_RECEIPT_*` default to empty, and incremental selection (`AllowIncrementalReviewSelection`) remains hardcoded `false` in daemon wiring.
+- **Default-off**: `AO_STRICT_FULL_REVIEW_ENABLED` and `AO_STRICT_FULL_REVIEW_INCREMENTAL_ENABLED` default to `off`; `AO_STRICT_FULL_REVIEW_COHORT` and `AO_STRICT_REVIEW_RECEIPT_*` default to empty. Incremental selection is effective only when the strict pilot is enabled, the profile is `structural_only`, the PR belongs to the bounded cohort, and required trusted receipts are ready.
 - **No silent legacy fallback**: Enrolled PRs (and PRs with prior strict continuity or active holds) fail closed on missing/revoked owner authority, missing native GitHub App transport, unready configured receipt dependencies, unsupported reviewer harness/transport, stale head/policy, or manual/agent bypass triggers.
 - **Authenticated trusted receipts (`#248`)**: When configured, the production daemon (`startSession`) wires `reviewreceipt.Service` (Ed25519 daemon signing key under `$AO_DATA_DIR/strict-receipt-key.json` + configured external Ed25519 public keys, `github_checks` via live SCM observation, and `snapshot_verifier` over an isolated temporary copy of the immutable snapshot). Missing, forged, stale, mismatched, or partial evidence withholds passing receipts and fails closed into a durable hold (`trusted_receipt_unavailable` / `trusted_receipt_unverified`). When unconfigured (`len(Producers) == 0`), `trustedReceiptReady` remains `false` and strict submissions hold with zero external side effects.
-- **Owner-selected qualification profile (`#256`)**: `AO_STRICT_FULL_REVIEW_QUALIFICATION_PROFILE` defaults to `receipt_qualified`. The owner may explicitly set it to `structural_only` for a bounded cohort. That profile is pinned into each server-issued authority and review plan, and a PR with strict history cannot switch profiles. It requires a ready configured `github_checks` producer; its named coverage units still need real trusted receipts bound to the exact run, PR, plan, policy, and head. Other checked coverage is reported as reviewer-declared and source-span-backed, not independently verified. A structurally valid semantic finding can enter the normal verdict and finding ledger without a second semantic receipt. This profile proves source-span identity, authority/policy/scope consistency, deterministic CI receipt provenance, and the configured convergence rules; it does **not** prove that the reviewer’s semantic interpretation is correct or that declared coverage was independently inspected. Structural-only results are not verified coverage baselines, cannot seed incremental review, and do not permit incremental selection.
+- **Owner-selected qualification profile (`#256`)**: `AO_STRICT_FULL_REVIEW_QUALIFICATION_PROFILE` defaults to `receipt_qualified`. The owner may explicitly set it to `structural_only` for a bounded cohort. That profile is pinned into each server-issued authority and review plan, and a PR with strict history cannot switch profiles. It requires a ready configured `github_checks` producer; its named coverage units still need real trusted receipts bound to the exact run, PR, plan, policy, and head. Other checked coverage is reported as reviewer-declared and source-span-backed, not independently verified. A structurally valid semantic finding can enter the normal verdict and finding ledger without a second semantic receipt. This profile proves source-span identity, authority/policy/scope consistency, deterministic CI receipt provenance, and the configured convergence rules; it does **not** prove that the reviewer’s semantic interpretation is correct or that declared coverage was independently inspected.
+- **Incremental selection from structural baselines (`#258`)**: `AO_STRICT_FULL_REVIEW_INCREMENTAL_ENABLED` defaults to `off`. When the owner explicitly enables it for the existing bounded `structural_only` cohort, the first full review with complete required reviewer-declared coverage and valid exact-head configured CI receipts can seed a later delta review. An accepted changes-requested assessment can seed the baseline when it retains its findings and obligations. A valid later incremental result may advance that baseline. CI establishes only that configured checks passed on the reviewed head; it does not verify semantic completeness, and declared coverage remains `declared`. Current-head CI receipts remain required for verdict eligibility. Any baseline, ancestry, snapshot, policy/profile, identity, or impact uncertainty continues to force the existing full fallback or fail-closed hold. Independent semantic adjudication and the comparative cost/recall evaluation in [#244](review-qualification.md) remain deferred and are not runtime enablement gates.
 - **Evaluation boundary (verified vs pending)**: Automated integration tests exercise the real production `startSession` daemon constructor, real `GitReviewEvidenceStore` snapshots, SQLite ledger/budget/audit triggers, Ed25519 signing/verification, GitHub checks/review HTTP flows, and owner hold adjudication/recovery using local deterministic test doubles for GitHub APIs and model reviewers. Comparative semantic recall and token/cost savings remain deferred under [#244](review-qualification.md) / `#217`, and live end-to-end eval smoke execution remains owner-gated after deployment.
 
 ## Prerequisites
@@ -58,8 +59,10 @@ Set in the isolated evaluation daemon service environment (alongside an isolated
 
 ```bash
 export AO_STRICT_FULL_REVIEW_ENABLED=on
-# Optional owner opt-in; omit to retain receipt_qualified behavior.
+# Optional owner opt-in for the bounded structural-only profile.
 export AO_STRICT_FULL_REVIEW_QUALIFICATION_PROFILE=structural_only
+# Separate opt-in; omit or set to off to force full review on later heads.
+export AO_STRICT_FULL_REVIEW_INCREMENTAL_ENABLED=on
 # Narrow cohort syntax (no wildcards): <project-id>[@<canonical-github-pr-url>]=<source-id>
 export AO_STRICT_FULL_REVIEW_COHORT="eval-project@https://github.com/owner/repo/pull/123=pilot-policy-v1"
 export AO_STRICT_REVIEW_RECEIPT_CONFIG='{"producers":[{"id":"gh-checks","kind":"github-checks","mode":"github_checks","requiredChecks":["ci/test"],"coverageUnits":["acceptance:AC-1"]}]}'
@@ -78,7 +81,7 @@ Exact `(projectID, canonicalPRURL)` entries take precedence over project-level `
    ao review strict-pilot status --json
    ```
 
-   Confirm `"enabled": false` (before enabling), `"incrementalEnabled": false`, `"nativeTransportReady": true`, and once receipt producers are configured, `"trustedReceiptReady": true` with each entry in `"receiptProducers"` reporting `"ready": true` and empty `"receiptReadinessError"`.
+   Confirm `"enabled": false` (before enabling), `"incrementalConfigured": false`, `"incrementalEnabled": false`, `"nativeTransportReady": true`, and once receipt producers are configured, `"trustedReceiptReady": true` with each entry in `"receiptProducers"` reporting `"ready": true` and empty `"receiptReadinessError"`. With the incremental toggle on, the status reports `incrementalConfigured: true`; `incrementalEnabled: true` is the effective state and requires the enabled structural-only pilot and ready receipts.
 
 2. **Register owner policy revision**:
 
@@ -102,7 +105,7 @@ Exact `(projectID, canonicalPRURL)` entries take precedence over project-level `
    ao review ls <worker-session-id>
    ```
 
-   Confirm `StrictReview` on PR `#123` shows `enrollmentState=enrolled`, `effectiveMode=strict_full`, `trustedReceiptSourceReady=true`, `incrementalEnabled=false`, and `authorityState=active`. Unrelated PRs in the same project show `effectiveMode=legacy`.
+   Confirm `StrictReview` on PR `#123` shows `enrollmentState=enrolled`, `effectiveMode=strict_full`, `trustedReceiptSourceReady=true`, `incrementalConfigured=true`, `incrementalEnabled=true`, and `authorityState=active`. Unrelated PRs in the same project show `effectiveMode=legacy`. Set `AO_STRICT_FULL_REVIEW_INCREMENTAL_ENABLED=off` to preserve strict continuity while forcing full review on each new run.
 
 4. **Verify daemon receipts, verdict, native publication, and convergence diagnostics**:
 
@@ -116,7 +119,7 @@ Exact `(projectID, canonicalPRURL)` entries take precedence over project-level `
    - `ao review receipt ls` lists daemon-signed (`github_checks` / `snapshot_verifier`) and/or external Ed25519 receipts matching `coverageUnitIds`, `runId`, `targetSha`, `planDigest`, and `policyDigest`.
    - `ao review convergence` shows `mode=strict_full`, `coverageOutcome=complete` (or `held` on missing/incomplete checks), `reviewHoldActive=false`, `verdict=approved|changes_requested`, non-empty `githubReviewId`, and clean #57 round budget increment.
 
-   Under `structural_only`, `coverageOutcome=declared` means a verdict was produced from structurally accepted reviewer coverage declarations. Convergence diagnostics include `qualificationProfile`, `declaredCoverage`, `verifiedCoverage`, and `coverageEvidenceState`; the CI unit should appear in both lists, while non-deterministic units appear only in `declaredCoverage`. This coverage state is not a verified semantic baseline and must not be described as independently reviewed coverage.
+   Under `structural_only`, `coverageOutcome=declared` means a verdict was produced from structurally accepted reviewer coverage declarations. Convergence diagnostics include `qualificationProfile`, `declaredCoverage`, `verifiedCoverage`, and `coverageEvidenceState`; the CI unit should appear in both lists, while non-deterministic units appear only in `declaredCoverage`. Review plans and run diagnostics report `baselineRunId`, `baselineSha`, `baselineQualificationProfile`, and `baselineCoverageOutcome` for the selected baseline. These fields preserve the `structural_only` / `declared` evidence label; they do not establish independently reviewed semantic coverage.
 
    For CI workflows submitting an external Ed25519 signed receipt before assessment submission:
 
@@ -204,12 +207,13 @@ Update the eval daemon env back to:
 export AO_STRICT_FULL_REVIEW_ENABLED=off
 unset AO_STRICT_FULL_REVIEW_COHORT
 unset AO_STRICT_FULL_REVIEW_QUALIFICATION_PROFILE
+unset AO_STRICT_FULL_REVIEW_INCREMENTAL_ENABLED
 unset AO_STRICT_REVIEW_RECEIPT_PRODUCERS
 unset AO_STRICT_REVIEW_RECEIPT_CONFIG
 unset AO_STRICT_REVIEW_RECEIPT_CONFIG_PATH
 ```
 
-Restart the eval daemon and verify `ao review strict-pilot status` shows `"enabled": false` and `"incrementalEnabled": false`.
+Restart the eval daemon and verify `ao review strict-pilot status` shows `"enabled": false`, `"incrementalConfigured": false`, and `"incrementalEnabled": false`.
 
 ### 3. Policy revocation (only when intentionally invalidating in-flight authority)
 

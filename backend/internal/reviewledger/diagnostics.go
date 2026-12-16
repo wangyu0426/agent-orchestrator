@@ -84,6 +84,8 @@ func BuildDiagnostics(in DiagnosticsInput) domain.ReviewRunDiagnostics {
 		out.PolicyDigest = plan.PolicyHash
 		out.BaselineRunID = plan.BaselineRunID
 		out.BaselineSHA = plan.BaselineSHA
+		out.BaselineQualificationProfile = plan.BaselineQualificationProfile
+		out.BaselineCoverageOutcome = plan.BaselineCoverageOutcome
 		out.BaseSHA = plan.BaseSHA
 		out.MergeBaseSHA = plan.MergeBaseSHA
 		out.Mode = plan.Mode

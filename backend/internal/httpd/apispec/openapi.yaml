@@ -26864,6 +26864,16 @@ components:
       properties:
         baseSha:
           type: string
+        baselineCoverageOutcome:
+          enum:
+          - complete
+          - declared
+          type: string
+        baselineQualificationProfile:
+          enum:
+          - receipt_qualified
+          - structural_only
+          type: string
         baselineRunId:
           type: string
         baselineSha:
@@ -27239,6 +27249,16 @@ components:
           - missing
           type: string
         baseSha:
+          type: string
+        baselineCoverageOutcome:
+          enum:
+          - complete
+          - declared
+          type: string
+        baselineQualificationProfile:
+          enum:
+          - receipt_qualified
+          - structural_only
           type: string
         baselineRunId:
           type: string
@@ -30598,6 +30618,8 @@ components:
           type: boolean
         enrollmentPaused:
           type: boolean
+        incrementalConfigured:
+          type: boolean
         incrementalEnabled:
           type: boolean
         nativeTransportReady:
@@ -30635,6 +30657,7 @@ components:
       - qualificationProfile
       - requiredReceiptCoverage
       - enrollmentPaused
+      - incrementalConfigured
       - incrementalEnabled
       - nativeTransportReady
       - trustedReceiptReady
@@ -30722,6 +30745,8 @@ components:
           type: boolean
         holdReason:
           type: string
+        incrementalConfigured:
+          type: boolean
         incrementalEnabled:
           type: boolean
         policyDigest:
@@ -30747,6 +30772,7 @@ components:
       - effectiveMode
       - qualificationProfile
       - trustedReceiptSourceReady
+      - incrementalConfigured
       - incrementalEnabled
       type: object
     SubmitAgentUILoginCodeRequest:

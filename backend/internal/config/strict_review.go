@@ -24,6 +24,9 @@ const (
 	// StrictFullReviewQualificationProfileEnv selects the owner-configured
 	// strict qualification profile. Defaults to receipt_qualified.
 	StrictFullReviewQualificationProfileEnv = "AO_STRICT_FULL_REVIEW_QUALIFICATION_PROFILE"
+	// StrictFullReviewIncrementalEnv opts the bounded structural-only cohort
+	// into deterministic incremental review selection. Defaults to off.
+	StrictFullReviewIncrementalEnv = "AO_STRICT_FULL_REVIEW_INCREMENTAL_ENABLED"
 	// StrictReviewReceiptProducersEnv configures external Ed25519 receipt
 	// producers (<id>:<kind>:<keyId>=ed25519:<base64-pubkey>).
 	StrictReviewReceiptProducersEnv = "AO_STRICT_REVIEW_RECEIPT_PRODUCERS"
@@ -231,6 +234,13 @@ func loadStrictFullReviewPilot() (reviewauthority.StrictPilotConfig, error) {
 				reviewcontract.QualificationProfileReceiptQualified, reviewcontract.QualificationProfileStructuralOnly)
 		}
 		cfg.QualificationProfile = profile
+	}
+	if raw := os.Getenv(StrictFullReviewIncrementalEnv); raw != "" {
+		enabled, err := parseToggleEnv(StrictFullReviewIncrementalEnv, raw)
+		if err != nil {
+			return reviewauthority.StrictPilotConfig{}, err
+		}
+		cfg.IncrementalEnabled = enabled
 	}
 	return cfg, nil
 }

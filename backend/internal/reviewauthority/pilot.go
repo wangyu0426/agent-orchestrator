@@ -29,6 +29,7 @@ type StrictPilotConfig struct {
 	Enabled              bool
 	Cohort               []StrictCohortEntry
 	QualificationProfile reviewcontract.QualificationProfile
+	IncrementalEnabled   bool
 }
 
 // StrictPilotControl persists owner-controlled enrollment pause/rollback state
@@ -207,14 +208,8 @@ func (p *Pilot) ValidateLaunchReadiness() error {
 		return fmt.Errorf("%w: trusted receipt source is not ready: %s", ErrInvalid, msg)
 	}
 	if profile == reviewcontract.QualificationProfileStructuralOnly {
-		requirements := p.deterministicReceiptRequirements()
-		if len(requirements) == 0 {
-			return fmt.Errorf("%w: structural-only qualification requires a configured github_checks producer with required checks and coverage units", ErrInvalid)
-		}
-		for _, producer := range p.ReceiptProducers {
-			if producer.Mode == "github_checks" && (!producer.Ready || len(producer.RequiredChecks) == 0 || len(producer.CoverageUnits) == 0) {
-				return fmt.Errorf("%w: required github_checks producer %q is not ready", ErrInvalid, producer.ID)
-			}
+		if err := p.structuralReceiptRequirementsError(); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -275,6 +270,19 @@ func (p *Pilot) deterministicReceiptRequirements() []reviewcontract.Deterministi
 	return out
 }
 
+func (p *Pilot) structuralReceiptRequirementsError() error {
+	requirements := p.deterministicReceiptRequirements()
+	if len(requirements) == 0 {
+		return fmt.Errorf("%w: structural-only qualification requires a configured github_checks producer with required checks and coverage units", ErrInvalid)
+	}
+	for _, producer := range p.ReceiptProducers {
+		if producer.Mode == "github_checks" && (!producer.Ready || len(producer.RequiredChecks) == 0 || len(producer.CoverageUnits) == 0) {
+			return fmt.Errorf("%w: required github_checks producer %q is not ready", ErrInvalid, producer.ID)
+		}
+	}
+	return nil
+}
+
 // Stop disables new strict pilot enrollment immediately and across restarts
 // while preserving active owner policies, in-flight strict runs, finding ledgers,
 // holds, allowances, and receipts.
@@ -302,7 +310,7 @@ func (p *Pilot) setPaused(ctx context.Context, paused bool, reason string) (Stri
 // configured cohort entry.
 func (p *Pilot) Summary(ctx context.Context) (domain.StrictPilotSummary, error) {
 	out := domain.StrictPilotSummary{
-		IncrementalEnabled: false,
+		IncrementalConfigured: func() bool { return p != nil && p.Config.IncrementalEnabled }(),
 		QualificationProfile: reviewcontract.EffectiveQualificationProfile(func() reviewcontract.QualificationProfile {
 			if p == nil {
 				return ""
@@ -346,6 +354,7 @@ func (p *Pilot) Summary(ctx context.Context) (domain.StrictPilotSummary, error) 
 		out.PauseActor = ctrl.Actor
 		out.UpdatedAt = ctrl.UpdatedAt
 	}
+	out.IncrementalEnabled = p.incrementalSelectionEffective() && !out.EnrollmentPaused
 	for _, entry := range p.Config.Cohort {
 		item := domain.StrictPilotCohortStatus{
 			ProjectID:            entry.ProjectID,
@@ -409,12 +418,12 @@ func (p *Pilot) InspectPR(
 	transportErr error,
 ) domain.StrictReviewStatus {
 	status := domain.StrictReviewStatus{
-		EnrollmentState:      "disabled",
-		EffectiveMode:        "legacy",
-		QualificationProfile: reviewcontract.QualificationProfileReceiptQualified,
-		HoldActive:           holdActive,
-		HoldReason:           holdReason,
-		IncrementalEnabled:   false,
+		EnrollmentState:       "disabled",
+		EffectiveMode:         "legacy",
+		QualificationProfile:  reviewcontract.QualificationProfileReceiptQualified,
+		HoldActive:            holdActive,
+		HoldReason:            holdReason,
+		IncrementalConfigured: p != nil && p.Config.IncrementalEnabled,
 	}
 	if p != nil {
 		status.QualificationProfile = reviewcontract.EffectiveQualificationProfile(p.Config.QualificationProfile)
@@ -536,5 +545,12 @@ func (p *Pilot) InspectPR(
 	}
 	status.EnrollmentState = "enrolled"
 	status.EffectiveMode = "strict_full"
+	status.IncrementalEnabled = p.incrementalSelectionEffective()
 	return status
+}
+
+func (p *Pilot) incrementalSelectionEffective() bool {
+	return p != nil && p.Config.Enabled && len(p.Config.Cohort) > 0 && p.Config.IncrementalEnabled &&
+		reviewcontract.EffectiveQualificationProfile(p.Config.QualificationProfile) == reviewcontract.QualificationProfileStructuralOnly &&
+		p.TrustedReceiptReady && p.ReceiptReadinessError == "" && p.structuralReceiptRequirementsError() == nil
 }

@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"crypto/sha1" //nolint:gosec // Git blob object digests use SHA-1 to match git hash-object.
 	"crypto/sha256"
+	"database/sql"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -1953,7 +1954,8 @@ func TestDaemonProductionStructuralOnlyQualificationAndProfileContinuity(t *test
 	ghFake.setHead(10, head1SHA)
 	structuralCfg := reviewauthority.StrictPilotConfig{
 		Enabled: true, QualificationProfile: reviewcontract.QualificationProfileStructuralOnly,
-		Cohort: []reviewauthority.StrictCohortEntry{{ProjectID: "proj-1", PRURL: prURL, SourceID: "structural-v1"}},
+		IncrementalEnabled: true,
+		Cohort:             []reviewauthority.StrictCohortEntry{{ProjectID: "proj-1", PRURL: prURL, SourceID: "structural-v1"}},
 	}
 	receiptsCfg := config.StrictReviewReceiptConfig{Producers: []config.StrictReviewReceiptProducerConfig{{
 		ID: "gh-checks", Kind: "github-checks", Mode: config.StrictReceiptModeGitHubChecks,
@@ -1984,7 +1986,7 @@ func TestDaemonProductionStructuralOnlyQualificationAndProfileContinuity(t *test
 		t.Fatal(err)
 	}
 	if pilotStatus.Pilot.QualificationProfile != reviewcontract.QualificationProfileStructuralOnly ||
-		!pilotStatus.Pilot.TrustedReceiptReady || pilotStatus.Pilot.IncrementalEnabled ||
+		!pilotStatus.Pilot.TrustedReceiptReady || !pilotStatus.Pilot.IncrementalConfigured || !pilotStatus.Pilot.IncrementalEnabled ||
 		!reflect.DeepEqual(pilotStatus.Pilot.RequiredReceiptCoverage, []string{"acceptance:AC-1"}) {
 		t.Fatalf("structural-only pilot status = %+v", pilotStatus.Pilot)
 	}
@@ -2021,6 +2023,13 @@ func TestDaemonProductionStructuralOnlyQualificationAndProfileContinuity(t *test
 	var hold controllers.ReviewHoldInspectionResponse
 	if err := json.Unmarshal(holdRaw, &hold); err != nil || !hold.HoldActive || !strings.Contains(hold.HoldReason, "receipt") {
 		t.Fatalf("missing-CI hold inspection = %+v err=%v", hold, err)
+	}
+	missingCILedger, found, err := store.GetReviewFindingLedger(ctx, prURL)
+	if err != nil || !found || !missingCILedger.HoldActive {
+		t.Fatalf("read missing-CI ledger = %+v found=%v err=%v", missingCILedger, found, err)
+	}
+	if baseline, found, err := store.GetLatestAcceptedReviewBaseline(ctx, missingCILedger); err != nil || found {
+		t.Fatalf("missing-CI assessment became a baseline = (%+v, %v, %v), want no baseline", baseline, found, err)
 	}
 
 	// Push a new head with real test-double CI success and owner-authorize recovery using an exact source span.
@@ -2063,6 +2072,9 @@ func TestDaemonProductionStructuralOnlyQualificationAndProfileContinuity(t *test
 		t.Fatalf("CI-qualified structural launch = (%+v, %v)", trig2, err)
 	}
 	run2 := trig2.CreatedRuns[0]
+	if run2.ReviewPlan == nil || run2.ReviewPlan.Mode == domain.ReviewPlanModeIncremental {
+		t.Fatalf("first CI-qualified structural review plan = %+v, want full review", run2.ReviewPlan)
+	}
 	receiptRaw, status := doRouterJSON(t, router, http.MethodGet,
 		fmt.Sprintf("/api/v1/sessions/%s/reviews/runs/%s/receipts", worker, run2.ID), "", ownerToken)
 	if status != http.StatusOK {
@@ -2111,8 +2123,12 @@ func TestDaemonProductionStructuralOnlyQualificationAndProfileContinuity(t *test
 		!reflect.DeepEqual(diagnostics.VerifiedCoverage, []string{"acceptance:AC-1"}) {
 		t.Fatalf("structural convergence diagnostics = %+v err=%v", diagnostics, err)
 	}
-	if _, found, err := store.GetLatestAcceptedReviewBaseline(ctx, ledger); err != nil || found {
-		t.Fatalf("structural result became a verified baseline: found=%v err=%v", found, err)
+	baseline2, found, err := store.GetLatestAcceptedReviewBaseline(ctx, ledger)
+	if err != nil || !found || baseline2.ID != run2.ID || baseline2.Verdict != domain.VerdictChangesRequested {
+		t.Fatalf("CI-backed structural changes-requested baseline = (%+v, %v, %v), want run %s", baseline2, found, err, run2.ID)
+	}
+	if ledger.VerifiedCoverageHeadSHA != "" {
+		t.Fatalf("structural declared coverage was relabeled as verified at %q", ledger.VerifiedCoverageHeadSHA)
 	}
 	budget2, err := store.GetStoredAutoReviewRoundBudget(ctx, prURL, head2SHA)
 	if err != nil || budget2.RoundsUsed != 1 {
@@ -2147,7 +2163,7 @@ func TestDaemonProductionStructuralOnlyQualificationAndProfileContinuity(t *test
 	}
 
 	// A repeated structural finding converges on the same daemon-issued identity without semantic attestation.
-	head3SHA := commitStrictRepoHead(t, repoDir, "package app\n\nfunc Guard(v string) bool {\n\treturn true // the reported blocker remains\n}\n", "structural repeated finding")
+	head3SHA := commitStrictRepoHead(t, repoDir, "package app\n\nfunc Guard(v string) bool {\n\treturn v != \"\" // whitespace-only tokens still pass\n}\n", "structural repeated finding")
 	pr.HeadSHA = head3SHA
 	ghFake.setHead(10, head3SHA)
 	ghFake.setPassedChecks(head3SHA, "ci/unit")
@@ -2159,6 +2175,19 @@ func TestDaemonProductionStructuralOnlyQualificationAndProfileContinuity(t *test
 		t.Fatalf("repeat structural launch = (%+v, %v)", trig3, err)
 	}
 	run3 := trig3.CreatedRuns[0]
+	if run3.ReviewPlan == nil || run3.ReviewPlan.Mode != domain.ReviewPlanModeIncremental ||
+		run3.ReviewPlan.BaselineRunID != run2.ID || run3.ReviewPlan.BaselineSHA != head2SHA ||
+		run3.ReviewPlan.BaselineQualificationProfile != reviewcontract.QualificationProfileStructuralOnly ||
+		run3.ReviewPlan.BaselineCoverageOutcome != domain.ReviewPlanCoverageDeclared || run3.ReviewPlan.Impact == nil {
+		t.Fatalf("structural incremental plan = %+v, want delta from declared head %s", run3.ReviewPlan, head2SHA)
+	}
+	selectedChangedFile := false
+	for _, path := range run3.ReviewPlan.Impact.SelectedPaths {
+		selectedChangedFile = selectedChangedFile || path == "backend/app.go"
+	}
+	if !selectedChangedFile {
+		t.Fatalf("incremental plan omitted changed file: %+v", run3.ReviewPlan.Impact.SelectedPaths)
+	}
 	receiptRaw, status = doRouterJSON(t, router, http.MethodGet,
 		fmt.Sprintf("/api/v1/sessions/%s/reviews/runs/%s/receipts", worker, run3.ID), "", ownerToken)
 	if status != http.StatusOK {
@@ -2182,11 +2211,15 @@ func TestDaemonProductionStructuralOnlyQualificationAndProfileContinuity(t *test
 	if err != nil || !found || len(ledger.Findings) != 1 || ledger.Findings[findingID].LatestRunID != run3.ID {
 		t.Fatalf("repeat structural finding did not converge: ledger=%+v found=%v err=%v", ledger, found, err)
 	}
+	baseline3, found, err := store.GetLatestAcceptedReviewBaseline(ctx, ledger)
+	if err != nil || !found || baseline3.ID != run3.ID || baseline3.ReviewPlan == nil || baseline3.ReviewPlan.Mode != domain.ReviewPlanModeIncremental {
+		t.Fatalf("accepted structural delta did not advance baseline = (%+v, %v, %v)", baseline3, found, err)
+	}
 	if posts, _ := ghFake.totalReviews(); posts != 2 || len(rt.messages()) != 1 {
 		t.Fatalf("repeat structural effects = posts:%d handoffs:%d, want 2 each", posts, len(rt.messages()))
 	}
 
-	// Resolve the stable prior finding on a new head; structural approval still keeps the verified baseline empty.
+	// Resolve the stable prior finding on a new head; declared coverage remains distinct from the verified baseline.
 	head4SHA := commitStrictRepoHead(t, repoDir, "package app\n\nimport \"strings\"\n\nfunc Guard(v string) bool {\n\treturn strings.TrimSpace(v) != \"\"\n}\n", "structural pilot fix")
 	pr.HeadSHA = head4SHA
 	ghFake.setHead(10, head4SHA)
@@ -2199,6 +2232,9 @@ func TestDaemonProductionStructuralOnlyQualificationAndProfileContinuity(t *test
 		t.Fatalf("structural approval launch = (%+v, %v)", trig4, err)
 	}
 	run4 := trig4.CreatedRuns[0]
+	if run4.ReviewPlan == nil || run4.ReviewPlan.Mode != domain.ReviewPlanModeIncremental || run4.ReviewPlan.BaselineRunID != run3.ID {
+		t.Fatalf("prior valid incremental result did not advance baseline: %+v", run4.ReviewPlan)
+	}
 	receiptRaw, status = doRouterJSON(t, router, http.MethodGet,
 		fmt.Sprintf("/api/v1/sessions/%s/reviews/runs/%s/receipts", worker, run4.ID), "", ownerToken)
 	if status != http.StatusOK {
@@ -2228,6 +2264,64 @@ func TestDaemonProductionStructuralOnlyQualificationAndProfileContinuity(t *test
 		t.Fatalf("read round budget before profile-change rejection: %v", err)
 	}
 
+	// Owner opt-out preserves structural continuity while selecting a full plan for the next head.
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err = sqlite.Open(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	optOutCfg := structuralCfg
+	optOutCfg.IncrementalEnabled = false
+	store, revSvc, _, router = startRealProductionStrictHarness(t, dataDir, repoDir, ownerToken, optOutCfg, receiptsCfg, ghFake, reopened)
+	ledger, found, err = store.GetReviewFindingLedger(ctx, prURL)
+	if err != nil || !found || ledger.QualificationProfile != reviewcontract.QualificationProfileStructuralOnly {
+		t.Fatalf("structural profile history after restart = %+v found=%v err=%v", ledger, found, err)
+	}
+	if raw, status := doRouterJSON(t, router, http.MethodGet, "/api/v1/reviews/strict-pilot", "", ownerToken); status != http.StatusOK {
+		t.Fatalf("strict pilot status with incremental opt-out = %d body=%s", status, raw)
+	} else if err := json.Unmarshal(raw, &pilotStatus); err != nil || pilotStatus.Pilot.IncrementalConfigured || pilotStatus.Pilot.IncrementalEnabled {
+		t.Fatalf("strict pilot status did not expose owner opt-out: %+v err=%v", pilotStatus.Pilot, err)
+	}
+	head5SHA := commitStrictRepoHead(t, repoDir, "package app\n\nimport \"strings\"\n\nfunc Guard(v string) bool {\n\treturn strings.TrimSpace(v) != \"\" // profile transition probe\n}\n", "profile transition probe")
+	pr.HeadSHA = head5SHA
+	ghFake.setHead(10, head5SHA)
+	ghFake.setPassedChecks(head5SHA, "ci/unit")
+	if err := store.WriteSCMObservation(ctx, pr, nil, nil, nil, nil, ports.ReviewWritePreserve); err != nil {
+		t.Fatal(err)
+	}
+	trig5, err := revSvc.TriggerAutoWithOptions(ctx, worker, reviewcore.TriggerOptions{PRURL: prURL})
+	if err != nil || len(trig5.CreatedRuns) != 1 {
+		t.Fatalf("owner opt-out launch = (%+v, %v)", trig5, err)
+	}
+	run5 := trig5.CreatedRuns[0]
+	if run5.ReviewPlan == nil || run5.ReviewPlan.Mode != domain.ReviewPlanModeFullFallback ||
+		run5.ReviewPlan.FallbackReason != "incremental_selection_disabled" || run5.ReviewPlan.BaselineRunID != run4.ID {
+		t.Fatalf("owner opt-out plan = %+v, want full fallback preserving baseline %s", run5.ReviewPlan, run4.ID)
+	}
+	receiptRaw, status = doRouterJSON(t, router, http.MethodGet,
+		fmt.Sprintf("/api/v1/sessions/%s/reviews/runs/%s/receipts", worker, run5.ID), "", ownerToken)
+	if status != http.StatusOK {
+		t.Fatalf("list owner opt-out receipts = %d body=%s", status, receiptRaw)
+	}
+	if err := json.Unmarshal(receiptRaw, &receiptList); err != nil {
+		t.Fatal(err)
+	}
+	assessment5 := buildStructuralOnlyAssessment(t, run5, repoDir, receiptList.Receipts, nil, false)
+	result5, err := revSvc.SubmitMany(ctx, worker, []reviewsvc.SubmittedReview{{
+		RunID: run5.ID, Verdict: domain.VerdictApproved, Event: githubreview.EventApprove,
+		Body: "The full review remains authoritative while incremental selection is opted out.", Assessment: &assessment5,
+	}})
+	if err != nil || len(result5) != 1 || result5[0].Verdict != domain.VerdictApproved {
+		t.Fatalf("owner opt-out full review result = (%+v, %v)", result5, err)
+	}
+	ledger, found, err = store.GetReviewFindingLedger(ctx, prURL)
+	if err != nil || !found || ledger.TargetSHA != head5SHA {
+		t.Fatalf("owner opt-out full review ledger = %+v found=%v err=%v", ledger, found, err)
+	}
+	acceptedLedger5 := ledger
+
 	// A restart preserves profile history and refuses changing this PR back to receipt-qualified.
 	if err := store.Close(); err != nil {
 		t.Fatal(err)
@@ -2243,22 +2337,56 @@ func TestDaemonProductionStructuralOnlyQualificationAndProfileContinuity(t *test
 	if err != nil || !found || ledger.QualificationProfile != reviewcontract.QualificationProfileStructuralOnly {
 		t.Fatalf("structural profile history after restart = %+v found=%v err=%v", ledger, found, err)
 	}
-	head5SHA := commitStrictRepoHead(t, repoDir, "package app\n\nimport \"strings\"\n\nfunc Guard(v string) bool {\n\treturn strings.TrimSpace(v) != \"\" // profile transition probe\n}\n", "profile transition probe")
-	pr.HeadSHA = head5SHA
-	ghFake.setHead(10, head5SHA)
-	ghFake.setPassedChecks(head5SHA, "ci/unit")
+	head6SHA := commitStrictRepoHead(t, repoDir, "package app\n\nimport \"strings\"\n\nfunc Guard(v string) bool {\n\treturn strings.TrimSpace(v) != \"\" // profile transition probe after opt-out\n}\n", "profile transition probe")
+	pr.HeadSHA = head6SHA
+	ghFake.setHead(10, head6SHA)
+	ghFake.setPassedChecks(head6SHA, "ci/unit")
 	if err := store.WriteSCMObservation(ctx, pr, nil, nil, nil, nil, ports.ReviewWritePreserve); err != nil {
+		t.Fatal(err)
+	}
+	profileBudgetBefore, err := store.GetStoredAutoReviewRoundBudget(ctx, prURL, head6SHA)
+	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := revSvc.TriggerAutoWithOptions(ctx, worker, reviewcore.TriggerOptions{PRURL: prURL}); err == nil {
 		t.Fatal("profile change from structural_only to receipt_qualified was accepted")
 	}
-	if posts, _ := ghFake.totalReviews(); posts != 3 {
+	if posts, _ := ghFake.totalReviews(); posts != 4 {
 		t.Fatalf("rejected profile transition caused native publication: %d", posts)
 	}
-	budgetAfterProfileChange, err := store.GetStoredAutoReviewRoundBudget(ctx, prURL, head5SHA)
-	if err != nil || budgetAfterProfileChange.RoundsUsed != budgetBeforeProfileChange.RoundsUsed {
-		t.Fatalf("rejected profile transition changed round debit: before=%+v after=%+v err=%v", budgetBeforeProfileChange, budgetAfterProfileChange, err)
+	budgetAfterProfileChange, err := store.GetStoredAutoReviewRoundBudget(ctx, prURL, head6SHA)
+	if err != nil || budgetAfterProfileChange.RoundsUsed != profileBudgetBefore.RoundsUsed {
+		t.Fatalf("rejected profile transition changed round debit: before=%+v after=%+v err=%v", profileBudgetBefore, budgetAfterProfileChange, err)
+	}
+	if budgetBeforeProfileChange.RoundsUsed < 1 {
+		t.Fatalf("accepted structural run did not debit its expected round: %+v", budgetBeforeProfileChange)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	rawDB, err := sql.Open("sqlite", "file:"+filepath.Join(dataDir, "ao.db")+"?_pragma=busy_timeout(5000)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rawDB.ExecContext(ctx, `DROP TRIGGER pr_review_trusted_receipt_no_delete`); err != nil {
+		_ = rawDB.Close()
+		t.Fatal(err)
+	}
+	if _, err := rawDB.ExecContext(ctx, `DELETE FROM pr_review_trusted_receipt WHERE run_id = ?`, run5.ID); err != nil {
+		_ = rawDB.Close()
+		t.Fatal(err)
+	}
+	if err := rawDB.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err = sqlite.Open(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store = reopened
+	baselineWithoutReceipt, found, err := store.GetLatestAcceptedReviewBaseline(ctx, acceptedLedger5)
+	if err != nil || found {
+		t.Fatalf("structural baseline without its exact-head CI receipt = (%+v, %v, %v), want no baseline", baselineWithoutReceipt, found, err)
 	}
 }
 
