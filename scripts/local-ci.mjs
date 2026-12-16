@@ -8,6 +8,8 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 export const RUN_MANIFEST_NAME = ".ao-local-ci-run.json";
 export const RUN_MANIFEST_VERSION = 1;
+export const RUNNER_SEED_MANIFEST_NAME = ".ao-runner-seed.json";
+export const RUNNER_SEED_MANIFEST_VERSION = 1;
 export const LEASE_VERSION = 1;
 export const DEFAULT_RUN_GC_LIMIT = 64;
 export const MAX_RUN_GC_LIMIT = 256;
@@ -1792,61 +1794,363 @@ export function pruneSharedCaches(options = {}) {
 	}
 }
 
+const RUNNER_EPHEMERAL_FILES = new Set([".runner", ".credentials", ".credentials_rsaparams"]);
+
+function hashFileSha256(filePath) {
+	return crypto.createHash("sha256").update(fs.readFileSync(filePath)).digest("hex");
+}
+
+function walkRunnerSeedTree(seedReal, options = {}, onEntry) {
+	const rootStat = fs.lstatSync(seedReal);
+	const mountPoints = options.mountPoints ?? readMountPoints(options);
+	checkNoMountBoundaryInside(seedReal, mountPoints);
+	const stack = [seedReal];
+	while (stack.length > 0) {
+		const current = stack.pop();
+		const entries = fs.readdirSync(current, { withFileTypes: true });
+		for (const entry of entries) {
+			const full = path.join(current, entry.name);
+			const st = fs.lstatSync(full);
+			if (st.dev !== rootStat.dev) {
+				throw new Error(`runner seed crosses mount boundary: ${full}`);
+			}
+			const rel = path.relative(seedReal, full).split(path.sep).join("/");
+			if (RUNNER_EPHEMERAL_FILES.has(path.basename(full))) {
+				throw new Error(`runner seed contains disallowed credential file: ${rel}`);
+			}
+			if (st.isSymbolicLink()) {
+				const linkTarget = fs.readlinkSync(full);
+				const resolved = path.resolve(path.dirname(full), linkTarget);
+				if (!isSubPath(seedReal, resolved)) {
+					throw new Error(`runner seed symlink escapes seed root: ${rel} -> ${linkTarget}`);
+				}
+				onEntry({ kind: "symlink", full, rel, linkTarget });
+			} else if (st.isDirectory()) {
+				checkNoMountBoundaryInside(full, mountPoints);
+				onEntry({ kind: "dir", full, rel });
+				stack.push(full);
+			} else if (st.isFile()) {
+				onEntry({ kind: "file", full, rel });
+			} else {
+				throw new Error(`runner seed contains unsupported file type: ${rel}`);
+			}
+		}
+	}
+}
+
+function buildRunnerSeedManifest(seedReal, metadata, options = {}) {
+	const files = {};
+	const symlinks = {};
+	walkRunnerSeedTree(seedReal, options, (entry) => {
+		if (entry.kind === "file") {
+			if (entry.rel === RUNNER_SEED_MANIFEST_NAME) {
+				return;
+			}
+			files[entry.rel] = hashFileSha256(entry.full);
+		} else if (entry.kind === "symlink") {
+			symlinks[entry.rel] = entry.linkTarget;
+		}
+	});
+	return {
+		version: RUNNER_SEED_MANIFEST_VERSION,
+		sourceImage: metadata.sourceImage,
+		imageId: metadata.imageId,
+		createdAt: metadata.createdAt,
+		files,
+		symlinks,
+	};
+}
+
 /**
- * Copy runner seed to runDir using independent inodes (`cp -a --reflink=auto`,
- * falling back to `fs.cpSync`). Never uses hardlinks (`cp -al`) so mutable
- * runner files cannot corrupt the seed or concurrent sessions.
+ * Verify layout.runnerSeedDir is a real directory under cacheRoot and matches
+ * the immutable SHA-256 manifest in .ao-runner-seed.json before copying into a run.
+ */
+export function verifyTrustedRunnerSeed(layout, options = {}) {
+	try {
+		fs.lstatSync(layout.runnerSeedDir);
+	} catch (err) {
+		if (err && err.code === "ENOENT") {
+			return { status: "missing" };
+		}
+		throw err;
+	}
+
+	const { targetReal: seedReal } = assertContainedRealDir(layout.cacheRoot, layout.runnerSeedDir);
+	const mountPoints = options.mountPoints ?? readMountPoints(options);
+	checkNoMountBoundaryInside(seedReal, mountPoints);
+
+	for (const req of [".seeded", "run.sh", RUNNER_SEED_MANIFEST_NAME]) {
+		const reqPath = path.join(seedReal, req);
+		let st;
+		try {
+			st = fs.lstatSync(reqPath);
+		} catch {
+			throw new Error(`runner seed missing required file ${req}`);
+		}
+		if (st.isSymbolicLink() || !st.isFile()) {
+			throw new Error(`runner seed entry is not a regular file: ${req}`);
+		}
+	}
+
+	const manifest = JSON.parse(fs.readFileSync(path.join(seedReal, RUNNER_SEED_MANIFEST_NAME), "utf8"));
+	if (
+		!manifest ||
+		manifest.version !== RUNNER_SEED_MANIFEST_VERSION ||
+		typeof manifest.imageId !== "string" ||
+		!manifest.imageId ||
+		!manifest.files ||
+		typeof manifest.files !== "object" ||
+		!manifest.symlinks ||
+		typeof manifest.symlinks !== "object"
+	) {
+		throw new Error("runner seed integrity manifest is malformed");
+	}
+	if (options.expectedImageId && manifest.imageId !== options.expectedImageId) {
+		throw new Error(`runner seed image mismatch: expected ${options.expectedImageId}, got ${manifest.imageId}`);
+	}
+
+	const seenFiles = new Set();
+	const seenSymlinks = new Set();
+	walkRunnerSeedTree(seedReal, { mountPoints }, (entry) => {
+		if (entry.kind === "file") {
+			if (entry.rel === RUNNER_SEED_MANIFEST_NAME) {
+				return;
+			}
+			if (!Object.prototype.hasOwnProperty.call(manifest.files, entry.rel)) {
+				throw new Error(`runner seed contains unexpected unverified file: ${entry.rel}`);
+			}
+			const digest = hashFileSha256(entry.full);
+			if (digest !== manifest.files[entry.rel]) {
+				throw new Error(`runner seed integrity digest mismatch for ${entry.rel}`);
+			}
+			seenFiles.add(entry.rel);
+		} else if (entry.kind === "symlink") {
+			if (!Object.prototype.hasOwnProperty.call(manifest.symlinks, entry.rel)) {
+				throw new Error(`runner seed contains unexpected symlink: ${entry.rel}`);
+			}
+			if (entry.linkTarget !== manifest.symlinks[entry.rel]) {
+				throw new Error(`runner seed symlink target mismatch for ${entry.rel}`);
+			}
+			seenSymlinks.add(entry.rel);
+		}
+	});
+
+	for (const expected of Object.keys(manifest.files)) {
+		if (!seenFiles.has(expected)) {
+			throw new Error(`runner seed missing manifested file: ${expected}`);
+		}
+	}
+	for (const expectedLink of Object.keys(manifest.symlinks)) {
+		if (!seenSymlinks.has(expectedLink)) {
+			throw new Error(`runner seed missing manifested symlink: ${expectedLink}`);
+		}
+	}
+
+	return { status: "valid", seedReal, manifest };
+}
+
+function defaultInspectDockerImageId(image) {
+	return execFileSync("docker", ["image", "inspect", "--format", "{{.Id}}", image], {
+		encoding: "utf8",
+		stdio: ["pipe", "pipe", "pipe"],
+	}).trim();
+}
+
+function defaultExtractRunnerTree(sourceImage, destDir) {
+	const tmpName = `ao-local-ci-seed-${process.pid}-${crypto.randomBytes(3).toString("hex")}`;
+	execFileSync("docker", ["create", "--name", tmpName, "--entrypoint", "true", sourceImage], {
+		stdio: ["pipe", "pipe", "pipe"],
+	});
+	try {
+		execFileSync("docker", ["cp", `${tmpName}:/home/runner/.`, `${destDir}/`], {
+			stdio: ["pipe", "pipe", "pipe"],
+		});
+	} finally {
+		try {
+			execFileSync("docker", ["rm", "-f", tmpName], { stdio: ["pipe", "pipe", "pipe"] });
+		} catch {
+			// Best-effort cleanup of temp seed container.
+		}
+	}
+}
+
+function setRunnerStagingPermissions(stagingReal) {
+	const stack = [stagingReal];
+	while (stack.length > 0) {
+		const current = stack.pop();
+		for (const entry of fs.readdirSync(current, { withFileTypes: true })) {
+			const full = path.join(current, entry.name);
+			const st = fs.lstatSync(full);
+			if (st.isSymbolicLink()) {
+				continue;
+			}
+			if (st.isDirectory()) {
+				fs.chmodSync(full, 0o777);
+				stack.push(full);
+			} else if (st.isFile()) {
+				fs.chmodSync(full, 0o755);
+			}
+		}
+	}
+}
+
+/**
+ * Bootstrap layout.runnerSeedDir directly from a trusted runner image (never from a
+ * job-writable runDir workspace) and record its immutable SHA-256 manifest.
+ */
+export function bootstrapTrustedRunnerSeed(layout, options = {}) {
+	fs.mkdirSync(layout.cacheRoot, { recursive: true, mode: 0o700 });
+	const cacheRootStat = fs.lstatSync(layout.cacheRoot);
+	if (!cacheRootStat.isDirectory() || cacheRootStat.isSymbolicLink()) {
+		throw new Error(`cacheRoot is not a real directory: ${layout.cacheRoot}`);
+	}
+	const cacheReal = fs.realpathSync(layout.cacheRoot);
+
+	const sourceImage = options.seedImage ?? options.runnerImage ?? SCOPED_CLEANUP_IMAGE_FALLBACKS[0];
+	const inspectImageId = options.inspectImageId ?? defaultInspectDockerImageId;
+	const imageId = inspectImageId(sourceImage);
+	if (!imageId) {
+		throw new Error(`unable to resolve trusted image id for ${sourceImage}`);
+	}
+
+	const release = acquireLockDir(layout.runnerLockDir, options);
+	let staging = null;
+	try {
+		try {
+			const existing = verifyTrustedRunnerSeed(layout, { ...options, expectedImageId: imageId });
+			if (existing.status === "valid") {
+				return { bootstrapped: false, reused: true, imageId };
+			}
+		} catch (verifyErr) {
+			// Refuse to overwrite or follow a symlinked runnerSeedDir.
+			let seedStat = null;
+			try {
+				seedStat = fs.lstatSync(layout.runnerSeedDir);
+			} catch {
+				seedStat = null;
+			}
+			if (seedStat && seedStat.isSymbolicLink()) {
+				throw verifyErr;
+			}
+		}
+
+		staging = path.join(cacheReal, `.runner-seed.staging-${process.pid}-${crypto.randomBytes(3).toString("hex")}`);
+		fs.mkdirSync(staging, { recursive: true, mode: 0o700 });
+		const stagingReal = fs.realpathSync(staging);
+
+		const extract = options.extractRunnerTree ?? defaultExtractRunnerTree;
+		extract(sourceImage, stagingReal, options);
+
+		for (const ephemeral of RUNNER_EPHEMERAL_FILES) {
+			fs.rmSync(path.join(stagingReal, ephemeral), { force: true });
+		}
+		const configShPath = path.join(stagingReal, "config.sh");
+		if (fs.existsSync(configShPath) && !fs.lstatSync(configShPath).isSymbolicLink()) {
+			const configSh = fs.readFileSync(configShPath, "utf8");
+			const patched = configSh.replace(/# Check dotnet Core.*?^fi$/ms, "# Dependency checks removed for container injection");
+			if (patched !== configSh) {
+				fs.writeFileSync(configShPath, patched);
+			}
+		}
+		setRunnerStagingPermissions(stagingReal);
+		fs.writeFileSync(path.join(stagingReal, ".seeded"), new Date().toISOString(), { mode: 0o644 });
+
+		const seedManifest = buildRunnerSeedManifest(
+			stagingReal,
+			{ sourceImage, imageId, createdAt: new Date().toISOString() },
+			options,
+		);
+		writeJsonAtomic(path.join(stagingReal, RUNNER_SEED_MANIFEST_NAME), seedManifest, 0o644);
+
+		if (fs.existsSync(layout.runnerSeedDir)) {
+			verifyTreeContainment(layout.cacheRoot, layout.runnerSeedDir, options);
+			fs.rmSync(layout.runnerSeedDir, { recursive: true, force: true });
+		}
+		fs.renameSync(stagingReal, layout.runnerSeedDir);
+		staging = null;
+
+		return {
+			bootstrapped: true,
+			reused: false,
+			imageId,
+			fileCount: Object.keys(seedManifest.files).length,
+		};
+	} finally {
+		if (staging) {
+			try {
+				fs.rmSync(staging, { recursive: true, force: true });
+			} catch {
+				// Best-effort cleanup of failed staging directory.
+			}
+		}
+		release();
+	}
+}
+
+export function workflowUsesContainerJobs(repoRoot, args = []) {
+	const workflowsDir = path.join(repoRoot, ".github", "workflows");
+	const files = [];
+	for (let i = 0; i < args.length; i++) {
+		const arg = args[i];
+		let target = null;
+		if (arg === "--workflow" && args[i + 1]) {
+			target = args[++i];
+		} else if (arg.startsWith("--workflow=")) {
+			target = arg.slice("--workflow=".length);
+		}
+		if (target) {
+			const direct = path.resolve(repoRoot, target);
+			if (fs.existsSync(direct)) {
+				files.push(direct);
+			} else {
+				const inDir = path.join(workflowsDir, target);
+				if (fs.existsSync(inDir)) {
+					files.push(inDir);
+				}
+			}
+		}
+	}
+	if (files.length === 0 && fs.existsSync(workflowsDir)) {
+		for (const entry of fs.readdirSync(workflowsDir, { withFileTypes: true })) {
+			if ((entry.name.endsWith(".yml") || entry.name.endsWith(".yaml")) && entry.isFile()) {
+				files.push(path.join(workflowsDir, entry.name));
+			}
+		}
+	}
+	const containerPattern = /^[ \t]{4,}container:[ \t]*(?:#.*|\S.*)?$/m;
+	return files.some((file) => {
+		try {
+			return containerPattern.test(fs.readFileSync(file, "utf8"));
+		} catch {
+			return false;
+		}
+	});
+}
+
+/**
+ * Verify cacheRoot/runner against its immutable SHA-256 manifest, then copy
+ * it to runDir using independent inodes (`cp -a --reflink=auto`, falling back
+ * to `fs.cpSync`). Never uses hardlinks (`cp -al`) and never reads from runDir.
  */
 export function prepareRunnerSeedInRun(layout, runDir, options = {}) {
 	const targetRunner = path.join(runDir, "runner");
 	const release = acquireLockDir(layout.runnerLockDir, options);
 	try {
-		const seededMarker = path.join(layout.runnerSeedDir, ".seeded");
-		const runSh = path.join(layout.runnerSeedDir, "run.sh");
-		if (!fs.existsSync(seededMarker) || !fs.existsSync(runSh)) {
+		const check = verifyTrustedRunnerSeed(layout, options);
+		if (check.status !== "valid") {
 			return false;
 		}
+		const verifiedSeed = check.seedReal;
 		fs.mkdirSync(targetRunner, { recursive: true, mode: 0o777 });
 		try {
-			execFileSync("cp", ["-a", "--reflink=auto", `${layout.runnerSeedDir}/.`, targetRunner], { stdio: ["pipe", "pipe", "pipe"] });
+			execFileSync("cp", ["-a", "--reflink=auto", `${verifiedSeed}/.`, targetRunner], { stdio: ["pipe", "pipe", "pipe"] });
 			return true;
 		} catch {
 			fs.rmSync(targetRunner, { recursive: true, force: true });
 			fs.mkdirSync(targetRunner, { recursive: true, mode: 0o777 });
-			fs.cpSync(layout.runnerSeedDir, targetRunner, { recursive: true, force: true, verbatimSymlinks: true });
+			fs.cpSync(verifiedSeed, targetRunner, { recursive: true, force: true, verbatimSymlinks: true });
 			return true;
 		}
-	} finally {
-		release();
-	}
-}
-
-export function publishRunnerSeedFromRun(layout, runDir, options = {}) {
-	const sourceRunner = path.join(runDir, "runner");
-	if (!fs.existsSync(path.join(sourceRunner, ".seeded")) || !fs.existsSync(path.join(sourceRunner, "run.sh"))) {
-		return false;
-	}
-	const release = acquireLockDir(layout.runnerLockDir, options);
-	try {
-		if (fs.existsSync(path.join(layout.runnerSeedDir, ".seeded")) && fs.existsSync(path.join(layout.runnerSeedDir, "run.sh"))) {
-			return false;
-		}
-		const staging = `${layout.runnerSeedDir}.staging-${process.pid}`;
-		fs.rmSync(staging, { recursive: true, force: true });
-		fs.mkdirSync(staging, { recursive: true, mode: 0o777 });
-		try {
-			execFileSync("cp", ["-a", "--reflink=auto", `${sourceRunner}/.`, staging], { stdio: ["pipe", "pipe", "pipe"] });
-		} catch {
-			fs.cpSync(sourceRunner, staging, { recursive: true, force: true, verbatimSymlinks: true });
-		}
-		for (const ephemeral of [".runner", ".credentials", ".credentials_rsaparams"]) {
-			fs.rmSync(path.join(staging, ephemeral), { force: true });
-		}
-		fs.rmSync(layout.runnerSeedDir, { recursive: true, force: true });
-		fs.renameSync(staging, layout.runnerSeedDir);
-		return true;
-	} catch {
-		return false;
 	} finally {
 		release();
 	}
@@ -1918,6 +2222,24 @@ export async function runLocalCi(args, options = {}) {
 	fs.mkdirSync(layout.stateDir, { recursive: true, mode: 0o700 });
 	fs.mkdirSync(layout.logDir, { recursive: true, mode: 0o700 });
 
+	const runnerImage = ensureUidAlignedRunnerImage(repoRoot, { ...options, env });
+	const hasUnverifiedLegacySeed =
+		fs.existsSync(layout.runnerSeedDir) && !fs.existsSync(path.join(layout.runnerSeedDir, RUNNER_SEED_MANIFEST_NAME));
+	const shouldBootstrapSeed =
+		Boolean(options.extractRunnerTree) ||
+		options.bootstrapRunnerSeed === true ||
+		env.LOCAL_CI_BOOTSTRAP_RUNNER_SEED === "1" ||
+		(!options.spawnChild &&
+			!env.AO_LOCAL_CI_BIN?.trim() &&
+			Boolean(runnerImage) &&
+			(hasUnverifiedLegacySeed || workflowUsesContainerJobs(repoRoot, args)));
+	if (shouldBootstrapSeed) {
+		bootstrapTrustedRunnerSeed(layout, {
+			...options,
+			seedImage: options.seedImage ?? runnerImage ?? SCOPED_CLEANUP_IMAGE_FALLBACKS[0],
+		});
+	}
+
 	const runId = buildRunId();
 	const runDir = path.join(layout.runsRoot, runId);
 	const procInfo = readProcessStartTimeTicks(process.pid, options);
@@ -1954,7 +2276,6 @@ export async function runLocalCi(args, options = {}) {
 		releaseAdmissionLock();
 	}
 
-	const runnerImage = ensureUidAlignedRunnerImage(repoRoot, { ...options, env });
 	const childEnv = {
 		...env,
 		AO_LOCAL_CI_RUN_ID: runId,
@@ -1977,8 +2298,6 @@ export async function runLocalCi(args, options = {}) {
 	let child;
 
 	const finalizeWorkspace = (statusLabel, code) => {
-		publishRunnerSeedFromRun(layout, runDir, options);
-
 		// Verify positive termination of all owned descendants and containers BEFORE
 		// marking exitedAt or deleting runDir.
 		const procCheck = inspectOwnedProcesses(manifest, runDir, { ...options, ignorePid: process.pid });

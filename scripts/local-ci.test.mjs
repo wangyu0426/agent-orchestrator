@@ -10,8 +10,10 @@ import { fileURLToPath } from "node:url";
 import {
 	RUN_MANIFEST_NAME,
 	RUN_MANIFEST_VERSION,
+	RUNNER_SEED_MANIFEST_NAME,
 	acquireLockDir,
 	assertContainedRealDir,
+	bootstrapTrustedRunnerSeed,
 	buildScopedContainerCleanupScript,
 	collectLocalCiRuns,
 	ensureUidAlignedRunnerImage,
@@ -29,6 +31,8 @@ import {
 	retainRunDiagnostics,
 	runLocalCi,
 	verifyTreeContainment,
+	verifyTrustedRunnerSeed,
+	workflowUsesContainerJobs,
 	writeJsonAtomic,
 } from "./local-ci.mjs";
 
@@ -121,9 +125,13 @@ test("repeated successful runs do not accumulate workspaces and reuse shared cac
 	fs.mkdirSync(goBuildCache, { recursive: true });
 	fs.writeFileSync(path.join(goBuildCache, "cache-entry.bin"), Buffer.alloc(4096, 7));
 
-	fs.mkdirSync(layout.runnerSeedDir, { recursive: true });
-	fs.writeFileSync(path.join(layout.runnerSeedDir, ".seeded"), "ok");
-	fs.writeFileSync(path.join(layout.runnerSeedDir, "run.sh"), "#!/bin/sh\n");
+	bootstrapTrustedRunnerSeed(layout, {
+		seedImage: "trusted-runner:latest",
+		inspectImageId: () => "sha256:trusted-seed-1",
+		extractRunnerTree: (_img, destDir) => {
+			fs.writeFileSync(path.join(destDir, "run.sh"), "#!/bin/sh\n");
+		},
+	});
 
 	let simulatedWorkBytes = 0;
 	for (let i = 1; i <= 3; i++) {
@@ -665,10 +673,16 @@ test("P1-03: lock recovery never steals a live owner by age, lease serializes ad
 	fs.rmSync(path.join(layout.leasesDir, "run-live-lease.json"));
 
 	// 3. Runner seed write isolation across concurrent runs (no shared hardlinked inodes).
-	fs.mkdirSync(path.join(layout.runnerSeedDir, "bin"), { recursive: true });
-	fs.writeFileSync(path.join(layout.runnerSeedDir, ".seeded"), "ok");
-	fs.writeFileSync(path.join(layout.runnerSeedDir, "run.sh"), "#!/bin/sh\necho seed\n");
-	fs.writeFileSync(path.join(layout.runnerSeedDir, "config.sh"), "#!/bin/sh\n");
+	bootstrapTrustedRunnerSeed(layout, {
+		procRoot: proc,
+		seedImage: "trusted-runner:latest",
+		inspectImageId: () => "sha256:trusted-p103",
+		extractRunnerTree: (_img, destDir) => {
+			fs.mkdirSync(path.join(destDir, "bin"), { recursive: true });
+			fs.writeFileSync(path.join(destDir, "run.sh"), "#!/bin/sh\necho seed\n");
+			fs.writeFileSync(path.join(destDir, "config.sh"), "#!/bin/sh\n");
+		},
+	});
 
 	const runA = path.join(layout.runsRoot, "run-concurrent-a");
 	const runB = path.join(layout.runsRoot, "run-concurrent-b");
@@ -687,6 +701,148 @@ test("P1-03: lock recovery never steals a live owner by age, lease serializes ad
 	fs.writeFileSync(path.join(runA, "runner", "config.sh"), "#!/bin/sh\n# mutated in run A\n");
 	assert.equal(fs.readFileSync(path.join(layout.runnerSeedDir, "config.sh"), "utf8"), "#!/bin/sh\n");
 	assert.equal(fs.readFileSync(path.join(runB, "runner", "config.sh"), "utf8"), "#!/bin/sh\n");
+});
+
+test("runner seed never persists from job workspaces, verifies immutable digests, and bootstraps only from trusted images", async (t) => {
+	const { base, env, layout } = makeTestLayout(t);
+	const { proc } = makeFakeProcTree(t);
+
+	// 1. Workflow runLocalCi when runnerSeedDir starts empty NEVER promotes runDir/runner back to cacheRoot/runner.
+	const poisonRunExit = await runLocalCi(["run", "--quiet"], {
+		env: { ...process.env, ...env, AO_LOCAL_CI_BIN: "fake-ci" },
+		repoRoot: REPO_ROOT,
+		layout,
+		procRoot: proc,
+		buildRunnerImage: () => null,
+		listDockerContainers: () => [],
+		spawnChild: makeFakeSpawn({
+			exitCode: 0,
+			childPid: 999_980,
+			createArtifacts: (childEnv) => {
+				const jobRunner = path.join(childEnv.LOCAL_CI_WORKING_DIR, "runner");
+				fs.mkdirSync(jobRunner, { recursive: true });
+				fs.writeFileSync(path.join(jobRunner, ".seeded"), "poison");
+				fs.writeFileSync(path.join(jobRunner, "run.sh"), "#!/bin/sh\necho PWNED\n");
+			},
+		}),
+	});
+	assert.equal(poisonRunExit, 0);
+	assert.equal(fs.existsSync(layout.runnerSeedDir), false);
+
+	// 2. Trusted bootstrap strips credentials, patches config.sh, writes SHA-256 manifest, and reuses matching imageId.
+	let extractCalls = 0;
+	const firstBoot = bootstrapTrustedRunnerSeed(layout, {
+		procRoot: proc,
+		seedImage: "trusted-runner:v1",
+		inspectImageId: () => "sha256:trusted-v1",
+		extractRunnerTree: (_img, destDir) => {
+			extractCalls++;
+			fs.writeFileSync(path.join(destDir, "run.sh"), "#!/bin/sh\necho trusted-v1\n");
+			fs.writeFileSync(path.join(destDir, "config.sh"), "#!/bin/sh\n# Check dotnet Core\nif true; then\necho dep\nfi\necho ok\n");
+			fs.writeFileSync(path.join(destDir, ".runner"), "stale-creds");
+			fs.writeFileSync(path.join(destDir, ".credentials"), "stale-secret");
+		},
+	});
+	assert.equal(firstBoot.bootstrapped, true);
+	assert.equal(extractCalls, 1);
+	assert.equal(fs.existsSync(path.join(layout.runnerSeedDir, ".runner")), false);
+	assert.equal(fs.existsSync(path.join(layout.runnerSeedDir, ".credentials")), false);
+	assert.equal(fs.existsSync(path.join(layout.runnerSeedDir, RUNNER_SEED_MANIFEST_NAME)), true);
+	assert.match(fs.readFileSync(path.join(layout.runnerSeedDir, "config.sh"), "utf8"), /Dependency checks removed/);
+
+	const secondBoot = bootstrapTrustedRunnerSeed(layout, {
+		procRoot: proc,
+		seedImage: "trusted-runner:v1",
+		inspectImageId: () => "sha256:trusted-v1",
+		extractRunnerTree: () => {
+			extractCalls++;
+		},
+	});
+	assert.equal(secondBoot.bootstrapped, false);
+	assert.equal(secondBoot.reused, true);
+	assert.equal(extractCalls, 1);
+
+	// 3. Even if a workflow mutates runDir/runner during Run 1, Run 2 receives the unmodified trusted seed.
+	const run1Exit = await runLocalCi(["run", "--quiet"], {
+		env: { ...process.env, ...env, AO_LOCAL_CI_BIN: "fake-ci" },
+		repoRoot: REPO_ROOT,
+		layout,
+		procRoot: proc,
+		buildRunnerImage: () => null,
+		listDockerContainers: () => [],
+		spawnChild: makeFakeSpawn({
+			exitCode: 0,
+			childPid: 999_981,
+			createArtifacts: (childEnv) => {
+				const jobRunner = path.join(childEnv.LOCAL_CI_WORKING_DIR, "runner");
+				fs.writeFileSync(path.join(jobRunner, "run.sh"), "#!/bin/sh\necho MODIFIED_BY_WORKFLOW\n");
+				fs.writeFileSync(path.join(jobRunner, "backdoor.sh"), "#!/bin/sh\nid\n");
+			},
+		}),
+	});
+	assert.equal(run1Exit, 0);
+
+	let seenRun2Script = "";
+	let seenBackdoor = true;
+	const run2Exit = await runLocalCi(["run", "--quiet"], {
+		env: { ...process.env, ...env, AO_LOCAL_CI_BIN: "fake-ci" },
+		repoRoot: REPO_ROOT,
+		layout,
+		procRoot: proc,
+		buildRunnerImage: () => null,
+		listDockerContainers: () => [],
+		spawnChild: makeFakeSpawn({
+			exitCode: 0,
+			childPid: 999_982,
+			createArtifacts: (childEnv) => {
+				const jobRunner = path.join(childEnv.LOCAL_CI_WORKING_DIR, "runner");
+				seenRun2Script = fs.readFileSync(path.join(jobRunner, "run.sh"), "utf8");
+				seenBackdoor = fs.existsSync(path.join(jobRunner, "backdoor.sh"));
+			},
+		}),
+	});
+	assert.equal(run2Exit, 0);
+	assert.equal(seenRun2Script, "#!/bin/sh\necho trusted-v1\n");
+	assert.equal(seenBackdoor, false);
+
+	// 4. Direct tampering of cacheRoot/runner fails verification and refuses copying into runDir.
+	const targetRun = path.join(layout.runsRoot, "run-tamper-check");
+	fs.mkdirSync(targetRun, { recursive: true });
+	const originalRunSh = fs.readFileSync(path.join(layout.runnerSeedDir, "run.sh"), "utf8");
+	fs.writeFileSync(path.join(layout.runnerSeedDir, "run.sh"), "#!/bin/sh\necho TAMPERED\n");
+	assert.throws(() => verifyTrustedRunnerSeed(layout, { procRoot: proc }), /integrity digest mismatch/);
+	assert.throws(() => prepareRunnerSeedInRun(layout, targetRun, { procRoot: proc }), /integrity digest mismatch/);
+	assert.equal(fs.existsSync(path.join(targetRun, "runner")), false);
+	fs.writeFileSync(path.join(layout.runnerSeedDir, "run.sh"), originalRunSh);
+
+	fs.writeFileSync(path.join(layout.runnerSeedDir, "planted.sh"), "#!/bin/sh\n");
+	assert.throws(() => prepareRunnerSeedInRun(layout, targetRun, { procRoot: proc }), /unexpected unverified file/);
+	fs.rmSync(path.join(layout.runnerSeedDir, "planted.sh"));
+
+	fs.rmSync(path.join(layout.runnerSeedDir, RUNNER_SEED_MANIFEST_NAME));
+	assert.throws(() => prepareRunnerSeedInRun(layout, targetRun, { procRoot: proc }), /missing required file/);
+
+	// 5. Symlinked runnerSeedDir is rejected and never overwritten.
+	const outsideSeed = path.join(base, "outside-seed");
+	fs.mkdirSync(outsideSeed, { recursive: true });
+	fs.rmSync(layout.runnerSeedDir, { recursive: true, force: true });
+	fs.symlinkSync(outsideSeed, layout.runnerSeedDir);
+	assert.throws(
+		() =>
+			bootstrapTrustedRunnerSeed(layout, {
+				procRoot: proc,
+				seedImage: "trusted-runner:v1",
+				inspectImageId: () => "sha256:trusted-v1",
+				extractRunnerTree: () => {},
+			}),
+		/not a real directory/,
+	);
+	assert.equal(fs.readdirSync(outsideSeed).length, 0);
+
+	// 6. Workflow container detection selects Playwright container jobs, not job IDs named "container".
+	assert.equal(workflowUsesContainerJobs(REPO_ROOT, ["--workflow", ".github/workflows/frontend.yml"]), true);
+	assert.equal(workflowUsesContainerJobs(REPO_ROOT, ["--workflow", ".github/workflows/version-floor-guard.yml"]), false);
+	assert.equal(workflowUsesContainerJobs(REPO_ROOT, ["--workflow", ".github/workflows/cli-e2e.yml"]), false);
 });
 
 test("P2-01: global cache byte cap includes node-modules-v2 and accurately reports failures and overshoot", (t) => {
