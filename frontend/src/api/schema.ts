@@ -8599,6 +8599,7 @@ export interface components {
             trustedAuthors?: string[];
         };
         PRReviewState: {
+            evidenceCapture?: components["schemas"]["ReviewEvidenceCaptureState"];
             latestRun?: components["schemas"]["ReviewRun"];
             prNumber: number;
             prUrl: string;
@@ -9071,6 +9072,24 @@ export interface components {
         ReviewEvidenceAttestation: {
             digest: string;
             id: string;
+        };
+        ReviewEvidenceCaptureState: {
+            attemptCount: number;
+            baseSha: string;
+            blocked: boolean;
+            /** @enum {string} */
+            classification: "deterministic" | "transient";
+            /** Format: date-time */
+            lastFailedAt: string;
+            /** Format: date-time */
+            nextRetryAt?: null | string;
+            prUrl: string;
+            reason: string;
+            reasonCode?: string;
+            sessionId: string;
+            targetSha: string;
+            /** Format: date-time */
+            updatedAt: string;
         };
         ReviewEvidenceReference: {
             blobSha?: string;

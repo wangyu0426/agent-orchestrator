@@ -3714,6 +3714,74 @@ describe("SessionInspector summary reviews", () => {
     ).not.toBeInTheDocument();
   });
 
+  it("shows persistent blocked evidence capture banner with manual Retry action", async () => {
+    const blockedReview = {
+      ...reviewState(3, "needs_review"),
+      evidenceCapture: {
+        sessionId: "sess-1",
+        prUrl: pr(3, "open").url,
+        targetSha: "sha1",
+        baseSha: "base1",
+        classification: "deterministic" as const,
+        reasonCode: "gitlink_changed",
+        reason: "git submodule \"private/ao-cloud\" changed without verifiable nested content",
+        blocked: true,
+        attemptCount: 1,
+        lastFailedAt: "2026-08-05T12:00:00Z",
+        updatedAt: "2026-08-05T12:00:00Z",
+      },
+    };
+    mockCommonGets([], "", [blockedReview]);
+    postMock.mockResolvedValue({ data: { reviews: [blockedReview] } });
+
+    renderWithQuery(
+      <SessionInspector session={session([pr(3, "open")], { autoReviewEnabled: true })} />,
+    );
+    await openReviewsSection();
+
+    const status = await screen.findByRole("status");
+    expect(status).toHaveTextContent("PR #3 review blocked:");
+    expect(status).toHaveTextContent("git submodule \"private/ao-cloud\" changed");
+    expect(screen.getByText("Blocked")).toBeInTheDocument();
+
+    const retryBtn = screen.getByRole("button", { name: "Retry" });
+    expect(retryBtn).toBeEnabled();
+    await userEvent.click(retryBtn);
+    await waitFor(() =>
+      expect(postMock).toHaveBeenCalledWith("/api/v1/sessions/{sessionId}/reviews/trigger", expect.anything()),
+    );
+  });
+
+  it("shows retrying evidence capture status when transient failure has nextRetryAt", async () => {
+    const retryingReview = {
+      ...reviewState(3, "needs_review"),
+      evidenceCapture: {
+        sessionId: "sess-1",
+        prUrl: pr(3, "open").url,
+        targetSha: "sha1",
+        baseSha: "base1",
+        classification: "transient" as const,
+        reasonCode: "capture_error",
+        reason: "temporary git lock failure",
+        blocked: false,
+        attemptCount: 1,
+        lastFailedAt: "2026-08-05T12:00:00Z",
+        nextRetryAt: "2026-08-05T12:01:00Z",
+        updatedAt: "2026-08-05T12:00:00Z",
+      },
+    };
+    mockCommonGets([], "", [retryingReview]);
+
+    renderWithQuery(<SessionInspector session={session([pr(3, "open")])} />);
+    await openReviewsSection();
+
+    const status = await screen.findByRole("status");
+    expect(status).toHaveTextContent("PR #3 evidence capture retrying:");
+    expect(status).toHaveTextContent("temporary git lock failure");
+    expect(status).toHaveTextContent("Next retry:");
+    expect(screen.getByText("Retrying")).toBeInTheDocument();
+  });
+
   it("hides review summary sections when no review data exists", async () => {
     mockCommonGets([], "", []);
 

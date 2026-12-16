@@ -394,7 +394,64 @@ type ReviewEvidencePlan struct {
 	ArchiveSHA256           string `json:"archiveSha256"`
 	SnapshotSHA256          string `json:"snapshotSha256"`
 	PatchSHA256             string `json:"patchSha256"`
+	GitlinksSHA256          string `json:"gitlinksSha256,omitempty"`
 	EvidenceID              string `json:"evidenceId"`
+}
+
+// ReviewEvidenceGitlink records an unchanged, uninitialized gitlink as an
+// opaque immutable path/mode/OID fact whose nested submodule contents are not
+// captured and must never be represented as reviewed files.
+type ReviewEvidenceGitlink struct {
+	Path            string `json:"path"`
+	Mode            string `json:"mode"`
+	ObjectType      string `json:"objectType"`
+	OID             string `json:"oid"`
+	ContentCaptured bool   `json:"contentCaptured"`
+	Disclosure      string `json:"disclosure"`
+}
+
+// EvidenceCaptureClassification distinguishes deterministic evidence-capture
+// blockers from transient failures eligible for bounded retry/backoff.
+type EvidenceCaptureClassification string
+
+const (
+	EvidenceCaptureDeterministic EvidenceCaptureClassification = "deterministic"
+	EvidenceCaptureTransient     EvidenceCaptureClassification = "transient"
+)
+
+// ReviewEvidenceCaptureState persists the latest failed immutable evidence
+// capture for a worker session and PR so the UI exposes an actionable blocked
+// or retrying state and auto-review avoids hot-looping while preserving manual
+// recovery.
+type ReviewEvidenceCaptureState struct {
+	SessionID      SessionID                     `json:"sessionId"`
+	PRURL          string                        `json:"prUrl"`
+	TargetSHA      string                        `json:"targetSha"`
+	BaseSHA        string                        `json:"baseSha"`
+	Classification EvidenceCaptureClassification `json:"classification" enum:"deterministic,transient"`
+	ReasonCode     string                        `json:"reasonCode,omitempty"`
+	Reason         string                        `json:"reason"`
+	AttemptCount   int                           `json:"attemptCount"`
+	Blocked        bool                          `json:"blocked"`
+	NextRetryAt    *time.Time                    `json:"nextRetryAt,omitempty"`
+	LastFailedAt   time.Time                     `json:"lastFailedAt"`
+	UpdatedAt      time.Time                     `json:"updatedAt"`
+}
+
+// IsAutoReviewEvidenceCaptureBlocked reports whether a persisted evidence
+// capture failure blocks automatic review for (pr.HeadSHA, pr.BaseSHA) at now.
+func IsAutoReviewEvidenceCaptureBlocked(state ReviewEvidenceCaptureState, pr PullRequest, now time.Time) (blocked bool, reason string, retryAt time.Time) {
+	if state.PRURL == "" || state.PRURL != pr.URL || pr.HeadSHA == "" ||
+		state.TargetSHA != pr.HeadSHA || state.BaseSHA != pr.BaseSHA {
+		return false, "", time.Time{}
+	}
+	if state.Blocked || state.Classification == EvidenceCaptureDeterministic {
+		return true, "evidence_capture_blocked", time.Time{}
+	}
+	if state.NextRetryAt != nil && now.Before(*state.NextRetryAt) {
+		return true, "evidence_capture_retry_backoff", *state.NextRetryAt
+	}
+	return false, "", time.Time{}
 }
 
 // MatchesRun confirms the persisted evidence belongs to the exact review run
@@ -515,12 +572,17 @@ type CurrentHeadReviewRun struct {
 	// AutoRetryBlocked reports a cancelled pass, verdict, or permanent auto
 	// failure on this PR head for this harness.
 	AutoRetryBlocked bool
+	// EvidenceCaptureFailed and EvidenceCaptureBlocked report a current-head
+	// immutable evidence capture failure (before or without a review run row).
+	EvidenceCaptureFailed  bool
+	EvidenceCaptureBlocked bool
 }
 
 // Auto-review bounded exponential backoff defaults for recoverable failures.
 const (
-	AutoReviewRetryBaseDelay = time.Minute
-	AutoReviewRetryMaxDelay  = 30 * time.Minute
+	AutoReviewRetryBaseDelay     = time.Minute
+	AutoReviewRetryMaxDelay      = 30 * time.Minute
+	AutoReviewEvidenceRetryLimit = 5
 )
 
 // AutoReviewFailureClass categorizes a failed auto-review run so recovery

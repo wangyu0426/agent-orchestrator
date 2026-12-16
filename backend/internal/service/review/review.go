@@ -45,6 +45,7 @@ var (
 	ErrReviewAlreadyRunning   = reviewcore.ErrReviewAlreadyRunning
 	ErrHeadAlreadyReviewed    = reviewcore.ErrHeadAlreadyReviewed
 	ErrPROwnedElsewhere       = reviewcore.ErrPROwnedElsewhere
+	ErrEvidenceBlocked        = reviewcore.ErrEvidenceBlocked
 	ErrAgentBinaryNotFound    = ports.ErrAgentBinaryNotFound
 )
 
@@ -59,6 +60,8 @@ func reviewErrorKind(err error) string {
 	// *apierr.Error) would collapse every trigger failure to "internal" and the
 	// field could never say why a trigger failed. Classify the sentinels first.
 	switch {
+	case errors.Is(err, reviewcore.ErrEvidenceBlocked):
+		return "evidence_blocked"
 	case errors.Is(err, reviewcore.ErrInvalid):
 		return "invalid"
 	case errors.Is(err, reviewcore.ErrNotFound):

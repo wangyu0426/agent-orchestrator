@@ -2,15 +2,18 @@ package review
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 	"github.com/aoagents/agent-orchestrator/backend/internal/reviewledger"
 )
 
@@ -169,7 +172,7 @@ func TestGitReviewEvidenceBuildsAndRestoresBoundedImpactScope(t *testing.T) {
 	}
 	// Recovery after a model or process switch resolves the same content-addressed input.
 	restored, err := store.ResolveImpactScope(context.Background(), currentEvidence, impact)
-	if err != nil || restored != view {
+	if err != nil || !reflect.DeepEqual(restored, view) {
 		t.Fatalf("restored scope=%+v err=%v; want %+v", restored, err, view)
 	}
 }
@@ -395,4 +398,245 @@ func gitBareEvidence(t *testing.T, gitDir string, args ...string) string {
 		t.Fatalf("git --git-dir %s %v: %v\n%s", gitDir, args, err, output)
 	}
 	return strings.TrimSpace(string(output))
+}
+
+type gitlinkEvidenceFixture struct {
+	repo    evidenceRepo
+	subPath string
+	subOID  string
+}
+
+func createEvidenceRepoWithGitlink(t *testing.T, path, origin, sourceFile, subPath, subOID, gitmodules string) gitlinkEvidenceFixture {
+	t.Helper()
+	if err := os.MkdirAll(path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	gitEvidence(t, path, "init", "-b", "main")
+	gitEvidence(t, path, "config", "user.name", "Review Evidence Test")
+	gitEvidence(t, path, "config", "user.email", "review-evidence@example.invalid")
+	gitEvidence(t, path, "remote", "add", "origin", origin)
+	writeEvidenceFile(t, path, sourceFile, "base\n")
+	if gitmodules != "" {
+		writeEvidenceFile(t, path, ".gitmodules", gitmodules)
+	}
+	// Create an empty uninitialized mount directory and record the pinned gitlink
+	// in the index without fetching or initializing the submodule repository.
+	if subPath != "" && subOID != "" {
+		if err := os.MkdirAll(filepath.Join(path, subPath), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		gitEvidence(t, path, "update-index", "--add", "--cacheinfo", "160000,"+subOID+","+subPath)
+	}
+	base := commitEvidenceTree(t, path, "base with uninitialized gitlink")
+	gitEvidence(t, path, "switch", "-c", "feature")
+	writeEvidenceFile(t, path, sourceFile, "review target\n")
+	target := commitEvidenceTree(t, path, "source-only change leaving gitlink untouched")
+	gitEvidence(t, path, "update-ref", "refs/remotes/origin/main", base)
+	gitEvidence(t, path, "update-ref", "refs/remotes/origin/feature", target)
+	return gitlinkEvidenceFixture{
+		repo:    evidenceRepo{path: path, base: base, target: target},
+		subPath: subPath,
+		subOID:  subOID,
+	}
+}
+
+func TestGitReviewEvidenceSupportsUnchangedUninitializedGitlinkWithoutNetwork(t *testing.T) {
+	t.Setenv("GIT_ALLOW_PROTOCOL", "none")
+	const (
+		subPath    = "private/ao-cloud"
+		gitmodules = "[submodule \"private/ao-cloud\"]\n\tpath = private/ao-cloud\n\turl = https://nonexistent.invalid/Untrivial-ai/ao-cloud.git\n"
+	)
+	subOID := strings.Repeat("12ab", 10)
+	fx := createEvidenceRepoWithGitlink(t, filepath.Join(t.TempDir(), "repo"), "https://github.com/acme/widget.git", "src.go", subPath, subOID, gitmodules)
+	store := newTestGitReviewEvidenceStore(t)
+	request := evidenceRequest(fx.repo, "run-gitlink", "https://github.com/acme/widget/pull/41", "acme/widget")
+
+	plan, err := store.Capture(context.Background(), request)
+	if err != nil {
+		t.Fatalf("Capture with unchanged uninitialized gitlink failed: %v", err)
+	}
+	if len(plan.GitlinksSHA256) != 64 {
+		t.Fatalf("GitlinksSHA256 = %q, want 64-char sha256 digest", plan.GitlinksSHA256)
+	}
+	view, err := store.Resolve(context.Background(), plan)
+	if err != nil {
+		t.Fatalf("Resolve with unchanged uninitialized gitlink: %v", err)
+	}
+	if len(view.Gitlinks) != 1 {
+		t.Fatalf("view.Gitlinks = %+v, want 1 opaque entry", view.Gitlinks)
+	}
+	gotLink := view.Gitlinks[0]
+	if gotLink.Path != subPath || gotLink.Mode != "160000" || gotLink.ObjectType != "commit" ||
+		gotLink.OID != subOID || gotLink.ContentCaptured || !strings.Contains(gotLink.Disclosure, "unavailable") {
+		t.Fatalf("unexpected gitlink entry = %+v", gotLink)
+	}
+	if _, err := os.Lstat(filepath.Join(view.WorkspacePath, subPath)); !os.IsNotExist(err) {
+		t.Fatalf("submodule directory materialized inside snapshot: err=%v", err)
+	}
+	srcBytes, err := os.ReadFile(filepath.Join(view.WorkspacePath, "src.go"))
+	if err != nil || string(srcBytes) != "review target\n" {
+		t.Fatalf("snapshot src.go = %q err=%v", string(srcBytes), err)
+	}
+
+	task := ports.ReviewTask{
+		RunID:        "run-gitlink",
+		Evidence:     plan,
+		SnapshotPath: view.WorkspacePath,
+		PatchPath:    view.PatchPath,
+		PRURL:        request.PRURL,
+		TargetSHA:    fx.repo.target,
+		Gitlinks:     view.Gitlinks,
+	}
+	prompt := reviewQueueText(LaunchSpec{ReviewQueue: []ports.ReviewTask{task}})
+	for _, want := range []string{subPath, "160000", subOID, "Opaque unchanged gitlinks (nested submodule contents are unavailable and not captured in the snapshot; never represent them as reviewed files; if required by a clause, report incomplete/gap coverage)"} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("prompt missing disclosure %q:\n%s", want, prompt)
+		}
+	}
+
+	// Incremental selection falls back to full when the gitlink digest differs.
+	changedPlan := plan
+	changedPlan.GitlinksSHA256 = strings.Repeat("9", 64)
+	changedPlan.RunID = "run-baseline"
+	currentRun := domain.ReviewRun{ID: "run-gitlink", PRURL: request.RunPRURL, TargetSHA: fx.repo.target, Status: domain.ReviewRunRunning, EvidencePlan: &plan}
+	baselineRun := domain.ReviewRun{
+		ID: "run-baseline", PRURL: request.RunPRURL, TargetSHA: fx.repo.target, Status: domain.ReviewRunComplete, EvidencePlan: &changedPlan,
+		ReviewPlan: &domain.ReviewPlan{Version: 1, Mode: domain.ReviewPlanModeFull, BaseSHA: fx.repo.base, MergeBaseSHA: fx.repo.base,
+			TargetSHA: fx.repo.target, PolicyHash: "policy-1", CoverageOutcome: domain.ReviewPlanCoverageComplete},
+	}
+	if _, fallback, err := store.BuildImpactPlan(context.Background(), fx.repo.path, currentRun, baselineRun, reviewledger.Ledger{}); err != nil || fallback != "gitlinks_changed" {
+		t.Fatalf("BuildImpactPlan across changed GitlinksSHA256 fallback=%q err=%v, want gitlinks_changed", fallback, err)
+	}
+
+	// Tamper checks on persisted gitlinks.json and snapshot tree.
+	gitlinksFile := filepath.Join(filepath.Dir(view.WorkspacePath), "gitlinks.json")
+	origBytes, err := os.ReadFile(gitlinksFile)
+	if err != nil {
+		t.Fatalf("read gitlinks.json: %v", err)
+	}
+	var manifest gitlinkEvidenceManifest
+	if err := json.Unmarshal(origBytes, &manifest); err != nil {
+		t.Fatalf("unmarshal gitlinks.json: %v", err)
+	}
+	manifest.Gitlinks[0].OID = strings.Repeat("99cd", 10)
+	tampered, _ := json.Marshal(manifest)
+	_ = os.Chmod(gitlinksFile, 0o600)
+	if err := os.WriteFile(gitlinksFile, tampered, 0o400); err != nil {
+		t.Fatalf("write tampered gitlinks.json: %v", err)
+	}
+	if _, err := store.Resolve(context.Background(), plan); err == nil {
+		t.Fatal("Resolve succeeded after tampering gitlinks.json")
+	}
+	// Restore gitlinks.json, then inject an unexpected file inside snapshot/<gitlink>.
+	_ = os.Chmod(gitlinksFile, 0o600)
+	if err := os.WriteFile(gitlinksFile, origBytes, 0o400); err != nil {
+		t.Fatalf("restore gitlinks.json: %v", err)
+	}
+	_ = os.Chmod(view.WorkspacePath, 0o700)
+	injectedDir := filepath.Join(view.WorkspacePath, subPath)
+	if err := os.MkdirAll(injectedDir, 0o700); err != nil {
+		t.Fatalf("mkdir injected gitlink path: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(injectedDir, "spoof.go"), []byte("package spoof\n"), 0o600); err != nil {
+		t.Fatalf("write injected gitlink file: %v", err)
+	}
+	if _, err := store.Resolve(context.Background(), plan); err == nil {
+		t.Fatal("Resolve succeeded with fake content inside gitlink snapshot path")
+	}
+}
+
+func TestGitReviewEvidenceRejectsGitlinkAndGitmodulesMutations(t *testing.T) {
+	const (
+		subPath    = "private/ao-cloud"
+		gitmodules = "[submodule \"private/ao-cloud\"]\n\tpath = private/ao-cloud\n\turl = https://nonexistent.invalid/Untrivial-ai/ao-cloud.git\n"
+	)
+	subOIDBase := strings.Repeat("12ab", 10)
+	subOIDNext := strings.Repeat("34cd", 10)
+
+	cases := []struct {
+		name           string
+		wantReasonCode string
+		mutateTarget   func(t *testing.T, root string)
+	}{
+		{
+			name:           "changed gitlink OID",
+			wantReasonCode: "gitlink_changed",
+			mutateTarget: func(t *testing.T, root string) {
+				gitEvidence(t, root, "update-index", "--cacheinfo", "160000,"+subOIDNext+","+subPath)
+			},
+		},
+		{
+			name:           "added gitlink",
+			wantReasonCode: "gitlink_added",
+			mutateTarget: func(t *testing.T, root string) {
+				if err := os.MkdirAll(filepath.Join(root, "vendor/sub"), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				gitEvidence(t, root, "update-index", "--add", "--cacheinfo", "160000,"+subOIDNext+",vendor/sub")
+			},
+		},
+		{
+			name:           "deleted gitlink",
+			wantReasonCode: "gitlink_deleted",
+			mutateTarget: func(t *testing.T, root string) {
+				gitEvidence(t, root, "rm", "--cached", subPath)
+			},
+		},
+		{
+			name:           "moved gitlink",
+			wantReasonCode: "gitlink_moved",
+			mutateTarget: func(t *testing.T, root string) {
+				gitEvidence(t, root, "rm", "--cached", subPath)
+				if err := os.MkdirAll(filepath.Join(root, "private/ao-cloud-v2"), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				gitEvidence(t, root, "update-index", "--add", "--cacheinfo", "160000,"+subOIDBase+",private/ao-cloud-v2")
+			},
+		},
+		{
+			name:           "gitmodules modified",
+			wantReasonCode: "gitmodules_modified",
+			mutateTarget: func(t *testing.T, root string) {
+				writeEvidenceFile(t, root, ".gitmodules", gitmodules+"\tbranch = main\n")
+			},
+		},
+		{
+			name:           "gitmodules deleted",
+			wantReasonCode: "gitmodules_modified",
+			mutateTarget: func(t *testing.T, root string) {
+				if err := os.Remove(filepath.Join(root, ".gitmodules")); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := createEvidenceRepoWithGitlink(t, filepath.Join(t.TempDir(), "repo"), "https://github.com/acme/widget.git", "src.go", subPath, subOIDBase, gitmodules)
+			tc.mutateTarget(t, fx.repo.path)
+			gitEvidence(t, fx.repo.path, "add", "-A")
+			gitEvidence(t, fx.repo.path, "commit", "-m", "mutate "+tc.name)
+			fx.repo.target = gitEvidence(t, fx.repo.path, "rev-parse", "HEAD")
+			gitEvidence(t, fx.repo.path, "update-ref", "refs/remotes/origin/feature", fx.repo.target)
+
+			store := newTestGitReviewEvidenceStore(t)
+			request := evidenceRequest(fx.repo, "run-mutate", "https://github.com/acme/widget/pull/41", "acme/widget")
+			_, err := store.Capture(context.Background(), request)
+			var capErr *EvidenceCaptureError
+			if !errors.As(err, &capErr) {
+				t.Fatalf("Capture() err = %v, want *EvidenceCaptureError", err)
+			}
+			if capErr.Classification != domain.EvidenceCaptureDeterministic {
+				t.Fatalf("Classification = %q, want deterministic", capErr.Classification)
+			}
+			if tc.name == "moved gitlink" {
+				if capErr.Code != "gitlink_deleted" && capErr.Code != "gitlink_added" {
+					t.Fatalf("moved gitlink Code = %q, want gitlink_deleted or gitlink_added", capErr.Code)
+				}
+			} else if capErr.Code != tc.wantReasonCode {
+				t.Fatalf("Code = %q, want %q (err=%v)", capErr.Code, tc.wantReasonCode, err)
+			}
+		})
+	}
 }

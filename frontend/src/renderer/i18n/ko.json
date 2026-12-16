@@ -5007,5 +5007,13 @@
 	"shell.deleteCloudProjectTitle": "프로젝트 삭제",
 	"shell.deleteCloudProjectLead": "{{name}}을(를) 영구적으로 삭제합니다",
 	"shell.deleteCloudProjectConfirm": "영구 삭제",
-	"shell.cloudProjectDeleted": "{{name}}을(를) 삭제했습니다"
+	"shell.cloudProjectDeleted": "{{name}}을(를) 삭제했습니다",
+	"inspector.evidenceBlockedMeta": "#{{number}} · 리뷰 차단됨: {{reason}}",
+	"inspector.evidenceRetryingMeta": "#{{number}} · 증적 캡처 재시도 중",
+	"inspector.review.blocked": "차단됨",
+	"inspector.review.evidenceBlockedTitle": "PR #{{number}} 리뷰 차단됨:",
+	"inspector.review.evidenceRetryingTitle": "PR #{{number}} 증적 캡처 재시도 중:",
+	"inspector.review.retry": "재시도",
+	"inspector.review.retrying": "재시도 중",
+	"inspector.review.nextRetryAt": "다음 재시도: {{time}}"
 }

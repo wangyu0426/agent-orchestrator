@@ -185,16 +185,32 @@ type reviewConvergenceDiagnosticsResponse struct {
 	NextBeforeRunID string                 `json:"nextBeforeRunId,omitempty"`
 }
 
+type evidenceCaptureState struct {
+	SessionID      string     `json:"sessionId"`
+	PRURL          string     `json:"prUrl"`
+	TargetSHA      string     `json:"targetSha"`
+	BaseSHA        string     `json:"baseSha"`
+	Classification string     `json:"classification"`
+	ReasonCode     string     `json:"reasonCode,omitempty"`
+	Reason         string     `json:"reason"`
+	Blocked        bool       `json:"blocked"`
+	AttemptCount   int        `json:"attemptCount"`
+	LastFailedAt   time.Time  `json:"lastFailedAt"`
+	NextRetryAt    *time.Time `json:"nextRetryAt,omitempty"`
+	UpdatedAt      time.Time  `json:"updatedAt"`
+}
+
 type reviewState struct {
-	PRURL        string              `json:"prUrl"`
-	PRNumber     int                 `json:"prNumber"`
-	Title        string              `json:"title"`
-	TargetSHA    string              `json:"targetSha"`
-	Status       string              `json:"status"`
-	RoundBudget  *reviewRoundBudget  `json:"roundBudget,omitempty"`
-	StrictReview *strictReviewStatus `json:"strictReview,omitempty"`
-	LatestRun    *reviewRun          `json:"latestRun,omitempty"`
-	PreviousRun  *reviewRun          `json:"previousRun,omitempty"`
+	PRURL           string                `json:"prUrl"`
+	PRNumber        int                   `json:"prNumber"`
+	Title           string                `json:"title"`
+	TargetSHA       string                `json:"targetSha"`
+	Status          string                `json:"status"`
+	RoundBudget     *reviewRoundBudget    `json:"roundBudget,omitempty"`
+	StrictReview    *strictReviewStatus   `json:"strictReview,omitempty"`
+	EvidenceCapture *evidenceCaptureState `json:"evidenceCapture,omitempty"`
+	LatestRun       *reviewRun            `json:"latestRun,omitempty"`
+	PreviousRun     *reviewRun            `json:"previousRun,omitempty"`
 }
 
 type reviewRoundBudget struct {
@@ -880,10 +896,17 @@ func writeReviewList(cmd *cobra.Command, session string, res listReviewsResponse
 		return err
 	}
 	var strictNotes []string
+	var evidenceNotes []string
 	for _, review := range res.Reviews {
 		verdict := "-"
 		if review.LatestRun != nil && review.LatestRun.Verdict != "" {
 			verdict = review.LatestRun.Verdict
+		} else if review.EvidenceCapture != nil {
+			if review.EvidenceCapture.Blocked {
+				verdict = "evidence_blocked"
+			} else {
+				verdict = "evidence_retrying"
+			}
 		}
 		mode := "legacy"
 		if review.StrictReview != nil && review.StrictReview.EffectiveMode != "" {
@@ -917,11 +940,34 @@ func writeReviewList(cmd *cobra.Command, session string, res listReviewsResponse
 			}
 			strictNotes = append(strictNotes, note)
 		}
+		if ec := review.EvidenceCapture; ec != nil {
+			state := "retrying"
+			if ec.Blocked {
+				state = "blocked"
+			}
+			note := fmt.Sprintf("#%d evidence: state=%s classification=%s attempts=%d",
+				review.PRNumber, state, ec.Classification, ec.AttemptCount)
+			if ec.ReasonCode != "" {
+				note += " code=" + ec.ReasonCode
+			}
+			if ec.NextRetryAt != nil && !ec.Blocked {
+				note += " nextRetry=" + ec.NextRetryAt.UTC().Format(time.RFC3339)
+			}
+			if ec.Reason != "" {
+				note += " reason=" + ec.Reason
+			}
+			evidenceNotes = append(evidenceNotes, note)
+		}
 	}
 	if err := tw.Flush(); err != nil {
 		return err
 	}
 	for _, note := range strictNotes {
+		if _, err := fmt.Fprintln(out, note); err != nil {
+			return err
+		}
+	}
+	for _, note := range evidenceNotes {
 		if _, err := fmt.Fprintln(out, note); err != nil {
 			return err
 		}

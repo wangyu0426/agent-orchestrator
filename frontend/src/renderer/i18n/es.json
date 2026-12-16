@@ -5135,5 +5135,13 @@
 	"shell.deleteCloudProjectTitle": "Eliminar proyecto",
 	"shell.deleteCloudProjectLead": "Esto eliminará {{name}} definitivamente",
 	"shell.deleteCloudProjectConfirm": "Eliminar definitivamente",
-	"shell.cloudProjectDeleted": "Se eliminó {{name}} definitivamente"
+	"shell.cloudProjectDeleted": "Se eliminó {{name}} definitivamente",
+	"inspector.evidenceBlockedMeta": "#{{number}} · Revisión bloqueada: {{reason}}",
+	"inspector.evidenceRetryingMeta": "#{{number}} · Reintentando captura de evidencia",
+	"inspector.review.blocked": "Bloqueada",
+	"inspector.review.evidenceBlockedTitle": "PR #{{number}} revisión bloqueada:",
+	"inspector.review.evidenceRetryingTitle": "PR #{{number}} reintentando captura de evidencia:",
+	"inspector.review.retry": "Reintentar",
+	"inspector.review.retrying": "Reintentando",
+	"inspector.review.nextRetryAt": "Próximo reintento: {{time}}"
 }

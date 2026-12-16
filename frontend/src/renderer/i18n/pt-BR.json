@@ -5135,5 +5135,13 @@
 	"shell.deleteCloudProjectTitle": "Excluir projeto",
 	"shell.deleteCloudProjectLead": "Isso excluirá {{name}} permanentemente",
 	"shell.deleteCloudProjectConfirm": "Excluir permanentemente",
-	"shell.cloudProjectDeleted": "{{name}} excluído"
+	"shell.cloudProjectDeleted": "{{name}} excluído",
+	"inspector.evidenceBlockedMeta": "#{{number}} · Revisão bloqueada: {{reason}}",
+	"inspector.evidenceRetryingMeta": "#{{number}} · Tentando capturar evidências novamente",
+	"inspector.review.blocked": "Bloqueada",
+	"inspector.review.evidenceBlockedTitle": "PR #{{number}} revisão bloqueada:",
+	"inspector.review.evidenceRetryingTitle": "PR #{{number}} tentando capturar evidências novamente:",
+	"inspector.review.retry": "Tentar novamente",
+	"inspector.review.retrying": "Tentando novamente",
+	"inspector.review.nextRetryAt": "Próxima tentativa: {{time}}"
 }

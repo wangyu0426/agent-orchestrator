@@ -41,6 +41,9 @@ var (
 	// ErrHarnessInstallActive means the reviewer's harness is being installed,
 	// updated or removed, so a reviewer cannot start on it now.
 	ErrHarnessInstallActive = fmt.Errorf("%w: reviewer harness is being updated", ErrConflict)
+	// ErrEvidenceBlocked means immutable review evidence capture failed with a
+	// deterministic blocker that requires an input change or manual intervention.
+	ErrEvidenceBlocked = fmt.Errorf("%w: review evidence capture blocked", ErrInvalid)
 )
 
 // HarnessUseGate keeps reviewer launches from racing a harness update. The
@@ -84,6 +87,15 @@ type Store interface {
 type AutoReviewRoundStore interface {
 	GetAutoReviewRoundBudget(ctx stdctx.Context, prURL, currentHead string, baseLimit int, source string) (domain.AutoReviewRoundBudget, error)
 	TryInsertAutomaticReviewRun(ctx stdctx.Context, run domain.ReviewRun, baseLimit int, source string) (domain.AutoReviewRoundBudget, bool, string, error)
+}
+
+// EvidenceCaptureStateStore persists failed immutable evidence capture
+// attempts per (session, PR) so deterministic blockers and transient backoff
+// survive restarts and surface in inspection APIs.
+type EvidenceCaptureStateStore interface {
+	UpsertReviewEvidenceCaptureState(ctx stdctx.Context, state domain.ReviewEvidenceCaptureState) (domain.ReviewEvidenceCaptureState, error)
+	ClearReviewEvidenceCaptureState(ctx stdctx.Context, sessionID domain.SessionID, prURL string) error
+	ListReviewEvidenceCaptureStatesBySession(ctx stdctx.Context, sessionID domain.SessionID) ([]domain.ReviewEvidenceCaptureState, error)
 }
 
 // Sessions resolves the worker session under review.
@@ -152,6 +164,7 @@ type EvidenceView struct {
 	PatchPath             string
 	BaselineWorkspacePath string
 	ScopeRoot             string
+	Gitlinks              []domain.ReviewEvidenceGitlink
 }
 
 type reviewImpactPlanner interface {
@@ -602,6 +615,13 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 	}
 
 	now := e.clock()
+	var evidenceStates []domain.ReviewEvidenceCaptureState
+	if captureStore, ok := e.store.(EvidenceCaptureStateStore); ok {
+		evidenceStates, err = captureStore.ListReviewEvidenceCaptureStatesBySession(ctx, workerID)
+		if err != nil {
+			return TriggerResult{}, err
+		}
+	}
 	reviewRow, err = e.upsertReview(ctx, worker, harness, reviewRow.ReviewerHandleID, reviewRow.AgentSessionID, reviewRow.ReviewerLaunchID, domain.ActivityActive, now)
 	if err != nil {
 		return TriggerResult{}, err
@@ -615,6 +635,7 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 	var pendingSupersedes []staleSupersede
 	var restarted []domain.ReviewRun
 	autoRoundLimitReason := ""
+	evidenceSkipReason := ""
 	batchID := ""
 	for _, reviewState := range reviews {
 		// A PR that is already up to date has nothing due — unless the caller asked
@@ -626,6 +647,17 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 		if source == domain.ReviewTriggerAuto && (autoReviewHeadBlocked(runs, reviewState.PRURL, reviewState.TargetSHA, harness, now, opts.DeduplicateAcrossHarnesses) ||
 			(opts.DeduplicateAcrossHarnesses && crossHarnessHeadCovered(runs, reviewState.PRURL, reviewState.TargetSHA))) {
 			continue
+		}
+		pr, foundPR := pullRequestForReviewState(prs, reviewState.PRURL)
+		if source == domain.ReviewTriggerAuto && reviewState.Status == ReviewStateNeedsReview && foundPR {
+			if state, ok := matchingEvidenceCaptureState(evidenceStates, pr); ok {
+				if blocked, skipReason, _ := domain.IsAutoReviewEvidenceCaptureBlocked(state, pr, now); blocked {
+					if evidenceSkipReason == "" || skipReason == "evidence_capture_retry_backoff" {
+						evidenceSkipReason = skipReason
+					}
+					continue
+				}
+			}
 		}
 		switch {
 		case reviewState.Status == ReviewStateIneligible:
@@ -673,16 +705,40 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 			// trigger-time value also makes a running pass truthful in the API.
 			AutoInjectReview: worker.AutoInjectReview,
 		}
-		pr, foundPR := pullRequestForReviewState(prs, reviewState.PRURL)
 		if !foundPR {
-			err := fmt.Errorf("review evidence: tracked pull request %s is unavailable", reviewState.PRURL)
+			err := deterministicEvidenceError("pr_unavailable", "review evidence: tracked pull request %s is unavailable", reviewState.PRURL)
 			failErr := e.failRunningRestoredRuns(ctx, append(append([]domain.ReviewRun{}, restarted...), created...), err.Error())
 			return TriggerResult{}, errors.Join(err, failErr)
 		}
 		evidencePlan, evidenceErr := e.captureReviewEvidence(ctx, worker, pr, run.ID, run.PRURL)
 		if evidenceErr != nil {
+			classification, reasonCode, reasonMsg := ClassifyEvidenceCaptureError(evidenceErr)
+			if captureStore, ok := e.store.(EvidenceCaptureStateStore); ok && !errors.Is(ctx.Err(), stdctx.Canceled) {
+				if _, upsertErr := captureStore.UpsertReviewEvidenceCaptureState(ctx, domain.ReviewEvidenceCaptureState{
+					SessionID:      workerID,
+					PRURL:          pr.URL,
+					TargetSHA:      pr.HeadSHA,
+					BaseSHA:        pr.BaseSHA,
+					Classification: classification,
+					ReasonCode:     reasonCode,
+					Reason:         reasonMsg,
+					LastFailedAt:   now,
+					UpdatedAt:      now,
+				}); upsertErr != nil {
+					evidenceErr = errors.Join(evidenceErr, upsertErr)
+				}
+			}
+			if classification == domain.EvidenceCaptureDeterministic && !errors.Is(evidenceErr, ErrEvidenceBlocked) {
+				evidenceErr = fmt.Errorf("%w: %w", ErrEvidenceBlocked, evidenceErr)
+			}
 			failErr := e.failRunningRestoredRuns(ctx, append(append([]domain.ReviewRun{}, restarted...), created...), evidenceErr.Error())
 			return TriggerResult{}, errors.Join(evidenceErr, failErr)
+		}
+		if captureStore, ok := e.store.(EvidenceCaptureStateStore); ok {
+			if clearErr := captureStore.ClearReviewEvidenceCaptureState(ctx, workerID, pr.URL); clearErr != nil {
+				failErr := e.failRunningRestoredRuns(ctx, append(append([]domain.ReviewRun{}, restarted...), created...), clearErr.Error())
+				return TriggerResult{}, errors.Join(clearErr, failErr)
+			}
 		}
 		run.EvidencePlan = &evidencePlan
 		if source != domain.ReviewTriggerAuto {
@@ -892,6 +948,10 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 		}
 		if autoRoundLimitReason != "" {
 			return TriggerResult{SkipReason: autoRoundLimitReason, Reviews: reviews, Runs: runs, ReviewerSurface: reviewerSurface(reviewRow)}, nil
+		}
+		if evidenceSkipReason != "" {
+			attachEvidenceCaptureStates(reviews, prs, evidenceStates)
+			return TriggerResult{SkipReason: evidenceSkipReason, Reviews: reviews, Runs: runs, ReviewerSurface: reviewerSurface(reviewRow)}, nil
 		}
 		if opts.RejectReviewedHead || (opts.Rerun && source == domain.ReviewTriggerAgent) {
 			return TriggerResult{}, nothingToReviewError(reviews, runs, harness, opts.Rerun, noOpenPR)
@@ -1828,17 +1888,17 @@ func pullRequestForReviewState(prs []domain.PullRequest, prURL string) (domain.P
 
 func (e *Engine) captureReviewEvidence(ctx stdctx.Context, worker domain.SessionRecord, pr domain.PullRequest, runID, runPRURL string) (domain.ReviewEvidencePlan, error) {
 	if e.evidence == nil {
-		return domain.ReviewEvidencePlan{}, errors.New("review evidence store is unavailable; refusing to launch an unpinned review")
+		return domain.ReviewEvidencePlan{}, deterministicEvidenceError("evidence_store_unavailable", "review evidence store is unavailable; refusing to launch an unpinned review")
 	}
 	if e.projects == nil {
-		return domain.ReviewEvidencePlan{}, errors.New("review evidence project resolver is unavailable")
+		return domain.ReviewEvidencePlan{}, deterministicEvidenceError("project_resolver_unavailable", "review evidence project resolver is unavailable")
 	}
 	project, found, err := e.projects.GetProject(ctx, string(worker.ProjectID))
 	if err != nil {
-		return domain.ReviewEvidencePlan{}, fmt.Errorf("resolve review repository: %w", err)
+		return domain.ReviewEvidencePlan{}, transientEvidenceError("project_lookup_failed", err, "resolve review repository: %v", err)
 	}
 	if !found {
-		return domain.ReviewEvidencePlan{}, fmt.Errorf("review evidence: project %s is unavailable", worker.ProjectID)
+		return domain.ReviewEvidencePlan{}, deterministicEvidenceError("project_unavailable", "review evidence: project %s is unavailable", worker.ProjectID)
 	}
 	originURL := project.Config.CanonicalRepoURL
 	if originURL == "" {
@@ -1848,7 +1908,7 @@ func (e *Engine) captureReviewEvidence(ctx stdctx.Context, worker domain.Session
 	if e.workspaceRepos != nil {
 		children, err := e.workspaceRepos.ListWorkspaceRepos(ctx, string(worker.ProjectID))
 		if err != nil {
-			return domain.ReviewEvidencePlan{}, fmt.Errorf("resolve child review repositories: %w", err)
+			return domain.ReviewEvidencePlan{}, transientEvidenceError("workspace_repos_lookup_failed", err, "resolve child review repositories: %v", err)
 		}
 		for _, child := range children {
 			if child.GitStatus == domain.GitStatusNeedsInit {
@@ -1869,7 +1929,7 @@ func (e *Engine) captureReviewEvidence(ctx stdctx.Context, worker domain.Session
 		}
 	}
 	if canonicalPRURL == "" {
-		return domain.ReviewEvidencePlan{}, fmt.Errorf("review evidence: tracked pull request %s has no canonical provider URL", prURL)
+		return domain.ReviewEvidencePlan{}, deterministicEvidenceError("invalid_pr_identity", "review evidence: tracked pull request %s has no canonical provider URL", prURL)
 	}
 	request := EvidenceRequest{
 		RunID: runID, RunPRURL: runPRURL, PRURL: canonicalPRURL, WorkspaceRoot: worker.Metadata.WorkspacePath,
@@ -1881,7 +1941,7 @@ func (e *Engine) captureReviewEvidence(ctx stdctx.Context, worker domain.Session
 		return domain.ReviewEvidencePlan{}, fmt.Errorf("capture immutable evidence for %s: %w", prURL, err)
 	}
 	if !plan.MatchesRun(domain.ReviewRun{ID: runID, PRURL: request.RunPRURL, TargetSHA: pr.HeadSHA}) {
-		return domain.ReviewEvidencePlan{}, fmt.Errorf("review evidence: capture returned an incomplete or mismatched plan for run %s", runID)
+		return domain.ReviewEvidencePlan{}, deterministicEvidenceError("evidence_plan_mismatch", "review evidence: capture returned an incomplete or mismatched plan for run %s", runID)
 	}
 	return plan, nil
 }
@@ -1906,6 +1966,7 @@ func (e *Engine) reviewQueue(ctx stdctx.Context, runs []domain.ReviewRun) ([]por
 		if err != nil {
 			return nil, fmt.Errorf("resolve immutable evidence for run %s: %w", run.ID, err)
 		}
+		var viewGitlinks = view.Gitlinks
 		if run.ReviewPlan != nil && run.ReviewPlan.Mode == domain.ReviewPlanModeIncremental {
 			if run.ReviewPlan.Impact == nil {
 				return nil, fmt.Errorf("review impact scope: incremental run %s has no persisted impact plan", run.ID)
@@ -1958,6 +2019,7 @@ func (e *Engine) reviewQueue(ctx stdctx.Context, runs []domain.ReviewRun) ([]por
 			Evidence:   plan, AssessmentContext: assessmentContext,
 			AvailableReceipts: availableReceipts,
 			SnapshotPath:      view.WorkspacePath, PatchPath: view.PatchPath, BaselineSnapshotPath: view.BaselineWorkspacePath,
+			Gitlinks:          viewGitlinks,
 		})
 	}
 	return queue, nil
@@ -2304,15 +2366,53 @@ func (e *Engine) listLocked(ctx stdctx.Context, workerID domain.SessionID, selec
 	if err != nil {
 		return SessionReviews{}, err
 	}
+	reviews := Plan(prs, runs)
+	if captureStore, ok := e.store.(EvidenceCaptureStateStore); ok {
+		states, err := captureStore.ListReviewEvidenceCaptureStatesBySession(ctx, workerID)
+		if err != nil {
+			return SessionReviews{}, err
+		}
+		attachEvidenceCaptureStates(reviews, prs, states)
+	}
 	return SessionReviews{
 		ReviewerHandleID:      legacyReviewerHandle(reviewRow),
 		ReviewerHarness:       reviewerHarness,
 		ReviewerActivityState: reviewRow.ReviewerActivityState,
 		Runs:                  runs,
-		Reviews:               Plan(prs, runs),
+		Reviews:               reviews,
 		ReviewerSurface:       reviewerSurface(reviewRow),
 		ActiveReviewers:       active,
 	}, nil
+}
+
+func matchingEvidenceCaptureState(states []domain.ReviewEvidenceCaptureState, pr domain.PullRequest) (domain.ReviewEvidenceCaptureState, bool) {
+	for _, state := range states {
+		if state.PRURL == pr.URL && pr.HeadSHA != "" && state.TargetSHA == pr.HeadSHA && state.BaseSHA == pr.BaseSHA {
+			return state, true
+		}
+	}
+	return domain.ReviewEvidenceCaptureState{}, false
+}
+
+func attachEvidenceCaptureStates(reviews []PRReviewState, prs []domain.PullRequest, states []domain.ReviewEvidenceCaptureState) {
+	if len(reviews) == 0 || len(states) == 0 {
+		return
+	}
+	for i := range reviews {
+		if reviews[i].Status == ReviewStateIneligible {
+			continue
+		}
+		pr, ok := pullRequestForReviewState(prs, reviews[i].PRURL)
+		if !ok {
+			continue
+		}
+		state, found := matchingEvidenceCaptureState(states, pr)
+		if !found {
+			continue
+		}
+		copyState := state
+		reviews[i].EvidenceCapture = &copyState
+	}
 }
 
 // reviewerRowActive reports whether a reviewer has a pane to open or a pass

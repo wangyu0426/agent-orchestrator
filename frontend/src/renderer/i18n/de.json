@@ -5007,5 +5007,13 @@
 	"shell.deleteCloudProjectTitle": "Projekt löschen",
 	"shell.deleteCloudProjectLead": "Dadurch wird {{name}} endgültig gelöscht",
 	"shell.deleteCloudProjectConfirm": "Endgültig löschen",
-	"shell.cloudProjectDeleted": "{{name}} gelöscht"
+	"shell.cloudProjectDeleted": "{{name}} gelöscht",
+	"inspector.evidenceBlockedMeta": "#{{number}} · Review blockiert: {{reason}}",
+	"inspector.evidenceRetryingMeta": "#{{number}} · Beweiserfassung wird erneut versucht",
+	"inspector.review.blocked": "Blockiert",
+	"inspector.review.evidenceBlockedTitle": "PR #{{number}} Review blockiert:",
+	"inspector.review.evidenceRetryingTitle": "PR #{{number}} Beweiserfassung wird erneut versucht:",
+	"inspector.review.retry": "Erneut versuchen",
+	"inspector.review.retrying": "Erneuter Versuch",
+	"inspector.review.nextRetryAt": "Nächster Versuch: {{time}}"
 }

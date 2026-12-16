@@ -5252,5 +5252,13 @@
 	"shell.deleteCloudProjectTitle": "Удалить проект навсегда",
 	"shell.deleteCloudProjectLead": "Проект {{name}} будет удалён навсегда",
 	"shell.deleteCloudProjectConfirm": "Удалить навсегда",
-	"shell.cloudProjectDeleted": "Проект {{name}} удалён навсегда"
+	"shell.cloudProjectDeleted": "Проект {{name}} удалён навсегда",
+	"inspector.evidenceBlockedMeta": "#{{number}} · Ревью заблокировано: {{reason}}",
+	"inspector.evidenceRetryingMeta": "#{{number}} · Повторный сбор доказательств",
+	"inspector.review.blocked": "Заблокировано",
+	"inspector.review.evidenceBlockedTitle": "PR #{{number}} ревью заблокировано:",
+	"inspector.review.evidenceRetryingTitle": "PR #{{number}} повторный сбор доказательств:",
+	"inspector.review.retry": "Повторить",
+	"inspector.review.retrying": "Повтор",
+	"inspector.review.nextRetryAt": "Следующая попытка: {{time}}"
 }

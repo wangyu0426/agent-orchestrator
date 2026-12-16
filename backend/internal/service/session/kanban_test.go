@@ -647,3 +647,54 @@ func seedKanbanTestProject(t *testing.T, st *sqlite.Store, id string) {
 		t.Fatalf("seed project %s: %v", id, err)
 	}
 }
+
+func TestKanbanDerivesReviewBlockedAndRetryingFromEvidenceCaptureState(t *testing.T) {
+	ctx := context.Background()
+	st := newSQLiteKanbanTestStore(t)
+	seedKanbanTestProject(t, st, "mer")
+	now := time.Now().UTC().Truncate(time.Second)
+	rec, err := st.CreateSession(ctx, domain.SessionRecord{
+		ProjectID: "mer", Kind: domain.KindWorker, Harness: domain.HarnessClaudeCode,
+		AutoReviewEnabled: true, Activity: domain.Activity{State: domain.ActivityIdle, LastActivityAt: now.Add(-2 * time.Minute)},
+		CreatedAt: now, UpdatedAt: now,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.WriteSCMObservation(ctx, domain.PullRequest{
+		URL: "pr/1", SessionID: rec.ID, Number: 1, HeadSHA: "head1", BaseSHA: "base1", UpdatedAt: now, ObservedAt: now,
+	}, nil, nil, nil, nil, ports.ReviewWritePreserve); err != nil {
+		t.Fatal(err)
+	}
+
+	svc := &Service{store: st}
+	if _, err := st.UpsertReviewEvidenceCaptureState(ctx, domain.ReviewEvidenceCaptureState{
+		SessionID: rec.ID, PRURL: "pr/1", TargetSHA: "head1", BaseSHA: "base1",
+		Classification: domain.EvidenceCaptureTransient, ReasonCode: "capture_error",
+		Reason: "transient git lock", Blocked: false, LastFailedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := svc.Get(ctx, rec.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.DisplayStatus != contract.DisplayRetryingReview {
+		t.Fatalf("transient capture DisplayStatus = %q, want %q", got.DisplayStatus, contract.DisplayRetryingReview)
+	}
+
+	if _, err := st.UpsertReviewEvidenceCaptureState(ctx, domain.ReviewEvidenceCaptureState{
+		SessionID: rec.ID, PRURL: "pr/1", TargetSHA: "head1", BaseSHA: "base1",
+		Classification: domain.EvidenceCaptureDeterministic, ReasonCode: "gitlink_changed",
+		Reason: "git submodule changed", Blocked: true, LastFailedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got, err = svc.Get(ctx, rec.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.DisplayStatus != contract.DisplayReviewFailed {
+		t.Fatalf("deterministic block DisplayStatus = %q, want %q", got.DisplayStatus, contract.DisplayReviewFailed)
+	}
+}

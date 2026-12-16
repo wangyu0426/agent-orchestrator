@@ -102,6 +102,9 @@ func SelectReviewPlan(in PlanSelectionInput) domain.ReviewPlan {
 	if in.Evidence.MergeBaseSHA != baseline.EvidencePlan.MergeBaseSHA {
 		return fallback("merge_base_changed")
 	}
+	if in.Evidence.GitlinksSHA256 != baseline.EvidencePlan.GitlinksSHA256 {
+		return fallback("gitlinks_changed")
+	}
 	if in.MissingObjects {
 		return fallback("missing_objects")
 	}
@@ -145,7 +148,8 @@ func incrementalBaselineCandidate(current, baseline domain.ReviewRun, policyHash
 	}
 	return sameCanonicalReviewPlanPR(current.EvidencePlan, baseline.EvidencePlan) &&
 		strings.EqualFold(current.EvidencePlan.HeadRepository, baseline.EvidencePlan.HeadRepository) &&
-		strings.EqualFold(current.EvidencePlan.WorkspaceRepositoryPath, baseline.EvidencePlan.WorkspaceRepositoryPath)
+		strings.EqualFold(current.EvidencePlan.WorkspaceRepositoryPath, baseline.EvidencePlan.WorkspaceRepositoryPath) &&
+		current.EvidencePlan.GitlinksSHA256 == baseline.EvidencePlan.GitlinksSHA256
 }
 
 func reviewPlanMatchesEvidence(plan domain.ReviewPlan, evidence domain.ReviewEvidencePlan) bool {

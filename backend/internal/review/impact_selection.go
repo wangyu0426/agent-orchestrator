@@ -622,7 +622,7 @@ func isCrossCuttingImpactPath(file string) bool {
 	lower := strings.ToLower(filepath.ToSlash(file))
 	base := filepath.Base(lower)
 	path := "/" + strings.Trim(lower, "/") + "/"
-	return base == "go.mod" || base == "go.sum" || base == "go.work" || base == "agents.md" ||
+	return base == "go.mod" || base == "go.sum" || base == "go.work" || base == "agents.md" || base == ".gitmodules" ||
 		strings.HasPrefix(lower, ".github/") || strings.Contains(path, "/migrations/") ||
 		strings.Contains(path, "/schema/") || strings.Contains(lower, "openapi") ||
 		strings.Contains(path, "/reviewcontract/") || strings.Contains(path, "/policy/") ||

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 	"github.com/aoagents/agent-orchestrator/backend/internal/reviewcontract"
 )
 
@@ -1205,5 +1206,116 @@ func TestInsertReviewRunAllowsRerunAfterApproval(t *testing.T) {
 	runs, err := s.ListReviewRunsBySession(ctx, rec.ID)
 	if err != nil || len(runs) != 2 || runs[0].Verdict != domain.VerdictApproved || runs[1].Verdict != domain.VerdictApproved {
 		t.Fatalf("approval history = %+v, %v", runs, err)
+	}
+}
+
+func TestReviewEvidenceCaptureStateLifecycleAndCurrentHeadMerge(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	seedProject(t, s, "mer")
+	rec, err := s.CreateSession(ctx, sampleRecord("mer"))
+	if err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+	now := time.Date(2026, 8, 5, 12, 0, 0, 0, time.UTC)
+	prURL := "https://github.com/o/r/pull/10"
+	if err := s.WriteSCMObservation(ctx, domain.PullRequest{
+		URL: prURL, SessionID: rec.ID, Number: 10, HeadSHA: "sha1", BaseSHA: "base1", UpdatedAt: now, ObservedAt: now,
+	}, nil, nil, nil, nil, ports.ReviewWritePreserve); err != nil {
+		t.Fatalf("write PR observation: %v", err)
+	}
+
+	nextRetry := now.Add(30 * time.Second)
+	saved, err := s.UpsertReviewEvidenceCaptureState(ctx, domain.ReviewEvidenceCaptureState{
+		SessionID:      rec.ID,
+		PRURL:          prURL,
+		TargetSHA:      "sha1",
+		BaseSHA:        "base1",
+		Classification: domain.EvidenceCaptureTransient,
+		ReasonCode:     "capture_error",
+		Reason:         "transient git failure",
+		Blocked:        false,
+		LastFailedAt:   now,
+		NextRetryAt:    &nextRetry,
+		UpdatedAt:      now,
+	})
+	if err != nil {
+		t.Fatalf("first UpsertReviewEvidenceCaptureState: %v", err)
+	}
+	if saved.AttemptCount != 1 || saved.Blocked {
+		t.Fatalf("first upsert = %+v, want attempt=1 blocked=false", saved)
+	}
+
+	// Second transient failure on the same target/base increments attemptCount.
+	saved, err = s.UpsertReviewEvidenceCaptureState(ctx, domain.ReviewEvidenceCaptureState{
+		SessionID:      rec.ID,
+		PRURL:          prURL,
+		TargetSHA:      "sha1",
+		BaseSHA:        "base1",
+		Classification: domain.EvidenceCaptureTransient,
+		ReasonCode:     "capture_error",
+		Reason:         "transient git failure",
+		LastFailedAt:   now.Add(30 * time.Second),
+		UpdatedAt:      now.Add(30 * time.Second),
+	})
+	if err != nil {
+		t.Fatalf("second transient UpsertReviewEvidenceCaptureState: %v", err)
+	}
+	if saved.AttemptCount != 2 || saved.Blocked || saved.NextRetryAt == nil {
+		t.Fatalf("second transient upsert = %+v, want attempt=2 blocked=false non-nil nextRetryAt", saved)
+	}
+
+	// Deterministic failure blocks immediately with nextRetryAt cleared.
+	saved, err = s.UpsertReviewEvidenceCaptureState(ctx, domain.ReviewEvidenceCaptureState{
+		SessionID:      rec.ID,
+		PRURL:          prURL,
+		TargetSHA:      "sha1",
+		BaseSHA:        "base1",
+		Classification: domain.EvidenceCaptureDeterministic,
+		ReasonCode:     "gitlink_changed",
+		Reason:         "git submodule changed",
+		LastFailedAt:   now.Add(time.Minute),
+		UpdatedAt:      now.Add(time.Minute),
+	})
+	if err != nil {
+		t.Fatalf("deterministic UpsertReviewEvidenceCaptureState: %v", err)
+	}
+	if saved.AttemptCount != 1 || !saved.Blocked || saved.NextRetryAt != nil {
+		t.Fatalf("deterministic upsert = %+v, want attempt=1 blocked=true nextRetryAt=nil", saved)
+	}
+
+	// ListCurrentHeadReviewRunsForSession & batched sibling synthesize EvidenceCaptureFailed/Blocked for matching head.
+	perSession, err := s.ListCurrentHeadReviewRunsForSession(ctx, rec.ID)
+	if err != nil {
+		t.Fatalf("ListCurrentHeadReviewRunsForSession: %v", err)
+	}
+	if len(perSession) != 1 || !perSession[0].EvidenceCaptureFailed || !perSession[0].EvidenceCaptureBlocked || perSession[0].PRURL != prURL {
+		t.Fatalf("current head runs = %+v, want synthesized blocked capture state", perSession)
+	}
+	batched, err := s.ListCurrentHeadReviewRunsForSessions(ctx, []domain.SessionID{rec.ID})
+	if err != nil {
+		t.Fatalf("ListCurrentHeadReviewRunsForSessions: %v", err)
+	}
+	if got := batched[rec.ID]; len(got) != 1 || !got[0].EvidenceCaptureFailed || !got[0].EvidenceCaptureBlocked {
+		t.Fatalf("batched current head runs = %+v", got)
+	}
+
+	// Moving PR HeadSHA invalidates the stale capture state for current head derivation.
+	if err := s.WriteSCMObservation(ctx, domain.PullRequest{
+		URL: prURL, SessionID: rec.ID, Number: 10, HeadSHA: "sha2", BaseSHA: "base1", UpdatedAt: now, ObservedAt: now,
+	}, nil, nil, nil, nil, ports.ReviewWritePreserve); err != nil {
+		t.Fatalf("advance PR head: %v", err)
+	}
+	perSession, err = s.ListCurrentHeadReviewRunsForSession(ctx, rec.ID)
+	if err != nil || len(perSession) != 0 {
+		t.Fatalf("stale sha1 capture state leaked onto sha2: %+v err=%v", perSession, err)
+	}
+
+	if err := s.ClearReviewEvidenceCaptureState(ctx, rec.ID, prURL); err != nil {
+		t.Fatalf("ClearReviewEvidenceCaptureState: %v", err)
+	}
+	states, err := s.ListReviewEvidenceCaptureStatesBySession(ctx, rec.ID)
+	if err != nil || len(states) != 0 {
+		t.Fatalf("states after clear = %+v err=%v", states, err)
 	}
 }

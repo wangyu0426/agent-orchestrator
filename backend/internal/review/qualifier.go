@@ -223,6 +223,10 @@ func QualifyFullAssessment(ctx context.Context, in FullQualificationInput) (Full
 		ok := false
 		switch ref.Kind {
 		case reviewcontract.EvidenceSourceSpan:
+			if pathTargetsGitlink(ref.Path, view.Gitlinks) {
+				reasons["gitlink_nested_content_unavailable"] = struct{}{}
+				continue
+			}
 			if ref.HeadSHA == plan.TargetSHA {
 				ok = verifyPinnedSpan(view.WorkspacePath, plan.TargetSHA, ref)
 			}
@@ -387,6 +391,7 @@ func validateQualificationIdentity(in FullQualificationInput) error {
 	if plan.BaseSHA == "" || plan.MergeBaseSHA == "" || plan.TargetSHA == "" || plan.TargetTreeSHA == "" || plan.EvidenceID == "" ||
 		!validGitObjectID(plan.BaseSHA) || !validGitObjectID(plan.MergeBaseSHA) || !validGitObjectID(plan.TargetSHA) || !validGitObjectID(plan.TargetTreeSHA) ||
 		!validGitObjectID(plan.EvidenceID) || !validGitObjectID(plan.ArchiveSHA256) || !validGitObjectID(plan.SnapshotSHA256) || !validGitObjectID(plan.PatchSHA256) ||
+		(plan.GitlinksSHA256 != "" && !validSHA256Hex(plan.GitlinksSHA256)) ||
 		!strings.EqualFold(plan.Provider, "github") {
 		return errors.New("review qualification: immutable evidence plan is incomplete")
 	}

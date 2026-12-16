@@ -366,3 +366,56 @@ ORDER BY completed_at, id;
 
 -- name: ListNativeReviewRunsForPR :many
 SELECT * FROM review_run WHERE pr_url = ? AND github_review_event != '';
+
+-- name: GetReviewEvidenceCaptureState :one
+SELECT session_id, pr_url, target_sha, base_sha, classification, reason_code, reason, attempt_count, blocked, next_retry_at, last_failed_at, updated_at
+FROM review_evidence_capture_state
+WHERE session_id = ? AND pr_url = ?;
+
+-- name: UpsertReviewEvidenceCaptureState :exec
+INSERT INTO review_evidence_capture_state (
+    session_id, pr_url, target_sha, base_sha, classification, reason_code, reason, attempt_count, blocked, next_retry_at, last_failed_at, updated_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT (session_id, pr_url) DO UPDATE SET
+    target_sha = excluded.target_sha,
+    base_sha = excluded.base_sha,
+    classification = excluded.classification,
+    reason_code = excluded.reason_code,
+    reason = excluded.reason,
+    attempt_count = excluded.attempt_count,
+    blocked = excluded.blocked,
+    next_retry_at = excluded.next_retry_at,
+    last_failed_at = excluded.last_failed_at,
+    updated_at = excluded.updated_at;
+
+-- name: ClearReviewEvidenceCaptureState :exec
+DELETE FROM review_evidence_capture_state
+WHERE session_id = ? AND pr_url = ?;
+
+-- name: ListReviewEvidenceCaptureStatesBySession :many
+SELECT session_id, pr_url, target_sha, base_sha, classification, reason_code, reason, attempt_count, blocked, next_retry_at, last_failed_at, updated_at
+FROM review_evidence_capture_state
+WHERE session_id = ?
+ORDER BY updated_at DESC, pr_url ASC;
+
+-- name: ListCurrentHeadEvidenceCaptureStatesBySession :many
+SELECT s.session_id, s.pr_url, s.target_sha, s.base_sha, s.classification, s.reason_code, s.reason, s.attempt_count, s.blocked, s.next_retry_at, s.last_failed_at, s.updated_at
+FROM review_evidence_capture_state s
+JOIN pr ON pr.url = s.pr_url
+WHERE s.session_id = ?
+  AND pr.head_sha != ''
+  AND s.target_sha = pr.head_sha
+  AND s.base_sha = pr.base_sha;
+
+-- name: ListCurrentHeadEvidenceCaptureStatesBySessions :many
+WITH wanted_session AS (
+    SELECT CAST(j.value AS TEXT) AS session_id
+    FROM json_each(?) AS j
+)
+SELECT s.session_id, s.pr_url, s.target_sha, s.base_sha, s.classification, s.reason_code, s.reason, s.attempt_count, s.blocked, s.next_retry_at, s.last_failed_at, s.updated_at
+FROM review_evidence_capture_state s
+JOIN pr ON pr.url = s.pr_url
+JOIN wanted_session ON wanted_session.session_id = s.session_id
+WHERE pr.head_sha != ''
+  AND s.target_sha = pr.head_sha
+  AND s.base_sha = pr.base_sha;

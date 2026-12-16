@@ -78,6 +78,24 @@ func (unavailableQualifierEvidence) Resolve(context.Context, domain.ReviewEviden
 	return reviewcore.EvidenceView{}, errors.New("pinned object is unavailable")
 }
 
+type gitlinkQualifierEvidence struct {
+	inner    reviewcore.EvidenceStore
+	gitlinks []domain.ReviewEvidenceGitlink
+}
+
+func (g gitlinkQualifierEvidence) Capture(ctx context.Context, req reviewcore.EvidenceRequest) (domain.ReviewEvidencePlan, error) {
+	return g.inner.Capture(ctx, req)
+}
+
+func (g gitlinkQualifierEvidence) Resolve(ctx context.Context, plan domain.ReviewEvidencePlan) (reviewcore.EvidenceView, error) {
+	view, err := g.inner.Resolve(ctx, plan)
+	if err != nil {
+		return view, err
+	}
+	view.Gitlinks = append([]domain.ReviewEvidenceGitlink(nil), g.gitlinks...)
+	return view, nil
+}
+
 type fullQualifierFixture struct {
 	service        *Service
 	store          *qualifierLedgerStore
@@ -543,6 +561,43 @@ func TestCoreQualifierReturnsExplicitHoldWhenPinnedSnapshotIsUnavailable(t *test
 	}
 	if !containsString(got.Record.HoldReasons, "pinned_evidence_unavailable") || len(got.Record.VerifiedEvidence) != 0 || len(got.Record.VerifiedCoverage) != 0 {
 		t.Fatalf("missing immutable object did not remain explicitly unqualified: %+v", got.Record)
+	}
+}
+
+func TestCoreQualifierHoldsSourceSpanTargetingUnchangedGitlink(t *testing.T) {
+	f := newFullQualifierFixture(t, false)
+	assessment := f.assessment
+	span := reviewcontract.EvidenceReference{
+		ID:            "gitlink-span",
+		Kind:          reviewcontract.EvidenceSourceSpan,
+		Role:          f.assessment.Evidence[0].Role,
+		HeadSHA:       f.run.TargetSHA,
+		Path:          "private/ao-cloud/service.go",
+		BlobSHA:       strings.Repeat("c", 40),
+		StartLine:     1,
+		EndLine:       5,
+		ContentSHA256: reviewcontract.TextDigest("claimed submodule content"),
+		SubjectSHA256: f.assessment.Evidence[0].SubjectSHA256,
+	}
+	assessment.Evidence = append(assessment.Evidence, span)
+	got, err := reviewcore.QualifyFullAssessment(context.Background(), reviewcore.FullQualificationInput{
+		Run: f.run, Authority: f.authority, Assessment: assessment, PolicyPin: f.policyPin,
+		Ledger: f.store.ledger, CurrentPR: f.currentPR,
+		Evidence: gitlinkQualifierEvidence{
+			inner: f.evidence,
+			gitlinks: []domain.ReviewEvidenceGitlink{{
+				Path: "private/ao-cloud", Mode: "160000", ObjectType: "commit",
+				OID: strings.Repeat("1", 40), ContentCaptured: false,
+				Disclosure: "opaque unchanged gitlink; nested submodule contents unavailable",
+			}},
+		},
+		Receipts: f.provider,
+	})
+	if err != nil {
+		t.Fatalf("qualify gitlink source span: %v", err)
+	}
+	if !containsString(got.Record.HoldReasons, "gitlink_nested_content_unavailable") || containsEvidenceQualification(got.Record.VerifiedEvidence, "gitlink-span") {
+		t.Fatalf("gitlink source span was not held with gitlink_nested_content_unavailable: %+v", got.Record)
 	}
 }
 

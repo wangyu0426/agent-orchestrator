@@ -3787,3 +3787,136 @@ func TestFailedReviewLaunchKeepsArchivedReviewerHidden(t *testing.T) {
 		})
 	}
 }
+
+func TestTriggerEvidenceCapturePersistenceBackoffAndRecovery(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 8, 5, 12, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+
+	worker := liveWorker()
+	worker.ProjectID = "mer"
+	worker.AutoReviewEnabled = true
+
+	t.Run("deterministic block skips auto hot-loop, consumes no rounds, and clears on new commit", func(t *testing.T) {
+		store := newSQLiteReviewStore(t)
+		seedReviewWorker(t, store, worker)
+		prs := &fakePRs{prs: []domain.PullRequest{{
+			URL: "https://github.com/o/r/pull/1", SessionID: worker.ID, Number: 1,
+			Provider: "github", Host: "github.com", Repo: "o/r", HeadRepo: "o/r",
+			HeadSHA: "sha1", BaseSHA: "base1",
+		}}}
+		if err := store.WriteSCMObservation(ctx, prs.prs[0], nil, nil, nil, nil, ports.ReviewWritePreserve); err != nil {
+			t.Fatal(err)
+		}
+		evidence := &fakeReviewEvidence{
+			captureErr: &EvidenceCaptureError{
+				Classification: domain.EvidenceCaptureDeterministic,
+				Code:           "gitlink_changed",
+				Message:        "git submodule \"private/ao-cloud\" changed without verifiable nested content",
+			},
+		}
+		launcher := &fakeLauncher{}
+		engine := New(Deps{
+			Store: store, Sessions: fakeSessions{rec: worker, ok: true}, PRs: prs,
+			Projects: fakeProjects{}, Evidence: evidence, Launcher: launcher, Clock: clock,
+		})
+
+		_, err := engine.TriggerWithOptions(ctx, worker.ID, TriggerOptions{Source: domain.ReviewTriggerAuto})
+		if !errors.Is(err, ErrEvidenceBlocked) {
+			t.Fatalf("first auto TriggerWithOptions = %v, want ErrEvidenceBlocked", err)
+		}
+		if len(evidence.captures) != 1 || launcher.spawnCount != 0 {
+			t.Fatalf("expected 1 capture attempt and 0 launches, got captures=%d spawns=%d", len(evidence.captures), launcher.spawnCount)
+		}
+
+		// Subsequent auto-triggers for the same pinned head/base must NOT re-capture or spawn.
+		res, err := engine.TriggerWithOptions(ctx, worker.ID, TriggerOptions{Source: domain.ReviewTriggerAuto})
+		if err != nil {
+			t.Fatalf("second auto TriggerWithOptions err = %v", err)
+		}
+		if res.Created || res.SkipReason != "evidence_capture_blocked" || len(evidence.captures) != 1 {
+			t.Fatalf("second auto TriggerWithOptions = %+v captures=%d, want skip without recapture", res, len(evidence.captures))
+		}
+		if runs, err := store.ListReviewRunsBySession(ctx, worker.ID); err != nil || len(runs) != 0 {
+			t.Fatalf("unexpected review runs on evidence block: %+v err=%v", runs, err)
+		}
+
+		// List surfaces the blocked evidenceCapture state on the open PR.
+		listed, err := engine.List(ctx, worker.ID)
+		if err != nil || len(listed.Reviews) != 1 || listed.Reviews[0].EvidenceCapture == nil ||
+			!listed.Reviews[0].EvidenceCapture.Blocked || listed.Reviews[0].EvidenceCapture.ReasonCode != "gitlink_changed" {
+			t.Fatalf("List() reviews = %+v err=%v, want blocked evidenceCapture", listed.Reviews, err)
+		}
+
+		// Advancing HEAD with valid evidence clears the block and launches review.
+		prs.prs[0].HeadSHA = "sha2"
+		if err := store.WriteSCMObservation(ctx, prs.prs[0], nil, nil, nil, nil, ports.ReviewWritePreserve); err != nil {
+			t.Fatal(err)
+		}
+		evidence.captureErr = nil
+		res, err = engine.TriggerWithOptions(ctx, worker.ID, TriggerOptions{Source: domain.ReviewTriggerAuto})
+		if err != nil || !res.Created || launcher.spawnCount != 1 {
+			t.Fatalf("recovery trigger on sha2 = %+v err=%v spawns=%d", res, err, launcher.spawnCount)
+		}
+		if states, err := store.ListReviewEvidenceCaptureStatesBySession(ctx, worker.ID); err != nil || len(states) != 0 {
+			t.Fatalf("capture block was not cleared after recovery: %+v err=%v", states, err)
+		}
+	})
+
+	t.Run("transient failure enforces backoff, escalates after max retries, and allows manual retry", func(t *testing.T) {
+		store := newSQLiteReviewStore(t)
+		seedReviewWorker(t, store, worker)
+		prs := &fakePRs{prs: []domain.PullRequest{{
+			URL: "https://github.com/o/r/pull/1", SessionID: worker.ID, Number: 1,
+			Provider: "github", Host: "github.com", Repo: "o/r", HeadRepo: "o/r",
+			HeadSHA: "sha1", BaseSHA: "base1",
+		}}}
+		if err := store.WriteSCMObservation(ctx, prs.prs[0], nil, nil, nil, nil, ports.ReviewWritePreserve); err != nil {
+			t.Fatal(err)
+		}
+		evidence := &fakeReviewEvidence{
+			captureErr: errors.New("temporary git object lock failure"),
+		}
+		launcher := &fakeLauncher{}
+		engine := New(Deps{
+			Store: store, Sessions: fakeSessions{rec: worker, ok: true}, PRs: prs,
+			Projects: fakeProjects{}, Evidence: evidence, Launcher: launcher, Clock: clock,
+		})
+
+		// First attempt fails transiently -> recorded with NextRetryAt > now.
+		_, err := engine.TriggerWithOptions(ctx, worker.ID, TriggerOptions{Source: domain.ReviewTriggerAuto})
+		if err == nil || errors.Is(err, ErrEvidenceBlocked) {
+			t.Fatalf("transient auto trigger err = %v, want non-blocked failure", err)
+		}
+		states, err := store.ListReviewEvidenceCaptureStatesBySession(ctx, worker.ID)
+		if err != nil || len(states) != 1 || states[0].Blocked || states[0].AttemptCount != 1 || states[0].NextRetryAt == nil {
+			t.Fatalf("transient state after attempt 1 = %+v err=%v", states, err)
+		}
+
+		// Immediate retry before backoff skips capture.
+		res, err := engine.TriggerWithOptions(ctx, worker.ID, TriggerOptions{Source: domain.ReviewTriggerAuto})
+		if err != nil || res.SkipReason != "evidence_capture_retry_backoff" || len(evidence.captures) != 1 {
+			t.Fatalf("trigger during backoff = %+v err=%v captures=%d", res, err, len(evidence.captures))
+		}
+
+		// Exhaust remaining transient retries until Blocked flips true.
+		for i := 0; i < domain.AutoReviewEvidenceRetryLimit; i++ {
+			now = now.Add(time.Hour)
+			_, _ = engine.TriggerWithOptions(ctx, worker.ID, TriggerOptions{Source: domain.ReviewTriggerAuto})
+		}
+		states, err = store.ListReviewEvidenceCaptureStatesBySession(ctx, worker.ID)
+		if err != nil || len(states) != 1 || !states[0].Blocked {
+			t.Fatalf("expected Blocked=true after retry exhaustion, got %+v err=%v", states, err)
+		}
+
+		// Manual trigger can still retry explicitly and recover once evidence capture succeeds.
+		evidence.captureErr = nil
+		res, err = engine.TriggerWithOptions(ctx, worker.ID, TriggerOptions{Source: domain.ReviewTriggerManual})
+		if err != nil || !res.Created || launcher.spawnCount != 1 {
+			t.Fatalf("manual recovery trigger = %+v err=%v spawns=%d", res, err, launcher.spawnCount)
+		}
+		if states, err := store.ListReviewEvidenceCaptureStatesBySession(ctx, worker.ID); err != nil || len(states) != 0 {
+			t.Fatalf("manual recovery did not clear capture state: %+v err=%v", states, err)
+		}
+	})
+}
