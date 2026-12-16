@@ -3,10 +3,11 @@
 Manage Orchestrator's native code reviewer for a worker's PR.
 
 Orchestrator's reviewer is an isolated reviewer agent for implementation PRs owned by a
-worker. To review that worker's PR, use `ao review trigger`. Inside a worker,
-the review commands default to the calling session (`AO_SESSION_ID`), so
-`ao review trigger` reviews your own implementation PR. An orchestrator passes
-the implementation worker's session id.
+worker. A human operator can request a review with `ao review trigger` from a
+local operator shell. Agent-originated trigger attempts are rejected; unattended
+reviews are dispatched by the daemon under the existing automatic-review policy.
+Outside an agent session, the command defaults to the calling session when
+`AO_SESSION_ID` is present. An operator can pass a worker session id explicitly.
 
 For a requested review of someone else's PR, spawn a normal worker for that
 review alone with `ao spawn --claim-pr <pr-ref> --no-takeover --review`.
@@ -30,7 +31,8 @@ does not authorize merging.
 ao review <subcommand> [args] [flags]
 ```
 
-The review loop can be inspected, submitted, cancelled, or triggered again.
+The review loop can be inspected, submitted, cancelled, or explicitly retriggered
+by a human operator.
 
 ## Subcommands
 
@@ -207,20 +209,22 @@ pass `--pr <url>`.
 A head that is already being reviewed, or already has a review, is not reviewed
 again: the command exits 1 with `REVIEW_ALREADY_RUNNING` or
 `REVIEW_HEAD_ALREADY_REVIEWED` and says what to do. Push new commits, or pass
-`--rerun`. The trigger re-reads the PR from the provider first; if you
-just pushed and it still says already reviewed, wait a few seconds and retry. The same reviewer agent never runs twice on one head at the same time.
+`--rerun` for a deliberate human second opinion. The trigger re-reads the PR
+from the provider first. The same reviewer agent never runs twice on one head
+at the same time.
 
-By default the command turns on the worker session's review auto-inject. The
+By default a successful human request turns on the worker session's review auto-inject. The
 reviewer posts an inline GitHub comment for each change it requires, and Orchestrator
 forwards those comments to the worker like any other review comments. An
-approval adds no comments, so check the verdict with `ao review ls`. If a run
-shows `failed` or `cancelled`, trigger again; nothing else reports it.
+approval adds no comments, so check the verdict with `ao review ls`. Failed or
+cancelled automatic runs are retried by the daemon under the existing policy;
+workers do not trigger retries.
 
 **Examples:**
 
 ```bash
-# Inside a worker: request a review of this session's PR once it is ready
-ao review trigger
+# Human operator shell: request a review for a worker's PR
+ao review trigger mer-3
 ```
 
 ```bash

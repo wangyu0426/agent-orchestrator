@@ -4530,21 +4530,21 @@ func capabilityNames(caps ports.ChatCapabilities) []string {
 	return names
 }
 
-// TriggerReviewRequest is the optional body of the review trigger route. An
-// empty harness keeps the project's configured reviewer; setting one overrides
-// it for this pass only, without editing project config, so one session's choice
-// cannot change what another session in the project runs.
+// TriggerReviewRequest is the optional body of the review trigger route. The
+// shared HTTP middleware records the AO CLI caller session; the body cannot set
+// trigger source. An empty harness keeps the project's configured reviewer;
+// setting one overrides it for this pass only, without editing project config,
+// so one session's choice cannot change what another session in the project
+// runs.
 type TriggerReviewRequest struct {
 	Harness       domain.ReviewerHarness       `json:"harness,omitempty" enum:"claude-code,codex,copilot,cursor,kilocode,opencode,opencode-v2,kiro,pi,agy,devin,droid,kimi,kimchi,muse,amp,aider,grok,crush,auggie,cline,autohand"`
 	AgentConfig   domain.AgentConfig           `json:"agentConfig,omitempty"`
 	InterfaceMode domain.ReviewerInterfaceMode `json:"interfaceMode,omitempty" enum:"chat,tui"`
 	PRURL         string                       `json:"prUrl,omitempty" description:"Restrict the pass to this pull request, attaching it to the session first if AO does not track it yet (never from another active session). Omit to review every eligible PR on the session."`
-	// Source labels who asked for the pass. Omitted means a person (manual).
-	Source string `json:"source,omitempty" enum:"manual,agent" description:"Who requested the pass: manual (a person, the default) or agent (an AO session through the CLI)."`
 	// RejectReviewedHead is the CLI's same-commit policy. Omitting it keeps the
 	// reuse behavior the desktop app relies on.
 	RejectReviewedHead bool `json:"rejectReviewedHead,omitempty" description:"Return 409 instead of reusing when every open PR head is already being reviewed or already has a review."`
-	Rerun              bool `json:"rerun,omitempty" description:"Start a fresh pass for already-reviewed current heads; a different reviewer may run alongside one that is still running. A person's rerun reuses an active pass from the same reviewer; an agent's rerun returns 409 REVIEW_ALREADY_RUNNING instead."`
+	Rerun              bool `json:"rerun,omitempty" description:"Start a fresh pass for already-reviewed current heads; a different reviewer may run alongside one that is still running. A human's rerun reuses an active pass from the same reviewer; managed agent requests are rejected."`
 	EnableAutoInject   bool `json:"enableAutoInject,omitempty" description:"Turn on the worker session's review auto-inject once a pass has started, so the reviewer's PR review comments reach the worker."`
 }
 

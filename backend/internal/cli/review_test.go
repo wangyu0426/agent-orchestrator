@@ -24,6 +24,7 @@ type reviewCapture struct {
 	rawQuery      string
 	body          string
 	authorization string
+	caller        string
 }
 
 func reviewServer(t *testing.T, status int, respBody string) (*httptest.Server, *reviewCapture) {
@@ -45,6 +46,7 @@ func reviewServer(t *testing.T, status int, respBody string) (*httptest.Server, 
 			capture.rawQuery = r.URL.RawQuery
 			capture.body = string(body)
 			capture.authorization = r.Header.Get("Authorization")
+			capture.caller = r.Header.Get("X-AO-Caller-Session")
 		}
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(status)
@@ -847,7 +849,7 @@ func TestReviewBudgetRejectsManagedWorkerBeforeDaemonRequest(t *testing.T) {
 	}
 }
 
-func TestReviewTriggerDefaultsToCallingSessionAsAgent(t *testing.T) {
+func TestReviewTriggerIdentifiesCallingSessionOutsideTheRequestBody(t *testing.T) {
 	cfg := setReviewEnv(t)
 	t.Setenv("AO_SESSION_ID", "mer-9")
 	srv, capture := reviewServer(t, http.StatusCreated, `{"created":true,"autoInjectEnabled":true,"reviews":[{"prUrl":"https://github.com/acme/app/pull/4","prNumber":4,"status":"running","latestRun":{"id":"run-4","harness":"codex","prUrl":"https://github.com/acme/app/pull/4","targetSha":"0123456789abcdef","status":"running"}}]}`)
@@ -864,8 +866,11 @@ func TestReviewTriggerDefaultsToCallingSessionAsAgent(t *testing.T) {
 	if err := json.Unmarshal([]byte(capture.body), &body); err != nil {
 		t.Fatalf("decode body %q: %v", capture.body, err)
 	}
-	if body["source"] != "agent" || body["rejectReviewedHead"] != true || body["enableAutoInject"] != true {
-		t.Fatalf("body = %v, want source=agent, rejectReviewedHead and enableAutoInject", body)
+	if body["rejectReviewedHead"] != true || body["enableAutoInject"] != true {
+		t.Fatalf("body = %v, want rejectReviewedHead and enableAutoInject", body)
+	}
+	if _, ok := body["source"]; ok || capture.caller != "mer-9" {
+		t.Fatalf("request body/source = %v caller=%q, want no caller-supplied source and caller session mer-9", body, capture.caller)
 	}
 	if _, ok := body["rerun"]; ok {
 		t.Fatalf("body = %v, want no rerun by default", body)
@@ -874,6 +879,22 @@ func TestReviewTriggerDefaultsToCallingSessionAsAgent(t *testing.T) {
 		if !strings.Contains(out, want) {
 			t.Fatalf("stdout = %q, want %q", out, want)
 		}
+	}
+}
+
+func TestReviewTriggerFromUserOpenedSessionTerminalDoesNotIdentifyAsAgent(t *testing.T) {
+	cfg := setReviewEnv(t)
+	t.Setenv("AO_SESSION_ID", "mer-9")
+	t.Setenv("AO_SHELL_TERMINAL", "1")
+	srv, capture := reviewServer(t, http.StatusCreated, `{"created":true}`)
+	writeRunFileFor(t, cfg, srv)
+
+	_, errOut, err := executeCLI(t, aliveDeps(), "review", "trigger")
+	if err != nil {
+		t.Fatalf("unexpected error: %v\nstderr=%s", err, errOut)
+	}
+	if capture.path != "/api/v1/sessions/mer-9/reviews/trigger" || capture.caller != "" {
+		t.Fatalf("path=%q caller=%q, want selected session and no agent caller for a user-opened shell", capture.path, capture.caller)
 	}
 }
 

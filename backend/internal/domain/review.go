@@ -537,8 +537,8 @@ type ReviewTriggerSource string
 const (
 	// ReviewTriggerManual marks a user-initiated review pass.
 	ReviewTriggerManual ReviewTriggerSource = "manual"
-	// ReviewTriggerAgent marks a pass an AO agent session (a worker reviewing
-	// its own PR, or an orchestrator) requested through `ao review trigger`.
+	// ReviewTriggerAgent identifies legacy or internal agent-requested passes.
+	// The API no longer admits these; automatic dispatch is daemon-owned.
 	ReviewTriggerAgent ReviewTriggerSource = "agent"
 	// ReviewTriggerAuto marks a daemon-initiated review pass.
 	ReviewTriggerAuto ReviewTriggerSource = "auto"

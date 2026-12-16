@@ -689,10 +689,16 @@ func (c *ReviewsController) trigger(w http.ResponseWriter, r *http.Request) {
 		envelope.WriteAPIError(w, r, http.StatusBadRequest, "bad_request", "INVALID_JSON", "Invalid JSON body", nil)
 		return
 	}
+	// The shared caller middleware records the AO CLI session when present.
+	// Never accept a source label from the request body.
+	source := domain.ReviewTriggerManual
+	if caller.From(r.Context()) != "" {
+		source = domain.ReviewTriggerAgent
+	}
 	res, err := c.Svc.TriggerRequested(r.Context(), sessionID(r), reviewsvc.TriggerRequest{
 		Harness:            in.Harness,
 		Config:             in.AgentConfig,
-		Source:             domain.ReviewTriggerSource(strings.TrimSpace(in.Source)),
+		Source:             source,
 		InterfaceMode:      in.InterfaceMode,
 		PRURL:              strings.TrimSpace(in.PRURL),
 		RejectReviewedHead: in.RejectReviewedHead,

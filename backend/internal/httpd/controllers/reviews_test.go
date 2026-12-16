@@ -918,7 +918,7 @@ func TestReviewsTriggerForwardsExplicitRerun(t *testing.T) {
 	}
 }
 
-func TestReviewsTriggerForwardsAgentPolicyAndReportsAutoInject(t *testing.T) {
+func TestReviewsTriggerIgnoresClientSourceAndKeepsHumanManualRequest(t *testing.T) {
 	svc := &fakeReviewService{autoInjectEnabled: true}
 	srv := newReviewTestServer(t, svc)
 
@@ -927,13 +927,35 @@ func TestReviewsTriggerForwardsAgentPolicyAndReportsAutoInject(t *testing.T) {
 		t.Fatalf("status = %d body=%s", status, body)
 	}
 	req := svc.triggerRequest
-	if req.Harness != domain.ReviewerCodex || req.Config.Model != "gpt-5.5" || req.Source != domain.ReviewTriggerAgent || !req.RejectReviewedHead || req.Rerun || !req.EnableAutoInject || req.PRURL != "https://github.com/o/r/pull/3" {
+	if req.Harness != domain.ReviewerCodex || req.Config.Model != "gpt-5.5" || req.Source != domain.ReviewTriggerManual || !req.RejectReviewedHead || req.Rerun || !req.EnableAutoInject || req.PRURL != "https://github.com/o/r/pull/3" {
 		t.Fatalf("forwarded request = %+v", req)
 	}
 	var got controllers.TriggerReviewResponse
 	mustJSON(t, body, &got)
 	if !got.Created || !got.AutoInjectEnabled {
 		t.Fatalf("response = %+v, want created with auto-inject enabled", got)
+	}
+}
+
+func TestReviewsTriggerDerivesAgentSourceFromCallerContext(t *testing.T) {
+	svc := &fakeReviewService{}
+	srv := newReviewTestServer(t, svc)
+	req, err := http.NewRequest(http.MethodPost, srv.URL+"/api/v1/sessions/mer-1/reviews/trigger", strings.NewReader(`{"source":"manual"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set(caller.Header, "worker-9")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("status=%d", resp.StatusCode)
+	}
+	if svc.triggerRequest.Source != domain.ReviewTriggerAgent {
+		t.Fatalf("trigger source = %q, want agent from the daemon caller context", svc.triggerRequest.Source)
 	}
 }
 

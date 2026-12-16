@@ -413,9 +413,10 @@ func TestBuildSystemPrompt_OrchestratorRoutesOwnedAndExternalReviews(t *testing.
 		Project: promptProject{ID: "mer", Name: "Mercury"},
 	})
 	for _, want := range []string{
-		"For an implementation PR owned by a worker, use Orchestrator's isolated native reviewer",
+		"tell the human how to request Orchestrator's isolated native review from a local operator shell",
 		"ao review trigger <worker-session-id>",
-		"Its inline findings reach that worker",
+		"Agent-originated trigger attempts are rejected",
+		"Its inline findings reach the worker",
 		"ao review ls <worker-session-id>",
 		"For someone else's PR, spawn one normal worker session solely for review with `ao spawn --claim-pr <pr-ref> --no-takeover --review`",
 		"This disables automatic CI and review-comment fixing and native auto-review for every PR that session owns",
@@ -461,31 +462,36 @@ func TestBuildSystemPrompt_WorkerNativeReviewFollowsProjectPolicy(t *testing.T) 
 		"not the path for reviewing someone else's PR",
 		"isolated Orchestrator reviewer agent, not another worker",
 		"--rerun",
+		"The daemon owns unattended review scheduling",
+		"Do not run `ao review trigger` from this session",
+		"a human must run `ao review trigger <worker-session-id>` from a local operator shell",
 		"Never spawn, or ask the orchestrator to spawn, a separate worker session to review your PR",
 		"An Orchestrator approval is not a GitHub approval",
 	}
 
 	on := build(true, true)
-	for _, want := range append(common, "This project asks workers to request it", "run `ao review trigger` again for the new head", "findings arrive in this session as PR review comments", "check `ao review ls` for the verdict before reporting the work done", "`ao review trigger --pr <url>`", "If it shows the run failed or was cancelled") {
+	for _, want := range append(common, "legacy `workersRequestReview` setting enabled", "no longer authorizes agent-triggered reviews", "existing `autoReview` project/session policy") {
 		if !strings.Contains(on, want) {
 			t.Fatalf("opted-in worker prompt missing %q:\n%s", want, on)
 		}
 	}
-	if strings.Contains(on, "leaves starting a review to people") {
-		t.Fatalf("opted-in worker prompt still asks before reviewing:\n%s", on)
+	for _, forbidden := range []string{"run `ao review trigger` again", "run `ao review trigger` again; nothing else will tell you", "This project asks workers to request it:"} {
+		if strings.Contains(on, forbidden) {
+			t.Fatalf("opted-in worker prompt retained autonomous trigger instruction %q:\n%s", forbidden, on)
+		}
 	}
 
 	off := build(false, true)
-	for _, want := range append(common, "ask the user or the orchestrator whether to start a built-in review") {
+	for _, want := range common {
 		if !strings.Contains(off, want) {
 			t.Fatalf("default worker prompt missing %q:\n%s", want, off)
 		}
 	}
-	if strings.Contains(off, "This project asks workers to request it") {
-		t.Fatalf("default worker prompt requests review without the opt-in:\n%s", off)
+	if strings.Contains(off, "legacy `workersRequestReview` setting enabled") {
+		t.Fatalf("default worker prompt mentions legacy opt-in when unset:\n%s", off)
 	}
-	if solo := build(false, false); !strings.Contains(solo, "ask the user whether to start a built-in review") {
-		t.Fatalf("worker prompt without an orchestrator should only ask the user:\n%s", solo)
+	if solo := build(false, false); !strings.Contains(solo, "If the user explicitly asks for a review") {
+		t.Fatalf("worker prompt without an orchestrator should identify the human request path:\n%s", solo)
 	}
 	if strings.Contains(on, "- - ") || strings.Contains(off, "- - ") {
 		t.Fatalf("worker prompt renders a doubled bullet")
