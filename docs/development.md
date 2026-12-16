@@ -244,9 +244,10 @@ go run ./cmd/ao --help
 ## Local CI workflow validation
 
 When an explicit contract or risk calls for full workflow execution, run
-`npx @redwoodjs/agent-ci run --all` from the repository root. It requires a
-Docker socket. For normal PRs, follow [CONTRIBUTING.md](../CONTRIBUTING.md) to
-scope local checks and verify required jobs remotely.
+`npm run local-ci -- run --all` from the repository root. It requires a Docker
+socket and applies AO's isolated, bounded Local CI paths. For normal PRs, follow
+[CONTRIBUTING.md](../CONTRIBUTING.md) to scope local checks and verify required
+jobs remotely.
 
 ## Testing tips
 
