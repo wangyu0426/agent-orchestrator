@@ -854,6 +854,131 @@ test("diagnosticsRetained stays false when retention fails and retries on the ne
 			"retry-me\n",
 		);
 	}
+
+	// 3. Partial copy errors recorded in summary.errors keep diagnosticsRetained=false and abort deletion (both paths), while cap truncation still deletes.
+	{
+		const { env, layout } = makeTestLayout(t);
+		const { proc } = makeFakeProcTree(t);
+
+		// 3a. GC path with EISDIR on one diagnostic file target -> summary.errors non-empty without throwing.
+		const partialGcId = "run-partial-gc";
+		const partialGcDir = createFakeRun(layout, partialGcId, { pid: 999_993, exitedAt: "2026-12-16T00:00:00.000Z", status: "failed" }, (dir) => {
+			const diag = path.join(dir, "runs", "local-ci-3-j1", "diag");
+			fs.mkdirSync(diag, { recursive: true });
+			fs.writeFileSync(path.join(diag, "failure.log"), "critical-diag\n");
+			fs.writeFileSync(path.join(diag, "extra.log"), "extra\n");
+		});
+		const blockingTarget = path.join(layout.retainedDiagnosticsDir, partialGcId, "runs", "local-ci-3-j1", "diag", "failure.log");
+		fs.mkdirSync(blockingTarget, { recursive: true });
+
+		const gcPartial = collectLocalCiRuns({
+			layout,
+			dryRun: false,
+			procRoot: proc,
+			listDockerContainers: () => [],
+		});
+		assert.equal(gcPartial.removed, 0);
+		assert.equal(gcPartial.entries[0].action, "failed");
+		assert.match(gcPartial.entries[0].error ?? "", /diagnostics retention incomplete/);
+		assert.equal(fs.existsSync(partialGcDir), true);
+		const partialManifest = JSON.parse(fs.readFileSync(path.join(partialGcDir, RUN_MANIFEST_NAME), "utf8"));
+		assert.equal(partialManifest.diagnosticsRetained, false);
+		assert.match(partialManifest.cleanupError ?? "", /diagnostics retention incomplete/);
+
+		fs.rmSync(blockingTarget, { recursive: true, force: true });
+		const gcRetry = collectLocalCiRuns({
+			layout,
+			dryRun: false,
+			procRoot: proc,
+			listDockerContainers: () => [],
+		});
+		assert.equal(gcRetry.removed, 1);
+		assert.equal(fs.existsSync(partialGcDir), false);
+		assert.equal(
+			fs.readFileSync(path.join(layout.retainedDiagnosticsDir, partialGcId, "runs", "local-ci-3-j1", "diag", "failure.log"), "utf8"),
+			"critical-diag\n",
+		);
+		const retryManifest = JSON.parse(
+			fs.readFileSync(path.join(layout.retainedDiagnosticsDir, partialGcId, "retention-manifest.json"), "utf8"),
+		);
+		assert.deepEqual(retryManifest.errors, []);
+
+		// 3b. Normal finalizer path with EISDIR copy error on a matched destination -> aborts deletion and retries on GC.
+		let capturedRunId = null;
+		const partialExit = await runLocalCi(["run", "--quiet"], {
+			env: { ...process.env, ...env, AO_LOCAL_CI_BIN: "fake-ci", AO_SESSION_ID: "agent-orchestrator-partial" },
+			repoRoot: REPO_ROOT,
+			layout,
+			procRoot: proc,
+			buildRunnerImage: () => null,
+			listDockerContainers: () => [],
+			spawnChild: makeFakeSpawn({
+				exitCode: 1,
+				childPid: 999_994,
+				createArtifacts: (childEnv) => {
+					capturedRunId = childEnv.AO_LOCAL_CI_RUN_ID;
+					const runDir = childEnv.LOCAL_CI_WORKING_DIR;
+					const diag = path.join(runDir, "runs", "local-ci-4-j1", "diag");
+					fs.mkdirSync(diag, { recursive: true });
+					fs.writeFileSync(path.join(diag, "fail.log"), "keep-me-on-partial\n");
+					fs.mkdirSync(path.join(layout.retainedDiagnosticsDir, capturedRunId, "runs", "local-ci-4-j1", "diag", "fail.log"), {
+						recursive: true,
+					});
+				},
+			}),
+		});
+		assert.equal(partialExit, 1);
+		assert.ok(capturedRunId);
+		const keptPartialDir = path.join(layout.runsRoot, capturedRunId);
+		assert.equal(fs.existsSync(keptPartialDir), true);
+		const keptPartialManifest = JSON.parse(fs.readFileSync(path.join(keptPartialDir, RUN_MANIFEST_NAME), "utf8"));
+		assert.equal(keptPartialManifest.diagnosticsRetained, false);
+		assert.match(keptPartialManifest.cleanupError ?? "", /diagnostics retention incomplete/);
+
+		fs.rmSync(path.join(layout.retainedDiagnosticsDir, capturedRunId, "runs", "local-ci-4-j1", "diag", "fail.log"), {
+			recursive: true,
+			force: true,
+		});
+		const recoveredPartial = collectLocalCiRuns({
+			layout,
+			dryRun: false,
+			procRoot: proc,
+			listDockerContainers: () => [],
+		});
+		assert.equal(recoveredPartial.removed, 1);
+		assert.equal(fs.existsSync(keptPartialDir), false);
+		assert.equal(
+			fs.readFileSync(
+				path.join(layout.retainedDiagnosticsDir, capturedRunId, "runs", "local-ci-4-j1", "diag", "fail.log"),
+				"utf8",
+			),
+			"keep-me-on-partial\n",
+		);
+
+		// 3c. Intentional cap truncation (errors: []) still marks retention complete and reclaims workspace.
+		const truncId = "run-cap-trunc-reclaim";
+		const truncDir = createFakeRun(layout, truncId, { pid: 999_995, exitedAt: "2026-12-16T00:00:00.000Z", status: "failed" }, (dir) => {
+			const diag = path.join(dir, "runs", "local-ci-5-j1", "diag");
+			fs.mkdirSync(diag, { recursive: true });
+			fs.writeFileSync(path.join(diag, "small.log"), "ok\n");
+			fs.writeFileSync(path.join(diag, "oversize.log"), Buffer.alloc(2048, 65));
+		});
+		const gcTrunc = collectLocalCiRuns({
+			layout,
+			dryRun: false,
+			procRoot: proc,
+			maxFileBytes: 1024,
+			maxTotalBytes: 1024,
+			listDockerContainers: () => [],
+		});
+		assert.equal(gcTrunc.removed, 1);
+		assert.equal(fs.existsSync(truncDir), false);
+		const truncManifest = JSON.parse(
+			fs.readFileSync(path.join(layout.retainedDiagnosticsDir, truncId, "retention-manifest.json"), "utf8"),
+		);
+		assert.equal(truncManifest.truncated, true);
+		assert.deepEqual(truncManifest.errors, []);
+	}
 });
 
 test("pruneSharedCaches rejects symlinked node-modules-v2 and retained-diagnostics roots before traversal", (t) => {

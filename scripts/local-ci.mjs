@@ -891,6 +891,9 @@ function retainRunDiagnosticsIfNeeded(manifestPath, manifest, runDir, retainedRu
 		return { retainedFiles: 0, retainedBytes: 0, truncated: false, files: [], errors: [] };
 	}
 	const summary = retainRunDiagnostics(runDir, retainedRunDir, options);
+	if (summary.errors.length > 0) {
+		throw new Error(`diagnostics retention incomplete: ${summary.errors.join("; ")}`);
+	}
 	manifest.diagnosticsRetained = true;
 	writeJsonAtomic(manifestPath, manifest);
 	return summary;
