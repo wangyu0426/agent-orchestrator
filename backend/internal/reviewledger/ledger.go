@@ -98,6 +98,7 @@ type Finding struct {
 // loaded explicitly by ID without changing durable storage.
 type Ledger struct {
 	Key                       Key
+	QualificationProfile      reviewcontract.QualificationProfile
 	Revision                  int64
 	BaseSHA                   string
 	TargetSHA                 string
@@ -598,7 +599,7 @@ func prepare(current Ledger, in CommitInput, usage Usage) (Prepared, error) {
 	}
 	if prepared.HoldActive {
 		prepared.Status, prepared.Verdict = "held", ""
-	} else if in.Full != nil {
+	} else if in.Full != nil && reviewcontract.EffectiveQualificationProfile(in.Authority.QualificationProfile) == reviewcontract.QualificationProfileReceiptQualified {
 		prepared.VerifiedCoverageRevision = in.CoverageRevision
 		prepared.VerifiedCoverageHeadSHA = in.Run.TargetSHA
 	}

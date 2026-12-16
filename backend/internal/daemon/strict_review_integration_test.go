@@ -16,6 +16,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -1935,6 +1937,436 @@ printf '{"coverageUnitIds":["rule:api_architecture_contract","rule:essential_tes
 	if post13.HoldActive || post13.OutstandingFindings != 1 || post13.Findings[0].State != "confirmed" {
 		t.Fatalf("post13 hold state = %+v, want holdActive=false and 1 confirmed finding retained", post13)
 	}
+}
+
+func TestDaemonProductionStructuralOnlyQualificationAndProfileContinuity(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	repoDir := filepath.Join(t.TempDir(), "repo")
+	baseSHA, head1SHA := initStrictIntegrationGitRepo(t, repoDir)
+	const (
+		ownerToken = "eval-owner-capability-secret-token-32ch"
+		prURL      = "https://github.com/acme/app/pull/10"
+	)
+	ghFake := newStrictFakeGitHubServer(t)
+	ghFake.setBase(10, baseSHA)
+	ghFake.setHead(10, head1SHA)
+	structuralCfg := reviewauthority.StrictPilotConfig{
+		Enabled: true, QualificationProfile: reviewcontract.QualificationProfileStructuralOnly,
+		Cohort: []reviewauthority.StrictCohortEntry{{ProjectID: "proj-1", PRURL: prURL, SourceID: "structural-v1"}},
+	}
+	receiptsCfg := config.StrictReviewReceiptConfig{Producers: []config.StrictReviewReceiptProducerConfig{{
+		ID: "gh-checks", Kind: "github-checks", Mode: config.StrictReceiptModeGitHubChecks,
+		RequiredChecks: []string{"ci/unit"}, CoverageUnits: []string{"acceptance:AC-1"},
+	}}}
+	store, revSvc, rt, router := startRealProductionStrictHarness(t, dataDir, repoDir, ownerToken, structuralCfg, receiptsCfg, ghFake, nil)
+	defer func() {
+		if store != nil {
+			_ = store.Close()
+		}
+	}()
+	pr := domain.PullRequest{URL: prURL, Provider: "github", Host: "github.com", Repo: "acme/app", HeadRepo: "acme/app",
+		Number: 10, BaseSHA: baseSHA, HeadSHA: head1SHA, Author: "worker-human"}
+	worker := seedDaemonWorkerAndPR(t, store, "proj-1", repoDir, pr, "rt-structural")
+	policy := strictIntegrationPolicy("structural-v1")
+	policy.PerPRAllowances.LateRepairPackets = intPtr(3)
+	policy.EvidenceProducers = []reviewcontract.EvidenceProducer{{
+		ID: "gh-checks", Kind: "github-checks", Description: "Passing GitHub commit checks on the exact reviewed head.",
+	}}
+	registration, _ := json.Marshal(map[string]any{"policy": policy, "authorizationReason": "owner opted into structural-only pilot"})
+	if raw, status := doRouterJSON(t, router, http.MethodPut, "/api/v1/projects/proj-1/review-authority/structural-v1", string(registration), ownerToken); status != http.StatusCreated {
+		t.Fatalf("register structural policy = %d body=%s", status, raw)
+	}
+	var pilotStatus controllers.StrictPilotStatusResponse
+	if raw, status := doRouterJSON(t, router, http.MethodGet, "/api/v1/reviews/strict-pilot", "", ownerToken); status != http.StatusOK {
+		t.Fatalf("strict pilot status = %d body=%s", status, raw)
+	} else if err := json.Unmarshal(raw, &pilotStatus); err != nil {
+		t.Fatal(err)
+	}
+	if pilotStatus.Pilot.QualificationProfile != reviewcontract.QualificationProfileStructuralOnly ||
+		!pilotStatus.Pilot.TrustedReceiptReady || pilotStatus.Pilot.IncrementalEnabled ||
+		!reflect.DeepEqual(pilotStatus.Pilot.RequiredReceiptCoverage, []string{"acceptance:AC-1"}) {
+		t.Fatalf("structural-only pilot status = %+v", pilotStatus.Pilot)
+	}
+
+	// Missing exact-head CI receipt must leave a durable hold and publish no verdict or handoff.
+	trig1, err := revSvc.TriggerAutoWithOptions(ctx, worker, reviewcore.TriggerOptions{PRURL: prURL})
+	if err != nil || len(trig1.CreatedRuns) != 1 {
+		t.Fatalf("missing-CI launch = (%+v, %v)", trig1, err)
+	}
+	run1 := trig1.CreatedRuns[0]
+	if run1.AssessmentAuthority.QualificationProfile != reviewcontract.QualificationProfileStructuralOnly ||
+		len(run1.AssessmentAuthority.RequiredReceiptRequirements) != 1 {
+		t.Fatalf("run authority did not pin structural-only CI requirement: %+v", run1.AssessmentAuthority)
+	}
+	assessment1 := buildStructuralOnlyAssessment(t, run1, repoDir, nil, nil, false)
+	holdResult, err := revSvc.SubmitMany(ctx, worker, []reviewsvc.SubmittedReview{{
+		RunID: run1.ID, Verdict: domain.VerdictApproved, Event: githubreview.EventApprove, Assessment: &assessment1,
+	}})
+	if err != nil || len(holdResult) != 1 || holdResult[0].Verdict != domain.VerdictNone {
+		t.Fatalf("missing-CI assessment = (%+v, %v), want held", holdResult, err)
+	}
+	if posts, _ := ghFake.totalReviews(); posts != 0 || len(rt.messages()) != 0 {
+		t.Fatalf("missing-CI hold caused effects: posts=%d handoffs=%d", posts, len(rt.messages()))
+	}
+	missingCIBudget, err := store.GetStoredAutoReviewRoundBudget(ctx, prURL, head1SHA)
+	if err != nil || missingCIBudget.RoundsUsed != 0 {
+		t.Fatalf("missing-CI hold debited the round budget: %+v err=%v", missingCIBudget, err)
+	}
+	holdRaw, status := doRouterJSON(t, router, http.MethodGet,
+		fmt.Sprintf("/api/v1/sessions/%s/reviews/hold?prUrl=%s", worker, prURL), "", ownerToken)
+	if status != http.StatusOK {
+		t.Fatalf("inspect missing-CI hold = %d body=%s", status, holdRaw)
+	}
+	var hold controllers.ReviewHoldInspectionResponse
+	if err := json.Unmarshal(holdRaw, &hold); err != nil || !hold.HoldActive || !strings.Contains(hold.HoldReason, "receipt") {
+		t.Fatalf("missing-CI hold inspection = %+v err=%v", hold, err)
+	}
+
+	// Push a new head with real test-double CI success and owner-authorize recovery using an exact source span.
+	head2SHA := commitStrictRepoHead(t, repoDir, "package app\n\nfunc Guard(v string) bool {\n\treturn true // validation fix is still under review\n}\n", "structural pilot recovery head")
+	pr.HeadSHA = head2SHA
+	ghFake.setHead(10, head2SHA)
+	ghFake.setPassedChecks(head2SHA, "ci/unit")
+	if err := store.WriteSCMObservation(ctx, pr, nil, nil, nil, nil, ports.ReviewWritePreserve); err != nil {
+		t.Fatal(err)
+	}
+	head2Bytes, err := os.ReadFile(filepath.Join(repoDir, "backend", "app.go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	recoveryEvidence := makeSpanRef(t, "structural-recovery", head2SHA, "backend/app.go", head2Bytes, 1, strictSourceLineCount(head2Bytes), reviewcontract.EvidenceRepair)
+	recoveryBody, _ := json.Marshal(map[string]any{
+		"adjudicationId": "structural-recover-1", "expectedRevision": hold.Revision,
+		"expectedHoldReason": hold.HoldReason, "targetSha": head1SHA, "currentHeadSha": head2SHA,
+		"evidence": []reviewcontract.EvidenceReference{recoveryEvidence}, "reason": "new head has exact-head CI and owner authorizes re-review",
+	})
+	recoveryPath := fmt.Sprintf("/api/v1/sessions/%s/reviews/hold/recover", worker)
+	if raw, status := doRouterJSON(t, router, http.MethodPost, recoveryPath, string(recoveryBody), ownerToken); status != http.StatusOK || !strings.Contains(string(raw), `"holdActive":false`) {
+		t.Fatalf("structural hold recovery = %d body=%s", status, raw)
+	}
+	if raw, status := doRouterJSON(t, router, http.MethodPost, recoveryPath, string(recoveryBody), ownerToken); status != http.StatusOK || !strings.Contains(string(raw), `"replay":true`) {
+		t.Fatalf("structural hold recovery replay = %d body=%s", status, raw)
+	}
+
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := sqlite.Open(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, revSvc, rt, router = startRealProductionStrictHarness(t, dataDir, repoDir, ownerToken, structuralCfg, receiptsCfg, ghFake, reopened)
+
+	trig2, err := revSvc.TriggerAutoWithOptions(ctx, worker, reviewcore.TriggerOptions{PRURL: prURL})
+	if err != nil || len(trig2.CreatedRuns) != 1 {
+		t.Fatalf("CI-qualified structural launch = (%+v, %v)", trig2, err)
+	}
+	run2 := trig2.CreatedRuns[0]
+	receiptRaw, status := doRouterJSON(t, router, http.MethodGet,
+		fmt.Sprintf("/api/v1/sessions/%s/reviews/runs/%s/receipts", worker, run2.ID), "", ownerToken)
+	if status != http.StatusOK {
+		t.Fatalf("list structural run receipts = %d body=%s", status, receiptRaw)
+	}
+	var receiptList controllers.ListTrustedReviewReceiptsResponse
+	if err := json.Unmarshal(receiptRaw, &receiptList); err != nil || len(receiptList.Receipts) != 1 ||
+		receiptList.Receipts[0].ProducerID != "gh-checks" || len(receiptList.Receipts[0].CoverageUnitIDs) != 1 ||
+		receiptList.Receipts[0].CoverageUnitIDs[0] != "acceptance:AC-1" {
+		t.Fatalf("structural CI receipts = %+v err=%v", receiptList.Receipts, err)
+	}
+	assessment2 := buildStructuralOnlyAssessment(t, run2, repoDir, receiptList.Receipts, nil, true)
+	result2, err := revSvc.SubmitMany(ctx, worker, []reviewsvc.SubmittedReview{{
+		RunID: run2.ID, Verdict: domain.VerdictChangesRequested, Event: githubreview.EventRequestChanges,
+		Body: "A bounded, source-backed blocker remains.", Assessment: &assessment2,
+	}})
+	if err != nil || len(result2) != 1 || result2[0].Verdict != domain.VerdictChangesRequested || result2[0].GithubReviewID == "" {
+		t.Fatalf("structural changes-requested result = (%+v, %v)", result2, err)
+	}
+	if posts, _ := ghFake.totalReviews(); posts != 1 || len(rt.messages()) != 1 {
+		t.Fatalf("structural publication/handoff = posts:%d handoffs:%d, want 1 each", posts, len(rt.messages()))
+	}
+	ledger, found, err := store.GetReviewFindingLedger(ctx, prURL)
+	if err != nil || !found || ledger.QualificationProfile != reviewcontract.QualificationProfileStructuralOnly || len(ledger.Findings) != 1 || ledger.VerifiedCoverageHeadSHA != "" {
+		t.Fatalf("structural finding ledger = %+v found=%v err=%v", ledger, found, err)
+	}
+	findingID := ""
+	for id, finding := range ledger.Findings {
+		if finding.Disposition == reviewcontract.ApprovalBlocking {
+			findingID = id
+		}
+	}
+	if findingID == "" {
+		t.Fatalf("blocking finding missing from structural ledger: %+v", ledger.Findings)
+	}
+	storedRun2, found, err := store.GetReviewRun(ctx, run2.ID)
+	if err != nil || !found {
+		t.Fatalf("read structural run: found=%v err=%v", found, err)
+	}
+	diagnostics, err := store.GetReviewRunDiagnostics(ctx, storedRun2)
+	wantDeclaredCoverage := append([]string(nil), run2.AssessmentAuthority.RequiredCoverage...)
+	sort.Strings(wantDeclaredCoverage)
+	if err != nil || diagnostics.QualificationProfile != reviewcontract.QualificationProfileStructuralOnly ||
+		diagnostics.CoverageOutcome != domain.ReviewPlanCoverageDeclared || diagnostics.CoverageEvidenceState != "recorded" ||
+		!reflect.DeepEqual(diagnostics.DeclaredCoverage, wantDeclaredCoverage) ||
+		!reflect.DeepEqual(diagnostics.VerifiedCoverage, []string{"acceptance:AC-1"}) {
+		t.Fatalf("structural convergence diagnostics = %+v err=%v", diagnostics, err)
+	}
+	if _, found, err := store.GetLatestAcceptedReviewBaseline(ctx, ledger); err != nil || found {
+		t.Fatalf("structural result became a verified baseline: found=%v err=%v", found, err)
+	}
+	budget2, err := store.GetStoredAutoReviewRoundBudget(ctx, prURL, head2SHA)
+	if err != nil || budget2.RoundsUsed != 1 {
+		t.Fatalf("structural run debit = %+v err=%v, want one round on the recovered head", budget2, err)
+	}
+
+	// Restart and replay: publication and round debit stay exactly once.
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err = sqlite.Open(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, revSvc, rt, router = startRealProductionStrictHarness(t, dataDir, repoDir, ownerToken, structuralCfg, receiptsCfg, ghFake, reopened)
+	replay2, err := revSvc.SubmitMany(ctx, worker, []reviewsvc.SubmittedReview{{
+		RunID: run2.ID, Verdict: domain.VerdictChangesRequested, Event: githubreview.EventRequestChanges,
+		Body: "A bounded, source-backed blocker remains.", Assessment: &assessment2,
+	}})
+	if err != nil || len(replay2) != 1 || replay2[0].GithubReviewID != result2[0].GithubReviewID {
+		t.Fatalf("structural replay after restart = (%+v, %v)", replay2, err)
+	}
+	if posts, _ := ghFake.totalReviews(); posts != 1 || len(rt.messages()) != 0 {
+		t.Fatalf("structural replay duplicated effects: posts=%d new handoffs=%d", posts, len(rt.messages()))
+	}
+	budgetAfterReplay, err := store.GetStoredAutoReviewRoundBudget(ctx, prURL, head2SHA)
+	if err != nil || budgetAfterReplay.RoundsUsed != budget2.RoundsUsed {
+		t.Fatalf("structural replay changed round debit: before=%+v after=%+v err=%v", budget2, budgetAfterReplay, err)
+	}
+	if _, err := revSvc.AuthorizePRReviewRounds(ctx, worker, prURL, intPtr(6), "owner allows a bounded convergence repeat"); err != nil {
+		t.Fatalf("authorize convergence round: %v", err)
+	}
+
+	// A repeated structural finding converges on the same daemon-issued identity without semantic attestation.
+	head3SHA := commitStrictRepoHead(t, repoDir, "package app\n\nfunc Guard(v string) bool {\n\treturn true // the reported blocker remains\n}\n", "structural repeated finding")
+	pr.HeadSHA = head3SHA
+	ghFake.setHead(10, head3SHA)
+	ghFake.setPassedChecks(head3SHA, "ci/unit")
+	if err := store.WriteSCMObservation(ctx, pr, nil, nil, nil, nil, ports.ReviewWritePreserve); err != nil {
+		t.Fatal(err)
+	}
+	trig3, err := revSvc.TriggerAutoWithOptions(ctx, worker, reviewcore.TriggerOptions{PRURL: prURL})
+	if err != nil || len(trig3.CreatedRuns) != 1 || len(trig3.CreatedRuns[0].AssessmentAuthority.PriorFindings) != 1 {
+		t.Fatalf("repeat structural launch = (%+v, %v)", trig3, err)
+	}
+	run3 := trig3.CreatedRuns[0]
+	receiptRaw, status = doRouterJSON(t, router, http.MethodGet,
+		fmt.Sprintf("/api/v1/sessions/%s/reviews/runs/%s/receipts", worker, run3.ID), "", ownerToken)
+	if status != http.StatusOK {
+		t.Fatalf("list repeat structural receipts = %d body=%s", status, receiptRaw)
+	}
+	if err := json.Unmarshal(receiptRaw, &receiptList); err != nil {
+		t.Fatal(err)
+	}
+	assessment3 := buildStructuralOnlyAssessment(t, run3, repoDir, receiptList.Receipts,
+		[]reviewcontract.PriorFinding{{ID: findingID, Transition: reviewcontract.PriorRetained, EvidenceIDs: []string{"structural-entry"}}}, true)
+	assessment3.Findings[0].ID = findingID
+	assessment3.Findings[0].PriorID = findingID
+	result3, err := revSvc.SubmitMany(ctx, worker, []reviewsvc.SubmittedReview{{
+		RunID: run3.ID, Verdict: domain.VerdictChangesRequested, Event: githubreview.EventRequestChanges,
+		Body: "The same bounded blocker remains.", Assessment: &assessment3,
+	}})
+	if err != nil || len(result3) != 1 || result3[0].Verdict != domain.VerdictChangesRequested {
+		t.Fatalf("repeat structural finding result = (%+v, %v)", result3, err)
+	}
+	ledger, found, err = store.GetReviewFindingLedger(ctx, prURL)
+	if err != nil || !found || len(ledger.Findings) != 1 || ledger.Findings[findingID].LatestRunID != run3.ID {
+		t.Fatalf("repeat structural finding did not converge: ledger=%+v found=%v err=%v", ledger, found, err)
+	}
+	if posts, _ := ghFake.totalReviews(); posts != 2 || len(rt.messages()) != 1 {
+		t.Fatalf("repeat structural effects = posts:%d handoffs:%d, want 2 each", posts, len(rt.messages()))
+	}
+
+	// Resolve the stable prior finding on a new head; structural approval still keeps the verified baseline empty.
+	head4SHA := commitStrictRepoHead(t, repoDir, "package app\n\nimport \"strings\"\n\nfunc Guard(v string) bool {\n\treturn strings.TrimSpace(v) != \"\"\n}\n", "structural pilot fix")
+	pr.HeadSHA = head4SHA
+	ghFake.setHead(10, head4SHA)
+	ghFake.setPassedChecks(head4SHA, "ci/unit")
+	if err := store.WriteSCMObservation(ctx, pr, nil, nil, nil, nil, ports.ReviewWritePreserve); err != nil {
+		t.Fatal(err)
+	}
+	trig4, err := revSvc.TriggerAutoWithOptions(ctx, worker, reviewcore.TriggerOptions{PRURL: prURL})
+	if err != nil || len(trig4.CreatedRuns) != 1 || len(trig4.CreatedRuns[0].AssessmentAuthority.PriorFindings) != 1 {
+		t.Fatalf("structural approval launch = (%+v, %v)", trig4, err)
+	}
+	run4 := trig4.CreatedRuns[0]
+	receiptRaw, status = doRouterJSON(t, router, http.MethodGet,
+		fmt.Sprintf("/api/v1/sessions/%s/reviews/runs/%s/receipts", worker, run4.ID), "", ownerToken)
+	if status != http.StatusOK {
+		t.Fatalf("list structural approval receipts = %d body=%s", status, receiptRaw)
+	}
+	if err := json.Unmarshal(receiptRaw, &receiptList); err != nil {
+		t.Fatal(err)
+	}
+	assessment4 := buildStructuralOnlyAssessment(t, run4, repoDir, receiptList.Receipts,
+		[]reviewcontract.PriorFinding{{ID: findingID, Transition: reviewcontract.PriorResolved, EvidenceIDs: []string{"structural-repair"}, Reason: "fixed on the current head"}}, false)
+	result4, err := revSvc.SubmitMany(ctx, worker, []reviewsvc.SubmittedReview{{
+		RunID: run4.ID, Verdict: domain.VerdictApproved, Event: githubreview.EventApprove,
+		Body: "The blocking finding is resolved.", Assessment: &assessment4,
+	}})
+	if err != nil || len(result4) != 1 || result4[0].Verdict != domain.VerdictApproved || result4[0].GithubReviewID == "" {
+		t.Fatalf("structural approval = (%+v, %v)", result4, err)
+	}
+	ledger, found, err = store.GetReviewFindingLedger(ctx, prURL)
+	if err != nil || !found || ledger.Findings[findingID].State != "resolved" || ledger.VerifiedCoverageHeadSHA != "" {
+		t.Fatalf("structural resolution ledger = %+v found=%v err=%v", ledger, found, err)
+	}
+	if posts, _ := ghFake.totalReviews(); posts != 3 {
+		t.Fatalf("structural native publication count = %d, want one per distinct completed run", posts)
+	}
+	budgetBeforeProfileChange, err := store.GetStoredAutoReviewRoundBudget(ctx, prURL, head4SHA)
+	if err != nil {
+		t.Fatalf("read round budget before profile-change rejection: %v", err)
+	}
+
+	// A restart preserves profile history and refuses changing this PR back to receipt-qualified.
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err = sqlite.Open(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, revSvc, _, _ = startRealProductionStrictHarness(t, dataDir, repoDir, ownerToken, reviewauthority.StrictPilotConfig{
+		Enabled: true, Cohort: structuralCfg.Cohort, QualificationProfile: reviewcontract.QualificationProfileReceiptQualified,
+	}, receiptsCfg, ghFake, reopened)
+	ledger, found, err = store.GetReviewFindingLedger(ctx, prURL)
+	if err != nil || !found || ledger.QualificationProfile != reviewcontract.QualificationProfileStructuralOnly {
+		t.Fatalf("structural profile history after restart = %+v found=%v err=%v", ledger, found, err)
+	}
+	head5SHA := commitStrictRepoHead(t, repoDir, "package app\n\nimport \"strings\"\n\nfunc Guard(v string) bool {\n\treturn strings.TrimSpace(v) != \"\" // profile transition probe\n}\n", "profile transition probe")
+	pr.HeadSHA = head5SHA
+	ghFake.setHead(10, head5SHA)
+	ghFake.setPassedChecks(head5SHA, "ci/unit")
+	if err := store.WriteSCMObservation(ctx, pr, nil, nil, nil, nil, ports.ReviewWritePreserve); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := revSvc.TriggerAutoWithOptions(ctx, worker, reviewcore.TriggerOptions{PRURL: prURL}); err == nil {
+		t.Fatal("profile change from structural_only to receipt_qualified was accepted")
+	}
+	if posts, _ := ghFake.totalReviews(); posts != 3 {
+		t.Fatalf("rejected profile transition caused native publication: %d", posts)
+	}
+	budgetAfterProfileChange, err := store.GetStoredAutoReviewRoundBudget(ctx, prURL, head5SHA)
+	if err != nil || budgetAfterProfileChange.RoundsUsed != budgetBeforeProfileChange.RoundsUsed {
+		t.Fatalf("rejected profile transition changed round debit: before=%+v after=%+v err=%v", budgetBeforeProfileChange, budgetAfterProfileChange, err)
+	}
+}
+
+func buildStructuralOnlyAssessment(
+	t *testing.T,
+	run domain.ReviewRun,
+	repoDir string,
+	receipts []domain.StrictReceiptRef,
+	prior []reviewcontract.PriorFinding,
+	includeFinding bool,
+) reviewcontract.Assessment {
+	t.Helper()
+	if run.AssessmentAuthority == nil {
+		t.Fatalf("run %s has no structural-only authority", run.ID)
+	}
+	authority := run.AssessmentAuthority
+	content, err := os.ReadFile(filepath.Join(repoDir, "backend", "app.go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	endLine := strictSourceLineCount(content)
+	spans := []reviewcontract.EvidenceReference{
+		makeSpanRef(t, "structural-entry", run.TargetSHA, "backend/app.go", content, 1, endLine, reviewcontract.EvidenceEntry),
+		makeSpanRef(t, "structural-branch", run.TargetSHA, "backend/app.go", content, 1, endLine, reviewcontract.EvidenceBranch),
+		makeSpanRef(t, "structural-output", run.TargetSHA, "backend/app.go", content, 1, endLine, reviewcontract.EvidenceOutput),
+		makeSpanRef(t, "structural-repair", run.TargetSHA, "backend/app.go", content, 1, endLine, reviewcontract.EvidenceRepair),
+	}
+	evidence := append([]reviewcontract.EvidenceReference(nil), spans...)
+	byUnit := make(map[string]domain.StrictReceiptRef)
+	for _, receipt := range receipts {
+		for _, unit := range receipt.CoverageUnitIDs {
+			byUnit[unit] = receipt
+		}
+	}
+	coverage := make([]reviewcontract.CoverageUnit, 0, len(authority.RequiredCoverage))
+	for _, unitID := range authority.RequiredCoverage {
+		if receipt, ok := byUnit[unitID]; ok {
+			evidenceID := receipt.EvidenceID
+			if evidenceID == "" && len(receipt.EvidenceIDs) > 0 {
+				evidenceID = receipt.EvidenceIDs[0]
+			}
+			evidence = append(evidence, reviewcontract.EvidenceReference{
+				ID: evidenceID, Kind: reviewcontract.EvidenceReceipt, Role: reviewcontract.EvidenceOther,
+				HeadSHA: run.TargetSHA, ProducerID: receipt.ProducerID,
+				ReceiptSHA256: receipt.ReceiptSHA256, SubjectSHA256: receipt.SubjectSHA256,
+			})
+			coverage = append(coverage, reviewcontract.CoverageUnit{ID: unitID, Status: reviewcontract.CoverageChecked, EvidenceIDs: []string{evidenceID}})
+		} else {
+			coverage = append(coverage, reviewcontract.CoverageUnit{ID: unitID, Status: reviewcontract.CoverageChecked, EvidenceIDs: []string{"structural-output"}})
+		}
+	}
+	if prior == nil {
+		prior = []reviewcontract.PriorFinding{}
+	}
+	assessment := reviewcontract.Assessment{
+		Version: reviewcontract.Version, RunID: run.ID, TargetSHA: run.TargetSHA,
+		Acceptance: append([]reviewcontract.AcceptanceClause(nil), authority.Acceptance...),
+		PlanDigest: run.StrictPlanDigest, Completion: reviewcontract.CompletionComplete,
+		Consistency: reviewcontract.ConsistencyChecked, Coverage: coverage, Evidence: evidence, Prior: prior,
+		Findings: []reviewcontract.Finding{},
+	}
+	assessment.Policy, err = authority.Policy.Pin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	assessment.AcceptanceDigest, err = reviewcontract.SnapshotDigest(authority.Acceptance)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if includeFinding {
+		finding := reviewcontract.Finding{
+			ID: "reviewer-structural-blocker", RuleID: reviewcontract.RuleAcceptanceViolation,
+			CoverageUnitID: "acceptance:AC-1", AcceptanceClauseID: "AC-1", Origin: reviewcontract.OriginLateDiscovery,
+			Disposition: reviewcontract.ApprovalBlocking, RepairAuthorization: reviewcontract.RepairLateBounded,
+			RepairBoundaryID: "local-guard", RepairScope: &reviewcontract.RepairScope{Files: []string{"backend/app.go"}, ChangedLines: 1},
+			OwnerAttention: reviewcontract.AttentionNone, Obligation: reviewcontract.ObligationAcceptance,
+			Consequence: reviewcontract.ConsequenceS4, Reachability: reviewcontract.ReachSupported,
+			EvidenceStrength: reviewcontract.EvidenceCurrentStatic, Urgency: reviewcontract.UrgencyBeforeAcceptance,
+			Deferrability: reviewcontract.DeferralForbidden,
+			Claim: reviewcontract.SemanticClaim{
+				Title: "Guard accepts an invalid token", Trigger: "A caller passes whitespace-only input.",
+				Preconditions: "The public Guard function receives the value.", Expected: "The token is rejected.",
+				Oracle: "AC-1", Actual: "The current implementation returns true.", Impact: "Invalid tokens can pass the backend boundary.",
+				Affected: "backend/app.go", ConsideredGuards: "No earlier validation is present.",
+				WhyDeferralFails: "AC-1 is mandatory.", ProposedRepair: "Trim and validate before returning success.",
+				RepairBoundary: "local-guard", Verification: "Add a whitespace-token regression test.",
+			},
+			EvidenceIDs: []string{"structural-entry", "structural-branch", "structural-output", "structural-repair"},
+		}
+		if len(prior) != 0 {
+			finding.ID, finding.PriorID = prior[0].ID, prior[0].ID
+			finding.Origin = reviewcontract.OriginDemonstratedRepeat
+			finding.RepairAuthorization = reviewcontract.RepairBounded
+		}
+		assessment.Findings = []reviewcontract.Finding{finding}
+	}
+	if err := reviewcontract.ValidateFullAssessment(*authority, &assessment); err != nil {
+		t.Fatalf("build structural-only assessment: %v", err)
+	}
+	return assessment
+}
+
+func strictSourceLineCount(content []byte) int {
+	count := strings.Count(string(content), "\n")
+	if len(content) > 0 && content[len(content)-1] != '\n' {
+		count++
+	}
+	return count
 }
 
 func makeSpanRef(t *testing.T, id, headSHA, path string, fileBytes []byte, startLine, endLine int, role reviewcontract.EvidenceRole) reviewcontract.EvidenceReference {

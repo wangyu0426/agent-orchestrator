@@ -403,35 +403,80 @@ const (
 	RunModeStrict RunMode = "strict"
 )
 
+// QualificationProfile selects the server-owned evidence threshold for a
+// strict full review. Empty values from persisted pre-profile runs retain the
+// original receipt-qualified behavior.
+type QualificationProfile string
+
+const (
+	// QualificationProfileReceiptQualified requires trusted receipts for every coverage unit and semantic finding.
+	QualificationProfileReceiptQualified QualificationProfile = "receipt_qualified"
+	// QualificationProfileStructuralOnly accepts structurally verified reviewer findings without a semantic receipt.
+	QualificationProfileStructuralOnly QualificationProfile = "structural_only"
+)
+
+// EffectiveQualificationProfile preserves the original receipt-qualified
+// semantics for authorities written before qualification profiles existed.
+func EffectiveQualificationProfile(profile QualificationProfile) QualificationProfile {
+	if profile == "" {
+		return QualificationProfileReceiptQualified
+	}
+	return profile
+}
+
+// ValidQualificationProfile reports whether profile is a supported strict
+// full-review qualification profile.
+func ValidQualificationProfile(profile QualificationProfile) bool {
+	switch EffectiveQualificationProfile(profile) {
+	case QualificationProfileReceiptQualified, QualificationProfileStructuralOnly:
+		return true
+	default:
+		return false
+	}
+}
+
+// DeterministicReceiptRequirement pins the daemon-owned producer and exact
+// coverage units whose independently verified receipts remain mandatory in a
+// structural-only review.
+type DeterministicReceiptRequirement struct {
+	ProducerID   string   `json:"producerId"`
+	ProducerKind string   `json:"producerKind"`
+	Coverage     []string `json:"coverage"`
+}
+
 // RunAuthority is populated by the server before launch. It is deliberately
 // absent from the submitted JSON: clients cannot select strictness or replace
 // the effective owner policy.
 // RunAuthority is server-issued context used to validate a submitted assessment.
 type RunAuthority struct {
-	Mode             RunMode                 `json:"mode"`
-	RunID            string                  `json:"runId"`
-	TargetSHA        string                  `json:"targetSha"`
-	Policy           Policy                  `json:"policy"`
-	Acceptance       []AcceptanceClause      `json:"acceptance"`
-	PlanDigest       string                  `json:"planDigest"`
-	RequiredCoverage []string                `json:"requiredCoverage"`
-	PriorFindings    []PriorFindingAuthority `json:"priorFindings"`
+	Mode                        RunMode                           `json:"mode"`
+	RunID                       string                            `json:"runId"`
+	TargetSHA                   string                            `json:"targetSha"`
+	Policy                      Policy                            `json:"policy"`
+	Acceptance                  []AcceptanceClause                `json:"acceptance"`
+	PlanDigest                  string                            `json:"planDigest"`
+	QualificationProfile        QualificationProfile              `json:"qualificationProfile,omitempty"`
+	RequiredReceiptRequirements []DeterministicReceiptRequirement `json:"requiredReceiptRequirements,omitempty"`
+	RequiredCoverage            []string                          `json:"requiredCoverage"`
+	PriorFindings               []PriorFindingAuthority           `json:"priorFindings"`
 }
 
 // AssessmentContext is the server-issued, reviewer-visible subset of a strict
 // run authority. It contains references the reviewer must echo in Assessment;
 // it is never accepted as authority from a submission.
 type AssessmentContext struct {
-	Version          int                     `json:"version"`
-	RunID            string                  `json:"runId"`
-	TargetSHA        string                  `json:"targetSha"`
-	Policy           PolicyPin               `json:"policy"`
-	PolicyDefinition Policy                  `json:"policyDefinition"`
-	Acceptance       []AcceptanceClause      `json:"acceptance"`
-	AcceptanceDigest string                  `json:"acceptanceDigest"`
-	PlanDigest       string                  `json:"planDigest"`
-	RequiredCoverage []string                `json:"requiredCoverage"`
-	PriorFindings    []PriorFindingAuthority `json:"priorFindings"`
+	Version                     int                               `json:"version"`
+	RunID                       string                            `json:"runId"`
+	TargetSHA                   string                            `json:"targetSha"`
+	Policy                      PolicyPin                         `json:"policy"`
+	PolicyDefinition            Policy                            `json:"policyDefinition"`
+	Acceptance                  []AcceptanceClause                `json:"acceptance"`
+	AcceptanceDigest            string                            `json:"acceptanceDigest"`
+	PlanDigest                  string                            `json:"planDigest"`
+	QualificationProfile        QualificationProfile              `json:"qualificationProfile"`
+	RequiredReceiptRequirements []DeterministicReceiptRequirement `json:"requiredReceiptRequirements"`
+	RequiredCoverage            []string                          `json:"requiredCoverage"`
+	PriorFindings               []PriorFindingAuthority           `json:"priorFindings"`
 }
 
 // ReviewerContext produces the values a reviewer needs to construct a strict
@@ -457,12 +502,64 @@ func (a RunAuthority) ReviewerContext() (AssessmentContext, error) {
 	if len(a.RequiredCoverage) == 0 {
 		return AssessmentContext{}, invalid(CodeAuthorityMismatch, "run.requiredCoverage", "strict run requires at least one coverage unit")
 	}
+	profile := EffectiveQualificationProfile(a.QualificationProfile)
+	if !ValidQualificationProfile(profile) {
+		return AssessmentContext{}, invalid(CodeAuthorityMismatch, "run.qualificationProfile", "unknown strict qualification profile")
+	}
+	if err := validateRequiredReceiptRequirements(a, profile); err != nil {
+		return AssessmentContext{}, err
+	}
+	receiptRequirements := make([]DeterministicReceiptRequirement, len(a.RequiredReceiptRequirements))
+	for i, requirement := range a.RequiredReceiptRequirements {
+		receiptRequirements[i] = requirement
+		receiptRequirements[i].Coverage = append([]string(nil), requirement.Coverage...)
+	}
 	return AssessmentContext{
 		Version: Version, RunID: a.RunID, TargetSHA: a.TargetSHA, Policy: pin, PolicyDefinition: a.Policy,
 		Acceptance: append([]AcceptanceClause{}, a.Acceptance...), AcceptanceDigest: acceptanceDigest,
 		PlanDigest: a.PlanDigest, RequiredCoverage: append([]string{}, a.RequiredCoverage...),
+		QualificationProfile: profile, RequiredReceiptRequirements: receiptRequirements,
 		PriorFindings: append([]PriorFindingAuthority{}, a.PriorFindings...),
 	}, nil
+}
+
+func validateRequiredReceiptRequirements(authority RunAuthority, profile QualificationProfile) error {
+	if profile == QualificationProfileReceiptQualified {
+		if len(authority.RequiredReceiptRequirements) != 0 {
+			return invalid(CodeAuthorityMismatch, "run.requiredReceiptRequirements", "deterministic receipt requirements are valid only for structural-only qualification")
+		}
+		return nil
+	}
+	if len(authority.RequiredReceiptRequirements) == 0 {
+		return invalid(CodeAuthorityMismatch, "run.requiredReceiptRequirements", "structural-only qualification requires at least one deterministic receipt requirement")
+	}
+	requiredCoverage := make(map[string]bool, len(authority.RequiredCoverage))
+	for _, id := range authority.RequiredCoverage {
+		requiredCoverage[id] = true
+	}
+	producerKinds := make(map[string]string, len(authority.Policy.EvidenceProducers))
+	for _, producer := range authority.Policy.EvidenceProducers {
+		producerKinds[producer.ID] = producer.Kind
+	}
+	seenProducers := map[string]bool{}
+	seenCoverage := map[string]bool{}
+	for i, requirement := range authority.RequiredReceiptRequirements {
+		field := fmt.Sprintf("run.requiredReceiptRequirements[%d]", i)
+		if requirement.ProducerID == "" || requirement.ProducerKind == "" || producerKinds[requirement.ProducerID] != requirement.ProducerKind || len(requirement.Coverage) == 0 {
+			return invalid(CodeAuthorityMismatch, field, "deterministic receipt requirement must match a policy producer and cover at least one unit")
+		}
+		if seenProducers[requirement.ProducerID] {
+			return invalid(CodeAuthorityMismatch, field+".producerId", "deterministic receipt producer must be listed once")
+		}
+		seenProducers[requirement.ProducerID] = true
+		for _, id := range requirement.Coverage {
+			if id == "" || !requiredCoverage[id] || seenCoverage[id] {
+				return invalid(CodeAuthorityMismatch, field+".coverage", "deterministic receipt coverage must be unique and part of required coverage")
+			}
+			seenCoverage[id] = true
+		}
+	}
+	return nil
 }
 
 // PriorFindingAuthority identifies an earlier finding and its trusted disposition.

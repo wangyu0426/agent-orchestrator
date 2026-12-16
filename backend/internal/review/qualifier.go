@@ -123,6 +123,7 @@ func QualifyFullAssessment(ctx context.Context, in FullQualificationInput) (Full
 	if err := validateQualificationIdentity(in); err != nil {
 		return FullQualification{}, err
 	}
+	profile := reviewcontract.EffectiveQualificationProfile(in.Authority.QualificationProfile)
 	if in.Evidence == nil {
 		return FullQualification{}, errors.New("review qualification: immutable evidence provider is not configured")
 	}
@@ -270,14 +271,33 @@ func QualifyFullAssessment(ctx context.Context, in FullQualificationInput) (Full
 		}
 	}
 
-	verifiedCoverage := qualifyCoverage(in, refs, verified, receipts)
-	if len(verifiedCoverage) != len(in.Authority.RequiredCoverage) {
-		reasons["coverage_unverified"] = struct{}{}
-	}
-	for _, id := range in.Authority.RequiredCoverage {
-		if !contains(verifiedCoverage, id) {
+	declaredCoverage := declareCoverage(in, refs, verified)
+	var verifiedCoverage []string
+	if profile == reviewcontract.QualificationProfileReceiptQualified {
+		verifiedCoverage = qualifyCoverage(in, refs, verified, receipts)
+		if len(verifiedCoverage) != len(in.Authority.RequiredCoverage) {
 			reasons["coverage_unverified"] = struct{}{}
-			break
+		}
+		for _, id := range in.Authority.RequiredCoverage {
+			if !contains(verifiedCoverage, id) {
+				reasons["coverage_unverified"] = struct{}{}
+				break
+			}
+		}
+	} else {
+		verifiedCoverage = qualifyDeterministicReceiptCoverage(in, refs, verified, receipts)
+		for _, id := range in.Authority.RequiredCoverage {
+			if !contains(declaredCoverage, id) {
+				reasons["coverage_declaration_unverified"] = struct{}{}
+				break
+			}
+		}
+		for _, requirement := range in.Authority.RequiredReceiptRequirements {
+			for _, id := range requirement.Coverage {
+				if !contains(verifiedCoverage, id) {
+					reasons["required_receipt_unverified"] = struct{}{}
+				}
+			}
 		}
 	}
 	if in.Assessment.Completion != reviewcontract.CompletionComplete || in.Assessment.Consistency != reviewcontract.ConsistencyChecked || len(in.Assessment.Uncertainty) != 0 {
@@ -316,7 +336,16 @@ func QualifyFullAssessment(ctx context.Context, in FullQualificationInput) (Full
 			receiptSupportsFinding = true
 			activeUncontained = activeUncontained || receipt.ActiveExposure && !receipt.Contained
 		}
-		uncertain := !allEvidenceVerified || !receiptSupportsFinding || finding.Claim.UncertaintyReason != "" ||
+		hasCurrentSourceSpan := false
+		for _, id := range finding.EvidenceIDs {
+			ref := refs[id]
+			if ref.Kind == reviewcontract.EvidenceSourceSpan && ref.HeadSHA == plan.TargetSHA && verified[id] {
+				hasCurrentSourceSpan = true
+				break
+			}
+		}
+		semanticReceiptRequired := profile == reviewcontract.QualificationProfileReceiptQualified
+		uncertain := !allEvidenceVerified || !hasCurrentSourceSpan || (semanticReceiptRequired && !receiptSupportsFinding) || finding.Claim.UncertaintyReason != "" ||
 			finding.Obligation == reviewcontract.ObligationDisputed || finding.Reachability == reviewcontract.ReachUnknown ||
 			finding.Deferrability == reviewcontract.DeferralUnresolved || finding.EvidenceStrength == reviewcontract.EvidenceUnsupported ||
 			finding.EvidenceStrength == reviewcontract.EvidenceAnchoredIncomplete || finding.EvidenceStrength == reviewcontract.EvidenceIncomparable
@@ -327,7 +356,7 @@ func QualifyFullAssessment(ctx context.Context, in FullQualificationInput) (Full
 		}{in.Run.ID, reviewcontract.TextDigest(string(assessmentJSON)), i, findingHash}
 		key := reviewcontract.TextDigest(string(mustJSON(keyInput)))
 		witnesses[i] = reviewledger.Witness{
-			Key: key, Material: finding.Disposition == reviewcontract.ApprovalBlocking && receiptSupportsFinding && allEvidenceVerified,
+			Key: key, Material: finding.Disposition == reviewcontract.ApprovalBlocking && allEvidenceVerified && hasCurrentSourceSpan && (!semanticReceiptRequired || receiptSupportsFinding),
 			Disputed: uncertain, ActiveUncontained: activeUncontained, VerifiedEvidence: verifiedIDs,
 		}
 		if uncertain {
@@ -341,7 +370,8 @@ func QualifyFullAssessment(ctx context.Context, in FullQualificationInput) (Full
 	record := reviewledger.FullRecord{
 		Scope: "full", VerifiedAssessment: reviewcontract.TextDigest(string(assessmentJSON)),
 		QualificationVersion: 1, EvidencePlanID: plan.EvidenceID, PolicyDigest: in.Assessment.Policy.Digest,
-		VerifiedEvidence: qualifications, VerifiedCoverage: verifiedCoverage,
+		QualificationProfile: profile, VerifiedEvidence: qualifications,
+		DeclaredCoverage: declaredCoverage, VerifiedCoverage: verifiedCoverage,
 		HoldReasons: sortedKeys(reasons), Witnesses: witnesses, At: in.Run.CreatedAt.UTC(),
 	}
 	record = reviewledger.SealFullRecord(record)
@@ -369,15 +399,21 @@ func impactScopeHoldReasons(in FullQualificationInput, reason string) []string {
 
 func validateQualificationIdentity(in FullQualificationInput) error {
 	run, plan, authority := in.Run, in.Run.EvidencePlan, in.Authority
+	profile := reviewcontract.EffectiveQualificationProfile(authority.QualificationProfile)
 	if run.ID == "" || run.TriggerSource != domain.ReviewTriggerAuto || run.Status != domain.ReviewRunRunning ||
 		run.Verdict != domain.VerdictNone || run.StrictPlanDigest == "" || plan == nil ||
 		run.AssessmentAuthority == nil || !reflect.DeepEqual(*run.AssessmentAuthority, authority) || authority.Mode != reviewcontract.RunModeStrict ||
+		!reviewcontract.ValidQualificationProfile(profile) ||
 		authority.RunID != run.ID || authority.TargetSHA != run.TargetSHA || authority.PlanDigest != run.StrictPlanDigest ||
 		in.Assessment.RunID != run.ID || in.Assessment.TargetSHA != run.TargetSHA || in.Assessment.PlanDigest != run.StrictPlanDigest ||
 		plan.RunID != run.ID || !plan.MatchesRun(run) || plan.TargetSHA != authority.TargetSHA ||
 		in.PolicyPin.RunID != run.ID || in.PolicyPin.TargetSHA != run.TargetSHA || in.PolicyPin.PRURL != run.PRURL ||
 		in.PolicyPin.PinnedAt.IsZero() || !in.PolicyPin.Snapshot.Active || run.CreatedAt.IsZero() {
 		return errors.New("review qualification: run, PR, head, plan, or policy identity mismatch")
+	}
+	if (run.ReviewPlan == nil && profile == reviewcontract.QualificationProfileStructuralOnly) ||
+		(run.ReviewPlan != nil && reviewcontract.EffectiveQualificationProfile(run.ReviewPlan.QualificationProfile) != profile) {
+		return errors.New("review qualification: run plan does not pin the server-selected qualification profile")
 	}
 	key, err := reviewledger.CanonicalPR(run.PRURL)
 	if err != nil || key.Provider != plan.Provider || key.Host != plan.Host || key.Repository != plan.Repository || key.Number != plan.PRNumber ||
@@ -466,7 +502,8 @@ func unqualifiedRecord(in FullQualificationInput, encoded []byte, reasons []stri
 	}
 	record := reviewledger.FullRecord{Scope: "full", VerifiedAssessment: reviewcontract.TextDigest(string(encoded)),
 		QualificationVersion: 1, EvidencePlanID: in.Run.EvidencePlan.EvidenceID, PolicyDigest: in.Assessment.Policy.Digest,
-		HoldReasons: reasons, Witnesses: witnesses, At: in.Run.CreatedAt.UTC()}
+		QualificationProfile: reviewcontract.EffectiveQualificationProfile(in.Authority.QualificationProfile),
+		HoldReasons:          reasons, Witnesses: witnesses, At: in.Run.CreatedAt.UTC()}
 	return fullQualification(in, reviewledger.SealFullRecord(record))
 }
 
@@ -583,6 +620,74 @@ func qualifyCoverage(in FullQualificationInput, refs map[string]reviewcontract.E
 		}
 		if allAttested {
 			qualified = append(qualified, unit.ID)
+		}
+	}
+	sort.Strings(qualified)
+	return qualified
+}
+
+func declareCoverage(in FullQualificationInput, refs map[string]reviewcontract.EvidenceReference, verified map[string]bool) []string {
+	declared := make([]string, 0, len(in.Assessment.Coverage))
+	for _, unit := range in.Assessment.Coverage {
+		if unit.Status != reviewcontract.CoverageChecked || len(unit.EvidenceIDs) == 0 {
+			continue
+		}
+		allEvidenceVerified := true
+		hasCurrentEvidence := false
+		for _, id := range unit.EvidenceIDs {
+			ref, ok := refs[id]
+			if !ok || !verified[id] {
+				allEvidenceVerified = false
+				break
+			}
+			if ref.HeadSHA == in.Run.TargetSHA {
+				hasCurrentEvidence = true
+			}
+		}
+		if allEvidenceVerified && hasCurrentEvidence {
+			declared = append(declared, unit.ID)
+		}
+	}
+	sort.Strings(declared)
+	return declared
+}
+
+func qualifyDeterministicReceiptCoverage(
+	in FullQualificationInput,
+	refs map[string]reviewcontract.EvidenceReference,
+	verified map[string]bool,
+	receipts map[string]TrustedReceipt,
+) []string {
+	qualified := make([]string, 0)
+	units := make(map[string]reviewcontract.CoverageUnit, len(in.Assessment.Coverage))
+	for _, unit := range in.Assessment.Coverage {
+		units[unit.ID] = unit
+	}
+	for _, requirement := range in.Authority.RequiredReceiptRequirements {
+		for _, unitID := range requirement.Coverage {
+			unit, exists := units[unitID]
+			if !exists || unit.Status != reviewcontract.CoverageChecked || len(unit.EvidenceIDs) == 0 {
+				continue
+			}
+			digest := coverageSubjectDigest(in, unit)
+			allVerified := true
+			foundRequiredReceipt := false
+			for _, id := range unit.EvidenceIDs {
+				ref, refOK := refs[id]
+				receipt, receiptOK := receipts[id]
+				if !refOK || !verified[id] {
+					allVerified = false
+					break
+				}
+				if ref.Kind == reviewcontract.EvidenceReceipt && ref.ProducerID == requirement.ProducerID && receiptOK &&
+					receipt.ProducerKind == requirement.ProducerKind && ref.SubjectSHA256 == digest && receipt.SubjectSHA256 == digest &&
+					contains(receipt.CoverageUnitIDs, unitID) {
+					foundRequiredReceipt = true
+				}
+			}
+			if allVerified && foundRequiredReceipt {
+				qualified = append(qualified, unitID)
+			}
 		}
 	}
 	sort.Strings(qualified)

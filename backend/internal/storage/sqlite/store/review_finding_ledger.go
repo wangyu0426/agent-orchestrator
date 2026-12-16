@@ -86,7 +86,8 @@ func (s *Store) CommitReviewFindingAssessment(ctx context.Context, in reviewledg
 			return err
 		}
 		if !found {
-			current = reviewledger.Ledger{Key: key, Findings: map[string]reviewledger.Finding{}}
+			profile := current.QualificationProfile
+			current = reviewledger.Ledger{Key: key, QualificationProfile: profile, Findings: map[string]reviewledger.Finding{}}
 			current.LegacyHistoryUnknown, err = hasLegacyReviewHistory(ctx, tx, key, run.ID)
 			if err != nil {
 				return err
@@ -201,7 +202,8 @@ func (s *Store) GetReviewFindingLedger(ctx context.Context, prURL string) (revie
 		return reviewledger.Ledger{}, false, err
 	}
 	if !found {
-		ledger = reviewledger.Ledger{Key: key, Findings: map[string]reviewledger.Finding{}}
+		profile := ledger.QualificationProfile
+		ledger = reviewledger.Ledger{Key: key, QualificationProfile: profile, Findings: map[string]reviewledger.Finding{}}
 		ledger.LegacyHistoryUnknown, err = hasLegacyReviewHistory(ctx, s.readDB, key, "")
 		if err != nil {
 			return reviewledger.Ledger{}, false, err
@@ -284,9 +286,16 @@ func loadReviewFindingLedger(ctx context.Context, q interface {
 	QueryRowContext(context.Context, string, ...any) *sql.Row
 	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
 }, key reviewledger.Key, includeIDs ...string) (reviewledger.Ledger, bool, error) {
-	var ledger reviewledger.Ledger
+	ledger := reviewledger.Ledger{Key: key}
+	profile, hasProfile, err := strictQualificationProfileForPR(ctx, q, key)
+	if err != nil {
+		return reviewledger.Ledger{}, false, err
+	}
+	if hasProfile {
+		ledger.QualificationProfile = profile
+	}
 	var holdActive, historyUnknown int
-	err := q.QueryRowContext(ctx, `SELECT revision, base_sha, target_sha, policy_owner_id, policy_revision,
+	err = q.QueryRowContext(ctx, `SELECT revision, base_sha, target_sha, policy_owner_id, policy_revision,
 		policy_digest, policy_json, coverage_revision, verified_coverage_head_sha, plan_digest, hold_active, hold_reason,
 		decision_basis_json, owner_request_revision, owner_request_payload_digest, legacy_history_unknown
 		FROM pr_review_finding_ledger WHERE provider = ? AND host = ? AND repository = ? AND pr_number = ?`,
@@ -295,7 +304,7 @@ func loadReviewFindingLedger(ctx context.Context, q interface {
 		&ledger.VerifiedCoverageHeadSHA, &ledger.PlanDigest, &holdActive, &ledger.HoldReason, &ledger.DecisionBasisJSON,
 		&ledger.OwnerRequestRevision, &ledger.OwnerRequestPayloadDigest, &historyUnknown)
 	if errors.Is(err, sql.ErrNoRows) {
-		return reviewledger.Ledger{}, false, nil
+		return ledger, false, nil
 	}
 	if err != nil {
 		return reviewledger.Ledger{}, false, fmt.Errorf("read PR finding ledger: %w", err)
@@ -361,6 +370,68 @@ func loadReviewFindingLedger(ctx context.Context, q interface {
 	}
 	ledger.FindingsTruncated = ledger.FindingCount > len(ledger.Findings)
 	return ledger, true, nil
+}
+
+func strictQualificationProfileForPR(ctx context.Context, q interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}, key reviewledger.Key) (reviewcontract.QualificationProfile, bool, error) {
+	prURL := fmt.Sprintf("https://%s/%s/pull/%d", key.Host, key.Repository, key.Number)
+	rows, err := q.QueryContext(ctx, `SELECT pr_url, review_evidence_json FROM review_run
+		WHERE lower(pr_url) = lower(?) AND review_evidence_json != ''
+		ORDER BY created_at, id LIMIT 257`, prURL)
+	if err != nil {
+		return "", false, fmt.Errorf("read strict review qualification profile history: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	var profile reviewcontract.QualificationProfile
+	count := 0
+	for rows.Next() {
+		count++
+		if count > 256 {
+			return "", false, errors.New("strict review qualification profile history exceeds its bounded limit")
+		}
+		var rawPR, evidenceJSON string
+		if err := rows.Scan(&rawPR, &evidenceJSON); err != nil {
+			return "", false, fmt.Errorf("scan strict review qualification profile history: %w", err)
+		}
+		candidate, parseErr := reviewledger.CanonicalPR(rawPR)
+		if parseErr != nil || candidate != key {
+			continue
+		}
+		var evidence struct {
+			StrictPlanDigest string                       `json:"strictPlanDigest"`
+			ReviewPlan       *domain.ReviewPlan           `json:"reviewPlan"`
+			Authority        *reviewcontract.RunAuthority `json:"assessmentAuthority"`
+		}
+		if err := json.Unmarshal([]byte(evidenceJSON), &evidence); err != nil {
+			return "", false, fmt.Errorf("decode review qualification profile history: %w", err)
+		}
+		if evidence.StrictPlanDigest == "" {
+			continue
+		}
+		current := reviewcontract.QualificationProfileReceiptQualified
+		if evidence.Authority != nil {
+			current = reviewcontract.EffectiveQualificationProfile(evidence.Authority.QualificationProfile)
+			if !reviewcontract.ValidQualificationProfile(current) {
+				return "", false, errors.New("strict review history contains an unknown qualification profile")
+			}
+			if _, err := evidence.Authority.ReviewerContext(); err != nil {
+				return "", false, fmt.Errorf("strict review history contains invalid qualification authority: %w", err)
+			}
+		}
+		if (evidence.ReviewPlan == nil && current == reviewcontract.QualificationProfileStructuralOnly) ||
+			(evidence.ReviewPlan != nil && reviewcontract.EffectiveQualificationProfile(evidence.ReviewPlan.QualificationProfile) != current) {
+			return "", false, errors.New("strict review history has a mismatched plan qualification profile")
+		}
+		if profile != "" && profile != current {
+			return "", false, errors.New("strict review history contains conflicting qualification profiles")
+		}
+		profile = current
+	}
+	if err := rows.Err(); err != nil {
+		return "", false, fmt.Errorf("iterate strict review qualification profile history: %w", err)
+	}
+	return profile, profile != "", nil
 }
 
 type reviewFindingScanner interface {
@@ -554,6 +625,8 @@ func writePreparedReviewResult(ctx context.Context, tx *sql.Tx, q *gen.Queries, 
 	outcome := domain.ReviewPlanCoverageUnqualified
 	if p.HoldActive {
 		outcome = domain.ReviewPlanCoverageHeld
+	} else if reviewcontract.EffectiveQualificationProfile(in.Authority.QualificationProfile) == reviewcontract.QualificationProfileStructuralOnly {
+		outcome = domain.ReviewPlanCoverageDeclared
 	}
 	if err := persistReviewPlanOutcomeTx(ctx, tx, run, outcome); err != nil {
 		return err

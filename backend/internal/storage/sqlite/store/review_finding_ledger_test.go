@@ -106,6 +106,25 @@ func TestCommitReviewFindingAssessmentIsAtomicAndIdempotent(t *testing.T) {
 	}
 }
 
+func TestReviewFindingLedgerFailsClosedOnUnreadableStoredProfileHistory(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	s := sqlitetest.MustOpenAt(t, dataDir)
+	fixture := seedLedgerRun(t, s, "corrupt-profile-history", "https://github.com/acme/ledger-repo/pull/47", strings.Repeat("e", 40), false)
+	raw, err := sql.Open("sqlite", "file:"+filepath.Join(dataDir, "ao.db")+failureStorePragmas)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	if _, err := raw.ExecContext(ctx, `UPDATE review_run SET review_evidence_json = ? WHERE id = ?`, `{"strictPlanDigest":`, fixture.run.ID); err != nil {
+		t.Fatal(err)
+	}
+	ledger, found, err := s.GetReviewFindingLedger(ctx, fixture.run.PRURL)
+	if err == nil || found {
+		t.Fatalf("unreadable profile history returned ledger=%+v found=%v err=%v, want fail closed", ledger, found, err)
+	}
+}
+
 func TestDecisionHistoryAndAllowanceReservationUseLedgerCAS(t *testing.T) {
 	ctx := context.Background()
 	s := sqlitetest.MustOpen(t)

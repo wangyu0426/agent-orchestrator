@@ -239,9 +239,10 @@ func TestServiceQualifyFullAssessmentFailsClosedWithoutFreshOpenPR(t *testing.T)
 
 func TestServiceQualifyFullAssessmentFailsClosedForUntrustedClaims(t *testing.T) {
 	tests := []struct {
-		name   string
-		mutate func(*fullQualifierFixture)
-		want   string
+		name                          string
+		mutate                        func(*fullQualifierFixture)
+		want                          string
+		assertReceiptQualifiedFinding bool
 	}{
 		{
 			name: "forged span hash",
@@ -285,7 +286,8 @@ func TestServiceQualifyFullAssessmentFailsClosedForUntrustedClaims(t *testing.T)
 			want: "coverage_unverified",
 		},
 		{
-			name: "confident reviewer blocker with real spans but no trusted claim receipt",
+			name:                          "receipt-qualified profile holds blocker without semantic receipt",
+			assertReceiptQualifiedFinding: true,
 			mutate: func(f *fullQualifierFixture) {
 				f.assessment.Evidence = append(f.assessment.Evidence,
 					reviewcontract.EvidenceReference{ID: "static-branch", Kind: reviewcontract.EvidenceSourceSpan, Role: reviewcontract.EvidenceBranch, HeadSHA: f.run.TargetSHA, Path: qualifierPath, BlobSHA: f.assessment.Evidence[0].BlobSHA, StartLine: 1, EndLine: 3, ContentSHA256: f.assessment.Evidence[0].ContentSHA256},
@@ -351,7 +353,11 @@ func TestServiceQualifyFullAssessmentFailsClosedForUntrustedClaims(t *testing.T)
 			if !containsString(got.Record.HoldReasons, test.want) {
 				t.Fatalf("hold reasons %v do not include %q", got.Record.HoldReasons, test.want)
 			}
-			if strings.HasPrefix(test.name, "confident reviewer blocker") {
+			if test.assertReceiptQualifiedFinding {
+				if reviewcontract.EffectiveQualificationProfile(f.authority.QualificationProfile) != reviewcontract.QualificationProfileReceiptQualified ||
+					got.Record.QualificationProfile != reviewcontract.QualificationProfileReceiptQualified {
+					t.Fatalf("semantic-attestation requirement was not evaluated under receipt-qualified profile: authority=%q record=%q", f.authority.QualificationProfile, got.Record.QualificationProfile)
+				}
 				if got.Record.Witnesses[0].Material || !got.Record.Witnesses[0].Disputed {
 					t.Fatalf("reviewer claim gained semantic authority from the valid span: %+v", got.Record.Witnesses[0])
 				}

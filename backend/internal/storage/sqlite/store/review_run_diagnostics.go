@@ -13,7 +13,10 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite/gen"
 )
 
-const maxDiagnosticAssessmentBytes = 1 << 20
+const (
+	maxDiagnosticAssessmentBytes    = 1 << 20
+	maxDiagnosticDecisionBasisBytes = 4 << 20
+)
 
 type diagnosticQueryer interface {
 	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
@@ -101,6 +104,7 @@ func diagnosticRunFromRow(row gen.ListReviewDiagnosticRunsBySessionPRRow) (domai
 	}
 	if evidence.Plan != nil || evidence.ReviewPlan != nil || evidence.StrictPlanDigest != "" {
 		run.ReviewPlan = evidence.ReviewPlan
+		run.AssessmentAuthority = evidence.Authority
 	}
 	return run, nil
 }
@@ -152,15 +156,50 @@ func getReviewRunDiagnostics(ctx context.Context, db diagnosticQueryer, run doma
 	if err != nil {
 		return domain.ReviewRunDiagnostics{}, err
 	}
+	qualificationRecord, qualificationRecordState, err := readDiagnosticQualificationRecord(ctx, db, run.ID)
+	if err != nil {
+		return domain.ReviewRunDiagnostics{}, err
+	}
 
 	return reviewledger.BuildDiagnostics(reviewledger.DiagnosticsInput{
-		Run: run, Assessment: assessment, Ledger: ledger, LedgerFindingStates: ledgerFindingStates,
+		Run: run, Assessment: assessment, QualificationRecord: qualificationRecord,
+		QualificationRecordState: qualificationRecordState, Ledger: ledger, LedgerFindingStates: ledgerFindingStates,
 		LegacyHistoryUnknown: legacyHistoryUnknown,
 		LedgerMissingReason:  ledgerMissingReason, Transitions: transitions,
 		PlanMissingReason: planMissingReason, AssessmentMissingReason: assessmentMissingReason,
 		RoundNumber: round, EscalationReason: escalation,
 		UsageState: "missing", UsageMissingReason: "run_level_worker_and_reviewer_usage_not_attributed",
 	}), nil
+}
+
+func readDiagnosticQualificationRecord(ctx context.Context, db diagnosticQueryer, runID string) (*reviewledger.FullRecord, string, error) {
+	var raw string
+	err := db.QueryRowContext(ctx, `SELECT decision_basis_json FROM pr_review_finding_transition
+		WHERE run_id = ? AND transition = 'assessment' ORDER BY ledger_revision DESC, ordinal DESC LIMIT 1`, runID).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, "missing", nil
+	}
+	if err != nil {
+		return nil, "", fmt.Errorf("read review qualification diagnostics: %w", err)
+	}
+	if len(raw) > maxDiagnosticDecisionBasisBytes {
+		return nil, "oversized", nil
+	}
+	record, ok := decodeDiagnosticQualificationRecord(raw)
+	if !ok {
+		return nil, "unreadable", nil
+	}
+	return record, "recorded", nil
+}
+
+func decodeDiagnosticQualificationRecord(raw string) (*reviewledger.FullRecord, bool) {
+	var basis struct {
+		Record *reviewledger.FullRecord `json:"Record"`
+	}
+	if json.Unmarshal([]byte(raw), &basis) != nil || basis.Record == nil || !reviewledger.ValidFullRecordDigest(*basis.Record) {
+		return nil, false
+	}
+	return basis.Record, true
 }
 
 func readDiagnosticLedger(ctx context.Context, db diagnosticQueryer, prURL string) (*reviewledger.Ledger, *domain.ReviewFindingStateCounts, bool, string, error) {

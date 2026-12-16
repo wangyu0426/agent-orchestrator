@@ -12,10 +12,17 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/reviewledger"
 )
 
-// FullReviewSourceSelector is a daemon-owned enrollment decision. It must
-// return only an owner-approved source for the project's full review plan.
-// A nil selector deliberately leaves native review behavior in legacy mode.
-type FullReviewSourceSelector func(context.Context, string, string) (sourceID string, selected bool, err error)
+// FullReviewSelection is a daemon-owned enrollment decision. It pins the
+// owner-approved policy source and qualification requirements for one run.
+type FullReviewSelection struct {
+	SourceID                    string
+	QualificationProfile        reviewcontract.QualificationProfile
+	RequiredReceiptRequirements []reviewcontract.DeterministicReceiptRequirement
+}
+
+// FullReviewSourceSelector returns only an owner-selected full-review plan. A
+// nil selector deliberately leaves native review behavior in legacy mode.
+type FullReviewSourceSelector func(context.Context, string, string) (FullReviewSelection, bool, error)
 
 type fullReviewAdmission struct {
 	owner    *Provider
@@ -33,7 +40,11 @@ func (p *fullReviewAdmission) SelectedSource(ctx context.Context, projectID, prU
 	if p == nil || p.selector == nil {
 		return "", false, nil
 	}
-	return p.selector(ctx, projectID, prURL)
+	selection, selected, err := p.selector(ctx, projectID, prURL)
+	if err != nil || !selected {
+		return "", selected, err
+	}
+	return selection.SourceID, true, nil
 }
 
 func (p *fullReviewAdmission) Prepare(ctx context.Context, projectID string, run domain.ReviewRun, ledger reviewledger.Ledger) (reviewcontract.RunAuthority, bool, error) {
@@ -43,17 +54,24 @@ func (p *fullReviewAdmission) Prepare(ctx context.Context, projectID string, run
 	if run.TriggerSource != domain.ReviewTriggerAuto {
 		return reviewcontract.RunAuthority{}, false, nil
 	}
-	sourceID, selected, err := p.selector(ctx, projectID, run.PRURL)
+	selection, selected, err := p.selector(ctx, projectID, run.PRURL)
 	if err != nil || !selected {
 		return reviewcontract.RunAuthority{}, selected, err
+	}
+	profile := reviewcontract.EffectiveQualificationProfile(selection.QualificationProfile)
+	if !reviewcontract.ValidQualificationProfile(profile) {
+		return reviewcontract.RunAuthority{}, true, fmt.Errorf("%w: unsupported qualification profile %q", ErrInvalid, selection.QualificationProfile)
+	}
+	if ledger.QualificationProfile != "" && reviewcontract.EffectiveQualificationProfile(ledger.QualificationProfile) != profile {
+		return reviewcontract.RunAuthority{}, true, fmt.Errorf("%w: strict review qualification profile cannot change from %q to %q", ErrInvalid, ledger.QualificationProfile, profile)
 	}
 	if run.EvidencePlan == nil || !run.EvidencePlan.MatchesRun(run) || run.EvidencePlan.Provider != "github" {
 		return reviewcontract.RunAuthority{}, true, fmt.Errorf("%w: strict full review requires a matching GitHub immutable evidence plan", ErrInvalid)
 	}
-	if p.owner == nil || projectID == "" || sourceID == "" {
+	if p.owner == nil || projectID == "" || selection.SourceID == "" {
 		return reviewcontract.RunAuthority{}, true, errors.New("full review admission requires an owner policy source")
 	}
-	revision, err := p.owner.Resolve(ctx, projectID, sourceID)
+	revision, err := p.owner.Resolve(ctx, projectID, selection.SourceID)
 	if err != nil {
 		return reviewcontract.RunAuthority{}, true, fmt.Errorf("resolve owner review policy: %w", err)
 	}
@@ -67,12 +85,31 @@ func (p *fullReviewAdmission) Prepare(ctx context.Context, projectID string, run
 	authority := reviewcontract.RunAuthority{
 		Mode: reviewcontract.RunModeStrict, RunID: run.ID, TargetSHA: run.TargetSHA,
 		Policy: revision.Policy, Acceptance: append([]reviewcontract.AcceptanceClause{}, revision.Policy.Acceptance...),
-		RequiredCoverage: fullCoverageUnits(revision.Policy), PriorFindings: prior,
+		QualificationProfile:        profile,
+		RequiredReceiptRequirements: cloneReceiptRequirements(selection.RequiredReceiptRequirements),
+		RequiredCoverage:            fullCoverageUnits(revision.Policy), PriorFindings: prior,
 	}
 	if len(authority.RequiredCoverage) == 0 {
 		return reviewcontract.RunAuthority{}, true, fmt.Errorf("%w: owner policy does not define full-review coverage", ErrInvalid)
 	}
+	validationAuthority := authority
+	validationAuthority.PlanDigest = reviewcontract.TextDigest("strict-review-selection-validation")
+	if _, err := validationAuthority.ReviewerContext(); err != nil {
+		return reviewcontract.RunAuthority{}, true, fmt.Errorf("%w: invalid full-review selection: %w", ErrInvalid, err)
+	}
 	return authority, true, nil
+}
+
+func cloneReceiptRequirements(in []reviewcontract.DeterministicReceiptRequirement) []reviewcontract.DeterministicReceiptRequirement {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]reviewcontract.DeterministicReceiptRequirement, len(in))
+	for i, requirement := range in {
+		out[i] = requirement
+		out[i].Coverage = append([]string(nil), requirement.Coverage...)
+	}
+	return out
 }
 
 func (p *fullReviewAdmission) Pin(ctx context.Context, projectID string, run domain.ReviewRun) error {
@@ -109,6 +146,12 @@ func validateStrictRunAuthority(run domain.ReviewRun) error {
 		run.AssessmentAuthority.RunID != run.ID || run.AssessmentAuthority.TargetSHA != run.TargetSHA ||
 		run.AssessmentAuthority.PlanDigest != run.StrictPlanDigest || run.AssessmentAuthority.Policy.SourceID == "" {
 		return fmt.Errorf("%w: strict review run has no matching full authority", ErrInvalid)
+	}
+	profile := reviewcontract.EffectiveQualificationProfile(run.AssessmentAuthority.QualificationProfile)
+	if !reviewcontract.ValidQualificationProfile(profile) ||
+		(run.ReviewPlan == nil && profile == reviewcontract.QualificationProfileStructuralOnly) ||
+		(run.ReviewPlan != nil && reviewcontract.EffectiveQualificationProfile(run.ReviewPlan.QualificationProfile) != profile) {
+		return fmt.Errorf("%w: strict review run has no matching pinned qualification profile", ErrInvalid)
 	}
 	if _, err := run.AssessmentAuthority.ReviewerContext(); err != nil {
 		return fmt.Errorf("%w: invalid strict review authority: %w", ErrInvalid, err)

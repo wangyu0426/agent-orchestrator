@@ -9300,13 +9300,15 @@ export interface components {
             baselineRunId?: string;
             baselineSha?: string;
             /** @enum {string} */
-            coverageOutcome: "pending" | "complete" | "held" | "unqualified" | "failed" | "cancelled";
+            coverageOutcome: "pending" | "complete" | "declared" | "held" | "unqualified" | "failed" | "cancelled";
             fallbackReason?: string;
             impact?: components["schemas"]["ReviewImpactPlan"];
             mergeBaseSha: string;
             /** @enum {string} */
             mode: "full" | "incremental" | "full_fallback";
             policyHash?: string;
+            /** @enum {string} */
+            qualificationProfile?: "receipt_qualified" | "structural_only";
             targetSha: string;
             version: number;
         };
@@ -9432,7 +9434,10 @@ export interface components {
             baselineSha?: string;
             blockingFindings: number;
             /** @enum {string} */
-            coverageOutcome?: "pending" | "complete" | "held" | "unqualified" | "failed" | "cancelled";
+            coverageEvidenceState: "recorded" | "missing" | "unreadable" | "oversized";
+            /** @enum {string} */
+            coverageOutcome?: "pending" | "complete" | "declared" | "held" | "unqualified" | "failed" | "cancelled";
+            declaredCoverage: string[];
             escalationReason?: string;
             executionContextMissingReasons: string[];
             /** @enum {string} */
@@ -9456,6 +9461,8 @@ export interface components {
             /** @enum {string} */
             planState: "recorded" | "missing";
             policyDigest?: string;
+            /** @enum {string} */
+            qualificationProfile?: "receipt_qualified" | "structural_only";
             reviewHoldActive: boolean;
             reviewedHeadSha: string;
             reviewerHarness?: string;
@@ -9467,6 +9474,7 @@ export interface components {
             usageEvidence: components["schemas"]["ReviewUsageEvidence"];
             /** @enum {string} */
             verdict?: "approved" | "changes_requested";
+            verifiedCoverage: string[];
             version: number;
         };
         ReviewRunResponse: {
@@ -10681,6 +10689,8 @@ export interface components {
             policyRevision?: string;
             prUrl?: string;
             projectId: string;
+            /** @enum {string} */
+            qualificationProfile: "receipt_qualified" | "structural_only";
             sourceId: string;
         };
         StrictPilotControl: {
@@ -10708,8 +10718,11 @@ export interface components {
             pauseActor?: string;
             pauseReason?: string;
             qualificationNote?: string;
+            /** @enum {string} */
+            qualificationProfile: "receipt_qualified" | "structural_only";
             receiptProducers?: components["schemas"]["StrictReceiptProducerStatus"][];
             receiptReadinessError?: string;
+            requiredReceiptCoverage: string[];
             trustedReceiptReady: boolean;
             /** Format: date-time */
             updatedAt?: null | string;
@@ -10748,6 +10761,8 @@ export interface components {
             policyDigest?: string;
             policyRevision?: string;
             qualificationNote?: string;
+            /** @enum {string} */
+            qualificationProfile: "receipt_qualified" | "structural_only";
             refusalReason?: string;
             sourceId?: string;
             trustedReceiptSourceReady: boolean;

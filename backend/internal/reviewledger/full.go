@@ -27,7 +27,9 @@ type FullRecord struct {
 	QualificationDigest  string
 	EvidencePlanID       string
 	PolicyDigest         string
+	QualificationProfile c.QualificationProfile `json:"QualificationProfile,omitempty"`
 	VerifiedEvidence     []EvidenceQualification
+	DeclaredCoverage     []string `json:"DeclaredCoverage,omitempty"`
 	VerifiedCoverage     []string
 	HoldReasons          []string
 	Witnesses            []Witness
@@ -115,6 +117,24 @@ func FullPlanDigest(in CommitInput) string {
 
 func checkRecord(l Ledger, in CommitInput, u Usage) error {
 	r, a := in.Full, in.Assessment
+	profile := c.EffectiveQualificationProfile(in.Authority.QualificationProfile)
+	recordProfile := c.EffectiveQualificationProfile(func() c.QualificationProfile {
+		if r == nil {
+			return ""
+		}
+		return r.QualificationProfile
+	}())
+	if !c.ValidQualificationProfile(profile) || profile != recordProfile ||
+		(l.QualificationProfile != "" && c.EffectiveQualificationProfile(l.QualificationProfile) != profile) {
+		return fmt.Errorf("%w: strict review qualification profile changed or does not match its sealed record", ErrInvalid)
+	}
+	if (in.Run.ReviewPlan == nil && profile == c.QualificationProfileStructuralOnly) ||
+		(in.Run.ReviewPlan != nil && c.EffectiveQualificationProfile(in.Run.ReviewPlan.QualificationProfile) != profile) {
+		return fmt.Errorf("%w: strict review plan does not pin the qualification profile", ErrInvalid)
+	}
+	if _, err := in.Authority.ReviewerContext(); err != nil {
+		return fmt.Errorf("%w: strict review authority profile is invalid: %w", ErrInvalid, err)
+	}
 	if l.HoldActive || r == nil || a == nil || r.Scope != "full" || r.At.IsZero() || in.Run.TriggerSource != domain.ReviewTriggerAuto ||
 		in.Run.EvidencePlan == nil || in.Run.EvidencePlan.Provider != "github" || in.Run.StrictPlanDigest != FullPlanDigest(in) || in.Authority.PlanDigest != in.Run.StrictPlanDigest ||
 		!reflect.DeepEqual(in.Authority.Acceptance, in.Authority.Policy.Acceptance) || len(in.Authority.RequiredCoverage) == 0 ||
@@ -126,7 +146,7 @@ func checkRecord(l Ledger, in CommitInput, u Usage) error {
 	if err := validateIncrementalPlanScope(l, in); err != nil {
 		return err
 	}
-	if len(r.VerifiedEvidence) > 2000 || len(r.VerifiedCoverage) > 1000 || len(r.HoldReasons) > 32 {
+	if len(r.VerifiedEvidence) > 2000 || len(r.DeclaredCoverage) > 1000 || len(r.VerifiedCoverage) > 1000 || len(r.HoldReasons) > 32 {
 		return fmt.Errorf("%w: full review qualification exceeds its bounded shape", ErrInvalid)
 	}
 	refs := make(map[string]c.EvidenceReference, len(a.Evidence))
@@ -158,19 +178,44 @@ func checkRecord(l Ledger, in CommitInput, u Usage) error {
 			seen[id] = true
 		}
 	}
+	declaredCoverageIDs := r.DeclaredCoverage
+	if len(declaredCoverageIDs) == 0 && profile == c.QualificationProfileReceiptQualified {
+		// Prior-version records treated the verified list as the only accepted
+		// coverage projection.
+		declaredCoverageIDs = r.VerifiedCoverage
+	}
+	declaredCoverage := make(map[string]bool, len(declaredCoverageIDs))
+	for _, id := range declaredCoverageIDs {
+		if id == "" || declaredCoverage[id] {
+			return fmt.Errorf("%w: full review qualification contains duplicate declared coverage", ErrInvalid)
+		}
+		declaredCoverage[id] = true
+	}
 	verifiedCoverage := make(map[string]bool, len(r.VerifiedCoverage))
 	for _, id := range r.VerifiedCoverage {
-		if id == "" || verifiedCoverage[id] {
+		if id == "" || verifiedCoverage[id] || !declaredCoverage[id] {
 			return fmt.Errorf("%w: full review qualification contains duplicate coverage", ErrInvalid)
 		}
 		verifiedCoverage[id] = true
 	}
 	coverageIDs := make(map[string]bool, len(a.Coverage))
+	coverageUnits := make(map[string]c.CoverageUnit, len(a.Coverage))
 	for _, unit := range a.Coverage {
 		if coverageIDs[unit.ID] {
 			return fmt.Errorf("%w: duplicate assessment coverage unit", ErrInvalid)
 		}
 		coverageIDs[unit.ID] = true
+		coverageUnits[unit.ID] = unit
+		if declaredCoverage[unit.ID] {
+			if unit.Status != c.CoverageChecked || len(unit.EvidenceIDs) == 0 {
+				return fmt.Errorf("%w: declared coverage does not match a checked evidence-backed unit", ErrInvalid)
+			}
+			for _, id := range unit.EvidenceIDs {
+				if !verifiedEvidence[id] {
+					return fmt.Errorf("%w: declared coverage references unqualified evidence", ErrInvalid)
+				}
+			}
+		}
 		if verifiedCoverage[unit.ID] {
 			if unit.Status != c.CoverageChecked || len(unit.EvidenceIDs) == 0 {
 				return fmt.Errorf("%w: verified coverage does not match a checked evidence-backed unit", ErrInvalid)
@@ -185,6 +230,48 @@ func checkRecord(l Ledger, in CommitInput, u Usage) error {
 	for _, id := range r.VerifiedCoverage {
 		if !coverageIDs[id] {
 			return fmt.Errorf("%w: full review qualification contains unknown coverage", ErrInvalid)
+		}
+	}
+	for _, id := range declaredCoverageIDs {
+		if !coverageIDs[id] {
+			return fmt.Errorf("%w: full review qualification contains unknown declared coverage", ErrInvalid)
+		}
+	}
+	if profile == c.QualificationProfileStructuralOnly {
+		requiredReceiptCoverage := map[string]bool{}
+		for _, requirement := range in.Authority.RequiredReceiptRequirements {
+			for _, id := range requirement.Coverage {
+				requiredReceiptCoverage[id] = true
+			}
+		}
+		for id := range verifiedCoverage {
+			if !requiredReceiptCoverage[id] {
+				return fmt.Errorf("%w: structural-only qualification marked non-deterministic coverage as verified", ErrInvalid)
+			}
+		}
+		for _, requirement := range in.Authority.RequiredReceiptRequirements {
+			for _, unitID := range requirement.Coverage {
+				if !verifiedCoverage[unitID] {
+					continue
+				}
+				unit, exists := coverageUnits[unitID]
+				if !exists {
+					return fmt.Errorf("%w: verified deterministic coverage has no assessment unit", ErrInvalid)
+				}
+				expectedSubject := fullCoverageSubjectDigest(in, unit)
+				receiptFound := false
+				for _, id := range unit.EvidenceIDs {
+					ref, exists := refs[id]
+					if exists && verifiedEvidence[id] && ref.Kind == c.EvidenceReceipt && ref.ProducerID == requirement.ProducerID &&
+						ref.ReceiptSHA256 != "" && ref.SubjectSHA256 == expectedSubject {
+						receiptFound = true
+						break
+					}
+				}
+				if !receiptFound {
+					return fmt.Errorf("%w: verified deterministic coverage lacks its trusted producer evidence reference", ErrInvalid)
+				}
+			}
 		}
 	}
 	for _, reason := range r.HoldReasons {
@@ -210,6 +297,15 @@ func checkRecord(l Ledger, in CommitInput, u Usage) error {
 	return nil
 }
 
+func fullCoverageSubjectDigest(in CommitInput, unit c.CoverageUnit) string {
+	ids := append([]string(nil), unit.EvidenceIDs...)
+	sort.Strings(ids)
+	return c.TextDigest(marshalString(struct {
+		RunID, PRURL, TargetSHA, PlanDigest, PolicyDigest, UnitID string
+		EvidenceIDs                                               []string
+	}{in.Run.ID, in.Run.PRURL, in.Run.TargetSHA, in.Run.StrictPlanDigest, in.Assessment.Policy.Digest, unit.ID, ids}))
+}
+
 func validateIncrementalPlanScope(ledger Ledger, in CommitInput) error {
 	plan := in.Run.ReviewPlan
 	if plan == nil {
@@ -220,6 +316,9 @@ func validateIncrementalPlanScope(ledger Ledger, in CommitInput) error {
 			return fmt.Errorf("%w: non-incremental run carries an impact plan", ErrInvalid)
 		}
 		return nil
+	}
+	if c.EffectiveQualificationProfile(in.Authority.QualificationProfile) == c.QualificationProfileStructuralOnly {
+		return fmt.Errorf("%w: structural-only qualification cannot use an incremental review plan", ErrInvalid)
 	}
 	if plan.Impact == nil || !domain.ValidReviewImpactPlan(*plan.Impact) || in.Run.EvidencePlan == nil ||
 		plan.Impact.BaselineRunID != plan.BaselineRunID || plan.Impact.BaselineSHA != plan.BaselineSHA ||
@@ -301,14 +400,36 @@ func decide(l Ledger, in CommitInput, a *c.Assessment, p Prepared, u Usage) Full
 	if p.HoldActive || hasHold(a) {
 		return hold("incomplete or uncertain assessment")
 	}
+	profile := c.EffectiveQualificationProfile(in.Authority.QualificationProfile)
+	declaredCoverage := in.Full.DeclaredCoverage
+	if len(declaredCoverage) == 0 && profile == c.QualificationProfileReceiptQualified {
+		declaredCoverage = in.Full.VerifiedCoverage
+	}
 	for _, unit := range a.Coverage {
-		if unit.Status != c.CoverageChecked || !contains(in.Full.VerifiedCoverage, unit.ID) {
+		if unit.Status != c.CoverageChecked {
 			return hold("coverage gap")
 		}
+		if profile == c.QualificationProfileReceiptQualified {
+			if !contains(in.Full.VerifiedCoverage, unit.ID) {
+				return hold("coverage lacks a trusted producer receipt")
+			}
+		} else if !contains(declaredCoverage, unit.ID) {
+			return hold("coverage is not structurally supported")
+		}
 	}
-	for _, id := range in.Authority.RequiredCoverage {
-		if !contains(in.Full.VerifiedCoverage, id) {
-			return hold("required coverage lacks a trusted producer receipt")
+	if profile == c.QualificationProfileReceiptQualified {
+		for _, id := range in.Authority.RequiredCoverage {
+			if !contains(in.Full.VerifiedCoverage, id) {
+				return hold("required coverage lacks a trusted producer receipt")
+			}
+		}
+	} else {
+		for _, requirement := range in.Authority.RequiredReceiptRequirements {
+			for _, id := range requirement.Coverage {
+				if !contains(in.Full.VerifiedCoverage, id) {
+					return hold("required deterministic receipt is unavailable")
+				}
+			}
 		}
 	}
 	d := FullDecision{Verdict: domain.VerdictApproved, Attention: c.AttentionNone}

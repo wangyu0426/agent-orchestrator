@@ -42,11 +42,13 @@ func (s *Store) GetLatestAcceptedReviewBaseline(ctx context.Context, ledger revi
 			AND r.verdict = s.result_verdict
 			AND json_valid(r.review_evidence_json) = 1
 			AND json_extract(r.review_evidence_json, '$.strictPlanDigest') = s.plan_digest
+			AND COALESCE(json_extract(r.review_evidence_json, '$.reviewPlan.qualificationProfile'), 'receipt_qualified') != 'structural_only'
 			AND (json_type(r.review_evidence_json, '$.reviewPlan') IS NULL OR json_extract(r.review_evidence_json, '$.reviewPlan.coverageOutcome') = 'complete')
 			AND json_valid(t.decision_basis_json) = 1
 			AND json_extract(t.decision_basis_json, '$.Authority.planDigest') = s.plan_digest
 			AND json_extract(t.decision_basis_json, '$.Record.Scope') = 'full'
 			AND json_extract(t.decision_basis_json, '$.Record.QualificationVersion') = 1
+			AND COALESCE(json_extract(t.decision_basis_json, '$.Record.QualificationProfile'), 'receipt_qualified') != 'structural_only'
 			AND COALESCE(json_extract(t.decision_basis_json, '$.Record.QualificationDigest'), '') != ''
 			AND json_extract(t.decision_basis_json, '$.Record.PolicyDigest') = s.policy_digest
 			AND json_type(t.decision_basis_json, '$.Record.VerifiedCoverage') = 'array'

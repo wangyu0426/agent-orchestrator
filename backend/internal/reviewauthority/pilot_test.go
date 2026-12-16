@@ -3,9 +3,11 @@ package reviewauthority
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/reviewcontract"
 )
 
@@ -210,16 +212,16 @@ func TestStrictPilotCohortMatchPrecedenceAndSelectorPause(t *testing.T) {
 	if sel == nil {
 		t.Fatal("Selector() returned nil for enabled pilot")
 	}
-	sourceID, ok, err := sel(ctx, "proj-1", "https://github.com/acme/app/pull/10")
-	if err != nil || !ok || sourceID != "pr-specific" {
-		t.Fatalf("Selector active = (%q, %v, %v)", sourceID, ok, err)
+	selection, ok, err := sel(ctx, "proj-1", "https://github.com/acme/app/pull/10")
+	if err != nil || !ok || selection.SourceID != "pr-specific" || selection.QualificationProfile != reviewcontract.QualificationProfileReceiptQualified {
+		t.Fatalf("Selector active = (%+v, %v, %v)", selection, ok, err)
 	}
 
 	if _, err := pilot.Stop(ctx, "pause for operator review"); err != nil {
 		t.Fatalf("Stop: %v", err)
 	}
-	if sourceID, ok, err := sel(ctx, "proj-1", "https://github.com/acme/app/pull/10"); err != nil || ok || sourceID != "" {
-		t.Fatalf("Selector while paused = (%q, %v, %v), want unselected", sourceID, ok, err)
+	if selection, ok, err := sel(ctx, "proj-1", "https://github.com/acme/app/pull/10"); err != nil || ok || selection.SourceID != "" {
+		t.Fatalf("Selector while paused = (%+v, %v, %v), want unselected", selection, ok, err)
 	}
 
 	status := pilot.InspectPR(ctx, "proj-1", "https://github.com/acme/app/pull/10", false, "", true, nil)
@@ -249,5 +251,49 @@ func TestStrictPilotCohortMatchPrecedenceAndSelectorPause(t *testing.T) {
 	}
 	if summary.Cohort[0].AuthorityState != "missing" || summary.Cohort[1].AuthorityState != "active" {
 		t.Fatalf("cohort states = %+v", summary.Cohort)
+	}
+}
+
+func TestStructuralOnlyPilotPinsDeterministicGitHubReceiptRequirements(t *testing.T) {
+	ctx := context.Background()
+	prURL := "https://github.com/acme/app/pull/11"
+	cohort, err := ParseStrictCohort("proj-1@" + prURL + "=structural-policy")
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner := NewProvider(&memoryAuthorityRepo{}, nil)
+	policy := pilotTestPolicy("structural-policy")
+	if _, err := owner.RegisterOwnerPolicy(ctx, "proj-1", policy.SourceID, policy, "", "owner selected structural-only pilot"); err != nil {
+		t.Fatal(err)
+	}
+	producer := domain.StrictReceiptProducerStatus{
+		ID: "go-test-receipt", Kind: "go-test", Mode: "github_checks", Ready: true,
+		RequiredChecks: []string{"ci/test"}, CoverageUnits: []string{"acceptance:AC-1"},
+	}
+	pilot := NewPilot(owner, StrictPilotConfig{Enabled: true, Cohort: cohort,
+		QualificationProfile: reviewcontract.QualificationProfileStructuralOnly}, &memoryPilotControlStore{}, true, false).
+		WithReceiptReadiness(true, "", []domain.StrictReceiptProducerStatus{producer})
+	if err := pilot.ValidateLaunchReadiness(); err != nil {
+		t.Fatalf("ValidateLaunchReadiness() = %v", err)
+	}
+	selection, selected, err := pilot.Selector()(ctx, "proj-1", prURL)
+	if err != nil || !selected || selection.SourceID != policy.SourceID ||
+		selection.QualificationProfile != reviewcontract.QualificationProfileStructuralOnly {
+		t.Fatalf("structural selection = (%+v, %v, %v)", selection, selected, err)
+	}
+	if len(selection.RequiredReceiptRequirements) != 1 || selection.RequiredReceiptRequirements[0].ProducerID != producer.ID ||
+		selection.RequiredReceiptRequirements[0].ProducerKind != producer.Kind ||
+		len(selection.RequiredReceiptRequirements[0].Coverage) != 1 || selection.RequiredReceiptRequirements[0].Coverage[0] != "acceptance:AC-1" {
+		t.Fatalf("deterministic requirements = %+v", selection.RequiredReceiptRequirements)
+	}
+	status := pilot.InspectPR(ctx, "proj-1", prURL, false, "", false, nil)
+	if status.QualificationProfile != reviewcontract.QualificationProfileStructuralOnly || !strings.Contains(status.QualificationNote, "declared") {
+		t.Fatalf("structural-only PR status = %+v", status)
+	}
+
+	missing := NewPilot(owner, StrictPilotConfig{Enabled: true, Cohort: cohort,
+		QualificationProfile: reviewcontract.QualificationProfileStructuralOnly}, &memoryPilotControlStore{}, true, true)
+	if err := missing.ValidateLaunchReadiness(); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("missing deterministic producer readiness = %v, want ErrInvalid", err)
 	}
 }

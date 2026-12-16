@@ -1098,7 +1098,7 @@ func (s *Service) ValidateAssessmentIngress(ctx context.Context, workerID domain
 	if err := s.verifyReviewEvidence(ctx, run); err != nil {
 		return ValidatedAssessmentIngress{}, fmt.Errorf("%w: %w", ErrInvalid, err)
 	}
-	if err := reviewcontract.ValidateAssessment(authority, assessment); err != nil {
+	if err := reviewcontract.ValidateFullAssessment(authority, assessment); err != nil {
 		return ValidatedAssessmentIngress{}, fmt.Errorf("%w: %w", ErrInvalid, err)
 	}
 	var assessmentCopy reviewcontract.Assessment
