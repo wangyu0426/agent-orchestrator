@@ -760,6 +760,204 @@ test("retainRunDiagnostics enforces byte caps and skips symlinks", (t) => {
 	assert.equal(fs.existsSync(path.join(dest, "runs", "local-ci-9-j1", "diag", "leak.log")), false);
 });
 
+test("diagnosticsRetained stays false when retention fails and retries on the next GC pass", async (t) => {
+	// 1. GC path: failing retention preserves diagnosticsRetained=false and workspace, then retries cleanly.
+	{
+		const { layout } = makeTestLayout(t);
+		const orphanDir = createFakeRun(layout, "run-diag-retry-gc", { pid: 999_991, exitedAt: "2026-12-16T00:00:00.000Z", status: "failed" }, (dir) => {
+			const diag = path.join(dir, "runs", "local-ci-1-j1", "diag");
+			fs.mkdirSync(diag, { recursive: true });
+			fs.writeFileSync(path.join(diag, "failure.log"), "boom\n");
+		});
+		// Block destination creation in a UID-independent way (works even as root).
+		fs.writeFileSync(layout.retainedDiagnosticsDir, "blocking-file");
+
+		const firstGc = collectLocalCiRuns({
+			layout,
+			dryRun: false,
+			readProcStat: () => ({ status: "dead" }),
+			listDockerContainers: () => [],
+		});
+		assert.equal(firstGc.removed, 0);
+		assert.equal(firstGc.entries[0].action, "failed");
+		assert.equal(fs.existsSync(orphanDir), true);
+		const manifestAfterFail = JSON.parse(fs.readFileSync(path.join(orphanDir, RUN_MANIFEST_NAME), "utf8"));
+		assert.equal(manifestAfterFail.diagnosticsRetained, false);
+		assert.ok(manifestAfterFail.cleanupError);
+
+		fs.rmSync(layout.retainedDiagnosticsDir, { force: true });
+		const secondGc = collectLocalCiRuns({
+			layout,
+			dryRun: false,
+			readProcStat: () => ({ status: "dead" }),
+			listDockerContainers: () => [],
+		});
+		assert.equal(secondGc.removed, 1);
+		assert.equal(fs.existsSync(orphanDir), false);
+		assert.equal(
+			fs.readFileSync(
+				path.join(layout.retainedDiagnosticsDir, "run-diag-retry-gc", "runs", "local-ci-1-j1", "diag", "failure.log"),
+				"utf8",
+			),
+			"boom\n",
+		);
+	}
+
+	// 2. Normal finalizer path (runLocalCi): retention failure leaves diagnosticsRetained=false for GC retry.
+	{
+		const { env, layout } = makeTestLayout(t);
+		const { proc } = makeFakeProcTree(t);
+		fs.writeFileSync(layout.retainedDiagnosticsDir, "blocking-file");
+
+		const exitCode = await runLocalCi(["run", "--quiet"], {
+			env: { ...process.env, ...env, AO_LOCAL_CI_BIN: "fake-ci", AO_SESSION_ID: "agent-orchestrator-retry" },
+			repoRoot: REPO_ROOT,
+			layout,
+			procRoot: proc,
+			buildRunnerImage: () => null,
+			listDockerContainers: () => [],
+			spawnChild: makeFakeSpawn({
+				exitCode: 1,
+				childPid: 999_992,
+				createArtifacts: (childEnv) => {
+					const runDir = childEnv.LOCAL_CI_WORKING_DIR;
+					const diag = path.join(runDir, "runs", "local-ci-2-j1", "diag");
+					fs.mkdirSync(diag, { recursive: true });
+					fs.writeFileSync(path.join(diag, "finalizer.log"), "retry-me\n");
+				},
+			}),
+		});
+		assert.equal(exitCode, 1);
+
+		const runEntries = fs.readdirSync(layout.runsRoot);
+		assert.equal(runEntries.length, 1);
+		const retainedRunDir = path.join(layout.runsRoot, runEntries[0]);
+		const manifest = JSON.parse(fs.readFileSync(path.join(retainedRunDir, RUN_MANIFEST_NAME), "utf8"));
+		assert.equal(manifest.diagnosticsRetained, false);
+		assert.ok(manifest.exitedAt);
+		assert.ok(manifest.cleanupError);
+
+		fs.rmSync(layout.retainedDiagnosticsDir, { force: true });
+		const recoveryGc = collectLocalCiRuns({
+			layout,
+			dryRun: false,
+			procRoot: proc,
+			listDockerContainers: () => [],
+		});
+		assert.equal(recoveryGc.removed, 1);
+		assert.equal(fs.existsSync(retainedRunDir), false);
+		assert.equal(
+			fs.readFileSync(
+				path.join(layout.retainedDiagnosticsDir, manifest.runId, "runs", "local-ci-2-j1", "diag", "finalizer.log"),
+				"utf8",
+			),
+			"retry-me\n",
+		);
+	}
+});
+
+test("pruneSharedCaches rejects symlinked node-modules-v2 and retained-diagnostics roots before traversal", (t) => {
+	const { base, layout } = makeTestLayout(t);
+	const nowMs = Date.UTC(2026, 11, 16, 12, 0, 0);
+
+	const outsideCache = path.join(base, "outside-nmv2");
+	const outsidePm = path.join(outsideCache, "org-repo", "pnpm");
+	for (let i = 1; i <= 4; i++) {
+		const snap = path.join(outsidePm, `hash-${i}`);
+		fs.mkdirSync(snap, { recursive: true });
+		fs.writeFileSync(path.join(snap, "pkg.bin"), "external");
+		const mtime = new Date(nowMs - i * 3600 * 1000);
+		fs.utimesSync(snap, mtime, mtime);
+	}
+	fs.symlinkSync(outsideCache, path.join(layout.sharedCacheDir, "node-modules-v2"));
+
+	const outsideDiag = path.join(base, "outside-diag");
+	const outsideOldDiag = path.join(outsideDiag, "run-old");
+	fs.mkdirSync(outsideOldDiag, { recursive: true });
+	fs.writeFileSync(path.join(outsideOldDiag, "trace.log"), "external-diag");
+	const ancient = new Date(nowMs - 30 * 24 * 60 * 60 * 1000);
+	fs.utimesSync(outsideOldDiag, ancient, ancient);
+	fs.symlinkSync(outsideDiag, layout.retainedDiagnosticsDir);
+
+	const report = pruneSharedCaches({
+		layout,
+		dryRun: false,
+		now: () => nowMs,
+		retainSnapshots: 2,
+		logRetainDays: 7,
+		logRetainRuns: 20,
+		listDockerContainers: () => [],
+	});
+
+	for (let i = 1; i <= 4; i++) {
+		assert.equal(fs.existsSync(path.join(outsidePm, `hash-${i}`, "pkg.bin")), true);
+	}
+	assert.equal(fs.existsSync(path.join(outsideOldDiag, "trace.log")), true);
+	assert.equal(
+		report.entries.some((e) => e.action === "skipped" && e.reason === "containment verification failed" && e.path.endsWith("node-modules-v2")),
+		true,
+	);
+	assert.equal(
+		report.entries.some((e) => e.action === "skipped" && e.reason === "containment verification failed" && e.path.endsWith("retained-diagnostics")),
+		true,
+	);
+});
+
+test("pruneSharedCaches applies retained diagnostics run-count and age limits independently", (t) => {
+	const { layout } = makeTestLayout(t);
+	const nowMs = Date.UTC(2026, 11, 16, 12, 0, 0);
+
+	// 1. More than 20 recent runs -> oldest 5 recent runs are pruned even though all are within 7d.
+	fs.mkdirSync(layout.retainedDiagnosticsDir, { recursive: true });
+	for (let i = 0; i < 25; i++) {
+		const dir = path.join(layout.retainedDiagnosticsDir, `recent-${String(i).padStart(2, "0")}`);
+		fs.mkdirSync(dir, { recursive: true });
+		fs.writeFileSync(path.join(dir, "run.log"), `recent-${i}`);
+		const mtime = new Date(nowMs - i * 60 * 60 * 1000);
+		fs.utimesSync(dir, mtime, mtime);
+	}
+
+	const countPruned = pruneSharedCaches({
+		layout,
+		dryRun: false,
+		now: () => nowMs,
+		logRetainDays: 7,
+		logRetainRuns: 20,
+		listDockerContainers: () => [],
+	});
+	assert.equal(countPruned.entries.filter((e) => e.category === "retained-diagnostics" && e.action === "removed").length, 5);
+	for (let i = 0; i < 20; i++) {
+		assert.equal(fs.existsSync(path.join(layout.retainedDiagnosticsDir, `recent-${String(i).padStart(2, "0")}`)), true);
+	}
+	for (let i = 20; i < 25; i++) {
+		assert.equal(fs.existsSync(path.join(layout.retainedDiagnosticsDir, `recent-${String(i).padStart(2, "0")}`)), false);
+	}
+
+	// 2. Fewer than 20 runs all older than 7d -> all old runs are pruned even though count <= 20.
+	fs.rmSync(layout.retainedDiagnosticsDir, { recursive: true, force: true });
+	fs.mkdirSync(layout.retainedDiagnosticsDir, { recursive: true });
+	for (let i = 0; i < 3; i++) {
+		const dir = path.join(layout.retainedDiagnosticsDir, `old-${i}`);
+		fs.mkdirSync(dir, { recursive: true });
+		fs.writeFileSync(path.join(dir, "run.log"), `old-${i}`);
+		const mtime = new Date(nowMs - (10 + i) * 24 * 60 * 60 * 1000);
+		fs.utimesSync(dir, mtime, mtime);
+	}
+
+	const agePruned = pruneSharedCaches({
+		layout,
+		dryRun: false,
+		now: () => nowMs,
+		logRetainDays: 7,
+		logRetainRuns: 20,
+		listDockerContainers: () => [],
+	});
+	assert.equal(agePruned.entries.filter((e) => e.category === "retained-diagnostics" && e.action === "removed").length, 3);
+	for (let i = 0; i < 3; i++) {
+		assert.equal(fs.existsSync(path.join(layout.retainedDiagnosticsDir, `old-${i}`)), false);
+	}
+});
+
 test("process liveness helper handles dead, active, and malformed proc entries", (t) => {
 	const { proc, addProc } = makeFakeProcTree(t);
 	addProc(101, { comm: "node (worker)", startTimeTicks: "77777" });

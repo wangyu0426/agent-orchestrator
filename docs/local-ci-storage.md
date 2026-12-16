@@ -49,7 +49,7 @@ When synchronized under `cacheRoot/.cache-gc.lock` and no active or indeterminat
 - `cache/node-modules-v2/<repo>/<pm>/<lockfileHash>`: keeps up to `LOCAL_CI_CACHE_RETAIN_SNAPSHOTS` (default `3`) newest lockfile hashes per repo/package manager and removes abandoned `.staging-*` / `.publish-lock` entries older than 24h.
 - Shared cache buckets (`remote-workflows`, `dtu`, `npm-cache`, `playwright`, `toolcache`): pruned when older than `LOCAL_CI_CACHE_RETAIN_DAYS` (default `14`).
 - **Global byte cap**: `LOCAL_CI_CACHE_MAX_BYTES` (default `8 GiB`) is enforced across **all** shared cache entries (both `node-modules-v2` snapshots and other cache buckets, oldest-first). `pruneSharedCaches` accounts only actually reclaimed bytes (never subtracting failed removals) and reports `totalCacheBytesAfter`, `withinCap`, and `overshootBytes`.
-- Retained diagnostics under `<logDir>/retained-diagnostics/`: pruned beyond `LOCAL_CI_LOG_RETAIN_RUNS` (`20`) and `LOCAL_CI_LOG_RETAIN_DAYS` (`7`).
+- Retained diagnostics under `<logDir>/retained-diagnostics/`: pruned independently when exceeding `LOCAL_CI_LOG_RETAIN_RUNS` (`20`) newest runs **or** older than `LOCAL_CI_LOG_RETAIN_DAYS` (`7`).
 
 ## Verification
 

@@ -886,6 +886,16 @@ export function retainRunDiagnostics(runDir, retainedRunDir, options = {}) {
 	return summary;
 }
 
+function retainRunDiagnosticsIfNeeded(manifestPath, manifest, runDir, retainedRunDir, options = {}) {
+	if (manifest.diagnosticsRetained) {
+		return { retainedFiles: 0, retainedBytes: 0, truncated: false, files: [], errors: [] };
+	}
+	const summary = retainRunDiagnostics(runDir, retainedRunDir, options);
+	manifest.diagnosticsRetained = true;
+	writeJsonAtomic(manifestPath, manifest);
+	return summary;
+}
+
 export function selectScopedCleanupImage(options = {}) {
 	const inspectImage =
 		options.inspectImage ??
@@ -1150,12 +1160,15 @@ export function collectLocalCiRuns(options = {}) {
 			if (!mf.manifest.exitedAt) {
 				mf.manifest.exitedAt = new Date().toISOString();
 				mf.manifest.status = mf.manifest.status === "running" ? "recovered" : mf.manifest.status;
-			}
-			if (!mf.manifest.diagnosticsRetained) {
-				mf.manifest.diagnosticsRetained = true;
 				writeJsonAtomic(mf.manifestPath, mf.manifest);
-				retainRunDiagnostics(runDir, path.join(layout.retainedDiagnosticsDir, mf.manifest.runId), options);
 			}
+			retainRunDiagnosticsIfNeeded(
+				mf.manifestPath,
+				mf.manifest,
+				runDir,
+				path.join(layout.retainedDiagnosticsDir, mf.manifest.runId),
+				options,
+			);
 			const removal = removeDisposableTree(layout.runsRoot, runDir, {
 				...options,
 				expectedRunId: mf.manifest.runId,
@@ -1477,51 +1490,82 @@ export function pruneSharedCaches(options = {}) {
 			}
 		};
 
+		const verifyContainedCacheDir = (rootDir, targetDir, category) => {
+			try {
+				fs.lstatSync(targetDir);
+			} catch (err) {
+				if (err && err.code === "ENOENT") {
+					return null;
+				}
+				report.entries.push({ path: targetDir, category, action: "skipped", reason: "containment verification failed", bytes: 0, error: err.message });
+				return null;
+			}
+			try {
+				const { targetReal } = assertContainedRealDir(rootDir, targetDir);
+				checkNoMountBoundaryInside(targetReal, readMountPoints(options));
+				return targetReal;
+			} catch (err) {
+				report.entries.push({ path: targetDir, category, action: "skipped", reason: "containment verification failed", bytes: 0, error: err.message });
+				return null;
+			}
+		};
+
 		let currentEstimatedBytes = report.totalCacheBytesBefore;
 		const evictionPool = [];
 
+		const sharedCacheReal = verifyContainedCacheDir(layout.cacheRoot, layout.sharedCacheDir, "shared-cache");
+
 		// 1. Collect and prune old node-modules-v2 lockfile snapshots per repoSlug/packageManager.
-		const nmv2Root = path.join(layout.sharedCacheDir, "node-modules-v2");
-		if (fs.existsSync(nmv2Root)) {
-			for (const repoEntry of fs.readdirSync(nmv2Root, { withFileTypes: true })) {
-				if (!repoEntry.isDirectory()) {
-					continue;
-				}
-				const repoDir = path.join(nmv2Root, repoEntry.name);
-				for (const pmEntry of fs.readdirSync(repoDir, { withFileTypes: true })) {
-					if (!pmEntry.isDirectory()) {
+		if (sharedCacheReal) {
+			const nmv2Root = path.join(sharedCacheReal, "node-modules-v2");
+			const nmv2Real = verifyContainedCacheDir(sharedCacheReal, nmv2Root, "cache-snapshot");
+			if (nmv2Real) {
+				for (const repoEntry of fs.readdirSync(nmv2Real, { withFileTypes: true })) {
+					if (repoEntry.isSymbolicLink() || !repoEntry.isDirectory()) {
 						continue;
 					}
-					const pmDir = path.join(repoDir, pmEntry.name);
-					const completeSnapshots = [];
-					for (const item of fs.readdirSync(pmDir, { withFileTypes: true })) {
-						if (!item.isDirectory()) {
+					const repoReal = verifyContainedCacheDir(nmv2Real, path.join(nmv2Real, repoEntry.name), "cache-snapshot");
+					if (!repoReal) {
+						continue;
+					}
+					for (const pmEntry of fs.readdirSync(repoReal, { withFileTypes: true })) {
+						if (pmEntry.isSymbolicLink() || !pmEntry.isDirectory()) {
 							continue;
 						}
-						const full = path.join(pmDir, item.name);
-						const st = fs.lstatSync(full);
-						if (st.isSymbolicLink()) {
+						const pmReal = verifyContainedCacheDir(repoReal, path.join(repoReal, pmEntry.name), "cache-snapshot");
+						if (!pmReal) {
 							continue;
 						}
-						if (item.name.includes(".staging-") || item.name.endsWith(".publish-lock")) {
-							if (nowMs - st.mtimeMs > 24 * 60 * 60 * 1000) {
-								currentEstimatedBytes -= removeCacheEntry(pmDir, full, "cache-staging", "abandoned staging/lock entry older than 24h");
+						const completeSnapshots = [];
+						for (const item of fs.readdirSync(pmReal, { withFileTypes: true })) {
+							if (item.isSymbolicLink() || !item.isDirectory()) {
+								continue;
 							}
-							continue;
+							const full = path.join(pmReal, item.name);
+							const st = fs.lstatSync(full);
+							if (st.isSymbolicLink() || !st.isDirectory()) {
+								continue;
+							}
+							if (item.name.includes(".staging-") || item.name.endsWith(".publish-lock")) {
+								if (nowMs - st.mtimeMs > 24 * 60 * 60 * 1000) {
+									currentEstimatedBytes -= removeCacheEntry(sharedCacheReal, full, "cache-staging", "abandoned staging/lock entry older than 24h");
+								}
+								continue;
+							}
+							completeSnapshots.push({ parent: sharedCacheReal, full, mtimeMs: st.mtimeMs });
 						}
-						completeSnapshots.push({ parent: pmDir, full, mtimeMs: st.mtimeMs });
-					}
-					completeSnapshots.sort((a, b) => b.mtimeMs - a.mtimeMs);
-					for (const stale of completeSnapshots.slice(retainSnapshots)) {
-						currentEstimatedBytes -= removeCacheEntry(pmDir, stale.full, "cache-snapshot", `exceeds retain count (${retainSnapshots})`);
-					}
-					for (const retained of completeSnapshots.slice(0, retainSnapshots)) {
-						evictionPool.push({
-							parent: retained.parent,
-							path: retained.full,
-							category: "cache-snapshot",
-							mtimeMs: retained.mtimeMs,
-						});
+						completeSnapshots.sort((a, b) => b.mtimeMs - a.mtimeMs);
+						for (const stale of completeSnapshots.slice(retainSnapshots)) {
+							currentEstimatedBytes -= removeCacheEntry(sharedCacheReal, stale.full, "cache-snapshot", `exceeds retain count (${retainSnapshots})`);
+						}
+						for (const retained of completeSnapshots.slice(0, retainSnapshots)) {
+							evictionPool.push({
+								parent: retained.parent,
+								path: retained.full,
+								category: "cache-snapshot",
+								mtimeMs: retained.mtimeMs,
+							});
+						}
 					}
 				}
 			}
@@ -1529,26 +1573,26 @@ export function pruneSharedCaches(options = {}) {
 
 		// 2. Collect and prune aged sub-caches (remote-workflows, dtu, npm-cache, playwright, toolcache).
 		const cutoffMs = nowMs - cacheRetainDays * 24 * 60 * 60 * 1000;
-		if (fs.existsSync(layout.sharedCacheDir)) {
-			for (const bucket of fs.readdirSync(layout.sharedCacheDir, { withFileTypes: true })) {
-				if (!bucket.isDirectory() || bucket.name === "node-modules-v2") {
+		if (sharedCacheReal) {
+			for (const bucket of fs.readdirSync(sharedCacheReal, { withFileTypes: true })) {
+				if (bucket.isSymbolicLink() || !bucket.isDirectory() || bucket.name === "node-modules-v2") {
 					continue;
 				}
-				const bucketPath = path.join(layout.sharedCacheDir, bucket.name);
+				const bucketPath = path.join(sharedCacheReal, bucket.name);
 				const st = fs.lstatSync(bucketPath);
-				if (st.isSymbolicLink()) {
+				if (st.isSymbolicLink() || !st.isDirectory()) {
 					continue;
 				}
 				if (st.mtimeMs < cutoffMs) {
 					currentEstimatedBytes -= removeCacheEntry(
-						layout.sharedCacheDir,
+						sharedCacheReal,
 						bucketPath,
 						"shared-cache",
 						`older than ${cacheRetainDays}d retention`,
 					);
 				} else {
 					evictionPool.push({
-						parent: layout.sharedCacheDir,
+						parent: sharedCacheReal,
 						path: bucketPath,
 						category: "shared-cache",
 						mtimeMs: st.mtimeMs,
@@ -1576,9 +1620,9 @@ export function pruneSharedCaches(options = {}) {
 
 		// Measure actual remaining sharedCacheDir bytes after non-dryRun pruning so failed removals
 		// never underreport overshoot.
-		if (!dryRun && fs.existsSync(layout.sharedCacheDir)) {
+		if (!dryRun && sharedCacheReal) {
 			try {
-				report.totalCacheBytesAfter = measureTreeBytes(layout.sharedCacheDir, options);
+				report.totalCacheBytesAfter = measureTreeBytes(sharedCacheReal, options);
 			} catch {
 				report.totalCacheBytesAfter = Math.max(0, report.totalCacheBytesBefore - report.reclaimedBytes);
 			}
@@ -1588,24 +1632,34 @@ export function pruneSharedCaches(options = {}) {
 		report.overshootBytes = Math.max(0, report.totalCacheBytesAfter - cacheMaxBytes);
 		report.withinCap = report.overshootBytes === 0;
 
-		// 4. Prune retained diagnostics beyond logRetainRuns and logRetainDays.
-		if (fs.existsSync(layout.retainedDiagnosticsDir)) {
+		// 4. Prune retained diagnostics exceeding logRetainRuns or older than logRetainDays.
+		const retainedDiagReal = verifyContainedCacheDir(layout.logDir, layout.retainedDiagnosticsDir, "retained-diagnostics");
+		if (retainedDiagReal) {
 			const diagCutoff = nowMs - logRetainDays * 24 * 60 * 60 * 1000;
 			const diagRuns = fs
-				.readdirSync(layout.retainedDiagnosticsDir, { withFileTypes: true })
-				.filter((e) => e.isDirectory())
+				.readdirSync(retainedDiagReal, { withFileTypes: true })
+				.filter((e) => !e.isSymbolicLink() && e.isDirectory())
 				.map((e) => {
-					const full = path.join(layout.retainedDiagnosticsDir, e.name);
-					return { full, mtimeMs: fs.lstatSync(full).mtimeMs };
+					const full = path.join(retainedDiagReal, e.name);
+					const st = fs.lstatSync(full);
+					return st.isSymbolicLink() || !st.isDirectory() ? null : { full, mtimeMs: st.mtimeMs };
 				})
+				.filter(Boolean)
 				.sort((a, b) => b.mtimeMs - a.mtimeMs);
 			diagRuns.forEach((entry, idx) => {
-				if (idx >= logRetainRuns && entry.mtimeMs < diagCutoff) {
+				const reasons = [];
+				if (idx >= logRetainRuns) {
+					reasons.push(`exceeds ${logRetainRuns}-run limit`);
+				}
+				if (entry.mtimeMs < diagCutoff) {
+					reasons.push(`older than ${logRetainDays}d limit`);
+				}
+				if (reasons.length > 0) {
 					removeCacheEntry(
-						layout.retainedDiagnosticsDir,
+						retainedDiagReal,
 						entry.full,
 						"retained-diagnostics",
-						`exceeds retained diagnostics policy (${logRetainRuns} runs / ${logRetainDays}d)`,
+						`retained diagnostics ${reasons.join(" and ")}`,
 					);
 				}
 			});
@@ -1878,12 +1932,17 @@ export async function runLocalCi(args, options = {}) {
 		manifest.exitedAt = new Date().toISOString();
 		manifest.status = statusLabel;
 		manifest.exitCode = code;
-		manifest.diagnosticsRetained = true;
 		manifest.cleanupError = null;
 		writeJsonAtomic(manifestPath, manifest);
-		const diagSummary = retainRunDiagnostics(runDir, path.join(layout.retainedDiagnosticsDir, runId), options);
 
 		try {
+			const diagSummary = retainRunDiagnosticsIfNeeded(
+				manifestPath,
+				manifest,
+				runDir,
+				path.join(layout.retainedDiagnosticsDir, runId),
+				options,
+			);
 			const bytes = measureTreeBytes(runDir, options);
 			removeDisposableTree(layout.runsRoot, runDir, { ...options, expectedRunId: runId });
 			removeRunLeaseFile(layout, runId);
