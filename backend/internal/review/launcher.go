@@ -25,6 +25,8 @@ const defaultReviewerInitialDelay = 500 * time.Millisecond
 
 const reviewerTaskMessagePrefix = "Read and follow the AO review task in `"
 
+const reviewerCurrentPolicyMessagePrefix = "Current AO reviewer policy for this task; follow it, then read the task file below:\n\n"
+
 const reviewerTaskFileSystemInstruction = "Orchestrator stores each review task in an immutable file. Whenever Orchestrator asks you to start a review task, read the exact file path in that request first and follow it completely."
 
 const reviewerIdleSystemInstruction = "Orchestrator may restore your terminal before a new review task exists. In that state, wait for Orchestrator to send a review task file path before reviewing or submitting results."
@@ -356,6 +358,10 @@ func reviewerHandleID(workerID domain.SessionID) string {
 	return "review-" + string(workerID)
 }
 
+func reviewerSystemPromptFileText(systemPrompt string) string {
+	return strings.TrimRight(systemPrompt, "\n") + "\n\n" + reviewerTaskFileSystemInstruction + "\n"
+}
+
 func (l *agentLauncher) invocation(spec LaunchSpec) ports.ReviewInvocation {
 	prompt, systemPrompt := reviewTexts(spec)
 	return ports.ReviewInvocation{
@@ -409,7 +415,7 @@ func (l *agentLauncher) prepareInvocation(ctx context.Context, spec LaunchSpec) 
 		return ports.ReviewInvocation{}, err
 	}
 	systemPath := filepath.Join(promptRoot, "system.md")
-	systemPrompt := strings.TrimRight(inv.SystemPrompt, "\n") + "\n\n" + reviewerTaskFileSystemInstruction + "\n"
+	systemPrompt := reviewerSystemPromptFileText(inv.SystemPrompt)
 	if err := os.WriteFile(systemPath, []byte(systemPrompt), 0o600); err != nil {
 		return ports.ReviewInvocation{}, fmt.Errorf("write reviewer system prompt: %w", err)
 	}
@@ -1130,6 +1136,9 @@ func (l *agentLauncher) Notify(ctx context.Context, handleID string, spec Launch
 	if err != nil {
 		return fmt.Errorf("reviewer message: %w", err)
 	}
+	_, currentSystemPrompt := reviewTexts(spec)
+	currentPolicy := reviewerSystemPromptFileText(currentSystemPrompt)
+	msg = reviewerCurrentPolicyMessagePrefix + strings.TrimSpace(currentPolicy) + "\n\n" + msg
 	if reviewID, ok := reviewerChatID(handleID); ok && l.chat != nil {
 		return l.chat.SendReviewChat(ctx, reviewID, msg, spec.BatchID)
 	}
