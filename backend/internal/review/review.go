@@ -753,7 +753,7 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 					return TriggerResult{}, errors.Join(err, failErr)
 				}
 				var baseline *domain.ReviewRun
-				baselineExpected := ledger.CoverageRevision > 0 || ledger.FindingCount > 0 || ledger.HoldActive || ledger.TargetSHA != ""
+				baselineExpected := ledger.CoverageRevision > 0 || ledger.VerifiedCoverageHeadSHA != "" || ledger.FindingCount > 0 || ledger.HoldActive || ledger.TargetSHA != ""
 				baselineLookupFailed := false
 				if baselineStore, ok := e.store.(reviewCoverageBaselineStore); ok {
 					previous, found, lookupErr := baselineStore.GetLatestAcceptedReviewBaseline(ctx, ledger)

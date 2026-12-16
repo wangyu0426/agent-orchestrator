@@ -342,7 +342,7 @@ func decide(l Ledger, in CommitInput, a *c.Assessment, p Prepared, u Usage) Full
 				return hold("prior obligation changed")
 			}
 		} else if f.RuleID == c.RuleRegression {
-			if f.RepairAuthorization != c.RepairBounded || l.LegacyHistoryUnknown || l.CoverageRevision < 1 || f.Comparison == nil || f.Comparison.BaselineSHA != l.TargetSHA || f.Comparison.BaselineSHA == a.TargetSHA {
+			if f.RepairAuthorization != c.RepairBounded || l.LegacyHistoryUnknown || l.CoverageRevision < 1 || l.VerifiedCoverageHeadSHA == "" || f.Comparison == nil || f.Comparison.BaselineSHA != l.VerifiedCoverageHeadSHA || f.Comparison.BaselineSHA == a.TargetSHA {
 				return hold("unverified regression baseline")
 			}
 		} else if f.Origin == c.OriginFirstPass {

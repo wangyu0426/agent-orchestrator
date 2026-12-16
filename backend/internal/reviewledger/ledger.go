@@ -106,6 +106,7 @@ type Ledger struct {
 	PolicyDigest              string
 	PolicyJSON                string
 	CoverageRevision          int64
+	VerifiedCoverageHeadSHA   string
 	PlanDigest                string
 	HoldActive                bool
 	HoldReason                string
@@ -142,6 +143,7 @@ type TransitionRecord struct {
 	PolicyRevision            string
 	PolicyDigest              string
 	CoverageRevision          int64
+	VerifiedCoverageHeadSHA   string
 	PlanDigest                string
 	FromState                 string
 	ToState                   string
@@ -206,32 +208,34 @@ type CommitInput struct {
 
 // Prepared contains the validated ledger/result rows to write in one transaction.
 type Prepared struct {
-	Decision             FullDecision
-	Key                  Key
-	RunID                string
-	Actor                string
-	BaseSHA              string
-	TargetSHA            string
-	PolicyOwnerID        string
-	PolicyRevision       string
-	PolicyDigest         string
-	PolicyJSON           string
-	CoverageRevision     int64
-	PlanDigest           string
-	ExpectedRevision     int64
-	NextRevision         int64
-	RequestDigest        string
-	Status               string
-	Verdict              string
-	HoldActive           bool
-	HoldReason           string
-	DecisionBasisJSON    string
-	LegacyHistoryUnknown bool
-	AssessmentJSON       string
-	ReceiptJSON          string
-	Findings             []Finding
-	Transitions          []Transition
-	AssignedIDs          map[int]string
+	Decision                 FullDecision
+	Key                      Key
+	RunID                    string
+	Actor                    string
+	BaseSHA                  string
+	TargetSHA                string
+	PolicyOwnerID            string
+	PolicyRevision           string
+	PolicyDigest             string
+	PolicyJSON               string
+	CoverageRevision         int64
+	VerifiedCoverageRevision int64
+	VerifiedCoverageHeadSHA  string
+	PlanDigest               string
+	ExpectedRevision         int64
+	NextRevision             int64
+	RequestDigest            string
+	Status                   string
+	Verdict                  string
+	HoldActive               bool
+	HoldReason               string
+	DecisionBasisJSON        string
+	LegacyHistoryUnknown     bool
+	AssessmentJSON           string
+	ReceiptJSON              string
+	Findings                 []Finding
+	Transitions              []Transition
+	AssignedIDs              map[int]string
 }
 
 // SubmissionDigest fingerprints the reviewer result and the existing review
@@ -446,12 +450,14 @@ func prepare(current Ledger, in CommitInput, usage Usage) (Prepared, error) {
 		BaseSHA: in.Run.EvidencePlan.BaseSHA, TargetSHA: in.Run.TargetSHA,
 		PolicyOwnerID: in.Authority.Policy.OwnerID, PolicyRevision: in.Authority.Policy.Revision,
 		PolicyDigest: assessment.Policy.Digest, PolicyJSON: string(policyJSON), CoverageRevision: in.CoverageRevision,
+		VerifiedCoverageRevision: current.CoverageRevision, VerifiedCoverageHeadSHA: current.VerifiedCoverageHeadSHA,
 		PlanDigest: in.Authority.PlanDigest, ExpectedRevision: in.ExpectedRevision,
 		NextRevision: current.Revision + 1, RequestDigest: in.RequestDigest,
 		Status: "accepted", Verdict: in.Verdict, DecisionBasisJSON: normalizeJSON(in.DecisionBasisJSON),
 		LegacyHistoryUnknown: current.LegacyHistoryUnknown, AssignedIDs: assigned,
 	}
 	prepared.HoldActive, prepared.HoldReason = hasHold(assessment), holdReason(assessment)
+	sort.Slice(prepared.Findings, func(i, j int) bool { return prepared.Findings[i].ID < prepared.Findings[j].ID })
 	if current.HoldActive {
 		prepared.HoldActive = true
 		prepared.HoldReason = current.HoldReason
@@ -566,6 +572,7 @@ func prepare(current Ledger, in CommitInput, usage Usage) (Prepared, error) {
 			}
 		}
 	}
+	sort.Slice(prepared.Findings, func(i, j int) bool { return prepared.Findings[i].ID < prepared.Findings[j].ID })
 	if current.HoldActive {
 		resolvedHeld, hadHeld := previouslyHeldFindingsResolved(current, assessment)
 		if !hasHold(assessment) && (!hadHeld || resolvedHeld) {
@@ -591,6 +598,9 @@ func prepare(current Ledger, in CommitInput, usage Usage) (Prepared, error) {
 	}
 	if prepared.HoldActive {
 		prepared.Status, prepared.Verdict = "held", ""
+	} else {
+		prepared.VerifiedCoverageRevision = in.CoverageRevision
+		prepared.VerifiedCoverageHeadSHA = in.Run.TargetSHA
 	}
 	for i := range prepared.Transitions {
 		if in.Full != nil {
@@ -616,7 +626,6 @@ func prepare(current Ledger, in CommitInput, usage Usage) (Prepared, error) {
 		return Prepared{}, fmt.Errorf("encode finding receipt: %w", err)
 	}
 	prepared.ReceiptJSON = string(encodedReceipt)
-	sort.Slice(prepared.Findings, func(i, j int) bool { return prepared.Findings[i].ID < prepared.Findings[j].ID })
 	return prepared, nil
 }
 

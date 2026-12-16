@@ -569,7 +569,8 @@ func applyPrepared(current Ledger, p Prepared) Ledger {
 		findings[finding.ID] = finding
 	}
 	return Ledger{Key: p.Key, Revision: p.NextRevision, TargetSHA: p.TargetSHA, PolicyOwnerID: p.PolicyOwnerID,
-		PolicyRevision: p.PolicyRevision, PolicyDigest: p.PolicyDigest, PolicyJSON: p.PolicyJSON, CoverageRevision: p.CoverageRevision,
+		PolicyRevision: p.PolicyRevision, PolicyDigest: p.PolicyDigest, PolicyJSON: p.PolicyJSON,
+		CoverageRevision: p.VerifiedCoverageRevision, VerifiedCoverageHeadSHA: p.VerifiedCoverageHeadSHA,
 		PlanDigest: p.PlanDigest, HoldActive: p.HoldActive, HoldReason: p.HoldReason,
 		DecisionBasisJSON: p.DecisionBasisJSON, LegacyHistoryUnknown: p.LegacyHistoryUnknown, Findings: findings}
 }

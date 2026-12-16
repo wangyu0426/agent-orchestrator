@@ -302,6 +302,7 @@ var shippedMigrations = map[int64]string{
 	20261215012402095: "20261215012402095_strict_review_shadow_evaluation.sql",
 	20261215101936903: "20261215101936903_strict_review_pilot_control.sql",
 	20261215221141441: "20261215221141441_strict_review_receipts_and_hold_adjudication.sql",
+	20261216005641470: "20261216005641470_review_ledger_verified_coverage_head.sql",
 }
 
 // burnedVersion reports version numbers that must never be (re)used: they
@@ -546,4 +547,78 @@ INSERT INTO projects (
 			}
 		}
 	}
+}
+
+func TestMigrateVerifiedCoverageHeadBackfillAndFailClosed(t *testing.T) {
+	db := openMigratedDatabaseCopy(t, 20261215221141441)
+	headA := strings.Repeat("a", 40)
+	headB := strings.Repeat("b", 40)
+	base := strings.Repeat("1", 40)
+
+	// PR 1: accepted coverage_revision=1 at headA, followed by a held run at headB
+	// (so target_sha became headB while coverage_revision stayed 1).
+	if _, err := db.Exec(`INSERT INTO pr_review_finding_ledger (
+		provider, host, repository, pr_number, revision, base_sha, target_sha,
+		policy_owner_id, policy_revision, policy_digest, coverage_revision, plan_digest, hold_active, hold_reason
+	) VALUES ('github', 'github.com', 'acme/repo', 1, 2, ?, ?, 'owner', 'r1', 'p1', 1, 'plan-b', 1, 'trusted_receipt_unavailable')`,
+		base, headB); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO pr_review_finding_submission (
+		run_id, provider, host, repository, pr_number, base_sha, target_sha,
+		policy_owner_id, policy_revision, policy_digest, coverage_revision, plan_digest,
+		expected_revision, ledger_revision, request_digest, result_status, result_verdict, assessment_json, receipt_json
+	) VALUES
+		('run-1a', 'github', 'github.com', 'acme/repo', 1, ?, ?, 'owner', 'r1', 'p1', 1, 'plan-a', 0, 1, 'dig-a', 'accepted', 'approved', '{}', '{}'),
+		('run-1b', 'github', 'github.com', 'acme/repo', 1, ?, ?, 'owner', 'r1', 'p1', 2, 'plan-b', 1, 2, 'dig-b', 'held', '', '{}', '{}')`,
+		base, headA, base, headB); err != nil {
+		t.Fatal(err)
+	}
+
+	// PR 2: held submission that previously wrote coverage_revision=1 without an accepted submission -> must fail closed ('').
+	if _, err := db.Exec(`INSERT INTO pr_review_finding_ledger (
+		provider, host, repository, pr_number, revision, base_sha, target_sha,
+		policy_owner_id, policy_revision, policy_digest, coverage_revision, plan_digest, hold_active, hold_reason
+	) VALUES ('github', 'github.com', 'acme/repo', 2, 1, ?, ?, 'owner', 'r1', 'p1', 1, 'plan-2', 1, 'held')`,
+		base, headA); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO pr_review_finding_submission (
+		run_id, provider, host, repository, pr_number, base_sha, target_sha,
+		policy_owner_id, policy_revision, policy_digest, coverage_revision, plan_digest,
+		expected_revision, ledger_revision, request_digest, result_status, result_verdict, assessment_json, receipt_json
+	) VALUES ('run-2a', 'github', 'github.com', 'acme/repo', 2, ?, ?, 'owner', 'r1', 'p1', 1, 'plan-2', 0, 1, 'dig-2a', 'held', '', '{}', '{}')`,
+		base, headA); err != nil {
+		t.Fatal(err)
+	}
+
+	// PR 3: coverage_revision=0 -> stays ''.
+	if _, err := db.Exec(`INSERT INTO pr_review_finding_ledger (
+		provider, host, repository, pr_number, revision, base_sha, target_sha,
+		policy_owner_id, policy_revision, policy_digest, coverage_revision, plan_digest, hold_active, hold_reason
+	) VALUES ('github', 'github.com', 'acme/repo', 3, 1, ?, ?, 'owner', 'r1', 'p1', 0, 'plan-3', 1, 'held')`,
+		base, headA); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := migrate(db); err != nil {
+		t.Fatalf("migrate verified_coverage_head_sha: %v", err)
+	}
+
+	checkRow := func(pr int, wantTarget, wantVerified string, wantCovRev int64) {
+		t.Helper()
+		var target, verified string
+		var covRev int64
+		if err := db.QueryRow(`SELECT target_sha, verified_coverage_head_sha, coverage_revision FROM pr_review_finding_ledger WHERE pr_number = ?`, pr).
+			Scan(&target, &verified, &covRev); err != nil {
+			t.Fatal(err)
+		}
+		if target != wantTarget || verified != wantVerified || covRev != wantCovRev {
+			t.Fatalf("PR #%d = (target=%q, verified=%q, covRev=%d), want (%q, %q, %d)",
+				pr, target, verified, covRev, wantTarget, wantVerified, wantCovRev)
+		}
+	}
+	checkRow(1, headB, headA, 1)
+	checkRow(2, headA, "", 1)
+	checkRow(3, headA, "", 0)
 }

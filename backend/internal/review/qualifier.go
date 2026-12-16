@@ -609,7 +609,7 @@ func regressionsComparable(in FullQualificationInput, refs map[string]reviewcont
 		}
 		comparison := finding.Comparison
 		if comparison == nil || comparison.Kind != reviewcontract.ComparisonTrustedPair || in.Ledger.LegacyHistoryUnknown ||
-			in.Ledger.CoverageRevision < 1 || in.Ledger.TargetSHA == "" || comparison.BaselineSHA != in.Ledger.TargetSHA ||
+			in.Ledger.CoverageRevision < 1 || in.Ledger.VerifiedCoverageHeadSHA == "" || comparison.BaselineSHA != in.Ledger.VerifiedCoverageHeadSHA ||
 			comparison.TargetSHA != in.Run.TargetSHA {
 			return false
 		}
