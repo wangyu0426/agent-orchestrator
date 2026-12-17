@@ -323,9 +323,11 @@ func (s *Service) ProduceForRun(ctx context.Context, run domain.ReviewRun) error
 				s.log.WarnContext(ctx, "strict receipt github_checks producer withheld receipt", "run", run.ID, "producer", cp.cfg.ID, "err", err)
 			}
 		case ModeSnapshotVerifier:
-			if err := s.produceSnapshotVerifier(ctx, run, policyPin.Digest, cp); err != nil {
-				s.log.WarnContext(ctx, "strict receipt snapshot_verifier producer withheld receipt", "run", run.ID, "producer", cp.cfg.ID, "err", err)
-			}
+			// snapshot_verifier ran an external command against a materialized
+			// copy of the source tree. Review inputs are read from Git objects
+			// and never materialized, so the producer is held (no receipt);
+			// see docs/review-evidence-migration.md.
+			s.log.WarnContext(ctx, "strict receipt snapshot_verifier producer withheld receipt", "run", run.ID, "producer", cp.cfg.ID, "err", "snapshot_verifier is unsupported: review inputs are read from Git objects and never materialized")
 		}
 	}
 	return nil
@@ -538,24 +540,6 @@ func (s *Service) produceGitHubChecks(ctx context.Context, run domain.ReviewRun,
 		return err
 	}
 	return translateStoreErr(s.store.RecordTrustedReviewReceipts(ctx, recs))
-}
-
-type verifierOutput struct {
-	CoverageUnitIDs []string                 `json:"coverageUnitIds"`
-	Findings        []verifierFindingPayload `json:"findings,omitempty"`
-}
-
-type verifierFindingPayload struct {
-	Finding reviewcontract.Finding             `json:"finding"`
-	Spans   []reviewcontract.EvidenceReference `json:"spans,omitempty"`
-}
-
-// produceSnapshotVerifier is unsupported: it ran an external command against a
-// materialized copy of the source tree, and review inputs are no longer
-// materialized. The producer is held (no receipt) rather than regenerating a
-// snapshot; see docs/review-evidence-migration.md.
-func (s *Service) produceSnapshotVerifier(_ context.Context, run domain.ReviewRun, _ string, _ configuredProducer) error {
-	return fmt.Errorf("snapshot_verifier is unsupported for run %s: review inputs are read from Git objects and never materialized", run.ID)
 }
 
 func (s *Service) buildCoverageReceipts(run domain.ReviewRun, policyDigest string, cp configuredProducer, candidateUnits []string, filterToAllowed bool, sourceKind string) ([]RecordedReceipt, error) {
