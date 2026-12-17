@@ -97,7 +97,6 @@ func parseImpactTree(files map[string][]byte) (*impactTree, string) {
 	return tree, ""
 }
 
-
 // selectImpactScope computes a conservative, deterministic source set from
 // pinned target trees. Unsupported or ambiguous reach returns a fallback
 // reason instead of a partial plan.
