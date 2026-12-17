@@ -1057,6 +1057,67 @@ func TestLauncherTerminalBindsReviewerToPinnedGitDirAndRestoresIt(t *testing.T) 
 	}
 }
 
+func TestLauncherPinnedBindingSurvivesRetainedSessionAndGatesReuse(t *testing.T) {
+	repo := createEvidenceRepo(t, filepath.Join(t.TempDir(), "repo"), "https://github.com/acme/widget.git", "src.go")
+	other := createEvidenceRepo(t, filepath.Join(t.TempDir(), "other"), "https://github.com/acme/other.git", "src.go")
+	store := newTestGitReviewEvidenceStore(t)
+	capture := func(r evidenceRepo, id, repoName string, n int) ports.ReviewTask {
+		req := evidenceRequest(r, id, fmt.Sprintf("https://github.com/%s/pull/%d", repoName, n), repoName)
+		req.PRNumber = n
+		plan, err := store.Capture(context.Background(), req)
+		if err != nil {
+			t.Fatalf("Capture: %v", err)
+		}
+		return ports.ReviewTask{RunID: id, PRURL: req.RunPRURL, TargetSHA: plan.TargetSHA, Evidence: plan}
+	}
+	task := capture(repo, "run-a", "acme/widget", 41)
+	otherTask := capture(other, "run-b", "acme/other", 42)
+	specFor := func(tk ports.ReviewTask) LaunchSpec {
+		spec := launchSpec()
+		spec.RunID, spec.PRURL, spec.TargetSHA = tk.RunID, tk.PRURL, tk.TargetSHA
+		spec.ReviewQueue = []ports.ReviewTask{tk}
+		return spec
+	}
+	reviewer := &fakePreLaunchReviewer{}
+	rt := &fakeRuntime{}
+	launcher := NewLauncher(fakeReviewerResolver{reviewer: reviewer, ok: true}, rt, t.TempDir())
+
+	// A retained AgentSessionID makes Spawn resume the conversation, but the
+	// new queue (with empty PreviousRuns) must still bind the pinned git dir.
+	spec := specFor(task)
+	spec.AgentSessionID = "native-session"
+	res, err := launcher.Spawn(context.Background(), spec)
+	if err != nil {
+		t.Fatalf("Spawn: %v", err)
+	}
+	if rt.createCfg.Env["GIT_DIR"] == "" || len(reviewer.gotPre.ReviewEvidencePaths) != 1 {
+		t.Fatalf("resumed spawn lost its git binding: env=%v grants=%v", rt.createCfg.Env, reviewer.gotPre.ReviewEvidencePaths)
+	}
+	if strings.HasPrefix(reviewer.gotPre.WorkspacePath, spec.WorkspacePath) && spec.WorkspacePath != "" {
+		t.Fatalf("resumed spawn used the worker workspace %q", reviewer.gotPre.WorkspacePath)
+	}
+	if ok, err := launcher.Bound(context.Background(), res.HandleID, specFor(task)); err != nil || !ok {
+		t.Fatalf("same-repository Bound = %v, %v; want reuse", ok, err)
+	}
+	if ok, err := launcher.Bound(context.Background(), res.HandleID, specFor(otherTask)); err != nil || ok {
+		t.Fatalf("different-repository Bound = %v, %v; want relaunch", ok, err)
+	}
+
+	// An idle restore carries no pinned run, so it is unbound and not reusable
+	// for a pinned task (Notify alone would never establish GIT_DIR).
+	idle, err := launcher.RestoreTerminal(context.Background(), LaunchSpec{ReviewSessionID: "review-1", WorkerID: "mer-1", ProjectID: "mer", Harness: domain.ReviewerClaudeCode})
+	if err != nil {
+		t.Fatalf("idle RestoreTerminal: %v", err)
+	}
+	if ok, err := launcher.Bound(context.Background(), idle.HandleID, specFor(task)); err != nil || ok {
+		t.Fatalf("idle-restored Bound = %v, %v; want relaunch", ok, err)
+	}
+	// An unknown handle (e.g. after a daemon restart) is never reused.
+	if ok, _ := launcher.Bound(context.Background(), "ptyhost-v1:unknown", specFor(task)); ok {
+		t.Fatal("unknown handle reported bound")
+	}
+}
+
 func TestLauncherNotifySendsMessageToHandle(t *testing.T) {
 	reviewer := &fakeReviewer{}
 	rt := &fakeRuntime{}

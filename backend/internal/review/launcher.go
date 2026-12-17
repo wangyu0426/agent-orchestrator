@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/agentlaunch"
@@ -63,6 +64,10 @@ type Launcher interface {
 	// Reusable reports whether the harness accepts another review task in its
 	// existing TUI. Reviewers with launch-fixed context return false.
 	Reusable(harness domain.ReviewerHarness) bool
+	// Bound reports whether the live reviewer process was launched with the
+	// Git binding and read grants the task's pinned repository requires. A
+	// process with a different or unknown binding must be relaunched.
+	Bound(ctx context.Context, handleID string, spec LaunchSpec) (bool, error)
 	// Cancel interrupts reviewer work while keeping its Chat or terminal alive.
 	Cancel(ctx context.Context, handleID string, harness domain.ReviewerHarness) error
 	// Destroy tears down a reviewer pane entirely. This is used when the owning
@@ -177,6 +182,10 @@ type agentLauncher struct {
 	auth       agentAuthResolver
 	executable func() (string, error)
 	chat       ReviewerChatController
+	// bindings records the Git directory each live reviewer handle was
+	// launched with (handle id -> git dir, "" = unbound). It is in-memory: after
+	// a daemon restart a handle is unknown and is relaunched, never reused.
+	bindings sync.Map
 }
 
 type preLaunchReviewer interface {
@@ -558,6 +567,7 @@ func (l *agentLauncher) startReviewerChat(ctx context.Context, spec LaunchSpec, 
 	if err != nil {
 		return LaunchResult{}, agentlaunch.RedactError(err, spec.ProjectEnv)
 	}
+	l.bindings.Store(reviewerChatHandlePrefix+spec.ReviewSessionID, spec.ReviewGitDir)
 	return LaunchResult{HandleID: reviewerChatHandlePrefix + spec.ReviewSessionID, LaunchID: strings.TrimSpace(spec.LaunchID), AgentSessionID: providerID}, nil
 }
 
@@ -666,6 +676,7 @@ func (l *agentLauncher) launchReviewerTerminalWithMode(ctx context.Context, spec
 	if agentSessionID == "" {
 		agentSessionID = strings.TrimSpace(spec.AgentSessionID)
 	}
+	l.bindings.Store(handle.ID, spec.ReviewGitDir)
 	return LaunchResult{HandleID: handle.ID, LaunchID: strings.TrimSpace(spec.LaunchID), AgentSessionID: agentSessionID, NativeResumed: nativeResumed}, nil
 }
 
@@ -680,7 +691,9 @@ func (l *agentLauncher) reviewGitDir(ctx context.Context, spec LaunchSpec, resto
 		run  domain.ReviewRun
 	}
 	var runs []pinnedRun
-	if restoring {
+	// A nonempty current queue is the review input; PreviousRuns only selects
+	// inputs when recovering runs that are already running.
+	if restoring && len(spec.ReviewQueue) == 0 {
 		for _, run := range spec.PreviousRuns {
 			if run.Status != domain.ReviewRunRunning {
 				continue
@@ -1053,6 +1066,15 @@ func (l *agentLauncher) Notify(ctx context.Context, handleID string, spec Launch
 		return fmt.Errorf("notify reviewer: %w", err)
 	}
 	return nil
+}
+
+func (l *agentLauncher) Bound(ctx context.Context, handleID string, spec LaunchSpec) (bool, error) {
+	want, err := l.reviewGitDir(ctx, spec, false)
+	if err != nil {
+		return false, err
+	}
+	have, ok := l.bindings.Load(handleID)
+	return ok && have.(string) == want, nil
 }
 
 func (l *agentLauncher) Alive(ctx context.Context, handleID, launchID string) (bool, error) {

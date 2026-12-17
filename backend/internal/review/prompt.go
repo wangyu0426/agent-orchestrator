@@ -180,7 +180,7 @@ func reviewQueueText(spec LaunchSpec) string {
 				displayPlanValue(reviewPlan.BaselineSHA), displayPlanValue(reviewPlan.PolicyHash), reviewPlan.CoverageOutcome)
 			switch reviewPlan.Mode {
 			case domain.ReviewPlanModeFull, domain.ReviewPlanModeFullFallback:
-				b.WriteString("  Inspect the complete pinned merge-base-to-target diff. Verify every outstanding or held prior finding against current evidence; thread resolution or absence is not proof of repair.\n")
+				b.WriteString("  Inspect the complete pinned merge-base-to-target diff (git diff <merge base> <head commit>). Verify every outstanding or held prior finding against current evidence; thread resolution or absence is not proof of repair.\n")
 			case domain.ReviewPlanModeIncremental:
 				if reviewPlan.Impact == nil {
 					b.WriteString("  Incremental scope is invalid; report incomplete coverage and uncertainty.\n")
@@ -190,6 +190,11 @@ func reviewQueueText(spec LaunchSpec) string {
 				fmt.Fprintf(&b, "  AO bounded impact plan: v%d %s; digest %s; baseline commit %s; selected paths (%d files, %d bytes): %s.\n",
 					impact.Version, impact.Algorithm, impact.Digest, impact.BaselineSHA,
 					impact.SelectedFileCount, impact.SelectedBytes, strings.Join(impact.SelectedPaths, ", "))
+				quoted := make([]string, 0, len(impact.SelectedPaths))
+				for _, path := range impact.SelectedPaths {
+					quoted = append(quoted, shellSingleQuote(":(literal)"+path))
+				}
+				fmt.Fprintf(&b, "  This is an incremental review: do NOT run the full merge-base diff. Review only the bounded delta with: git diff %s %s -- %s (literal pathspecs). Read other relevant files with git show <baseline commit>:<path> or git show <head commit>:<path> as needed.\n", impact.BaselineSHA, task.TargetSHA, strings.Join(quoted, " "))
 				fmt.Fprintf(&b, "  Changed symbols: %s. Changed paths: %s. Impacted callers/callees: %s. Contract consumers: %s. Tests/fixtures: %s. Cross-file invariant tests: %s.\n",
 					displayImpactList(impact.ChangedSymbols), displayImpactList(impact.ChangedPaths), displayImpactList(impact.ImpactedPaths),
 					displayImpactList(impact.ContractPaths), displayImpactList(impact.TestPaths), displayImpactList(impact.InvariantPaths))
@@ -267,4 +272,9 @@ func nativeContinuityText(native domain.NativeReviewPlan) string {
 	}
 	b.WriteString("  Inspect each one against the target. Omitting a finding, a closed thread, or silence never resolves it. Submit approved only if you verified every carried finding is repaired; AO records that verdict as your explicit declaration. Otherwise submit changes_requested and add any new required changes as inline comments.\n")
 	return b.String()
+}
+
+// shellSingleQuote quotes s as one POSIX shell word.
+func shellSingleQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }

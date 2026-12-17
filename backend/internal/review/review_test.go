@@ -747,6 +747,8 @@ type fakeLauncher struct {
 	alive            bool
 	reusable         bool
 	reusableSet      bool
+	boundSet         bool
+	bound            bool
 	spawnErr         error
 	notifyErr        error
 	spawned          bool
@@ -837,6 +839,12 @@ func (f *fakeLauncher) Notify(_ context.Context, handleID string, spec LaunchSpe
 func (f *fakeLauncher) Alive(_ context.Context, _, _ string) (bool, error) {
 	f.aliveChecked = true
 	return f.alive || f.spawned || f.restored, f.aliveErr
+}
+func (f *fakeLauncher) Bound(context.Context, string, LaunchSpec) (bool, error) {
+	if f.boundSet {
+		return f.bound, nil
+	}
+	return true, nil
 }
 func (f *fakeLauncher) Reusable(domain.ReviewerHarness) bool {
 	if f.reusableSet {
@@ -4088,6 +4096,26 @@ func TestTriggerIsolatesEvidenceCaptureFailureAcrossMultiPRBatch(t *testing.T) {
 			}
 			if !foundValid || !foundFailing {
 				t.Fatalf("missing expected PR states in Reviews: %+v", res.Reviews)
+			}
+		})
+	}
+}
+
+func TestTriggerRelaunchesLiveReviewerWhoseGitBindingDoesNotMatch(t *testing.T) {
+	for _, tt := range []struct {
+		name      string
+		bound     bool
+		wantSpawn bool
+	}{{"matching binding is reused", true, false}, {"mismatched binding is relaunched", false, true}} {
+		t.Run(tt.name, func(t *testing.T) {
+			store := &fakeStore{review: &domain.Review{ID: "rev-1", SessionID: "mer-1", Harness: domain.ReviewerClaudeCode, ReviewerHandleID: "review-mer-1", AgentSessionID: "native-reviewer-1"}}
+			launcher := &fakeLauncher{alive: true, handle: "review-mer-1", boundSet: true, bound: tt.bound}
+			eng := newEngineForTest(store, fakeSessions{rec: liveWorker(), ok: true}, prAt("sha1"), fakeProjects{}, launcher)
+			if _, err := trigger(context.Background(), eng, "mer-1", "", domain.AgentConfig{}); err != nil {
+				t.Fatalf("Trigger: %v", err)
+			}
+			if launcher.spawned != tt.wantSpawn || launcher.notified == tt.wantSpawn {
+				t.Fatalf("spawned=%v notified=%v, want spawn=%v", launcher.spawned, launcher.notified, tt.wantSpawn)
 			}
 		})
 	}

@@ -118,7 +118,7 @@ func TestReviewPromptIncludesDurableFullFallbackPlan(t *testing.T) {
 	prompt, _ := reviewTexts(launch)
 	for _, want := range []string{
 		"AO review plan: mode full_fallback; fallback reason incremental_selection_disabled; baseline run baseline-run at head-1; policy hash policy-1; coverage outcome pending.",
-		"Inspect the complete pinned merge-base-to-target diff.",
+		"Inspect the complete pinned merge-base-to-target diff (git diff ",
 		"thread resolution or absence is not proof of repair",
 	} {
 		if !strings.Contains(prompt, want) {
@@ -311,9 +311,9 @@ func TestReviewPromptPlanDetailsSurviveEverySubmissionMode(t *testing.T) {
 		mode domain.ReviewPlanMode
 		want []string
 	}{
-		{name: "full", mode: domain.ReviewPlanModeFull, want: []string{"AO review plan: mode full;", "Inspect the complete pinned merge-base-to-target diff.", "thread resolution or absence is not proof of repair"}},
-		{name: "delta", mode: domain.ReviewPlanModeIncremental, want: []string{"AO bounded impact plan: v1 go-impact-v1;", "Retained outstanding finding IDs: F-open.", "Late material risks remain governed by the pinned policy and finding ledger"}},
-		{name: "fallback", mode: domain.ReviewPlanModeFullFallback, want: []string{"AO review plan: mode full_fallback; fallback reason incremental_selection_disabled;", "Inspect the complete pinned merge-base-to-target diff.", "thread resolution or absence is not proof of repair"}},
+		{name: "full", mode: domain.ReviewPlanModeFull, want: []string{"AO review plan: mode full;", "Inspect the complete pinned merge-base-to-target diff (git diff ", "thread resolution or absence is not proof of repair"}},
+		{name: "delta", mode: domain.ReviewPlanModeIncremental, want: []string{"AO bounded impact plan: v1 go-impact-v1;", "Retained outstanding finding IDs: F-open.", "Late material risks remain governed by the pinned policy and finding ledger", "do NOT run the full merge-base diff", "git diff baseline-sha-1 sha-1 -- ':(literal)", "literal pathspecs"}},
+		{name: "fallback", mode: domain.ReviewPlanModeFullFallback, want: []string{"AO review plan: mode full_fallback; fallback reason incremental_selection_disabled;", "Inspect the complete pinned merge-base-to-target diff (git diff ", "thread resolution or absence is not proof of repair"}},
 	}
 	for _, planTest := range tests {
 		for _, mode := range []struct {
@@ -336,6 +336,12 @@ func TestReviewPromptPlanDetailsSurviveEverySubmissionMode(t *testing.T) {
 				spec.NativeReviewSubmission = mode.native
 				spec.ReviewQueue = queue
 				prompt, _ := reviewTexts(spec)
+				if planTest.mode == domain.ReviewPlanModeIncremental && strings.Contains(prompt, "Inspect the complete pinned merge-base-to-target diff") {
+					t.Errorf("incremental prompt carries the full-diff instruction:\n%s", prompt)
+				}
+				if planTest.mode != domain.ReviewPlanModeIncremental && strings.Contains(prompt, "do NOT run the full merge-base diff") {
+					t.Errorf("full prompt carries the incremental-only instruction:\n%s", prompt)
+				}
 				for _, want := range planTest.want {
 					if !strings.Contains(prompt, want) {
 						t.Errorf("%s prompt missing %q:\n%s", planTest.name, want, prompt)

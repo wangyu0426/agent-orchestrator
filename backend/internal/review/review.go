@@ -1108,7 +1108,18 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 			return TriggerResult{}, failRuns(0, err)
 		}
 		if alive {
-			handleID = reviewRow.ReviewerHandleID
+			// Reuse only a process bound to this task's pinned repository;
+			// otherwise relaunch through the normal lifecycle.
+			probe := reviewLaunchSpec(worker, harness, config, launchRun, queue, reviewRow.AgentSessionID, reviewRow.ReviewerLaunchID, e.nativeReviewSubmission)
+			bound, err := e.launcher.Bound(ctx, reviewRow.ReviewerHandleID, probe)
+			if err != nil {
+				return TriggerResult{}, failRuns(0, err)
+			}
+			if bound {
+				handleID = reviewRow.ReviewerHandleID
+			} else if err := e.stopReviewChatWork(ctx, reviewRow); err != nil {
+				return TriggerResult{}, failRuns(0, err)
+			}
 		}
 	}
 	if handleID == "" {
