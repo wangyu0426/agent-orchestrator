@@ -451,7 +451,13 @@ type ReviewEvidencePlan struct {
 	SnapshotSHA256          string `json:"snapshotSha256"`
 	PatchSHA256             string `json:"patchSha256"`
 	GitlinksSHA256          string `json:"gitlinksSha256,omitempty"`
-	EvidenceID              string `json:"evidenceId"`
+	// SourceRepositoryRoot is the absolute Git repository that supplied the
+	// pinned objects. Source bytes are never persisted: reviewers get an
+	// ephemeral materialization rebuilt from these exact OIDs. It is a locator,
+	// not part of the evidence identity, and is empty on plans captured before
+	// payload persistence was removed.
+	SourceRepositoryRoot string `json:"sourceRepositoryRoot,omitempty"`
+	EvidenceID           string `json:"evidenceId"`
 }
 
 // ReviewEvidenceGitlink records an unchanged, uninitialized gitlink as an

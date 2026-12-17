@@ -165,10 +165,10 @@ type ReviewInvocation struct {
 	// files for this reviewer. Adapters use it when a long-lived reviewer needs
 	// permission to read request-scoped task files created after launch.
 	TaskPromptRoot string
-	// ReviewEvidencePaths are validated AO-owned content-addressed directories
-	// containing the pinned snapshots and diffs for this launch. Sandbox adapters
-	// may grant read access to these exact paths without opening the worker tree
-	// or the rest of AO's data directory.
+	// ReviewEvidencePaths are the repository git directories the pinned review
+	// reads through (GIT_DIR, no work tree). Sandbox adapters may grant read
+	// access to these exact paths without opening the worker's files or the
+	// rest of AO's data directory.
 	ReviewEvidencePaths []string
 }
 
@@ -178,7 +178,7 @@ type ReviewTask struct {
 	PRURL      string
 	TargetSHA  string
 	ReviewPlan *domain.ReviewPlan
-	// Evidence carries the immutable source snapshot selected for this run.
+	// Evidence carries the exact Git object identity selected for this run.
 	Evidence domain.ReviewEvidencePlan
 	// AssessmentContext is present only when the server selected strict mode for
 	// this run. It gives the reviewer the identities that a submission must echo.
@@ -186,13 +186,8 @@ type ReviewTask struct {
 	// AvailableReceipts carries read-only reference coordinates of already-verified
 	// trusted producer receipts persisted for this run.
 	AvailableReceipts []domain.StrictReceiptRef
-	// SnapshotPath and PatchPath point into the AO-owned content-addressed
-	// evidence store. They are resolved from EvidenceID before each launch.
-	SnapshotPath         string
-	PatchPath            string
-	BaselineSnapshotPath string
 	// Gitlinks lists unchanged opaque gitlinks bound to this run's evidence
-	// whose nested submodule contents are unavailable and not captured.
+	// whose nested submodule contents are unavailable.
 	Gitlinks []domain.ReviewEvidenceGitlink
 }
 

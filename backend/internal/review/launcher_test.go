@@ -7,8 +7,6 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"slices"
-	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -945,10 +943,10 @@ func TestLauncherSpawnRunsReviewerPreLaunch(t *testing.T) {
 	}
 }
 
-func TestLauncherTerminalPreLaunchUsesWritableSetupWorkspaceAndRestoresIt(t *testing.T) {
+func TestLauncherTerminalBindsReviewerToPinnedGitDirAndRestoresIt(t *testing.T) {
 	repo := createEvidenceRepo(t, filepath.Join(t.TempDir(), "repo"), "https://github.com/acme/widget.git", "src.go")
 	store := newTestGitReviewEvidenceStore(t)
-	dataDir := filepath.Dir(filepath.Dir(store.root))
+	dataDir := t.TempDir()
 	request := evidenceRequest(repo, "run-pinned-launch", "https://github.com/acme/widget/pull/41", "acme/widget")
 	plan, err := store.Capture(context.Background(), request)
 	if err != nil {
@@ -960,42 +958,27 @@ func TestLauncherTerminalPreLaunchUsesWritableSetupWorkspaceAndRestoresIt(t *tes
 	if err != nil {
 		t.Fatalf("Capture second queue task: %v", err)
 	}
-	view, err := store.Resolve(context.Background(), plan)
-	if err != nil {
-		t.Fatalf("Resolve: %v", err)
-	}
-	view2, err := store.Resolve(context.Background(), plan2)
-	if err != nil {
-		t.Fatalf("Resolve second queue task: %v", err)
-	}
-	if got := view.WorkspacePath; got == "" {
-		t.Fatal("Resolve returned an empty snapshot path")
+	wantGitDir := filepath.Join(repo.path, ".git")
+	if resolved, err := filepath.EvalSymlinks(wantGitDir); err == nil {
+		wantGitDir = resolved
 	}
 
 	// The worker can resume and dirty its checkout while the reviewer is being
-	// launched. The terminal workspace must still come from the captured tree.
+	// launched; the reviewer is bound to Git objects, not the checkout.
 	writeEvidenceFile(t, repo.path, "src.go", "worker mutation after capture\n")
 	run := domain.ReviewRun{ID: plan.RunID, PRURL: request.RunPRURL, TargetSHA: plan.TargetSHA, Status: domain.ReviewRunRunning}
-	task := ports.ReviewTask{RunID: run.ID, PRURL: run.PRURL, TargetSHA: run.TargetSHA, Evidence: plan, SnapshotPath: view.WorkspacePath, PatchPath: view.PatchPath}
+	task := ports.ReviewTask{RunID: run.ID, PRURL: run.PRURL, TargetSHA: run.TargetSHA, Evidence: plan}
 	run2 := domain.ReviewRun{ID: plan2.RunID, PRURL: request2.RunPRURL, TargetSHA: plan2.TargetSHA, Status: domain.ReviewRunRunning}
-	task2 := ports.ReviewTask{RunID: run2.ID, PRURL: run2.PRURL, TargetSHA: run2.TargetSHA, Evidence: plan2, SnapshotPath: view2.WorkspacePath, PatchPath: view2.PatchPath}
+	task2 := ports.ReviewTask{RunID: run2.ID, PRURL: run2.PRURL, TargetSHA: run2.TargetSHA, Evidence: plan2}
 	spec := launchSpec()
 	spec.RunID = run.ID
 	spec.PRURL = run.PRURL
 	spec.TargetSHA = run.TargetSHA
-	spec.WorkspacePath = view.WorkspacePath
 	spec.ReviewQueue = []ports.ReviewTask{task, task2}
 	spec.ReviewIndex = 0
 
 	var hookPath string
 	reviewer := &fakePreLaunchReviewer{preLaunch: func(_ context.Context, inv ports.ReviewInvocation) error {
-		info, err := os.Stat(inv.WorkspacePath)
-		if err != nil {
-			return err
-		}
-		if info.Mode().Perm()&0o200 == 0 {
-			return errors.New("adapter setup workspace is not writable")
-		}
 		hookPath = filepath.Join(inv.WorkspacePath, ".claude", "settings.local.json")
 		if err := os.MkdirAll(filepath.Dir(hookPath), 0o700); err != nil {
 			return err
@@ -1009,64 +992,59 @@ func TestLauncherTerminalPreLaunchUsesWritableSetupWorkspaceAndRestoresIt(t *tes
 		t.Fatalf("Spawn: %v", err)
 	}
 	writablePath := reviewer.gotPre.WorkspacePath
-	if writablePath == view.WorkspacePath || !strings.HasPrefix(writablePath, filepath.Join(dataDir, "review-workspaces", "setup")) {
-		t.Fatalf("prelaunch workspace = %q, want an AO-owned setup directory separate from %q", writablePath, view.WorkspacePath)
+	if !strings.HasPrefix(writablePath, filepath.Join(dataDir, "review-workspaces", "setup")) || rt.createCfg.WorkspacePath != writablePath {
+		t.Fatalf("prelaunch workspace %q / runtime %q, want the AO-owned setup directory (never the worker checkout %q)", writablePath, rt.createCfg.WorkspacePath, repo.path)
 	}
-	if rt.createCfg.WorkspacePath != writablePath {
-		t.Fatalf("runtime workspace = %q, want prelaunch workspace %q", rt.createCfg.WorkspacePath, writablePath)
+	if got := reviewer.gotPre.ReviewEvidencePaths; len(got) != 1 {
+		t.Fatalf("sandbox read grants = %#v, want exactly the pinned repository git dir", got)
+	} else if resolved, _ := filepath.EvalSymlinks(got[0]); resolved != wantGitDir {
+		t.Fatalf("sandbox read grant = %q, want %q", got[0], wantGitDir)
 	}
-	wantEvidencePaths := []string{filepath.Dir(view.PatchPath), filepath.Dir(view2.PatchPath)}
-	sort.Strings(wantEvidencePaths)
-	if !slices.Equal(reviewer.gotPre.ReviewEvidencePaths, wantEvidencePaths) {
-		t.Fatalf("sandbox evidence paths = %#v, want exact queued content-addressed directories %#v", reviewer.gotPre.ReviewEvidencePaths, wantEvidencePaths)
+	env := rt.createCfg.Env
+	if resolved, _ := filepath.EvalSymlinks(env["GIT_DIR"]); resolved != wantGitDir || env["GIT_NO_REPLACE_OBJECTS"] != "1" || env["GIT_WORK_TREE"] != "" {
+		t.Fatalf("reviewer git env = %v, want work-tree-less GIT_DIR and replacement objects disabled", env)
 	}
 	if _, err := os.Stat(hookPath); err != nil {
 		t.Fatalf("adapter hook was not written: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(writablePath, "src.go")); !os.IsNotExist(err) {
-		t.Fatalf("writable setup workspace contains review source: err=%v", err)
+		t.Fatalf("setup workspace contains review source: err=%v", err)
 	}
-	if got, err := os.ReadFile(filepath.Join(view.WorkspacePath, "src.go")); err != nil || string(got) != "review target\n" {
-		t.Fatalf("immutable snapshot source = %q err=%v, want captured target", got, err)
-	}
-	if _, err := os.Stat(filepath.Join(view.WorkspacePath, ".claude", "settings.local.json")); !os.IsNotExist(err) {
-		t.Fatalf("adapter hook mutated immutable snapshot: err=%v", err)
-	}
-	info, err := os.Stat(view.WorkspacePath)
-	if err != nil {
-		t.Fatalf("stat immutable snapshot: %v", err)
-	}
-	if info.Mode().Perm()&0o222 != 0 {
-		t.Fatalf("immutable snapshot permissions = %v, want read-only", info.Mode().Perm())
+	if got, err := store.ReadPinnedFile(context.Background(), plan, "src.go"); err != nil || string(got) != "review target\n" {
+		t.Fatalf("pinned source = %q err=%v, want captured target", got, err)
 	}
 	taskPrompt, err := os.ReadFile(reviewer.gotInv.TaskPromptFile)
 	if err != nil {
 		t.Fatalf("read task prompt: %v", err)
 	}
-	if !strings.Contains(string(taskPrompt), view.WorkspacePath) || !strings.Contains(string(taskPrompt), view.PatchPath) || strings.Contains(string(taskPrompt), writablePath) {
-		t.Fatalf("task prompt does not retain canonical evidence paths: %s", taskPrompt)
+	if !strings.Contains(string(taskPrompt), plan.TargetSHA) || !strings.Contains(string(taskPrompt), plan.MergeBaseSHA) || strings.Contains(string(taskPrompt), writablePath) {
+		t.Fatalf("task prompt does not carry the pinned object ids: %s", taskPrompt)
 	}
 
-	// Recovery resolves the persisted plan and reuses the same writable path;
-	// the canonical source and diff remain the only evidence listed in prompts.
+	// Recovery re-verifies the persisted plans against Git and binds the same repository.
 	restoredRun := run
 	restoredRun.EvidencePlan = &plan
 	restoredRun2 := run2
 	restoredRun2.EvidencePlan = &plan2
 	if _, err := launcher.RestoreTerminal(context.Background(), LaunchSpec{
 		ReviewSessionID: "review-1", WorkerID: "mer-1", ProjectID: "mer", Harness: domain.ReviewerClaudeCode,
-		WorkspacePath: view.WorkspacePath, PreviousRuns: []domain.ReviewRun{restoredRun, restoredRun2},
+		PreviousRuns: []domain.ReviewRun{restoredRun, restoredRun2},
 	}); err != nil {
 		t.Fatalf("RestoreTerminal: %v", err)
 	}
-	if reviewer.gotPre.WorkspacePath != writablePath || rt.createCfg.WorkspacePath != writablePath {
-		t.Fatalf("restored workspace prelaunch=%q runtime=%q, want stable path %q", reviewer.gotPre.WorkspacePath, rt.createCfg.WorkspacePath, writablePath)
+	if reviewer.gotPre.WorkspacePath != writablePath || len(reviewer.gotPre.ReviewEvidencePaths) != 1 {
+		t.Fatalf("restored workspace=%q grants=%v, want stable setup path and one git dir", reviewer.gotPre.WorkspacePath, reviewer.gotPre.ReviewEvidencePaths)
 	}
-	if !slices.Equal(reviewer.gotPre.ReviewEvidencePaths, wantEvidencePaths) {
-		t.Fatalf("restored sandbox evidence paths = %#v, want exact recovered content-addressed directories %#v", reviewer.gotPre.ReviewEvidencePaths, wantEvidencePaths)
-	}
-	if _, err := store.Resolve(context.Background(), plan); err != nil {
-		t.Fatalf("immutable evidence changed after prelaunch and recovery: %v", err)
+	// A pinned object that is gone fails the launch explicitly.
+	broken := restoredRun
+	brokenPlan := plan
+	brokenPlan.SourceRepositoryRoot = t.TempDir()
+	broken.EvidencePlan = &brokenPlan
+	if _, err := launcher.RestoreTerminal(context.Background(), LaunchSpec{
+		ReviewSessionID: "review-1", WorkerID: "mer-1", ProjectID: "mer", Harness: domain.ReviewerClaudeCode,
+		PreviousRuns: []domain.ReviewRun{broken},
+	}); err == nil {
+		t.Fatal("RestoreTerminal launched without its pinned Git objects")
 	}
 	if err := launcher.Destroy(context.Background(), "ptyhost-v1:review-mer-1"); err != nil {
 		t.Fatalf("Destroy: %v", err)
@@ -1076,6 +1054,67 @@ func TestLauncherTerminalPreLaunchUsesWritableSetupWorkspaceAndRestoresIt(t *tes
 	}
 	if _, err := os.Stat(writablePath); !os.IsNotExist(err) {
 		t.Fatalf("reviewer teardown retained its setup workspace: err=%v", err)
+	}
+}
+
+func TestLauncherPinnedBindingSurvivesRetainedSessionAndGatesReuse(t *testing.T) {
+	repo := createEvidenceRepo(t, filepath.Join(t.TempDir(), "repo"), "https://github.com/acme/widget.git", "src.go")
+	other := createEvidenceRepo(t, filepath.Join(t.TempDir(), "other"), "https://github.com/acme/other.git", "src.go")
+	store := newTestGitReviewEvidenceStore(t)
+	capture := func(r evidenceRepo, id, repoName string, n int) ports.ReviewTask {
+		req := evidenceRequest(r, id, fmt.Sprintf("https://github.com/%s/pull/%d", repoName, n), repoName)
+		req.PRNumber = n
+		plan, err := store.Capture(context.Background(), req)
+		if err != nil {
+			t.Fatalf("Capture: %v", err)
+		}
+		return ports.ReviewTask{RunID: id, PRURL: req.RunPRURL, TargetSHA: plan.TargetSHA, Evidence: plan}
+	}
+	task := capture(repo, "run-a", "acme/widget", 41)
+	otherTask := capture(other, "run-b", "acme/other", 42)
+	specFor := func(tk ports.ReviewTask) LaunchSpec {
+		spec := launchSpec()
+		spec.RunID, spec.PRURL, spec.TargetSHA = tk.RunID, tk.PRURL, tk.TargetSHA
+		spec.ReviewQueue = []ports.ReviewTask{tk}
+		return spec
+	}
+	reviewer := &fakePreLaunchReviewer{}
+	rt := &fakeRuntime{}
+	launcher := NewLauncher(fakeReviewerResolver{reviewer: reviewer, ok: true}, rt, t.TempDir())
+
+	// A retained AgentSessionID makes Spawn resume the conversation, but the
+	// new queue (with empty PreviousRuns) must still bind the pinned git dir.
+	spec := specFor(task)
+	spec.AgentSessionID = "native-session"
+	res, err := launcher.Spawn(context.Background(), spec)
+	if err != nil {
+		t.Fatalf("Spawn: %v", err)
+	}
+	if rt.createCfg.Env["GIT_DIR"] == "" || len(reviewer.gotPre.ReviewEvidencePaths) != 1 {
+		t.Fatalf("resumed spawn lost its git binding: env=%v grants=%v", rt.createCfg.Env, reviewer.gotPre.ReviewEvidencePaths)
+	}
+	if strings.HasPrefix(reviewer.gotPre.WorkspacePath, spec.WorkspacePath) && spec.WorkspacePath != "" {
+		t.Fatalf("resumed spawn used the worker workspace %q", reviewer.gotPre.WorkspacePath)
+	}
+	if ok, err := launcher.Bound(context.Background(), res.HandleID, specFor(task)); err != nil || !ok {
+		t.Fatalf("same-repository Bound = %v, %v; want reuse", ok, err)
+	}
+	if ok, err := launcher.Bound(context.Background(), res.HandleID, specFor(otherTask)); err != nil || ok {
+		t.Fatalf("different-repository Bound = %v, %v; want relaunch", ok, err)
+	}
+
+	// An idle restore carries no pinned run, so it is unbound and not reusable
+	// for a pinned task (Notify alone would never establish GIT_DIR).
+	idle, err := launcher.RestoreTerminal(context.Background(), LaunchSpec{ReviewSessionID: "review-1", WorkerID: "mer-1", ProjectID: "mer", Harness: domain.ReviewerClaudeCode})
+	if err != nil {
+		t.Fatalf("idle RestoreTerminal: %v", err)
+	}
+	if ok, err := launcher.Bound(context.Background(), idle.HandleID, specFor(task)); err != nil || ok {
+		t.Fatalf("idle-restored Bound = %v, %v; want relaunch", ok, err)
+	}
+	// An unknown handle (e.g. after a daemon restart) is never reused.
+	if ok, _ := launcher.Bound(context.Background(), "ptyhost-v1:unknown", specFor(task)); ok {
+		t.Fatal("unknown handle reported bound")
 	}
 }
 

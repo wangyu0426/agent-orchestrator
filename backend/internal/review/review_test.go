@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"os/exec"
 	"strings"
 	"sync"
 	"testing"
@@ -471,6 +473,7 @@ type fakeReviewEvidence struct {
 	perPRErr   map[string]error
 	resolveErr error
 	captures   []EvidenceRequest
+	repoRoot   string
 }
 
 func TestTriggerFailsClosedWhenEvidenceCaptureIsUnavailable(t *testing.T) {
@@ -516,7 +519,7 @@ func TestReviewQueueRestoresPersistedEvidenceAndFailsClosed(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reviewQueue: %v", err)
 	}
-	if len(queue) != 1 || queue[0].Evidence != *run.EvidencePlan || queue[0].SnapshotPath != "/ao/review-evidence/evidence-run-queue/snapshot" {
+	if len(queue) != 1 || queue[0].Evidence != *run.EvidencePlan {
 		t.Fatalf("restored queue = %+v; want the persisted plan and content-addressed path", queue)
 	}
 	evidence.resolveErr = errors.New("retained snapshot is missing")
@@ -665,8 +668,21 @@ func (f *fakeReviewEvidence) Capture(_ context.Context, request EvidenceRequest)
 	if base == "" {
 		base = "base-sha"
 	}
+	if f.repoRoot == "" {
+		// A real (empty) repository stands in for the worker's repository so a
+		// real launcher can bind its git dir.
+		dir, err := os.MkdirTemp("", "fake-review-repo-")
+		if err != nil {
+			return domain.ReviewEvidencePlan{}, err
+		}
+		if out, err := exec.Command("git", "-C", dir, "init", "-q").CombinedOutput(); err != nil {
+			return domain.ReviewEvidencePlan{}, fmt.Errorf("git init: %w: %s", err, out)
+		}
+		f.repoRoot = dir
+	}
 	return domain.ReviewEvidencePlan{
-		Version: 1, RunID: request.RunID, RunPRURL: request.RunPRURL, PRURL: ref.URL, Provider: ref.Provider, Host: ref.Host,
+		SourceRepositoryRoot: f.repoRoot,
+		Version:              1, RunID: request.RunID, RunPRURL: request.RunPRURL, PRURL: ref.URL, Provider: ref.Provider, Host: ref.Host,
 		Repository: ref.Repository, PRNumber: ref.Number, BaseSHA: base, MergeBaseSHA: base,
 		HeadRepository: request.HeadRepository, WorkspaceRepositoryPath: ".",
 		TargetSHA: request.TargetSHA, TargetTreeSHA: "tree-sha", ArchiveSHA256: "archive-sha",
@@ -678,10 +694,7 @@ func (f *fakeReviewEvidence) Resolve(_ context.Context, plan domain.ReviewEviden
 	if f.resolveErr != nil {
 		return EvidenceView{}, f.resolveErr
 	}
-	return EvidenceView{
-		WorkspacePath: "/ao/review-evidence/" + plan.EvidenceID + "/snapshot",
-		PatchPath:     "/ao/review-evidence/" + plan.EvidenceID + "/patch.diff",
-	}, nil
+	return EvidenceView{}, nil
 }
 
 type chatReviewAdapter struct{}
@@ -734,6 +747,8 @@ type fakeLauncher struct {
 	alive            bool
 	reusable         bool
 	reusableSet      bool
+	boundSet         bool
+	bound            bool
 	spawnErr         error
 	notifyErr        error
 	spawned          bool
@@ -824,6 +839,12 @@ func (f *fakeLauncher) Notify(_ context.Context, handleID string, spec LaunchSpe
 func (f *fakeLauncher) Alive(_ context.Context, _, _ string) (bool, error) {
 	f.aliveChecked = true
 	return f.alive || f.spawned || f.restored, f.aliveErr
+}
+func (f *fakeLauncher) Bound(context.Context, string, LaunchSpec) (bool, error) {
+	if f.boundSet {
+		return f.bound, nil
+	}
+	return true, nil
 }
 func (f *fakeLauncher) Reusable(domain.ReviewerHarness) bool {
 	if f.reusableSet {
@@ -1398,8 +1419,8 @@ func TestRestoreReviewerFailsRunningRunWhenNativeConversationIsUnavailable(t *te
 	if store.review.ReviewerHandleID != "review-mer-1" {
 		t.Fatalf("fresh idle reviewer handle = %q", store.review.ReviewerHandleID)
 	}
-	if got := launcher.gotSpec.WorkspacePath; got != "/ao/review-evidence/evidence-run-1/snapshot" {
-		t.Fatalf("restored running review workspace = %q, want the saved evidence snapshot", got)
+	if got := launcher.gotSpec.WorkspacePath; strings.Contains(got, "review-evidence") {
+		t.Fatalf("restored running review workspace = %q, never a snapshot", got)
 	}
 }
 
@@ -4075,6 +4096,26 @@ func TestTriggerIsolatesEvidenceCaptureFailureAcrossMultiPRBatch(t *testing.T) {
 			}
 			if !foundValid || !foundFailing {
 				t.Fatalf("missing expected PR states in Reviews: %+v", res.Reviews)
+			}
+		})
+	}
+}
+
+func TestTriggerRelaunchesLiveReviewerWhoseGitBindingDoesNotMatch(t *testing.T) {
+	for _, tt := range []struct {
+		name      string
+		bound     bool
+		wantSpawn bool
+	}{{"matching binding is reused", true, false}, {"mismatched binding is relaunched", false, true}} {
+		t.Run(tt.name, func(t *testing.T) {
+			store := &fakeStore{review: &domain.Review{ID: "rev-1", SessionID: "mer-1", Harness: domain.ReviewerClaudeCode, ReviewerHandleID: "review-mer-1", AgentSessionID: "native-reviewer-1"}}
+			launcher := &fakeLauncher{alive: true, handle: "review-mer-1", boundSet: true, bound: tt.bound}
+			eng := newEngineForTest(store, fakeSessions{rec: liveWorker(), ok: true}, prAt("sha1"), fakeProjects{}, launcher)
+			if _, err := trigger(context.Background(), eng, "mer-1", "", domain.AgentConfig{}); err != nil {
+				t.Fatalf("Trigger: %v", err)
+			}
+			if launcher.spawned != tt.wantSpawn || launcher.notified == tt.wantSpawn {
+				t.Fatalf("spawned=%v notified=%v, want spawn=%v", launcher.spawned, launcher.notified, tt.wantSpawn)
 			}
 		})
 	}

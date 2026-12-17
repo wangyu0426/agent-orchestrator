@@ -2,18 +2,17 @@ package review
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"reflect"
 	"slices"
 	"strings"
 	"testing"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
+	"github.com/aoagents/agent-orchestrator/backend/internal/reviewcontract"
 	"github.com/aoagents/agent-orchestrator/backend/internal/reviewledger"
 )
 
@@ -49,50 +48,37 @@ func TestGitReviewEvidencePinsObjectsAcrossWorkerAndBaseMovement(t *testing.T) {
 		t.Fatalf("pushed moved base = %s, want %s", got, newBase)
 	}
 
-	view, err := store.Resolve(context.Background(), plan)
-	if err != nil {
+	if _, err := store.Resolve(context.Background(), plan); err != nil {
 		t.Fatalf("Resolve after worker/base movement: %v", err)
 	}
-	got, err := os.ReadFile(filepath.Join(view.WorkspacePath, "src.go"))
+	got, err := store.ReadPinnedFile(context.Background(), plan, "src.go")
 	if err != nil || string(got) != "review target\n" {
 		t.Fatalf("pinned source = %q err=%v; want the queued target contents", got, err)
 	}
-	if got, err := os.ReadFile(filepath.Join(view.WorkspacePath, "ignored.txt")); err != nil || string(got) != "tracked but export-ignore\n" {
-		t.Fatalf("source tree omitted a tracked file: %q err=%v", got, err)
+	if got, err := store.ReadPinnedFile(context.Background(), plan, "ignored.txt"); err != nil || string(got) != "tracked but export-ignore\n" {
+		t.Fatalf("pinned read omitted a tracked file: %q err=%v", got, err)
 	}
-	if got, err := os.ReadFile(filepath.Join(view.WorkspacePath, "src-link")); err != nil || string(got) != "review target\n" {
-		t.Fatalf("internal symlink source = %q err=%v", got, err)
+	// A symlink is not a regular pinned source file.
+	if _, err := store.ReadPinnedFile(context.Background(), plan, "src-link"); err == nil {
+		t.Fatal("ReadPinnedFile returned a symlink as a regular file")
 	}
-	patch, err := os.ReadFile(view.PatchPath)
-	if err != nil || !strings.Contains(string(patch), "review target") || strings.Contains(string(patch), "worker edit after review launch") {
-		t.Fatalf("pinned diff changed with worker checkout: err=%v patch=%q", err, patch)
+	if _, err := store.ReadPinnedFile(context.Background(), plan, "../escape"); err == nil {
+		t.Fatal("ReadPinnedFile accepted an unsafe path")
+	}
+	patch := gitEvidence(t, repo.path, "diff", plan.MergeBaseSHA, plan.TargetSHA)
+	if !strings.Contains(patch, "review target") || strings.Contains(patch, "worker edit after review launch") {
+		t.Fatalf("pinned diff changed with worker checkout: %q", patch)
+	}
+	// A replacement object cannot substitute the pinned commit's content.
+	gitEvidence(t, repo.path, "replace", "--force", plan.TargetSHA, workerHead)
+	if got, err := store.ReadPinnedFile(context.Background(), plan, "src.go"); err != nil || string(got) != "review target\n" {
+		t.Fatalf("replacement object substituted pinned source: %q err=%v", got, err)
+	}
+	if _, err := store.Resolve(context.Background(), plan); err != nil {
+		t.Fatalf("Resolve under replacement ref: %v", err)
 	}
 	if plan.BaseSHA != repo.base || plan.MergeBaseSHA != repo.base || plan.TargetSHA != repo.target {
 		t.Fatalf("persisted plan changed after refs moved: %+v", plan)
-	}
-}
-
-func TestGitReviewEvidenceChecksBaselineAncestryAndMissingObjects(t *testing.T) {
-	repo := createEvidenceRepo(t, filepath.Join(t.TempDir(), "repo"), "https://github.com/acme/widget.git", "src.go")
-	store := newTestGitReviewEvidenceStore(t)
-	request := evidenceRequest(repo, "run-ancestry", "https://github.com/acme/widget/pull/41", "acme/widget")
-	plan, err := store.Capture(context.Background(), request)
-	if err != nil {
-		t.Fatalf("Capture: %v", err)
-	}
-	if ancestor, err := store.IsAncestor(context.Background(), repo.path, plan, repo.base); err != nil || !ancestor {
-		t.Fatalf("base ancestry = %v err=%v; want true", ancestor, err)
-	}
-
-	gitEvidence(t, repo.path, "switch", "-c", "unrelated", repo.base)
-	writeEvidenceFile(t, repo.path, "unrelated.go", "unrelated history\n")
-	unrelated := commitEvidenceTree(t, repo.path, "unrelated commit")
-	gitEvidence(t, repo.path, "switch", "feature")
-	if ancestor, err := store.IsAncestor(context.Background(), repo.path, plan, unrelated); err != nil || ancestor {
-		t.Fatalf("unrelated ancestry = %v err=%v; want false", ancestor, err)
-	}
-	if _, err := store.IsAncestor(context.Background(), repo.path, plan, strings.Repeat("f", 40)); !errors.Is(err, errReviewEvidenceObjectUnavailable) {
-		t.Fatalf("missing baseline object error = %v; want missing-object failure", err)
 	}
 }
 
@@ -145,20 +131,8 @@ func TestGitReviewEvidenceBuildsAndRestoresBoundedImpactScope(t *testing.T) {
 		slices.Contains(impact.SelectedPaths, "pkg/unrelated.go") {
 		t.Fatalf("unexpected impact scope: %#v", impact.SelectedPaths)
 	}
-	view, err := store.ResolveImpactScope(context.Background(), currentEvidence, impact)
-	if err != nil {
+	if _, err := store.ResolveImpactScope(context.Background(), currentEvidence, impact); err != nil {
 		t.Fatalf("resolve durable impact scope: %v", err)
-	}
-	if view.ScopeRoot == "" || filepath.Clean(view.WorkspacePath) != filepath.Join(filepath.Clean(view.ScopeRoot), "target") ||
-		filepath.Clean(view.BaselineWorkspacePath) != filepath.Join(filepath.Clean(view.ScopeRoot), "baseline") {
-		t.Fatalf("impact view paths = %+v", view)
-	}
-	if _, err := os.Stat(filepath.Join(view.WorkspacePath, "pkg", "unrelated.go")); !os.IsNotExist(err) {
-		t.Fatalf("bounded target contains an unrelated file: %v", err)
-	}
-	patch, err := os.ReadFile(view.PatchPath)
-	if err != nil || !strings.Contains(string(patch), "Clamp(value + 2)") || strings.Contains(string(patch), "Unrelated") {
-		t.Fatalf("bounded patch err=%v contents=%q", err, patch)
 	}
 	queueRun := currentRun
 	queueRun.ReviewPlan = &domain.ReviewPlan{Version: 1, Mode: domain.ReviewPlanModeIncremental,
@@ -166,14 +140,24 @@ func TestGitReviewEvidenceBuildsAndRestoresBoundedImpactScope(t *testing.T) {
 		MergeBaseSHA: currentEvidence.MergeBaseSHA, TargetSHA: currentEvidence.TargetSHA, PolicyHash: "policy-1",
 		CoverageOutcome: domain.ReviewPlanCoveragePending, Impact: &impact}
 	queue, err := New(Deps{Evidence: store}).reviewQueue(context.Background(), []domain.ReviewRun{queueRun})
-	if err != nil || len(queue) != 1 || queue[0].SnapshotPath != view.WorkspacePath ||
-		queue[0].BaselineSnapshotPath != view.BaselineWorkspacePath || queue[0].PatchPath != view.PatchPath {
+	if err != nil || len(queue) != 1 || queue[0].Evidence.SourceRepositoryRoot == "" {
 		t.Fatalf("incremental review queue=%+v err=%v", queue, err)
 	}
-	// Recovery after a model or process switch resolves the same content-addressed input.
-	restored, err := store.ResolveImpactScope(context.Background(), currentEvidence, impact)
-	if err != nil || !reflect.DeepEqual(restored, view) {
-		t.Fatalf("restored scope=%+v err=%v; want %+v", restored, err, view)
+	// The worker rewrites the files afterwards; the pinned scope is unaffected.
+	writeEvidenceFile(t, repoPath, "pkg/helper.go", "package pkg\n// worker edit\n")
+	gitEvidence(t, repoPath, "add", "-A")
+	gitEvidence(t, repoPath, "commit", "-m", "worker moves on")
+	gitEvidence(t, repoPath, "reset", "--hard", "HEAD~2")
+	// Recovery after a model or process switch re-derives the same scope from Git.
+	if _, err := store.ResolveImpactScope(context.Background(), currentEvidence, impact); err != nil {
+		t.Fatalf("restored scope: %v", err)
+	}
+	// A tampered durable scope digest fails explicitly instead of verifying.
+	bad := impact
+	bad.ScopeDigest = "sha256:" + strings.Repeat("0", 64)
+	bad.Digest, _ = domain.ReviewImpactPlanDigest(bad)
+	if _, err := store.ResolveImpactScope(context.Background(), currentEvidence, bad); err == nil {
+		t.Fatal("ResolveImpactScope accepted a scope digest that Git does not reproduce")
 	}
 }
 
@@ -197,15 +181,14 @@ func TestGitReviewEvidenceSelectsRegisteredChildRepositoryAndRejectsWrongRepo(t 
 	if plan.HeadRepository != "contributors/widget" || plan.WorkspaceRepositoryPath != "modules/widget" {
 		t.Fatalf("child evidence identity = head repo %q workspace repo %q; want contributors/widget and modules/widget", plan.HeadRepository, plan.WorkspaceRepositoryPath)
 	}
-	view, err := store.Resolve(context.Background(), plan)
-	if err != nil {
+	if _, err := store.Resolve(context.Background(), plan); err != nil {
 		t.Fatalf("Resolve child repo: %v", err)
 	}
-	if got, err := os.ReadFile(filepath.Join(view.WorkspacePath, "widget.go")); err != nil || string(got) != "review target\n" {
-		t.Fatalf("child snapshot = %q err=%v", got, err)
+	if got, err := store.ReadPinnedFile(context.Background(), plan, "widget.go"); err != nil || string(got) != "review target\n" {
+		t.Fatalf("child pinned read = %q err=%v", got, err)
 	}
-	if _, err := os.Stat(filepath.Join(view.WorkspacePath, "root.go")); !os.IsNotExist(err) {
-		t.Fatalf("child snapshot contains root repository file: err=%v", err)
+	if _, err := store.ReadPinnedFile(context.Background(), plan, "root.go"); err == nil {
+		t.Fatal("child pinned read returned a root repository file")
 	}
 
 	rootRequest := evidenceRequest(root, "run-root", "https://github.com/acme/root/pull/8", "acme/root")
@@ -224,11 +207,11 @@ func TestGitReviewEvidenceSelectsRegisteredChildRepositoryAndRejectsWrongRepo(t 
 		{ID: "run-child", PRURL: request.RunPRURL, TargetSHA: child.target, EvidencePlan: &plan},
 		{ID: "run-root", PRURL: rootRequest.RunPRURL, TargetSHA: root.target, EvidencePlan: &rootPlan},
 	})
-	if err != nil || len(queue) != 2 || queue[0].SnapshotPath == queue[1].SnapshotPath {
+	if err != nil || len(queue) != 2 || queue[0].Evidence.SourceRepositoryRoot == queue[1].Evidence.SourceRepositoryRoot {
 		t.Fatalf("multi-repository review queue = %+v err=%v", queue, err)
 	}
-	if got, err := os.ReadFile(filepath.Join(queue[1].SnapshotPath, "root.go")); err != nil || string(got) != "review target\n" {
-		t.Fatalf("root snapshot for second PR = %q err=%v", got, err)
+	if got, err := store.ReadPinnedFile(context.Background(), rootPlan, "root.go"); err != nil || string(got) != "review target\n" {
+		t.Fatalf("root pinned read for second PR = %q err=%v", got, err)
 	}
 
 	request.Repositories = request.Repositories[:1]
@@ -261,19 +244,32 @@ func TestGitReviewEvidenceFailsClosedForUnavailableObjectsAndChangedSnapshot(t *
 	if err != nil {
 		t.Fatalf("Capture: %v", err)
 	}
-	view, err := store.Resolve(context.Background(), plan)
-	if err != nil {
+	if _, err := store.Resolve(context.Background(), plan); err != nil {
 		t.Fatalf("Resolve: %v", err)
 	}
-	file := filepath.Join(view.WorkspacePath, "src.go")
-	if err := os.Chmod(file, 0o644); err != nil {
-		t.Fatal(err)
+	// Legacy plans have no locator: an explicit recoverable failure, never a
+	// substituted or "verified" input.
+	legacy := plan
+	legacy.SourceRepositoryRoot = ""
+	_, err = store.Resolve(context.Background(), legacy)
+	if class, code, _ := ClassifyEvidenceCaptureError(err); err == nil || class != domain.EvidenceCaptureTransient || code != "source_repository_unknown" {
+		t.Fatalf("legacy plan Resolve = %v (%s/%s)", err, class, code)
 	}
-	if err := os.WriteFile(file, []byte("mutated reviewer source\n"), 0o644); err != nil {
-		t.Fatal(err)
+	// A locator pointing at a non-repository fails.
+	foreign := plan
+	foreign.SourceRepositoryRoot = t.TempDir()
+	if _, err := store.Resolve(context.Background(), foreign); err == nil {
+		t.Fatal("Resolve accepted a non-repository locator")
 	}
-	if _, err := store.Resolve(context.Background(), plan); err == nil || !strings.Contains(err.Error(), "source tree is missing or has changed") {
-		t.Fatalf("Resolve changed source = %v, want evidence hash failure", err)
+	// Pinned objects absent from the recorded repository fail explicitly.
+	other := createEvidenceRepo(t, filepath.Join(t.TempDir(), "other"), "https://github.com/acme/widget.git", "other.go")
+	moved := plan
+	moved.SourceRepositoryRoot = other.path
+	if _, err := store.Resolve(context.Background(), moved); err == nil || !strings.Contains(err.Error(), "unavailable") {
+		t.Fatalf("Resolve with missing objects = %v", err)
+	}
+	if _, err := store.ReadPinnedFile(context.Background(), moved, "src.go"); err == nil {
+		t.Fatal("ReadPinnedFile read from a repository lacking the pinned objects")
 	}
 }
 
@@ -306,21 +302,7 @@ func TestGitReviewEvidenceDoesNotTrustInsteadOfRemoteRewrite(t *testing.T) {
 
 func newTestGitReviewEvidenceStore(t *testing.T) *GitReviewEvidenceStore {
 	t.Helper()
-	dataDir := t.TempDir()
-	t.Cleanup(func() {
-		_ = filepath.WalkDir(dataDir, func(name string, entry os.DirEntry, err error) error {
-			if err != nil {
-				return err
-			}
-			if entry.IsDir() {
-				_ = os.Chmod(name, 0o700)
-			} else if info, statErr := os.Lstat(name); statErr == nil && info.Mode()&os.ModeSymlink == 0 {
-				_ = os.Chmod(name, 0o600)
-			}
-			return nil
-		})
-	})
-	return NewGitReviewEvidenceStore(dataDir)
+	return NewGitReviewEvidenceStore()
 }
 
 type evidenceRepo struct {
@@ -470,25 +452,19 @@ func TestGitReviewEvidenceSupportsUnchangedUninitializedGitlinkWithoutNetwork(t 
 		gotLink.OID != subOID || gotLink.ContentCaptured || !strings.Contains(gotLink.Disclosure, "unavailable") {
 		t.Fatalf("unexpected gitlink entry = %+v", gotLink)
 	}
-	if _, err := os.Lstat(filepath.Join(view.WorkspacePath, subPath)); !os.IsNotExist(err) {
-		t.Fatalf("submodule directory materialized inside snapshot: err=%v", err)
-	}
-	srcBytes, err := os.ReadFile(filepath.Join(view.WorkspacePath, "src.go"))
-	if err != nil || string(srcBytes) != "review target\n" {
-		t.Fatalf("snapshot src.go = %q err=%v", string(srcBytes), err)
+	if _, err := store.ReadPinnedFile(context.Background(), plan, subPath+"/anything.go"); err == nil {
+		t.Fatal("pinned read returned content inside an opaque gitlink")
 	}
 
 	task := ports.ReviewTask{
-		RunID:        "run-gitlink",
-		Evidence:     plan,
-		SnapshotPath: view.WorkspacePath,
-		PatchPath:    view.PatchPath,
-		PRURL:        request.PRURL,
-		TargetSHA:    fx.repo.target,
-		Gitlinks:     view.Gitlinks,
+		RunID:     "run-gitlink",
+		Evidence:  plan,
+		PRURL:     request.PRURL,
+		TargetSHA: fx.repo.target,
+		Gitlinks:  view.Gitlinks,
 	}
 	prompt := reviewQueueText(LaunchSpec{ReviewQueue: []ports.ReviewTask{task}})
-	for _, want := range []string{subPath, "160000", subOID, "Opaque unchanged gitlinks (nested submodule contents are unavailable and not captured in the snapshot; never represent them as reviewed files; if required by a clause, report incomplete/gap coverage)"} {
+	for _, want := range []string{subPath, "160000", subOID, "Opaque unchanged gitlinks (nested submodule contents are unavailable from Git objects; never represent them as reviewed files; if required by a clause, report incomplete/gap coverage)"} {
 		if !strings.Contains(prompt, want) {
 			t.Fatalf("prompt missing disclosure %q:\n%s", want, prompt)
 		}
@@ -506,42 +482,6 @@ func TestGitReviewEvidenceSupportsUnchangedUninitializedGitlinkWithoutNetwork(t 
 	}
 	if _, fallback, err := store.BuildImpactPlan(context.Background(), fx.repo.path, currentRun, baselineRun, reviewledger.Ledger{}); err != nil || fallback != "gitlinks_changed" {
 		t.Fatalf("BuildImpactPlan across changed GitlinksSHA256 fallback=%q err=%v, want gitlinks_changed", fallback, err)
-	}
-
-	// Tamper checks on persisted gitlinks.json and snapshot tree.
-	gitlinksFile := filepath.Join(filepath.Dir(view.WorkspacePath), "gitlinks.json")
-	origBytes, err := os.ReadFile(gitlinksFile)
-	if err != nil {
-		t.Fatalf("read gitlinks.json: %v", err)
-	}
-	var manifest gitlinkEvidenceManifest
-	if err := json.Unmarshal(origBytes, &manifest); err != nil {
-		t.Fatalf("unmarshal gitlinks.json: %v", err)
-	}
-	manifest.Gitlinks[0].OID = strings.Repeat("99cd", 10)
-	tampered, _ := json.Marshal(manifest)
-	_ = os.Chmod(gitlinksFile, 0o600)
-	if err := os.WriteFile(gitlinksFile, tampered, 0o400); err != nil {
-		t.Fatalf("write tampered gitlinks.json: %v", err)
-	}
-	if _, err := store.Resolve(context.Background(), plan); err == nil {
-		t.Fatal("Resolve succeeded after tampering gitlinks.json")
-	}
-	// Restore gitlinks.json, then inject an unexpected file inside snapshot/<gitlink>.
-	_ = os.Chmod(gitlinksFile, 0o600)
-	if err := os.WriteFile(gitlinksFile, origBytes, 0o400); err != nil {
-		t.Fatalf("restore gitlinks.json: %v", err)
-	}
-	_ = os.Chmod(view.WorkspacePath, 0o700)
-	injectedDir := filepath.Join(view.WorkspacePath, subPath)
-	if err := os.MkdirAll(injectedDir, 0o700); err != nil {
-		t.Fatalf("mkdir injected gitlink path: %v", err)
-	}
-	if err := os.WriteFile(filepath.Join(injectedDir, "spoof.go"), []byte("package spoof\n"), 0o600); err != nil {
-		t.Fatalf("write injected gitlink file: %v", err)
-	}
-	if _, err := store.Resolve(context.Background(), plan); err == nil {
-		t.Fatal("Resolve succeeded with fake content inside gitlink snapshot path")
 	}
 }
 
@@ -759,4 +699,39 @@ func TestGitReviewEvidenceClassifiesTransientAvailabilityVsProvenMismatch(t *tes
 			t.Fatalf("unrelated orphan histories err = %+v (%v), want deterministic merge_base_unavailable", capErr, err)
 		}
 	})
+}
+
+func TestRepeatedCapturesAndResolvesWriteNothingAndAreDeterministic(t *testing.T) {
+	repo := createEvidenceRepo(t, filepath.Join(t.TempDir(), "repo"), "https://github.com/acme/widget.git", "src.go")
+	tmp := t.TempDir()
+	t.Setenv("TMPDIR", tmp)
+	store := newTestGitReviewEvidenceStore(t)
+	request := evidenceRequest(repo, "run-repeat", "https://github.com/acme/widget/pull/41", "acme/widget")
+	first, err := store.Capture(context.Background(), request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	status := gitEvidence(t, repo.path, "status", "--porcelain", "--ignored")
+	for i := 0; i < 5; i++ {
+		again, err := store.Capture(context.Background(), request)
+		if err != nil || again != first {
+			t.Fatalf("recapture %d changed the plan: %+v err=%v", i, again, err)
+		}
+		if _, err := store.Resolve(context.Background(), first); err != nil {
+			t.Fatal(err)
+		}
+		if !store.VerifySpan(context.Background(), first, reviewcontract.EvidenceReference{HeadSHA: first.TargetSHA, Path: "src.go"}) {
+			// The span digests are not set, so this must be false; it must also not write anything.
+			continue
+		}
+	}
+	if got := gitEvidence(t, repo.path, "status", "--porcelain", "--ignored"); got != status {
+		t.Fatalf("worker checkout changed: %q -> %q", status, got)
+	}
+	if entries, _ := os.ReadDir(tmp); len(entries) != 0 {
+		t.Fatalf("review reads left %d temporary entries", len(entries))
+	}
+	if first.SnapshotSHA256 != "" || first.ArchiveSHA256 != "" {
+		t.Fatalf("new plans must not carry snapshot/archive digests: %+v", first)
+	}
 }

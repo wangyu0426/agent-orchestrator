@@ -8,8 +8,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/agentlaunch"
@@ -64,6 +64,10 @@ type Launcher interface {
 	// Reusable reports whether the harness accepts another review task in its
 	// existing TUI. Reviewers with launch-fixed context return false.
 	Reusable(harness domain.ReviewerHarness) bool
+	// Bound reports whether the live reviewer process was launched with the
+	// Git binding and read grants the task's pinned repository requires. A
+	// process with a different or unknown binding must be relaunched.
+	Bound(ctx context.Context, handleID string, spec LaunchSpec) (bool, error)
 	// Cancel interrupts reviewer work while keeping its Chat or terminal alive.
 	Cancel(ctx context.Context, handleID string, harness domain.ReviewerHarness) error
 	// Destroy tears down a reviewer pane entirely. This is used when the owning
@@ -97,7 +101,10 @@ type LaunchSpec struct {
 	TargetSHA              string
 	ReviewQueue            []ports.ReviewTask
 	ReviewIndex            int
-	InterfaceMode          domain.ReviewerInterfaceMode
+	// ReviewGitDir is set by the launcher for a pinned launch: the only
+	// repository git directory the reviewer reads.
+	ReviewGitDir  string
+	InterfaceMode domain.ReviewerInterfaceMode
 	// NativeReviewSubmission routes the structured result through AO's daemon
 	// GitHub App path instead of asking the reviewer harness to call gh api.
 	NativeReviewSubmission bool
@@ -175,6 +182,10 @@ type agentLauncher struct {
 	auth       agentAuthResolver
 	executable func() (string, error)
 	chat       ReviewerChatController
+	// bindings records the Git directory each live reviewer handle was
+	// launched with (handle id -> git dir, "" = unbound). It is in-memory: after
+	// a daemon restart a handle is unknown and is relaunched, never reused.
+	bindings sync.Map
 }
 
 type preLaunchReviewer interface {
@@ -433,26 +444,9 @@ func (l *agentLauncher) prepareInvocation(ctx context.Context, spec LaunchSpec) 
 func (l *agentLauncher) prepareIdleInvocation(spec LaunchSpec) (ports.ReviewInvocation, error) {
 	promptRoot := filepath.Join(l.dataDir, "prompts", string(spec.WorkerID), "reviewer")
 	systemPath := filepath.Join(promptRoot, "system.md")
-	workspacePath := strings.TrimSpace(spec.WorkspacePath)
-	hasRunningRun := false
-	for _, run := range spec.PreviousRuns {
-		if run.Status == domain.ReviewRunRunning {
-			hasRunningRun = true
-			break
-		}
-	}
-	if hasRunningRun && workspacePath == "" {
-		return ports.ReviewInvocation{}, errors.New("pinned evidence workspace is required to restore a running review")
-	}
-	if !hasRunningRun {
-		workspacePath = ""
-	}
-	if workspacePath == "" {
-		setupWorkspace, err := l.reviewerSetupWorkspace(spec.WorkerID)
-		if err != nil {
-			return ports.ReviewInvocation{}, err
-		}
-		workspacePath = setupWorkspace
+	workspacePath, err := l.reviewerSetupWorkspace(spec.WorkerID)
+	if err != nil {
+		return ports.ReviewInvocation{}, err
 	}
 	systemPrompt := idleReviewSystemPrompt() + "\n\n" + reviewerIdleSystemInstruction + "\n"
 	if err := os.MkdirAll(promptRoot, 0o700); err != nil {
@@ -548,6 +542,10 @@ func (l *agentLauncher) RestoreTerminal(ctx context.Context, spec LaunchSpec) (L
 }
 
 func (l *agentLauncher) startReviewerChat(ctx context.Context, spec LaunchSpec, inv ports.ReviewInvocation, profile ports.ReviewerChatProfile, restore bool) (LaunchResult, error) {
+	spec, inv, err := l.bindReviewGit(ctx, spec, inv, restore)
+	if err != nil {
+		return LaunchResult{}, err
+	}
 	systemPrompt, err := os.ReadFile(inv.SystemPromptFile)
 	if err != nil {
 		return LaunchResult{}, fmt.Errorf("read reviewer system prompt: %w", err)
@@ -569,6 +567,7 @@ func (l *agentLauncher) startReviewerChat(ctx context.Context, spec LaunchSpec, 
 	if err != nil {
 		return LaunchResult{}, agentlaunch.RedactError(err, spec.ProjectEnv)
 	}
+	l.bindings.Store(reviewerChatHandlePrefix+spec.ReviewSessionID, spec.ReviewGitDir)
 	return LaunchResult{HandleID: reviewerChatHandlePrefix + spec.ReviewSessionID, LaunchID: strings.TrimSpace(spec.LaunchID), AgentSessionID: providerID}, nil
 }
 
@@ -577,25 +576,9 @@ func (l *agentLauncher) launchReviewerTerminalWithMode(ctx context.Context, spec
 	if !ok {
 		return LaunchResult{}, fmt.Errorf("no reviewer adapter for harness %q", spec.Harness)
 	}
-	_, _, pinned, err := l.terminalReviewEvidence(ctx, spec, restoring)
+	spec, inv, err := l.bindReviewGit(ctx, spec, inv, restoring)
 	if err != nil {
 		return LaunchResult{}, err
-	}
-	if pinned {
-		evidencePaths, err := l.terminalReviewEvidencePaths(ctx, spec, restoring)
-		if err != nil {
-			return LaunchResult{}, err
-		}
-		workspacePath, err := l.reviewerSetupWorkspace(spec.WorkerID)
-		if err != nil {
-			return LaunchResult{}, err
-		}
-		// Adapter prelaunch hooks and the reviewer process need a writable
-		// setup directory. The task prompt still points at the immutable
-		// snapshot and pinned diff carried by ReviewQueue.
-		spec.WorkspacePath = workspacePath
-		inv.WorkspacePath = workspacePath
-		inv.ReviewEvidencePaths = evidencePaths
 	}
 	// Some adapters deliver the task in argv rather than InitialMessage.
 	// A replacement must start idle regardless of the delivery strategy.
@@ -693,166 +676,91 @@ func (l *agentLauncher) launchReviewerTerminalWithMode(ctx context.Context, spec
 	if agentSessionID == "" {
 		agentSessionID = strings.TrimSpace(spec.AgentSessionID)
 	}
+	l.bindings.Store(handle.ID, spec.ReviewGitDir)
 	return LaunchResult{HandleID: handle.ID, LaunchID: strings.TrimSpace(spec.LaunchID), AgentSessionID: agentSessionID, NativeResumed: nativeResumed}, nil
 }
 
-func (l *agentLauncher) terminalReviewEvidence(ctx context.Context, spec LaunchSpec, restoring bool) (domain.ReviewEvidencePlan, string, bool, error) {
-	store := NewGitReviewEvidenceStore(l.dataDir)
-	if !restoring {
-		if len(spec.ReviewQueue) == 0 {
-			return domain.ReviewEvidencePlan{}, "", false, nil
-		}
-		if spec.ReviewIndex < 0 || spec.ReviewIndex >= len(spec.ReviewQueue) {
-			return domain.ReviewEvidencePlan{}, "", false, errors.New("review evidence: terminal launch queue index is invalid")
-		}
-		task := spec.ReviewQueue[spec.ReviewIndex]
-		queuedRun := domain.ReviewRun{ID: task.RunID, PRURL: task.PRURL, TargetSHA: task.TargetSHA, ReviewPlan: task.ReviewPlan}
-		if task.RunID != spec.RunID || task.TargetSHA != spec.TargetSHA || task.PRURL != spec.PRURL ||
-			!task.Evidence.MatchesRun(queuedRun) {
-			return domain.ReviewEvidencePlan{}, "", false, errors.New("review evidence: terminal launch does not match its queued run")
-		}
-		view, err := store.Resolve(ctx, task.Evidence)
-		if err != nil {
-			return domain.ReviewEvidencePlan{}, "", false, fmt.Errorf("resolve terminal review evidence for run %s: %w", task.RunID, err)
-		}
-		if task.ReviewPlan != nil && task.ReviewPlan.Mode == domain.ReviewPlanModeIncremental {
-			if task.ReviewPlan.Impact == nil {
-				return domain.ReviewEvidencePlan{}, "", false, errors.New("review impact scope: incremental task has no persisted impact plan")
-			}
-			view, err = store.ResolveImpactScope(ctx, task.Evidence, *task.ReviewPlan.Impact)
-			if err != nil {
-				return domain.ReviewEvidencePlan{}, "", false, fmt.Errorf("resolve terminal impact scope for run %s: %w", task.RunID, err)
-			}
-		}
-		if filepath.Clean(view.WorkspacePath) != filepath.Clean(task.SnapshotPath) {
-			return domain.ReviewEvidencePlan{}, "", false, errors.New("review evidence: queued snapshot path does not match its content-addressed plan")
-		}
-		if filepath.Clean(view.PatchPath) != filepath.Clean(task.PatchPath) || filepath.Clean(view.BaselineWorkspacePath) != filepath.Clean(task.BaselineSnapshotPath) {
-			return domain.ReviewEvidencePlan{}, "", false, errors.New("review impact scope: queued paths do not match the persisted scope")
-		}
-		return task.Evidence, view.WorkspacePath, true, nil
+// reviewGitDir verifies every pinned run in this launch against its exact Git
+// objects and returns the single repository git directory the reviewer is bound
+// to ("" when the launch carries no pinned run). The reviewer reads content only
+// through that directory (GIT_DIR, no work tree), so the worker's checkout
+// files, index, HEAD and branch refs are not an evidence path.
+func (l *agentLauncher) reviewGitDir(ctx context.Context, spec LaunchSpec, restoring bool) (string, error) {
+	type pinnedRun struct {
+		plan domain.ReviewEvidencePlan
+		run  domain.ReviewRun
 	}
-
-	var running []domain.ReviewRun
-	for _, run := range spec.PreviousRuns {
-		if run.Status == domain.ReviewRunRunning {
-			running = append(running, run)
-		}
-	}
-	if len(running) == 0 {
-		return domain.ReviewEvidencePlan{}, "", false, nil
-	}
-	if strings.TrimSpace(spec.WorkspacePath) == "" {
-		return domain.ReviewEvidencePlan{}, "", false, errors.New("review evidence: pinned snapshot path is required to restore a running review")
-	}
-	var matchedPlan domain.ReviewEvidencePlan
-	var matchedPath string
-	matches := 0
-	for _, run := range running {
-		if run.EvidencePlan == nil || !run.EvidencePlan.MatchesRun(run) {
-			return domain.ReviewEvidencePlan{}, "", false, fmt.Errorf("review evidence: running review %s has no matching persisted evidence plan", run.ID)
-		}
-		view, err := store.Resolve(ctx, *run.EvidencePlan)
-		if err != nil {
-			return domain.ReviewEvidencePlan{}, "", false, fmt.Errorf("resolve restored review evidence for run %s: %w", run.ID, err)
-		}
-		if run.ReviewPlan != nil && run.ReviewPlan.Mode == domain.ReviewPlanModeIncremental {
-			if run.ReviewPlan.Impact == nil {
-				return domain.ReviewEvidencePlan{}, "", false, errors.New("review impact scope: restored incremental run has no persisted plan")
-			}
-			view, err = store.ResolveImpactScope(ctx, *run.EvidencePlan, *run.ReviewPlan.Impact)
-			if err != nil {
-				return domain.ReviewEvidencePlan{}, "", false, fmt.Errorf("resolve restored impact scope for run %s: %w", run.ID, err)
-			}
-		}
-		if filepath.Clean(view.WorkspacePath) == filepath.Clean(spec.WorkspacePath) {
-			matchedPlan = *run.EvidencePlan
-			matchedPath = view.WorkspacePath
-			matches++
-		}
-	}
-	if matches != 1 {
-		return domain.ReviewEvidencePlan{}, "", false, errors.New("review evidence: restored workspace does not identify exactly one running review plan")
-	}
-	return matchedPlan, matchedPath, true, nil
-}
-
-// terminalReviewEvidencePaths returns only content-addressed evidence roots
-// whose persisted plans and materialized files still verify. Sandbox adapters
-// use these paths to expose pinned evidence without granting access to the
-// worker checkout or the broader AO data directory.
-func (l *agentLauncher) terminalReviewEvidencePaths(ctx context.Context, spec LaunchSpec, restoring bool) ([]string, error) {
-	store := NewGitReviewEvidenceStore(l.dataDir)
-	type evidencePlanRef struct {
-		plan         domain.ReviewEvidencePlan
-		run          domain.ReviewRun
-		snapshotPath string
-		patchPath    string
-	}
-	var plans []evidencePlanRef
-	if restoring {
+	var runs []pinnedRun
+	// A nonempty current queue is the review input; PreviousRuns only selects
+	// inputs when recovering runs that are already running.
+	if restoring && len(spec.ReviewQueue) == 0 {
 		for _, run := range spec.PreviousRuns {
 			if run.Status != domain.ReviewRunRunning {
 				continue
 			}
 			if run.EvidencePlan == nil || !run.EvidencePlan.MatchesRun(run) {
-				return nil, fmt.Errorf("review evidence: running review %s has no matching persisted evidence plan", run.ID)
+				return "", fmt.Errorf("review evidence: running review %s has no matching persisted evidence plan", run.ID)
 			}
-			plans = append(plans, evidencePlanRef{plan: *run.EvidencePlan, run: run})
+			runs = append(runs, pinnedRun{plan: *run.EvidencePlan, run: run})
 		}
 	} else {
+		if len(spec.ReviewQueue) == 0 {
+			return "", nil
+		}
+		if spec.ReviewIndex < 0 || spec.ReviewIndex >= len(spec.ReviewQueue) {
+			return "", errors.New("review evidence: terminal launch queue index is invalid")
+		}
+		queued := spec.ReviewQueue[spec.ReviewIndex]
+		if queued.RunID != spec.RunID || queued.TargetSHA != spec.TargetSHA || queued.PRURL != spec.PRURL {
+			return "", errors.New("review evidence: terminal launch does not match its queued run")
+		}
 		for _, task := range spec.ReviewQueue {
 			run := domain.ReviewRun{ID: task.RunID, PRURL: task.PRURL, TargetSHA: task.TargetSHA, ReviewPlan: task.ReviewPlan}
 			if !task.Evidence.MatchesRun(run) {
-				return nil, fmt.Errorf("review evidence: queued task %s has no matching persisted evidence plan", task.RunID)
+				return "", fmt.Errorf("review evidence: queued task %s has no matching persisted evidence plan", task.RunID)
 			}
-			plans = append(plans, evidencePlanRef{plan: task.Evidence, run: run, snapshotPath: task.SnapshotPath, patchPath: task.PatchPath})
+			runs = append(runs, pinnedRun{plan: task.Evidence, run: run})
 		}
 	}
-	if len(plans) == 0 {
-		return nil, errors.New("review evidence: pinned terminal launch has no evidence paths")
+	if len(runs) == 0 {
+		return "", nil
 	}
+	// The engine verified each plan against its Git objects when it built this
+	// queue (and again on recovery); the launcher only binds the repository.
+	gitDir := ""
+	for _, item := range runs {
+		if item.plan.SourceRepositoryRoot == "" {
+			return "", fmt.Errorf("review evidence: run %s records no source repository", item.run.ID)
+		}
+		dir, err := gitText(ctx, item.plan.SourceRepositoryRoot, "rev-parse", "--path-format=absolute", "--git-common-dir")
+		if err != nil || !filepath.IsAbs(dir) {
+			return "", fmt.Errorf("review evidence: resolve git directory for run %s: %w", item.run.ID, err)
+		}
+		dir = filepath.Clean(dir)
+		if gitDir != "" && dir != gitDir {
+			return "", errors.New("review evidence: one reviewer launch cannot span multiple repositories")
+		}
+		gitDir = dir
+	}
+	return gitDir, nil
+}
 
-	paths := make([]string, 0, len(plans))
-	seen := make(map[string]struct{}, len(plans))
-	for _, item := range plans {
-		if !item.plan.MatchesRun(item.run) {
-			return nil, fmt.Errorf("review evidence: task %s does not match its persisted evidence plan", item.run.ID)
-		}
-		view, err := store.Resolve(ctx, item.plan)
-		if err != nil {
-			return nil, fmt.Errorf("resolve reviewer sandbox evidence for run %s: %w", item.run.ID, err)
-		}
-		root := store.evidenceDir(item.plan.EvidenceID)
-		if item.run.ReviewPlan != nil && item.run.ReviewPlan.Mode == domain.ReviewPlanModeIncremental {
-			if item.run.ReviewPlan.Impact == nil {
-				return nil, fmt.Errorf("review impact scope: run %s has no durable impact plan", item.run.ID)
-			}
-			view, err = store.ResolveImpactScope(ctx, item.plan, *item.run.ReviewPlan.Impact)
-			if err != nil {
-				return nil, fmt.Errorf("resolve sandbox impact scope for run %s: %w", item.run.ID, err)
-			}
-			root = view.ScopeRoot
-			if !filepath.IsAbs(root) || filepath.Clean(view.WorkspacePath) != filepath.Join(filepath.Clean(root), "target") ||
-				filepath.Clean(view.BaselineWorkspacePath) != filepath.Join(filepath.Clean(root), "baseline") ||
-				filepath.Clean(view.PatchPath) != filepath.Join(filepath.Clean(root), "delta.patch") {
-				return nil, fmt.Errorf("review impact scope: run %s resolved outside its content-addressed scope", item.run.ID)
-			}
-		} else if !filepath.IsAbs(root) || filepath.Clean(view.WorkspacePath) != filepath.Join(filepath.Clean(root), "snapshot") || filepath.Clean(view.PatchPath) != filepath.Join(filepath.Clean(root), "patch.diff") {
-			return nil, fmt.Errorf("review evidence: run %s resolved outside its content-addressed evidence root", item.run.ID)
-		}
-		if !restoring && (filepath.Clean(item.snapshotPath) != filepath.Clean(view.WorkspacePath) || filepath.Clean(item.patchPath) != filepath.Clean(view.PatchPath)) {
-			return nil, fmt.Errorf("review evidence: queued paths for run %s do not match its content-addressed plan", item.run.ID)
-		}
-		clean := filepath.Clean(root)
-		if _, exists := seen[clean]; exists {
-			continue
-		}
-		seen[clean] = struct{}{}
-		paths = append(paths, clean)
+// bindReviewGit gives a pinned launch a work-tree-less Git environment and a
+// read grant on only that git directory.
+func (l *agentLauncher) bindReviewGit(ctx context.Context, spec LaunchSpec, inv ports.ReviewInvocation, restoring bool) (LaunchSpec, ports.ReviewInvocation, error) {
+	gitDir, err := l.reviewGitDir(ctx, spec, restoring)
+	if err != nil || gitDir == "" {
+		return spec, inv, err
 	}
-	sort.Strings(paths)
-	return paths, nil
+	workspacePath, err := l.reviewerSetupWorkspace(spec.WorkerID)
+	if err != nil {
+		return spec, inv, err
+	}
+	// The setup directory is adapter scratch space, not evidence.
+	spec.WorkspacePath, inv.WorkspacePath = workspacePath, workspacePath
+	spec.ReviewGitDir = gitDir
+	inv.ReviewEvidencePaths = []string{gitDir}
+	return spec, inv, nil
 }
 
 func (l *agentLauncher) reviewerSetupWorkspace(workerID domain.SessionID) (string, error) {
@@ -1033,6 +941,18 @@ func (l *agentLauncher) runtimeEnv(ctx context.Context, spec LaunchSpec, argv []
 		env[sessionmanager.EnvRuntimeLaunchID] = spec.LaunchID
 	}
 	env[sessionmanager.EnvProjectID] = string(spec.ProjectID)
+	if spec.ReviewGitDir != "" {
+		// Work-tree-less, replacement-free Git: `git show/diff <oid>` reads the
+		// pinned objects and cannot see the worker's files, index or HEAD.
+		env["GIT_DIR"] = spec.ReviewGitDir
+		env["GIT_NO_REPLACE_OBJECTS"] = "1"
+		env["GIT_OPTIONAL_LOCKS"] = "0"
+		env["GIT_CONFIG_NOSYSTEM"] = "1"
+		env["GIT_CONFIG_GLOBAL"] = "/dev/null"
+		env["GIT_PAGER"] = "cat"
+		delete(env, "GIT_WORK_TREE")
+		delete(env, "GIT_INDEX_FILE")
+	}
 	env[sessionmanager.EnvDataDir] = l.dataDir
 	// A reviewer inherits the daemon's environment, which holds every AO-saved
 	// provider key. Hold back the ones this harness's sessions never receive,
@@ -1146,6 +1066,19 @@ func (l *agentLauncher) Notify(ctx context.Context, handleID string, spec Launch
 		return fmt.Errorf("notify reviewer: %w", err)
 	}
 	return nil
+}
+
+func (l *agentLauncher) Bound(ctx context.Context, handleID string, spec LaunchSpec) (bool, error) {
+	want, err := l.reviewGitDir(ctx, spec, false)
+	if err != nil {
+		return false, err
+	}
+	have, ok := l.bindings.Load(handleID)
+	if !ok {
+		return false, nil
+	}
+	haveDir, isString := have.(string)
+	return isString && haveDir == want, nil
 }
 
 func (l *agentLauncher) Alive(ctx context.Context, handleID, launchID string) (bool, error) {

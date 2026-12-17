@@ -1,23 +1,24 @@
 package review
 
 import (
+	"bufio"
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"go/ast"
 	"go/format"
 	"go/parser"
 	"go/token"
 	"io"
-	"io/fs"
-	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+	aoprocess "github.com/aoagents/agent-orchestrator/backend/internal/process"
 	"github.com/aoagents/agent-orchestrator/backend/internal/reviewcontract"
 	"github.com/aoagents/agent-orchestrator/backend/internal/reviewledger"
 )
@@ -34,7 +35,6 @@ const (
 )
 
 type impactTree struct {
-	root  string
 	files map[string][]byte
 	goAST map[string]*ast.File
 	pkgs  map[string]string
@@ -72,113 +72,38 @@ type impactScopeIdentity struct {
 	DeltaPatchSHA256   string            `json:"deltaPatchSha256"`
 }
 
-func readImpactTree(root string) (*impactTree, string) {
-	rootFS, err := os.OpenRoot(root)
-	if err != nil {
-		return nil, "impact_tree_unavailable"
-	}
-	defer func() { _ = rootFS.Close() }()
+// parseImpactTree indexes pinned Git blobs for reach analysis. The files come
+// from direct Git object reads (readGitImpactFiles); nothing touches disk.
+func parseImpactTree(files map[string][]byte) (*impactTree, string) {
 	tree := &impactTree{
-		root: root, files: map[string][]byte{}, goAST: map[string]*ast.File{}, pkgs: map[string]string{},
+		files: files, goAST: map[string]*ast.File{}, pkgs: map[string]string{},
 		decls: map[string]map[string]string{}, refs: map[string]map[string]struct{}{}, calls: map[string]map[string]struct{}{},
 	}
-	count, totalBytes := 0, int64(0)
-	err = filepath.WalkDir(root, func(fullPath string, entry fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
-		}
-		if entry.IsDir() {
-			if entry.Name() == ".git" {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if !entry.Type().IsRegular() {
-			return nil
-		}
-		count++
-		if count > maxImpactTreeFiles {
-			return errImpactTreeOverflow
-		}
-		rel, err := filepath.Rel(root, fullPath)
-		if err != nil {
-			return err
-		}
-		rel = filepath.ToSlash(rel)
+	for rel, content := range files {
 		if !safeImpactPath(rel) {
-			return errImpactStaleMapping
+			return nil, "impact_mapping_stale"
 		}
-		opened, err := rootFS.Open(filepath.FromSlash(rel))
-		if err != nil {
-			return err
-		}
-		info, err := opened.Stat()
-		if err != nil || !info.Mode().IsRegular() {
-			_ = opened.Close()
-			return errImpactStaleMapping
-		}
-		remaining := maxImpactTreeBytes - totalBytes
-		if info.Size() > remaining {
-			_ = opened.Close()
-			return errImpactTreeOverflow
-		}
-		content, readErr := io.ReadAll(io.LimitReader(opened, remaining+1))
-		closeErr := opened.Close()
-		if readErr != nil {
-			return readErr
-		}
-		if closeErr != nil {
-			return closeErr
-		}
-		if int64(len(content)) > remaining {
-			return errImpactTreeOverflow
-		}
-		totalBytes += int64(len(content))
-		tree.files[rel] = content
 		if strings.HasSuffix(rel, ".go") {
-			parsed, parseErr := parser.ParseFile(token.NewFileSet(), fullPath, content, parser.ParseComments|parser.AllErrors)
+			parsed, parseErr := parser.ParseFile(token.NewFileSet(), rel, content, parser.ParseComments|parser.AllErrors)
 			if parseErr != nil || parsed == nil {
-				return errImpactStaleMapping
+				return nil, "impact_mapping_stale"
 			}
 			tree.goAST[rel] = parsed
 			tree.pkgs[rel] = parsed.Name.Name
 			tree.decls[rel] = goDeclarationDigests(parsed)
 			tree.refs[rel], tree.calls[rel] = goReferences(parsed)
 		}
-		return nil
-	})
-	if err != nil {
-		if errors.Is(err, errImpactTreeOverflow) {
-			return nil, "impact_tree_overflow"
-		}
-		if errors.Is(err, errImpactStaleMapping) {
-			return nil, "impact_mapping_stale"
-		}
-		return nil, "impact_tree_unavailable"
 	}
 	return tree, ""
 }
 
-var (
-	errImpactTreeOverflow = errors.New("impact tree bound exceeded")
-	errImpactStaleMapping = errors.New("impact source mapping is stale")
-)
-
 // selectImpactScope computes a conservative, deterministic source set from
 // pinned target trees. Unsupported or ambiguous reach returns a fallback
 // reason instead of a partial plan.
-func selectImpactScope(currentRoot, baselineRoot string, changedPaths []string, ledger reviewledger.Ledger,
+func selectImpactScope(currentTree, baselineTree *impactTree, changedPaths []string, ledger reviewledger.Ledger,
 ) (impactSelection, string) {
 	if len(changedPaths) == 0 || len(changedPaths) > maxImpactChangedPaths {
 		return impactSelection{}, "impact_delta_overflow"
-	}
-	currentTree, reason := readImpactTree(currentRoot)
-	if reason != "" {
-		return impactSelection{}, reason
-	}
-	baselineTree, reason := readImpactTree(baselineRoot)
-	if reason != "" {
-		return impactSelection{}, reason
 	}
 	changed := uniqueSortedPaths(changedPaths)
 	for _, file := range changed {
@@ -442,18 +367,10 @@ func selectImpactScope(currentRoot, baselineRoot string, changedPaths []string, 
 }
 
 func sealImpactPlan(selection impactSelection, currentRun, baseline domain.ReviewRun,
-	currentPlan, baselinePlan domain.ReviewEvidencePlan, currentRoot, baselineRoot string, patch []byte,
+	currentPlan, baselinePlan domain.ReviewEvidencePlan, currentTree, baselineTree *impactTree, patch []byte,
 ) (domain.ReviewImpactPlan, string) {
 	if len(patch) == 0 || len(patch) > maxImpactPatchSize {
 		return domain.ReviewImpactPlan{}, "impact_patch_overflow"
-	}
-	currentTree, reason := readImpactTree(currentRoot)
-	if reason != "" {
-		return domain.ReviewImpactPlan{}, reason
-	}
-	baselineTree, reason := readImpactTree(baselineRoot)
-	if reason != "" {
-		return domain.ReviewImpactPlan{}, reason
 	}
 	paths := make([]impactScopeFile, 0, len(selection.selectedPaths))
 	selectedBytes := int64(0)
@@ -496,15 +413,9 @@ func sealImpactPlan(selection impactSelection, currentRun, baseline domain.Revie
 	return plan, ""
 }
 
-func impactScopeFingerprint(plan domain.ReviewImpactPlan, currentRoot, baselineRoot string, patch []byte) (string, string) {
-	currentTree, reason := readImpactTree(currentRoot)
-	if reason != "" {
-		return "", reason
-	}
-	baselineTree, reason := readImpactTree(baselineRoot)
-	if reason != "" {
-		return "", reason
-	}
+// impactScopeFingerprint recomputes the durable scope digest from the pinned
+// blobs of the selected paths on each side (absent paths are simply missing).
+func impactScopeFingerprint(plan domain.ReviewImpactPlan, currentTree, baselineTree *impactTree, patch []byte) (string, string) {
 	paths := make([]impactScopeFile, 0, len(plan.SelectedPaths))
 	selectedBytes := int64(0)
 	for _, file := range plan.SelectedPaths {
@@ -717,4 +628,131 @@ func mapKeys(values map[string]struct{}) []string {
 func digestImpactBytes(value []byte) string {
 	sum := sha256.Sum256(value)
 	return hex.EncodeToString(sum[:])
+}
+
+// gitTreeEntries lists the regular files of a pinned commit with their blob ids
+// and sizes, from Git objects only. Symlinks and gitlinks are skipped, as the
+// reach analysis only reasons about regular source files.
+func gitTreeEntries(ctx context.Context, repo, commit string) (map[string]gitBlobRef, string) {
+	raw, err := gitOutputBounded(ctx, repo, 16<<20, "ls-tree", "-r", "-z", "-l", "--full-tree", commit)
+	if err != nil {
+		return nil, "impact_tree_unavailable"
+	}
+	entries := map[string]gitBlobRef{}
+	total := int64(0)
+	for _, record := range bytes.Split(raw, []byte{0}) {
+		if len(record) == 0 {
+			continue
+		}
+		tab := bytes.IndexByte(record, '\t')
+		if tab < 0 {
+			return nil, "impact_mapping_stale"
+		}
+		meta := strings.Fields(string(record[:tab]))
+		name := string(record[tab+1:])
+		if len(meta) != 4 || meta[1] != "blob" || (meta[0] != "100644" && meta[0] != "100755") {
+			continue
+		}
+		size, err := strconv.ParseInt(meta[3], 10, 64)
+		if err != nil || !validGitOID(meta[2]) || !safeImpactPath(name) {
+			return nil, "impact_mapping_stale"
+		}
+		if len(entries) >= maxImpactTreeFiles {
+			return nil, "impact_tree_overflow"
+		}
+		total += size
+		if total > maxImpactTreeBytes {
+			return nil, "impact_tree_overflow"
+		}
+		entries[name] = gitBlobRef{oid: meta[2], size: size}
+	}
+	return entries, ""
+}
+
+type gitBlobRef struct {
+	oid  string
+	size int64
+}
+
+// readGitBlobs reads the named blobs through one bounded `git cat-file --batch`.
+func readGitBlobs(ctx context.Context, repo string, refs map[string]gitBlobRef) (map[string][]byte, string) {
+	files := make(map[string][]byte, len(refs))
+	if len(refs) == 0 {
+		return files, ""
+	}
+	names := make([]string, 0, len(refs))
+	var input bytes.Buffer
+	for name, ref := range refs {
+		names = append(names, name)
+		input.WriteString(ref.oid + "\n")
+	}
+	sort.Slice(names, func(i, j int) bool { return refs[names[i]].oid < refs[names[j]].oid })
+	// cat-file answers in request order, so request in the same order we read.
+	input.Reset()
+	for _, name := range names {
+		input.WriteString(refs[name].oid + "\n")
+	}
+	cmd := aoprocess.CommandContext(ctx, "git", "-C", repo, "cat-file", "--batch")
+	cmd.Env = reviewGitEnv()
+	cmd.Stdin = &input
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, "impact_tree_unavailable"
+	}
+	if err := cmd.Start(); err != nil {
+		return nil, "impact_tree_unavailable"
+	}
+	reader := bufio.NewReader(stdout)
+	reason := ""
+	for _, name := range names {
+		header, err := reader.ReadString('\n')
+		fields := strings.Fields(header)
+		if err != nil || len(fields) != 3 || fields[1] != "blob" {
+			reason = "impact_tree_unavailable"
+			break
+		}
+		size, err := strconv.ParseInt(fields[2], 10, 64)
+		if err != nil || size != refs[name].size {
+			reason = "impact_mapping_stale"
+			break
+		}
+		content := make([]byte, size+1)
+		if _, err := io.ReadFull(reader, content); err != nil {
+			reason = "impact_tree_unavailable"
+			break
+		}
+		files[name] = content[:size]
+	}
+	_, _ = io.Copy(io.Discard, reader)
+	if err := cmd.Wait(); err != nil && reason == "" {
+		reason = "impact_tree_unavailable"
+	}
+	if reason != "" {
+		return nil, reason
+	}
+	return files, ""
+}
+
+// readGitImpactFiles reads every regular file of a pinned commit, bounded.
+func readGitImpactFiles(ctx context.Context, repo, commit string) (map[string][]byte, string) {
+	entries, reason := gitTreeEntries(ctx, repo, commit)
+	if reason != "" {
+		return nil, reason
+	}
+	return readGitBlobs(ctx, repo, entries)
+}
+
+// readGitImpactSelected reads only the selected paths of a pinned commit.
+func readGitImpactSelected(ctx context.Context, repo, commit string, paths []string) (map[string][]byte, string) {
+	entries, reason := gitTreeEntries(ctx, repo, commit)
+	if reason != "" {
+		return nil, reason
+	}
+	picked := make(map[string]gitBlobRef, len(paths))
+	for _, path := range paths {
+		if ref, ok := entries[path]; ok {
+			picked[path] = ref
+		}
+	}
+	return readGitBlobs(ctx, repo, picked)
 }

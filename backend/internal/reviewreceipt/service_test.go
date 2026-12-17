@@ -74,7 +74,7 @@ func writeSnapshotAndPinRun(t *testing.T, dataDir string, pol reviewcontract.Pol
 	content := "package app\n\nfunc Check(s string) bool {\n\treturn s != \"\"\n}\n"
 	headSHA := strings.Repeat("a", 40)
 	baseSHA := strings.Repeat("b", 40)
-	ev := reviewcore.NewGitReviewEvidenceStore(dataDir)
+	ev := reviewcore.NewGitReviewEvidenceStore()
 	t.Cleanup(func() {
 		_ = filepath.Walk(filepath.Join(dataDir, "review-evidence"), func(p string, info os.FileInfo, _ error) error {
 			if info == nil {
@@ -170,16 +170,17 @@ func strconvItoa(n int) string {
 	return string(buf[i:])
 }
 
-type fakeEvidenceResolver struct {
-	wsPath    string
-	patchPath string
-}
+type fakeEvidenceResolver struct{}
 
 func (f fakeEvidenceResolver) Resolve(_ context.Context, _ domain.ReviewEvidencePlan) (reviewcore.EvidenceView, error) {
-	return reviewcore.EvidenceView{
-		WorkspacePath: f.wsPath,
-		PatchPath:     f.patchPath,
-	}, nil
+	return reviewcore.EvidenceView{}, nil
+}
+
+// pinnedCheckGo is the pinned blob writeSnapshotAndPinRun's span refers to.
+const pinnedCheckGo = "package app\n\nfunc Check(s string) bool {\n\treturn s != \"\"\n}\n"
+
+func (f fakeEvidenceResolver) VerifySpan(_ context.Context, plan domain.ReviewEvidencePlan, ref reviewcontract.EvidenceReference) bool {
+	return ref.Path == "backend/check.go" && reviewcore.VerifySourceSpanContent([]byte(pinnedCheckGo), plan.TargetSHA, ref)
 }
 
 func (f fakeEvidenceResolver) Capture(context.Context, reviewcore.EvidenceRequest) (domain.ReviewEvidencePlan, error) {
@@ -259,7 +260,7 @@ func TestNewServiceReadinessAndExternalEd25519Verification(t *testing.T) {
 	pol, pin := testPolicyWithProducers(reviewcontract.EvidenceProducer{
 		ID: "ext-1", Kind: "test-attestor", Description: "External signed CI producer",
 	})
-	_, run, snapRoot, span := writeSnapshotAndPinRun(t, dataDir, pol, []string{"cu-unit"})
+	_, run, _, span := writeSnapshotAndPinRun(t, dataDir, pol, []string{"cu-unit"})
 	seedReceiptTestRun(ctx, t, s, "ext", run)
 
 	svc, err := reviewreceipt.NewService(reviewreceipt.Deps{
@@ -269,7 +270,7 @@ func TestNewServiceReadinessAndExternalEd25519Verification(t *testing.T) {
 		}}},
 		DataDir:  dataDir,
 		Store:    s,
-		Evidence: fakeEvidenceResolver{wsPath: filepath.Join(snapRoot, "workspace"), patchPath: filepath.Join(snapRoot, "diff.patch")},
+		Evidence: fakeEvidenceResolver{},
 	})
 	if err != nil || !svc.Ready() {
 		t.Fatalf("NewService external = (%v, %v)", svc, err)
@@ -356,9 +357,7 @@ func TestProduceForRunGitHubChecksAndSnapshotVerifier(t *testing.T) {
 		reviewcontract.EvidenceProducer{ID: "gh-checks", Kind: "github-checks", Description: "GitHub Checks"},
 		reviewcontract.EvidenceProducer{ID: "snap-verifier", Kind: "verifier", Description: "Snapshot Verifier"},
 	)
-	_, run, snapRoot, _ := writeSnapshotAndPinRun(t, dataDir, pol, []string{"cu-ci", "cu-lint"})
-	wsPath := filepath.Join(snapRoot, "workspace")
-	patchPath := filepath.Join(snapRoot, "diff.patch")
+	_, run, _, _ := writeSnapshotAndPinRun(t, dataDir, pol, []string{"cu-ci", "cu-lint"})
 	_, _ = seedReceiptTestRun(ctx, t, s, "prod", run)
 
 	scriptPath := filepath.Join(t.TempDir(), "verify.sh")
@@ -402,7 +401,7 @@ printf '{"coverageUnitIds":["cu-lint"]}\n'
 		}},
 		DataDir:       dataDir,
 		Store:         s,
-		Evidence:      fakeEvidenceResolver{wsPath: wsPath, patchPath: patchPath},
+		Evidence:      fakeEvidenceResolver{},
 		CheckObserver: checkObs,
 	})
 	if err != nil || !svc.Ready() {
@@ -413,14 +412,10 @@ printf '{"coverageUnitIds":["cu-lint"]}\n'
 		t.Fatalf("ProduceForRun err = %v", err)
 	}
 	refs, err := svc.ListRunReceiptRefs(ctx, run.ID)
-	if err != nil || len(refs) != 2 {
-		t.Fatalf("ListRunReceiptRefs = (%+v, %v), want 2", refs, err)
-	}
-
-	// Verify snapshot copy isolation: original pinned file is untouched despite script overwriting workspace copy!
-	origBytes, err := os.ReadFile(filepath.Join(wsPath, "backend", "check.go"))
-	if err != nil || strings.Contains(string(origBytes), "mutated") {
-		t.Fatalf("snapshot verifier mutated pinned workspace: %q err=%v", origBytes, err)
+	// snapshot_verifier needs a materialized tree, which no longer exists: it is
+	// held (no receipt, never regenerated); only the GitHub checks receipt exists.
+	if err != nil || len(refs) != 1 || refs[0].ProducerID != "gh-checks" {
+		t.Fatalf("ListRunReceiptRefs = (%+v, %v), want only the gh-checks receipt", refs, err)
 	}
 
 	// Verify each receipt resolves cleanly with daemon signature verification.
@@ -467,9 +462,7 @@ func TestGitHubChecksMissingBaseSHAFailsClosed(t *testing.T) {
 	pol, _ := testPolicyWithProducers(
 		reviewcontract.EvidenceProducer{ID: "gh-checks", Kind: "github-checks", Description: "GitHub Checks"},
 	)
-	_, run, snapRoot, _ := writeSnapshotAndPinRun(t, dataDir, pol, []string{"cu-ci"})
-	wsPath := filepath.Join(snapRoot, "workspace")
-	patchPath := filepath.Join(snapRoot, "diff.patch")
+	_, run, _, _ := writeSnapshotAndPinRun(t, dataDir, pol, []string{"cu-ci"})
 	seedReceiptTestRun(ctx, t, s, "missing-base", run)
 
 	checkObs := &fakeCheckObserver{
@@ -496,7 +489,7 @@ func TestGitHubChecksMissingBaseSHAFailsClosed(t *testing.T) {
 		}}},
 		DataDir:       dataDir,
 		Store:         s,
-		Evidence:      fakeEvidenceResolver{wsPath: wsPath, patchPath: patchPath},
+		Evidence:      fakeEvidenceResolver{},
 		CheckObserver: checkObs,
 	})
 	if err != nil || !svc.Ready() {
@@ -554,9 +547,7 @@ EOF
 		t.Run(tc.name, func(t *testing.T) {
 			dataDir := t.TempDir()
 			s := sqlitetest.MustOpenAt(t, dataDir)
-			_, run, snapRoot, _ := writeSnapshotAndPinRun(t, dataDir, pol, []string{"cu-lint", "cu-sec"})
-			wsPath := filepath.Join(snapRoot, "workspace")
-			patchPath := filepath.Join(snapRoot, "diff.patch")
+			_, run, _, _ := writeSnapshotAndPinRun(t, dataDir, pol, []string{"cu-lint", "cu-sec"})
 			seedReceiptTestRun(ctx, t, s, fmt.Sprintf("fail-%d", i), run)
 
 			scriptPath := filepath.Join(t.TempDir(), "verify.sh")
@@ -570,7 +561,7 @@ EOF
 				}}},
 				DataDir:  dataDir,
 				Store:    s,
-				Evidence: fakeEvidenceResolver{wsPath: wsPath, patchPath: patchPath},
+				Evidence: fakeEvidenceResolver{},
 			})
 			if err != nil || !svc.Ready() {
 				t.Fatalf("NewService = (%v, %v)", svc, err)
@@ -591,9 +582,7 @@ EOF
 	t.Run("partial persistence failure rolls back whole batch", func(t *testing.T) {
 		dataDir := t.TempDir()
 		s := sqlitetest.MustOpenAt(t, dataDir)
-		_, run, snapRoot, _ := writeSnapshotAndPinRun(t, dataDir, pol, []string{"cu-lint", "cu-sec"})
-		wsPath := filepath.Join(snapRoot, "workspace")
-		patchPath := filepath.Join(snapRoot, "diff.patch")
+		_, run, _, _ := writeSnapshotAndPinRun(t, dataDir, pol, []string{"cu-lint", "cu-sec"})
 		seedReceiptTestRun(ctx, t, s, "atomic-fail", run)
 
 		// Inject a SQLite trigger that aborts on the second receipt row in the batch.
@@ -619,7 +608,7 @@ EOF
 			}}},
 			DataDir:  dataDir,
 			Store:    s,
-			Evidence: fakeEvidenceResolver{wsPath: wsPath, patchPath: patchPath},
+			Evidence: fakeEvidenceResolver{},
 		})
 		if err != nil || !svc.Ready() {
 			t.Fatalf("NewService = (%v, %v)", svc, err)
