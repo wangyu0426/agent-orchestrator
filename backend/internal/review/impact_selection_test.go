@@ -43,7 +43,7 @@ func TestSelectImpactScopeIncludesDeltaReachContractsTestsAndFindingHistory(t *t
 		impactFinding("F-resolved-relevant", reviewledger.StateResolved, "pkg/consumer.go"),
 		impactFinding("F-resolved-unrelated", reviewledger.StateResolved, "pkg/unrelated.go"),
 	)
-	selection, reason := selectImpactScope(currentRoot, baselineRoot, []string{"pkg/helper.go", "pkg/types.go"}, ledger)
+	selection, reason := selectImpactScope(treeOf(t, currentRoot), treeOf(t, baselineRoot), []string{"pkg/helper.go", "pkg/types.go"}, ledger)
 	if reason != "" {
 		t.Fatalf("selection fallback = %q", reason)
 	}
@@ -63,12 +63,12 @@ func TestSelectImpactScopeIncludesDeltaReachContractsTestsAndFindingHistory(t *t
 	}
 
 	plan, reason := sealImpactPlan(selection, current, baseline, *current.EvidencePlan, *baseline.EvidencePlan,
-		currentRoot, baselineRoot, []byte("bounded delta"))
+		treeOf(t, currentRoot), treeOf(t, baselineRoot), []byte("bounded delta"))
 	if reason != "" || !domain.ValidReviewImpactPlan(plan) {
 		t.Fatalf("sealed plan valid=%v fallback=%q: %+v", domain.ValidReviewImpactPlan(plan), reason, plan)
 	}
 	repeated, reason := sealImpactPlan(selection, current, baseline, *current.EvidencePlan, *baseline.EvidencePlan,
-		currentRoot, baselineRoot, []byte("bounded delta"))
+		treeOf(t, currentRoot), treeOf(t, baselineRoot), []byte("bounded delta"))
 	if reason != "" || !reflect.DeepEqual(repeated, plan) {
 		t.Fatalf("impact plan was not deterministic: first=%+v repeated=%+v fallback=%q", plan, repeated, reason)
 	}
@@ -104,7 +104,7 @@ func TestSelectImpactScopeFallsBackForStaleCrossCuttingUnknownAndOverflowInputs(
 			baseRoot, headRoot := t.TempDir(), t.TempDir()
 			writeImpactFixture(t, baseRoot, tt.base)
 			writeImpactFixture(t, headRoot, tt.head)
-			_, got := selectImpactScope(headRoot, baseRoot, tt.paths, reviewledger.Ledger{})
+			_, got := selectImpactScope(treeOf(t, headRoot), treeOf(t, baseRoot), tt.paths, reviewledger.Ledger{})
 			if got != tt.want {
 				t.Fatalf("fallback = %q, want %q", got, tt.want)
 			}
@@ -123,17 +123,17 @@ func TestSelectImpactScopeFallsBackWhenReachOverflowsOrObligationCannotBeMapped(
 	}
 	writeImpactFixture(t, baselineRoot, baseFiles)
 	writeImpactFixture(t, currentRoot, headFiles)
-	if _, reason := selectImpactScope(currentRoot, baselineRoot,
+	if _, reason := selectImpactScope(treeOf(t, currentRoot), treeOf(t, baselineRoot),
 		[]string{"pkg/change.go"}, reviewledger.Ledger{}); reason != "impact_scope_overflow" {
 		t.Fatalf("reach overflow fallback = %q", reason)
 	}
 	ledger := impactLedger(impactFinding("F-unknown", reviewledger.StateOpen, ""))
-	if _, reason := selectImpactScope(currentRoot, baselineRoot,
+	if _, reason := selectImpactScope(treeOf(t, currentRoot), treeOf(t, baselineRoot),
 		[]string{"pkg/change.go"}, ledger); reason != "active_finding_scope_unknown" {
 		t.Fatalf("unmapped obligation fallback = %q", reason)
 	}
 	ledger = impactLedger(impactFinding("F-resolved-stale", reviewledger.StateResolved, "pkg/removed.go"))
-	if _, reason := selectImpactScope(currentRoot, baselineRoot,
+	if _, reason := selectImpactScope(treeOf(t, currentRoot), treeOf(t, baselineRoot),
 		[]string{"pkg/change.go"}, ledger); reason != "resolved_finding_mapping_unknown" {
 		t.Fatalf("unmapped resolved finding fallback = %q", reason)
 	}
@@ -149,10 +149,10 @@ func TestImpactPlanRejectsTamperingAndPatchOverflow(t *testing.T) {
 	writeImpactFixture(t, rootA, map[string]string{"pkg/change.go": "package pkg\nfunc Changed() int { return 1 }\n"})
 	writeImpactFixture(t, rootB, map[string]string{"pkg/change.go": "package pkg\nfunc Changed() int { return 2 }\n"})
 	if _, reason := sealImpactPlan(selection, current, baseline, *current.EvidencePlan, *baseline.EvidencePlan,
-		rootB, rootA, []byte(strings.Repeat("x", maxImpactPatchSize+1))); reason != "impact_patch_overflow" {
+		treeOf(t, rootB), treeOf(t, rootA), []byte(strings.Repeat("x", maxImpactPatchSize+1))); reason != "impact_patch_overflow" {
 		t.Fatalf("patch overflow fallback = %q", reason)
 	}
-	plan, reason := sealImpactPlan(selection, current, baseline, *current.EvidencePlan, *baseline.EvidencePlan, rootB, rootA, []byte("delta"))
+	plan, reason := sealImpactPlan(selection, current, baseline, *current.EvidencePlan, *baseline.EvidencePlan, treeOf(t, rootB), treeOf(t, rootA), []byte("delta"))
 	if reason != "" {
 		t.Fatalf("seal plan fallback = %q", reason)
 	}
@@ -205,4 +205,27 @@ func manyImpactPaths(count int) []string {
 		paths = append(paths, fmt.Sprintf("pkg/path_%02d.go", index))
 	}
 	return paths
+}
+
+// treeOf indexes a fixture directory the way production indexes pinned Git blobs.
+func treeOf(t *testing.T, root string) *impactTree {
+	t.Helper()
+	files := map[string][]byte{}
+	err := filepath.WalkDir(root, func(name string, entry os.DirEntry, err error) error {
+		if err != nil || entry.IsDir() {
+			return err
+		}
+		rel, _ := filepath.Rel(root, name)
+		content, readErr := os.ReadFile(name)
+		files[filepath.ToSlash(rel)] = content
+		return readErr
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tree, reason := parseImpactTree(files)
+	if reason != "" {
+		t.Fatalf("parse fixture tree: %s", reason)
+	}
+	return tree
 }

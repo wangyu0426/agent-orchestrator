@@ -613,8 +613,8 @@ func (s *Service) verifyHoldEvidence(ctx context.Context, sess domain.SessionRec
 					if run.EvidencePlan == nil || !sameCanonicalHoldPR(run.PRURL, prURL) || run.TargetSHA != headSHA {
 						continue
 					}
-					view, resolveErr := s.evidence.Resolve(ctx, *run.EvidencePlan)
-					if resolveErr == nil && reviewcore.VerifyPinnedSpan(view.WorkspacePath, headSHA, ref) {
+					verifier, ok := s.evidence.(reviewcore.SpanVerifier)
+					if ok && verifier.VerifySpan(ctx, *run.EvidencePlan, ref) {
 						verified = true
 						break
 					}

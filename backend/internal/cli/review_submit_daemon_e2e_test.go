@@ -81,7 +81,7 @@ func TestE2E_ReviewSubmitDurableAcrossDaemonRestart(t *testing.T) {
 	}
 	workspace := t.TempDir()
 	baseSHA, targetSHA := seedReviewEvidenceRepository(t, workspace)
-	evidence := reviewcore.NewGitReviewEvidenceStore(e.dataDir)
+	evidence := reviewcore.NewGitReviewEvidenceStore()
 	evidencePlan, err := evidence.Capture(ctx, reviewcore.EvidenceRequest{
 		RunID: runID, RunPRURL: prURL, PRURL: prURL, WorkspaceRoot: workspace,
 		Provider: "github", Host: "github.com", Repository: "example/isolated-review-test",

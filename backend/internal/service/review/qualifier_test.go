@@ -493,11 +493,7 @@ func TestServiceQualifyFullAssessmentVerifiesTrustedComparableRegression(t *test
 	f.repinForLedger(t)
 
 	baseline := []byte("package decision\n")
-	view, err := f.evidence.Resolve(context.Background(), *f.run.EvidencePlan)
-	if err != nil {
-		t.Fatalf("resolve pinned target source: %v", err)
-	}
-	target, err := os.ReadFile(filepath.Join(view.WorkspacePath, qualifierPath))
+	target, err := f.evidence.ReadPinnedFile(context.Background(), *f.run.EvidencePlan, qualifierPath)
 	if err != nil {
 		t.Fatalf("read pinned target source: %v", err)
 	}
@@ -941,7 +937,7 @@ func newQualifierEvidenceStore(t *testing.T) *reviewcore.GitReviewEvidenceStore 
 			return nil
 		})
 	})
-	return reviewcore.NewGitReviewEvidenceStore(dataDir)
+	return reviewcore.NewGitReviewEvidenceStore()
 }
 
 func initQualifierRepo(t *testing.T, root, origin, source string) {

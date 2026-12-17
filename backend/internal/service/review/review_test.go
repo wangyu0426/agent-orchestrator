@@ -157,7 +157,7 @@ func (f fakeEvidenceStore) Resolve(_ context.Context, plan domain.ReviewEvidence
 	if f.resolveErr != nil {
 		return reviewcore.EvidenceView{}, f.resolveErr
 	}
-	return reviewcore.EvidenceView{WorkspacePath: "/ao/evidence/" + plan.EvidenceID, PatchPath: "/ao/evidence/" + plan.EvidenceID + ".diff"}, nil
+	return reviewcore.EvidenceView{}, nil
 }
 
 func newTestService(engine *reviewcore.Engine, store Store, options ...Option) *Service {

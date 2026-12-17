@@ -9,10 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io/fs"
-	"os"
 	"path"
-	"path/filepath"
 	"reflect"
 	"sort"
 	"strings"
@@ -176,6 +173,7 @@ func QualifyFullAssessment(ctx context.Context, in FullQualificationInput) (Full
 
 	plan := *in.Run.EvidencePlan
 	view, resolveErr := in.Evidence.Resolve(ctx, plan)
+	spans, _ := in.Evidence.(SpanVerifier)
 	if resolveErr != nil {
 		if err := ctx.Err(); err != nil {
 			return FullQualification{}, err
@@ -188,14 +186,13 @@ func QualifyFullAssessment(ctx context.Context, in FullQualificationInput) (Full
 		if !ok || in.Run.ReviewPlan.Impact == nil {
 			return unqualifiedRecord(in, assessmentJSON, impactScopeHoldReasons(in, "impact_scope_unavailable")), nil
 		}
-		scope, err := scoped.ResolveImpactScope(ctx, plan, *in.Run.ReviewPlan.Impact)
+		_, err := scoped.ResolveImpactScope(ctx, plan, *in.Run.ReviewPlan.Impact)
 		if err != nil {
 			if ctx.Err() != nil {
 				return FullQualification{}, ctx.Err()
 			}
 			return unqualifiedRecord(in, assessmentJSON, impactScopeHoldReasons(in, "impact_scope_unavailable")), nil
 		}
-		view.WorkspacePath = scope.WorkspacePath
 		impactPaths = make(map[string]bool, len(in.Run.ReviewPlan.Impact.SelectedPaths))
 		for _, path := range in.Run.ReviewPlan.Impact.SelectedPaths {
 			impactPaths[path] = true
@@ -229,7 +226,7 @@ func QualifyFullAssessment(ctx context.Context, in FullQualificationInput) (Full
 				continue
 			}
 			if ref.HeadSHA == plan.TargetSHA {
-				ok = verifyPinnedSpan(view.WorkspacePath, plan.TargetSHA, ref)
+				ok = spans != nil && spans.VerifySpan(ctx, plan, ref)
 			}
 		case reviewcontract.EvidenceReceipt:
 			if in.Receipts == nil {
@@ -427,7 +424,7 @@ func validateQualificationIdentity(in FullQualificationInput) error {
 	}
 	if plan.BaseSHA == "" || plan.MergeBaseSHA == "" || plan.TargetSHA == "" || plan.TargetTreeSHA == "" || plan.EvidenceID == "" ||
 		!validGitObjectID(plan.BaseSHA) || !validGitObjectID(plan.MergeBaseSHA) || !validGitObjectID(plan.TargetSHA) || !validGitObjectID(plan.TargetTreeSHA) ||
-		!validGitObjectID(plan.EvidenceID) || !validGitObjectID(plan.ArchiveSHA256) || !validGitObjectID(plan.SnapshotSHA256) || !validGitObjectID(plan.PatchSHA256) ||
+		!validGitObjectID(plan.EvidenceID) || !validGitObjectID(plan.PatchSHA256) ||
 		(plan.GitlinksSHA256 != "" && !validSHA256Hex(plan.GitlinksSHA256)) ||
 		!strings.EqualFold(plan.Provider, "github") {
 		return errors.New("review qualification: immutable evidence plan is incomplete")
@@ -515,23 +512,6 @@ func fullQualification(in FullQualificationInput, record reviewledger.FullRecord
 	}
 }
 
-func verifyPinnedSpan(root, targetSHA string, ref reviewcontract.EvidenceReference) bool {
-	return VerifyPinnedSpan(root, targetSHA, ref)
-}
-
-// VerifyPinnedSpan verifies that ref matches an immutable regular file inside root
-// pinned to targetSHA, checking its Git blob OID and exact line span SHA-256.
-func VerifyPinnedSpan(root, targetSHA string, ref reviewcontract.EvidenceReference) bool {
-	if root == "" || ref.HeadSHA != targetSHA || !safeQualificationPath(ref.Path) {
-		return false
-	}
-	content, err := readRegularRepoFile(root, ref.Path)
-	if err != nil {
-		return false
-	}
-	return VerifySourceSpanContent(content, targetSHA, ref)
-}
-
 // VerifySourceSpanContent checks ref against already-read immutable blob bytes.
 func VerifySourceSpanContent(content []byte, targetSHA string, ref reviewcontract.EvidenceReference) bool {
 	if ref.HeadSHA != targetSHA || !safeQualificationPath(ref.Path) || len(content) > maxQualificationSourceFileBytes {
@@ -543,25 +523,6 @@ func VerifySourceSpanContent(content []byte, targetSHA string, ref reviewcontrac
 	}
 	span, ok := lineSpan(content, ref.StartLine, ref.EndLine)
 	return ok && reviewcontract.TextDigest(string(span)) == ref.ContentSHA256
-}
-
-func readRegularRepoFile(root, relative string) ([]byte, error) {
-	current := root
-	parts := strings.Split(filepath.FromSlash(relative), string(filepath.Separator))
-	for i, part := range parts {
-		current = filepath.Join(current, part)
-		info, err := os.Lstat(current)
-		if err != nil || info.Mode()&os.ModeSymlink != 0 {
-			return nil, fs.ErrNotExist
-		}
-		if i < len(parts)-1 && !info.IsDir() {
-			return nil, fs.ErrNotExist
-		}
-		if i == len(parts)-1 && (!info.Mode().IsRegular() || info.Size() > maxQualificationSourceFileBytes) {
-			return nil, fs.ErrInvalid
-		}
-	}
-	return os.ReadFile(current)
 }
 
 func lineSpan(content []byte, start, end int) ([]byte, bool) {

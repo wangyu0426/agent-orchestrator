@@ -1,7 +1,6 @@
 package review
 
 import (
-	"archive/tar"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -9,19 +8,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"io/fs"
 	"os"
 	"os/exec"
 	"path"
 	"path/filepath"
 	"sort"
 	"strings"
-	"sync"
-	"time"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	aoprocess "github.com/aoagents/agent-orchestrator/backend/internal/process"
+	"github.com/aoagents/agent-orchestrator/backend/internal/reviewcontract"
 	"github.com/aoagents/agent-orchestrator/backend/internal/reviewledger"
 )
 
@@ -102,68 +98,24 @@ func ClassifyEvidenceCaptureError(err error) (domain.EvidenceCaptureClassificati
 	return domain.EvidenceCaptureTransient, "evidence_capture_failed", err.Error()
 }
 
-type impactEvidenceManifest struct {
-	ImpactDigest       string `json:"impactDigest"`
-	ScopeDigest        string `json:"scopeDigest"`
-	CurrentEvidenceID  string `json:"currentEvidenceId"`
-	BaselineEvidenceID string `json:"baselineEvidenceId"`
-	CurrentTreeSHA256  string `json:"currentTreeSha256"`
-	BaselineTreeSHA256 string `json:"baselineTreeSha256"`
-	DeltaPatchSHA256   string `json:"deltaPatchSha256"`
-}
-
 var errReviewEvidenceObjectUnavailable = errors.New("review evidence: ancestry commit object unavailable")
 
-// GitReviewEvidenceStore pins review input by exact Git object ids and exposes
-// a read-only, run-scoped directory to each reviewer. Git remains the only
-// source of truth for source bytes: nothing here is a durable archive. The
-// directories below root are ephemeral caches that Resolve rebuilds on demand
-// from the pinned OIDs (verifying every digest the persisted plan carries) and
-// that ReconcileEphemeral removes once no running review needs them. It never
-// reads the checkout's worktree or index and never checks out a moving ref.
-// File modes and hashes detect changes to a materialization, but they are not a
-// process sandbox: whether a reviewer can read other host paths remains
-// adapter- and prompt-dependent.
-type GitReviewEvidenceStore struct{ root string }
+// GitReviewEvidenceStore pins review input by exact Git object ids. Git is the
+// only source of source bytes: nothing is copied, archived, extracted or
+// checked out. AO persists identity (repository, base/merge-base/head/tree OIDs
+// and the scope digests carried by the plan); reviewers and verifiers read
+// content from those OIDs with read-only Git commands. The worker's checkout
+// files, index, HEAD, branch refs and replacement objects are never evidence.
+type GitReviewEvidenceStore struct{}
 
-// maxConcurrentMaterializations bounds transient disk and IO from rebuilding
-// source trees, regardless of how many runs or scans ask at once.
-const maxConcurrentMaterializations = 2
-
-var (
-	materializeSlots = make(chan struct{}, maxConcurrentMaterializations)
-	materializeLocks sync.Map // evidence/scope key -> *sync.Mutex
-)
-
-func acquireMaterializeSlot(ctx context.Context) (func(), error) {
-	select {
-	case materializeSlots <- struct{}{}:
-		return func() { <-materializeSlots }, nil
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	}
-}
-
-func lockMaterialization(key string) func() {
-	value, _ := materializeLocks.LoadOrStore(key, &sync.Mutex{})
-	mu := value.(*sync.Mutex)
-	mu.Lock()
-	return mu.Unlock
-}
-
-// NewGitReviewEvidenceStore creates the ephemeral materialization root below
-// AO's data dir. The legacy review-evidence/sha256 tree is never read or
-// written by the runtime; operators reclaim it with the documented migration.
-func NewGitReviewEvidenceStore(dataDir string) *GitReviewEvidenceStore {
-	return &GitReviewEvidenceStore{root: filepath.Join(dataDir, "review-evidence", "ephemeral")}
-}
+// NewGitReviewEvidenceStore creates the stateless Git-object evidence pinner.
+func NewGitReviewEvidenceStore() *GitReviewEvidenceStore { return &GitReviewEvidenceStore{} }
 
 // pinnedSource is the exact Git identity of one review input.
 type pinnedSource struct {
 	repoRoot                         string
 	baseSHA, targetSHA, mergeBaseSHA string
 	targetTreeSHA                    string
-	targetTree                       inspectedGitTree
 	unchangedGitlinks                []domain.ReviewEvidenceGitlink
 }
 
@@ -205,97 +157,40 @@ func pinSource(ctx context.Context, repoRoot, repository, baseOID, targetOID str
 	return pinnedSource{
 		repoRoot: repoRoot, baseSHA: strings.ToLower(baseSHA), targetSHA: strings.ToLower(targetSHA),
 		mergeBaseSHA: strings.ToLower(mergeBaseSHA), targetTreeSHA: strings.ToLower(targetTreeSHA),
-		targetTree: targetTreeMeta, unchangedGitlinks: unchanged,
+		unchangedGitlinks: unchanged,
 	}, nil
 }
 
-type sourceDigests struct {
-	archive, snapshot, patch, gitlinks string
-}
-
-// stageSource materializes the pinned tree, diff and gitlink manifest into a
-// fresh staging directory below root and computes the digests the persisted
-// plan carries. The tar digest is streamed, so no archive is written.
-func (s *GitReviewEvidenceStore) stageSource(ctx context.Context, src pinnedSource) (string, sourceDigests, error) {
-	var digests sourceDigests
-	if err := os.MkdirAll(s.root, 0o700); err != nil {
-		return "", digests, fmt.Errorf("create review evidence root: %w", err)
+func gitlinksDigest(gitlinks []domain.ReviewEvidenceGitlink) (string, error) {
+	if len(gitlinks) == 0 {
+		return "", nil
 	}
-	stage, err := os.MkdirTemp(s.root, ".capture-")
+	encoded, err := json.Marshal(gitlinkEvidenceManifest{Version: reviewEvidenceVersion, Gitlinks: gitlinks})
 	if err != nil {
-		return "", digests, fmt.Errorf("create review evidence staging directory: %w", err)
+		return "", err
 	}
-	fail := func(err error) (string, sourceDigests, error) {
-		removeReviewTree(stage)
-		return "", sourceDigests{}, err
-	}
-	snapshotPath := filepath.Join(stage, "snapshot")
-	if err := materializeGitTree(ctx, src.repoRoot, src.targetTreeSHA, snapshotPath, src.targetTree.gitlinks); err != nil {
-		return fail(fmt.Errorf("materialize pinned review tree: %w", err))
-	}
-	patchCmd := aoprocess.CommandContext(ctx, "git", "-C", src.repoRoot, "diff", "--binary", "--text", "--no-ext-diff", "--no-textconv", "--no-color", "--find-renames", src.mergeBaseSHA, src.targetSHA)
-	patchFile, err := os.OpenFile(filepath.Join(stage, "patch.diff"), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-	if err != nil {
-		return fail(fmt.Errorf("write pinned review diff: %w", err))
-	}
-	patchHash := sha256.New()
-	var patchStderr bytes.Buffer
-	patchCmd.Stdout = io.MultiWriter(patchFile, patchHash)
-	patchCmd.Stderr = &patchStderr
-	patchCmd.Env = reviewGitEnv()
-	runErr := patchCmd.Run()
-	if err := errors.Join(runErr, patchFile.Close()); err != nil {
-		return fail(fmt.Errorf("review evidence: create pinned diff: %w", errors.Join(err, gitStderr(patchStderr))))
-	}
-	digests.patch = hex.EncodeToString(patchHash.Sum(nil))
-	if len(src.unchangedGitlinks) > 0 {
-		encoded, err := json.Marshal(gitlinkEvidenceManifest{Version: reviewEvidenceVersion, Gitlinks: src.unchangedGitlinks})
-		if err != nil {
-			return fail(fmt.Errorf("encode review gitlink manifest: %w", err))
-		}
-		if err := os.WriteFile(filepath.Join(stage, "gitlinks.json"), encoded, 0o600); err != nil {
-			return fail(fmt.Errorf("write review gitlink manifest: %w", err))
-		}
-		digests.gitlinks = digestHex(encoded)
-	}
-	if digests.snapshot, err = hashReviewTree(snapshotPath); err != nil {
-		return fail(fmt.Errorf("hash pinned review tree: %w", err))
-	}
-	archiveHash := sha256.New()
-	if err := writeReviewTreeArchive(snapshotPath, archiveHash); err != nil {
-		return fail(fmt.Errorf("digest pinned review tree: %w", err))
-	}
-	digests.archive = hex.EncodeToString(archiveHash.Sum(nil))
-	return stage, digests, nil
+	return digestHex(encoded), nil
 }
 
-// publish atomically makes a verified staging directory the run's read-only
-// ephemeral materialization. A concurrent winner that verifies is accepted.
-func (s *GitReviewEvidenceStore) publish(ctx context.Context, stage string, plan domain.ReviewEvidencePlan) error {
-	if err := makeReviewEvidenceReadOnly(stage); err != nil {
-		removeReviewTree(stage)
-		return fmt.Errorf("make review evidence read-only: %w", err)
+// pinnedDiffDigest streams the merge-base-to-head diff through a hash; the diff
+// is never stored.
+func pinnedDiffDigest(ctx context.Context, src pinnedSource) (string, error) {
+	cmd := aoprocess.CommandContext(ctx, "git", "-C", src.repoRoot, "--literal-pathspecs", "diff", "--binary", "--text", "--no-ext-diff", "--no-textconv", "--no-color", "--find-renames", src.mergeBaseSHA, src.targetSHA)
+	hash := sha256.New()
+	var stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr, cmd.Env = hash, &stderr, reviewGitEnv()
+	if err := cmd.Run(); err != nil {
+		return "", fmt.Errorf("review evidence: read pinned diff: %w", errors.Join(err, gitStderr(stderr)))
 	}
-	destination := s.evidenceDir(plan.EvidenceID)
-	if err := os.Rename(stage, destination); err != nil {
-		removeReviewTree(stage)
-		if _, statErr := os.Stat(destination); statErr == nil {
-			if _, verifyErr := s.verifyMaterialized(ctx, plan); verifyErr == nil {
-				return nil
-			}
-		}
-		return fmt.Errorf("publish review evidence %s: %w", plan.EvidenceID, err)
-	}
-	return nil
+	return hex.EncodeToString(hash.Sum(nil)), nil
 }
 
-// Capture pins the provider-observed PR identity and exact Git objects before
-// reviewer launch and returns the metadata plan. The pinned tree is
-// materialized once as the run's ephemeral, read-only input and is rebuilt
-// from the same OIDs if it is later swept; it is not a durable copy.
+// Capture pins the provider-observed PR identity and the exact Git objects
+// before reviewer launch and returns the metadata plan. It reads Git objects
+// only and writes nothing.
 func (s *GitReviewEvidenceStore) Capture(ctx context.Context, request EvidenceRequest) (domain.ReviewEvidencePlan, error) {
-	if strings.TrimSpace(s.root) == "" || strings.TrimSpace(request.RunID) == "" || strings.TrimSpace(request.RunPRURL) == "" || strings.TrimSpace(request.WorkspaceRoot) == "" {
-		return domain.ReviewEvidencePlan{}, deterministicEvidenceError("invalid_request", "review evidence: store, run id, run PR URL and workspace root are required")
+	if strings.TrimSpace(request.RunID) == "" || strings.TrimSpace(request.RunPRURL) == "" || strings.TrimSpace(request.WorkspaceRoot) == "" {
+		return domain.ReviewEvidencePlan{}, deterministicEvidenceError("invalid_request", "review evidence: run id, run PR URL and workspace root are required")
 	}
 	pr, err := reviewPRIdentity(request)
 	if err != nil {
@@ -312,29 +207,23 @@ func (s *GitReviewEvidenceStore) Capture(ctx context.Context, request EvidenceRe
 	if err != nil {
 		return domain.ReviewEvidencePlan{}, err
 	}
-	release, err := acquireMaterializeSlot(ctx)
-	if err != nil {
-		return domain.ReviewEvidencePlan{}, transientEvidenceError("context_cancelled", err, "%s", err.Error())
-	}
-	defer release()
-	stage, digests, err := s.stageSource(ctx, src)
+	patchDigest, err := pinnedDiffDigest(ctx, src)
 	if err != nil {
 		return domain.ReviewEvidencePlan{}, err
+	}
+	gitlinks, err := gitlinksDigest(src.unchangedGitlinks)
+	if err != nil {
+		return domain.ReviewEvidencePlan{}, fmt.Errorf("encode review gitlink manifest: %w", err)
 	}
 	plan := domain.ReviewEvidencePlan{
 		Version: reviewEvidenceVersion, RunID: request.RunID, RunPRURL: request.RunPRURL,
 		PRURL: pr.URL, Provider: pr.Provider, Host: pr.Host, Repository: pr.Repository,
 		HeadRepository: request.HeadRepository, WorkspaceRepositoryPath: workspaceRepositoryPath,
 		PRNumber: pr.Number, BaseSHA: src.baseSHA, MergeBaseSHA: src.mergeBaseSHA,
-		TargetSHA: src.targetSHA, TargetTreeSHA: src.targetTreeSHA,
-		ArchiveSHA256: digests.archive, SnapshotSHA256: digests.snapshot, PatchSHA256: digests.patch,
-		GitlinksSHA256: digests.gitlinks, SourceRepositoryRoot: repoRoot,
+		TargetSHA: src.targetSHA, TargetTreeSHA: src.targetTreeSHA, PatchSHA256: patchDigest,
+		GitlinksSHA256: gitlinks, SourceRepositoryRoot: repoRoot,
 	}
 	if plan.EvidenceID, err = reviewEvidenceID(plan); err != nil {
-		removeReviewTree(stage)
-		return domain.ReviewEvidencePlan{}, err
-	}
-	if err := s.publish(ctx, stage, plan); err != nil {
 		return domain.ReviewEvidencePlan{}, err
 	}
 	return plan, nil
@@ -357,7 +246,7 @@ func planRepository(ctx context.Context, plan domain.ReviewEvidencePlan) (string
 	root := plan.SourceRepositoryRoot
 	if root == "" {
 		return "", transientEvidenceError("source_repository_unknown", nil,
-			"review evidence: run %s was captured before ephemeral inputs and records no source repository; its legacy payload is not used, so it needs a fresh review", plan.RunID)
+			"review evidence: run %s was captured before Git-object-only review inputs and records no source repository; its legacy payload is not used, so it needs a fresh review", plan.RunID)
 	}
 	if !filepath.IsAbs(root) || filepath.Clean(root) != root {
 		return "", deterministicEvidenceError("repository_mismatch", "review evidence: recorded source repository path is not a clean absolute path")
@@ -403,34 +292,8 @@ func pinnedForPlan(ctx context.Context, plan domain.ReviewEvidencePlan) (pinnedS
 	return src, nil
 }
 
-// ResolvePinned verifies the exact Git objects behind a plan, and returns its
-// unchanged gitlink facts, without materializing any source.
-func (s *GitReviewEvidenceStore) ResolvePinned(ctx context.Context, plan domain.ReviewEvidencePlan) (EvidenceView, error) {
-	if err := ctx.Err(); err != nil {
-		return EvidenceView{}, err
-	}
-	if err := validateEvidencePlan(plan); err != nil {
-		return EvidenceView{}, err
-	}
-	src, err := pinnedForPlan(ctx, plan)
-	if err != nil {
-		return EvidenceView{}, err
-	}
-	if len(src.unchangedGitlinks) > 0 {
-		encoded, err := json.Marshal(gitlinkEvidenceManifest{Version: reviewEvidenceVersion, Gitlinks: src.unchangedGitlinks})
-		if err != nil || digestHex(encoded) != plan.GitlinksSHA256 {
-			return EvidenceView{}, errors.New("review evidence: gitlink facts no longer match the pinned plan")
-		}
-	} else if plan.GitlinksSHA256 != "" {
-		return EvidenceView{}, errors.New("review evidence: gitlink facts no longer match the pinned plan")
-	}
-	return EvidenceView{Gitlinks: src.unchangedGitlinks}, nil
-}
-
-// Resolve returns a verified, read-only materialization for the run, rebuilding
-// it from the pinned Git objects when it is absent (for example after a sweep,
-// restart or crash). Missing objects or any digest mismatch is an explicit
-// error; it never substitutes different source.
+// Resolve verifies that the exact Git objects behind a plan are still present
+// and unchanged, returning the unchanged-gitlink facts. It reads no source.
 func (s *GitReviewEvidenceStore) Resolve(ctx context.Context, plan domain.ReviewEvidencePlan) (EvidenceView, error) {
 	if err := ctx.Err(); err != nil {
 		return EvidenceView{}, err
@@ -438,79 +301,54 @@ func (s *GitReviewEvidenceStore) Resolve(ctx context.Context, plan domain.Review
 	if err := validateEvidencePlan(plan); err != nil {
 		return EvidenceView{}, err
 	}
-	if view, err := s.verifyMaterialized(ctx, plan); err == nil {
-		s.touch(s.evidenceDir(plan.EvidenceID))
-		return view, nil
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return EvidenceView{}, err
-	}
-	unlock := lockMaterialization(plan.EvidenceID)
-	defer unlock()
-	if view, err := s.verifyMaterialized(ctx, plan); err == nil {
-		return view, nil
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return EvidenceView{}, err
-	}
 	src, err := pinnedForPlan(ctx, plan)
 	if err != nil {
 		return EvidenceView{}, err
 	}
-	release, err := acquireMaterializeSlot(ctx)
-	if err != nil {
-		return EvidenceView{}, err
+	gitlinks, err := gitlinksDigest(src.unchangedGitlinks)
+	if err != nil || gitlinks != plan.GitlinksSHA256 {
+		return EvidenceView{}, errors.New("review evidence: gitlink facts no longer match the pinned plan")
 	}
-	defer release()
-	stage, digests, err := s.stageSource(ctx, src)
-	if err != nil {
-		return EvidenceView{}, err
-	}
-	if digests.snapshot != plan.SnapshotSHA256 || digests.patch != plan.PatchSHA256 ||
-		digests.gitlinks != plan.GitlinksSHA256 || digests.archive != plan.ArchiveSHA256 {
-		removeReviewTree(stage)
-		return EvidenceView{}, deterministicEvidenceError("pinned_content_mismatch", "review evidence: rebuilt source for run %s does not match the pinned digests", plan.RunID)
-	}
-	if err := s.publish(ctx, stage, plan); err != nil {
-		return EvidenceView{}, err
-	}
-	return s.verifyMaterialized(ctx, plan)
+	return EvidenceView{Gitlinks: src.unchangedGitlinks}, nil
 }
 
-// verifyMaterialized checks an existing ephemeral directory against the plan.
-// A missing directory wraps os.ErrNotExist so Resolve can rebuild it; a present
-// but changed one is an error and is never silently replaced.
-func (s *GitReviewEvidenceStore) verifyMaterialized(ctx context.Context, plan domain.ReviewEvidencePlan) (EvidenceView, error) {
-	if err := ctx.Err(); err != nil {
-		return EvidenceView{}, err
+// maxPinnedBlobBytes bounds one pinned file read.
+const maxPinnedBlobBytes = 2 << 20
+
+// ReadPinnedFile returns one regular file's bytes at the plan's pinned head
+// commit, read straight from Git (bounded). Absent or non-regular paths fail.
+func (s *GitReviewEvidenceStore) ReadPinnedFile(ctx context.Context, plan domain.ReviewEvidencePlan, name string) ([]byte, error) {
+	if !SafeQualificationPath(name) {
+		return nil, errors.New("review evidence: unsafe pinned path")
 	}
-	directory := s.evidenceDir(plan.EvidenceID)
-	if _, err := os.Lstat(directory); err != nil {
-		return EvidenceView{}, fmt.Errorf("review evidence: ephemeral input not materialized: %w", err)
-	}
-	patchPath := filepath.Join(directory, "patch.diff")
-	patchSHA256, err := hashFile(patchPath)
-	if err != nil || patchSHA256 != plan.PatchSHA256 {
-		return EvidenceView{}, errors.New("review evidence: pinned diff is missing or has changed")
-	}
-	snapshotPath := filepath.Join(directory, "snapshot")
-	snapshotSHA256, err := hashReviewTree(snapshotPath)
-	if err != nil || snapshotSHA256 != plan.SnapshotSHA256 {
-		return EvidenceView{}, errors.New("review evidence: isolated source tree is missing or has changed")
-	}
-	gitlinks, err := verifyGitlinkManifest(directory, snapshotPath, plan.GitlinksSHA256)
+	root, err := planRepository(ctx, plan)
 	if err != nil {
-		return EvidenceView{}, err
+		return nil, err
 	}
-	if err := checkReviewEvidenceReadOnly(directory); err != nil {
-		return EvidenceView{}, err
+	entry, err := gitOutputBounded(ctx, root, 4<<10, "--literal-pathspecs", "ls-tree", "-z", plan.TargetSHA, "--", name)
+	if err != nil {
+		return nil, fmt.Errorf("review evidence: inspect %s at %s: %w", name, plan.TargetSHA, err)
 	}
-	return EvidenceView{WorkspacePath: snapshotPath, PatchPath: patchPath, Gitlinks: gitlinks}, nil
+	record := strings.TrimSuffix(string(entry), "\x00")
+	tab := strings.IndexByte(record, '\t')
+	if tab < 0 || record[tab+1:] != name {
+		return nil, fmt.Errorf("review evidence: %s is not present at %s", name, plan.TargetSHA)
+	}
+	meta := strings.Fields(record[:tab])
+	if len(meta) != 3 || meta[1] != "blob" || (meta[0] != "100644" && meta[0] != "100755") || !validGitOID(meta[2]) {
+		return nil, fmt.Errorf("review evidence: %s is not a regular file at %s", name, plan.TargetSHA)
+	}
+	return gitOutputBounded(ctx, root, maxPinnedBlobBytes, "cat-file", "blob", meta[2])
 }
 
-// touch refreshes the directory's lease so reconciliation treats a recently
-// used materialization as in use by a concurrent reader.
-func (s *GitReviewEvidenceStore) touch(directory string) {
-	now := time.Now()
-	_ = os.Chtimes(directory, now, now)
+// VerifySpan checks a source-span reference against the pinned head commit's
+// blob. Anything unavailable is false.
+func (s *GitReviewEvidenceStore) VerifySpan(ctx context.Context, plan domain.ReviewEvidencePlan, ref reviewcontract.EvidenceReference) bool {
+	if ref.HeadSHA != plan.TargetSHA {
+		return false
+	}
+	content, err := s.ReadPinnedFile(ctx, plan, ref.Path)
+	return err == nil && VerifySourceSpanContent(content, plan.TargetSHA, ref)
 }
 
 // IsAncestor checks commit reachability in the registered repository that
@@ -627,7 +465,23 @@ func (s *GitReviewEvidenceStore) BuildImpactPlan(ctx context.Context, workspaceR
 			return domain.ReviewImpactPlan{}, "gitlink_change", nil
 		}
 	}
-	selection, reason := selectImpactScope(currentView.WorkspacePath, baselineView.WorkspacePath, changedPaths, ledger)
+	currentFiles, reason := readGitImpactFiles(ctx, repository, current.TargetSHA)
+	if reason != "" {
+		return domain.ReviewImpactPlan{}, reason, nil
+	}
+	baselineFiles, reason := readGitImpactFiles(ctx, repository, baseline.TargetSHA)
+	if reason != "" {
+		return domain.ReviewImpactPlan{}, reason, nil
+	}
+	currentTree, reason := parseImpactTree(currentFiles)
+	if reason != "" {
+		return domain.ReviewImpactPlan{}, reason, nil
+	}
+	baselineTree, reason := parseImpactTree(baselineFiles)
+	if reason != "" {
+		return domain.ReviewImpactPlan{}, reason, nil
+	}
+	selection, reason := selectImpactScope(currentTree, baselineTree, changedPaths, ledger)
 	if reason != "" {
 		return domain.ReviewImpactPlan{}, reason, nil
 	}
@@ -641,25 +495,17 @@ func (s *GitReviewEvidenceStore) BuildImpactPlan(ctx context.Context, workspaceR
 		}
 		return domain.ReviewImpactPlan{}, "impact_patch_overflow", nil
 	}
-	plan, reason := sealImpactPlan(selection, current, baseline, currentPlan, baselinePlan,
-		currentView.WorkspacePath, baselineView.WorkspacePath, patch)
+	plan, reason := sealImpactPlan(selection, current, baseline, currentPlan, baselinePlan, currentTree, baselineTree, patch)
 	if reason != "" {
 		return domain.ReviewImpactPlan{}, reason, nil
-	}
-	if _, err := s.ResolveImpactScope(ctx, currentPlan, plan); err != nil {
-		if ctx.Err() != nil {
-			return domain.ReviewImpactPlan{}, "", ctx.Err()
-		}
-		return domain.ReviewImpactPlan{}, "impact_scope_unavailable", nil
 	}
 	return plan, "", nil
 }
 
-// ResolveImpactScope returns the read-only packet that a selected incremental
-// plan sends to its reviewer. The packet holds only the selected files and
-// delta, is rebuilt on demand from the exact baseline and target commits, and
-// must reproduce the durable scope digest byte for byte. The sandbox receives
-// this directory, never a full source tree.
+// ResolveImpactScope re-verifies a durable incremental plan against Git: the
+// current pins must still hold, and the selected paths' blobs on both sides and
+// the selected delta, read from the exact baseline and target commits, must
+// reproduce the stored digests. The reviewer reads only those commits.
 func (s *GitReviewEvidenceStore) ResolveImpactScope(ctx context.Context, current domain.ReviewEvidencePlan, impact domain.ReviewImpactPlan) (EvidenceView, error) {
 	if err := ctx.Err(); err != nil {
 		return EvidenceView{}, err
@@ -670,20 +516,6 @@ func (s *GitReviewEvidenceStore) ResolveImpactScope(ctx context.Context, current
 	if err := validateEvidencePlan(current); err != nil {
 		return EvidenceView{}, err
 	}
-	root := s.impactScopeDir(impact.Digest)
-	if view, err := s.verifyImpactScope(current, impact, root); err == nil {
-		s.touch(root)
-		return view, nil
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return EvidenceView{}, err
-	}
-	unlock := lockMaterialization("scope:" + impact.Digest)
-	defer unlock()
-	if view, err := s.verifyImpactScope(current, impact, root); err == nil {
-		return view, nil
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return EvidenceView{}, err
-	}
 	src, err := pinnedForPlan(ctx, current)
 	if err != nil {
 		return EvidenceView{}, fmt.Errorf("resolve current impact evidence: %w", err)
@@ -691,149 +523,31 @@ func (s *GitReviewEvidenceStore) ResolveImpactScope(ctx context.Context, current
 	if _, err := gitText(ctx, src.repoRoot, "cat-file", "-e", impact.BaselineSHA+"^{commit}"); err != nil {
 		return EvidenceView{}, transientEvidenceError("pinned_object_unavailable", err, "review impact scope: baseline commit %s is unavailable", impact.BaselineSHA)
 	}
-	release, err := acquireMaterializeSlot(ctx)
-	if err != nil {
-		return EvidenceView{}, err
-	}
-	defer release()
-	if err := s.buildImpactScope(ctx, src.repoRoot, impact, root); err != nil {
-		return EvidenceView{}, err
-	}
-	return s.verifyImpactScope(current, impact, root)
-}
-
-func (s *GitReviewEvidenceStore) buildImpactScope(ctx context.Context, repository string, impact domain.ReviewImpactPlan, destination string) error {
-	parent := filepath.Join(s.root, "impact-scopes")
-	if err := os.MkdirAll(parent, 0o700); err != nil {
-		return err
-	}
-	stage, err := os.MkdirTemp(parent, ".scope-")
-	if err != nil {
-		return err
-	}
-	targetRoot, baselineRoot := filepath.Join(stage, "target"), filepath.Join(stage, "baseline")
-	for _, dir := range []string{targetRoot, baselineRoot} {
-		if err := os.Mkdir(dir, 0o700); err != nil {
-			removeReviewTree(stage)
-			return err
+	for _, path := range impact.SelectedPaths {
+		if !safeImpactPath(path) {
+			return EvidenceView{}, errors.New("review impact scope: unsafe selected path")
 		}
 	}
-	fail := func(err error) error {
-		removeReviewTree(stage)
-		return err
+	targetFiles, reason := readGitImpactSelected(ctx, src.repoRoot, impact.TargetSHA, impact.SelectedPaths)
+	if reason != "" {
+		return EvidenceView{}, fmt.Errorf("review impact scope: read target files: %s", reason)
 	}
-	for _, file := range impact.SelectedPaths {
-		if err := ctx.Err(); err != nil {
-			return fail(err)
-		}
-		if !safeImpactPath(file) {
-			return fail(errors.New("review impact scope: unsafe selected path"))
-		}
-		if err := writeImpactBlob(ctx, repository, impact.TargetSHA, targetRoot, file); err != nil {
-			return fail(err)
-		}
-		if err := writeImpactBlob(ctx, repository, impact.BaselineSHA, baselineRoot, file); err != nil {
-			return fail(err)
-		}
+	baselineFiles, reason := readGitImpactSelected(ctx, src.repoRoot, impact.BaselineSHA, impact.SelectedPaths)
+	if reason != "" {
+		return EvidenceView{}, fmt.Errorf("review impact scope: read baseline files: %s", reason)
 	}
 	args := make([]string, 0, 11+len(impact.SelectedPaths))
 	args = append(args, "--literal-pathspecs", "diff", "--binary", "--text", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", impact.BaselineSHA, impact.TargetSHA, "--")
 	args = append(args, impact.SelectedPaths...)
-	patch, err := gitOutputBounded(ctx, repository, maxImpactPatchSize, args...)
-	if err != nil {
-		return fail(fmt.Errorf("review impact scope: rebuild delta: %w", err))
+	patch, err := gitOutputBounded(ctx, src.repoRoot, maxImpactPatchSize, args...)
+	if err != nil || "sha256:"+digestHex(patch) != impact.DeltaPatchSHA256 {
+		return EvidenceView{}, deterministicEvidenceError("pinned_content_mismatch", "review impact scope: pinned delta does not match the durable plan")
 	}
-	if "sha256:"+digestHex(patch) != impact.DeltaPatchSHA256 {
-		return fail(deterministicEvidenceError("pinned_content_mismatch", "review impact scope: rebuilt delta does not match the durable plan"))
-	}
-	if err := os.WriteFile(filepath.Join(stage, "delta.patch"), patch, 0o600); err != nil {
-		return fail(err)
-	}
-	scopeDigest, reason := impactScopeFingerprint(impact, targetRoot, baselineRoot, patch)
+	scopeDigest, reason := impactScopeFingerprint(impact, &impactTree{files: targetFiles}, &impactTree{files: baselineFiles}, patch)
 	if reason != "" || scopeDigest != impact.ScopeDigest {
-		return fail(deterministicEvidenceError("pinned_content_mismatch", "review impact scope: rebuilt files do not match the durable digest"))
+		return EvidenceView{}, deterministicEvidenceError("pinned_content_mismatch", "review impact scope: pinned files do not match the durable digest")
 	}
-	if err := makeReviewEvidenceReadOnly(stage); err != nil {
-		return fail(err)
-	}
-	if err := os.Rename(stage, destination); err != nil {
-		removeReviewTree(stage)
-		if _, statErr := os.Stat(destination); statErr == nil {
-			return nil // a concurrent builder won; the caller verifies it
-		}
-		return err
-	}
-	return nil
-}
-
-// writeImpactBlob copies one regular file at commit:path into root. An absent
-// path is a legitimate "missing" side of the delta; anything that is not a
-// plain file fails the scope.
-func writeImpactBlob(ctx context.Context, repository, commit, root, file string) error {
-	entry, err := gitOutputBounded(ctx, repository, 4<<10, "--literal-pathspecs", "ls-tree", "-z", commit, "--", file)
-	if err != nil {
-		return fmt.Errorf("review impact scope: inspect %s at %s: %w", file, commit, err)
-	}
-	if len(entry) == 0 {
-		return nil
-	}
-	record := strings.TrimSuffix(string(entry), "\x00")
-	separator := strings.IndexByte(record, '\t')
-	if separator < 0 || record[separator+1:] != file {
-		return errors.New("review impact scope: selected source is missing or is not a regular file")
-	}
-	meta := strings.Fields(record[:separator])
-	if len(meta) != 3 || meta[1] != "blob" || (meta[0] != "100644" && meta[0] != "100755") || !validGitOID(meta[2]) {
-		return errors.New("review impact scope: selected source is missing or is not a regular file")
-	}
-	content, err := gitOutputBounded(ctx, repository, maxImpactSelectedSize, "cat-file", "blob", meta[2])
-	if err != nil {
-		return fmt.Errorf("review impact scope: read %s at %s: %w", file, commit, err)
-	}
-	destination := filepath.Join(root, filepath.FromSlash(file))
-	if !pathWithin(root, destination) {
-		return errors.New("review impact scope: selected path escapes its snapshot")
-	}
-	if err := os.MkdirAll(filepath.Dir(destination), 0o700); err != nil {
-		return err
-	}
-	return os.WriteFile(destination, content, 0o600)
-}
-
-// verifyImpactScope checks an existing scope packet against the durable plan.
-// A missing packet wraps os.ErrNotExist so the caller can rebuild it.
-func (s *GitReviewEvidenceStore) verifyImpactScope(current domain.ReviewEvidencePlan, impact domain.ReviewImpactPlan, root string) (EvidenceView, error) {
-	if _, err := os.Lstat(root); err != nil {
-		return EvidenceView{}, fmt.Errorf("review impact scope: not materialized: %w", err)
-	}
-	currentPath, baselinePath, patchPath := filepath.Join(root, "target"), filepath.Join(root, "baseline"), filepath.Join(root, "delta.patch")
-	patchHash, err := hashFile(patchPath)
-	if err != nil || "sha256:"+patchHash != impact.DeltaPatchSHA256 {
-		return EvidenceView{}, errors.New("review impact scope: selected delta is missing or changed")
-	}
-	patch, err := os.ReadFile(patchPath)
-	if err != nil {
-		return EvidenceView{}, errors.New("review impact scope: selected delta is unavailable")
-	}
-	scopeDigest, reason := impactScopeFingerprint(impact, currentPath, baselinePath, patch)
-	if reason != "" || scopeDigest != impact.ScopeDigest {
-		return EvidenceView{}, errors.New("review impact scope: selected files do not match the durable digest")
-	}
-	if err := verifyImpactTreePaths(currentPath, impact.SelectedPaths); err != nil {
-		return EvidenceView{}, err
-	}
-	if err := verifyImpactTreePaths(baselinePath, impact.SelectedPaths); err != nil {
-		return EvidenceView{}, err
-	}
-	if err := checkReviewEvidenceReadOnly(root); err != nil {
-		return EvidenceView{}, err
-	}
-	_ = current
-	return EvidenceView{WorkspacePath: currentPath, PatchPath: patchPath, BaselineWorkspacePath: baselinePath, ScopeRoot: root}, nil
-}
-
-func (s *GitReviewEvidenceStore) impactScopeDir(digest string) string {
-	return filepath.Join(s.root, "impact-scopes", strings.TrimPrefix(digest, "sha256:"))
+	return EvidenceView{Gitlinks: nil}, nil
 }
 
 func reviewRepositoryRoot(ctx context.Context, workspaceRoot string, plan domain.ReviewEvidencePlan) (string, error) {
@@ -912,33 +626,6 @@ func parseNULPaths(raw []byte) []string {
 		}
 	}
 	return uniqueSortedPaths(paths)
-}
-
-func verifyImpactTreePaths(root string, allowed []string) error {
-	allowedSet := make(map[string]struct{}, len(allowed))
-	for _, path := range allowed {
-		allowedSet[path] = struct{}{}
-	}
-	return filepath.WalkDir(root, func(full string, entry fs.DirEntry, err error) error {
-		if err != nil || entry.IsDir() {
-			return err
-		}
-		if !entry.Type().IsRegular() {
-			return errors.New("review impact scope: selected tree contains an unsupported file")
-		}
-		relative, err := filepath.Rel(root, full)
-		if err != nil {
-			return err
-		}
-		if _, ok := allowedSet[filepath.ToSlash(relative)]; !ok {
-			return errors.New("review impact scope: selected tree contains a path outside the durable plan")
-		}
-		return nil
-	})
-}
-
-func (s *GitReviewEvidenceStore) evidenceDir(id string) string {
-	return filepath.Join(s.root, id)
 }
 
 func reviewPRIdentity(request EvidenceRequest) (domain.ChangeRequestReference, error) {
@@ -1296,71 +983,6 @@ func comparePinnedGitlinksAndModules(baseTree, targetTree inspectedGitTree) ([]d
 	return unchanged, nil
 }
 
-func verifyGitlinkManifest(directory, snapshotPath, expectedSHA256 string) ([]domain.ReviewEvidenceGitlink, error) {
-	manifestPath := filepath.Join(directory, "gitlinks.json")
-	if expectedSHA256 == "" {
-		if _, err := os.Lstat(manifestPath); !errors.Is(err, os.ErrNotExist) {
-			return nil, errors.New("review evidence: unexpected gitlinks manifest")
-		}
-		return nil, nil
-	}
-	if !validSHA256Hex(expectedSHA256) {
-		return nil, errors.New("review evidence: persisted gitlinks digest is invalid")
-	}
-	raw, err := os.ReadFile(manifestPath)
-	if err != nil {
-		return nil, fmt.Errorf("review evidence: read gitlinks manifest: %w", err)
-	}
-	if digestHex(raw) != expectedSHA256 {
-		return nil, errors.New("review evidence: gitlinks manifest is missing or has changed")
-	}
-	var manifest gitlinkEvidenceManifest
-	decoder := json.NewDecoder(bytes.NewReader(raw))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&manifest); err != nil {
-		return nil, errors.New("review evidence: gitlinks manifest is invalid")
-	}
-	if err := decoder.Decode(new(any)); err != io.EOF {
-		return nil, errors.New("review evidence: gitlinks manifest contains trailing data")
-	}
-	if manifest.Version != reviewEvidenceVersion || len(manifest.Gitlinks) == 0 {
-		return nil, errors.New("review evidence: gitlinks manifest is incomplete or unsupported")
-	}
-	for i, g := range manifest.Gitlinks {
-		if !safeReviewTreePath(g.Path) || (i > 0 && manifest.Gitlinks[i-1].Path >= g.Path) {
-			return nil, errors.New("review evidence: gitlinks manifest paths are invalid or unsorted")
-		}
-		if g.Mode != "160000" || g.ObjectType != "commit" || !validGitOID(g.OID) || g.OID != strings.ToLower(g.OID) {
-			return nil, errors.New("review evidence: gitlinks manifest contains an invalid entry")
-		}
-		if g.ContentCaptured || g.Disclosure != gitlinkNestedContentDisclosure {
-			return nil, errors.New("review evidence: gitlinks manifest disclosure is invalid")
-		}
-		if i > 0 && strings.HasPrefix(g.Path, manifest.Gitlinks[i-1].Path+"/") {
-			return nil, errors.New("review evidence: gitlinks manifest contains nested gitlinks")
-		}
-		if _, err := os.Lstat(filepath.Join(snapshotPath, filepath.FromSlash(g.Path))); !errors.Is(err, os.ErrNotExist) {
-			return nil, fmt.Errorf("review evidence: isolated source tree unexpectedly contains gitlink path %q", g.Path)
-		}
-	}
-	if err := filepath.WalkDir(snapshotPath, func(full string, entry fs.DirEntry, walkErr error) error {
-		if walkErr != nil || full == snapshotPath {
-			return walkErr
-		}
-		rel, err := filepath.Rel(snapshotPath, full)
-		if err != nil {
-			return err
-		}
-		if pathTargetsGitlink(filepath.ToSlash(rel), manifest.Gitlinks) {
-			return fmt.Errorf("review evidence: isolated source tree contains unverified path inside gitlink %q", filepath.ToSlash(rel))
-		}
-		return nil
-	}); err != nil {
-		return nil, err
-	}
-	return manifest.Gitlinks, nil
-}
-
 func pathTargetsGitlink(candidate string, gitlinks []domain.ReviewEvidenceGitlink) bool {
 	if candidate == "" || len(gitlinks) == 0 {
 		return false
@@ -1382,85 +1004,6 @@ func validSHA256Hex(value string) bool {
 	return err == nil
 }
 
-func materializeGitTree(ctx context.Context, repoRoot, treeOID, destination string, allowedGitlinks map[string]domain.ReviewEvidenceGitlink) error {
-	if err := os.Mkdir(destination, 0o700); err != nil {
-		return err
-	}
-	entries, err := gitOutput(ctx, repoRoot, "ls-tree", "-r", "-z", "--full-tree", treeOID)
-	if err != nil {
-		return err
-	}
-	for _, record := range bytes.Split(entries, []byte{0}) {
-		if len(record) == 0 {
-			continue
-		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		separator := bytes.IndexByte(record, '\t')
-		if separator < 0 {
-			return deterministicEvidenceError("unsafe_tree_entry", "invalid git tree entry")
-		}
-		metadata := strings.Fields(string(record[:separator]))
-		if len(metadata) != 3 {
-			return deterministicEvidenceError("unsafe_tree_entry", "invalid git tree entry metadata")
-		}
-		mode, objectType, oid := metadata[0], metadata[1], metadata[2]
-		name := string(record[separator+1:])
-		if !safeReviewTreePath(name) {
-			return deterministicEvidenceError("unsafe_tree_entry", "unsafe path in Git tree: %q", name)
-		}
-		if !validGitOID(oid) {
-			return deterministicEvidenceError("unsafe_tree_entry", "invalid object id in Git tree entry %q", name)
-		}
-		if mode == "160000" || objectType == "commit" {
-			expected, ok := allowedGitlinks[name]
-			if mode != "160000" || objectType != "commit" || !ok || !strings.EqualFold(oid, expected.OID) {
-				return deterministicEvidenceError("gitlink_unverified", "git submodule %q cannot be materialized from this repository; review evidence is unavailable", name)
-			}
-			continue
-		}
-		if objectType != "blob" || (mode != "100644" && mode != "100755" && mode != "120000") {
-			return deterministicEvidenceError("unsafe_tree_entry", "unsupported Git tree entry mode %s type %s for %q", mode, objectType, name)
-		}
-		blob, err := gitOutput(ctx, repoRoot, "cat-file", "blob", oid)
-		if err != nil {
-			return fmt.Errorf("read pinned Git blob %s for %q: %w", oid, name, err)
-		}
-		full := filepath.Join(destination, filepath.FromSlash(name))
-		if !pathWithin(destination, full) {
-			return deterministicEvidenceError("unsafe_tree_entry", "unsafe path in Git tree: %q", name)
-		}
-		if err := os.MkdirAll(filepath.Dir(full), 0o700); err != nil {
-			return err
-		}
-		if mode == "120000" {
-			linkTarget := string(blob)
-			if !safeReviewSymlinkTarget(name, linkTarget) {
-				return deterministicEvidenceError("unsafe_tree_entry", "unsafe symlink target in Git tree entry %q", name)
-			}
-			if err := os.Symlink(linkTarget, full); err != nil {
-				return err
-			}
-			continue
-		}
-		fileMode := fs.FileMode(0o644)
-		if mode == "100755" {
-			fileMode = 0o755
-		}
-		file, err := os.OpenFile(full, os.O_CREATE|os.O_EXCL|os.O_WRONLY, fileMode)
-		if err != nil {
-			return err
-		}
-		_, writeErr := file.Write(blob)
-		closeErr := file.Close()
-		if err := errors.Join(writeErr, closeErr); err != nil {
-			return err
-		}
-	}
-	return makeReviewEvidenceReadOnly(destination)
-}
-
 func safeReviewTreePath(name string) bool {
 	if name == "" || strings.Contains(name, "\\") || strings.HasPrefix(name, "/") {
 		return false
@@ -1471,222 +1014,6 @@ func safeReviewTreePath(name string) bool {
 		}
 	}
 	return true
-}
-
-func safeReviewSymlinkTarget(name, target string) bool {
-	if target == "" || strings.ContainsRune(target, '\x00') || strings.Contains(target, "\\") || path.IsAbs(target) {
-		return false
-	}
-	resolved := path.Clean(path.Join(path.Dir(name), target))
-	return resolved != ".." && !strings.HasPrefix(resolved, "../") && !strings.HasPrefix(resolved, "/")
-}
-
-func writeReviewTreeArchive(root string, out io.Writer) error {
-	var entries []string
-	if err := filepath.WalkDir(root, func(name string, entry fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if name != root && !entry.IsDir() {
-			entries = append(entries, name)
-		}
-		return nil
-	}); err != nil {
-		return err
-	}
-	sort.Slice(entries, func(i, j int) bool {
-		left, _ := filepath.Rel(root, entries[i])
-		right, _ := filepath.Rel(root, entries[j])
-		return filepath.ToSlash(left) < filepath.ToSlash(right)
-	})
-	writer := tar.NewWriter(out)
-	for _, name := range entries {
-		rel, err := filepath.Rel(root, name)
-		if err != nil {
-			return errors.Join(err, writer.Close())
-		}
-		info, err := os.Lstat(name)
-		if err != nil {
-			return errors.Join(err, writer.Close())
-		}
-		header := &tar.Header{Name: filepath.ToSlash(rel), Mode: int64(info.Mode().Perm()), ModTime: time.Time{}, Format: tar.FormatPAX}
-		if info.Mode()&os.ModeSymlink != 0 {
-			header.Typeflag = tar.TypeSymlink
-			header.Linkname, err = os.Readlink(name)
-		} else if info.Mode().IsRegular() {
-			header.Typeflag = tar.TypeReg
-			header.Size = info.Size()
-		} else {
-			err = fmt.Errorf("invalid file in isolated review evidence: %s", name)
-		}
-		if err != nil {
-			return errors.Join(err, writer.Close())
-		}
-		if err := writer.WriteHeader(header); err != nil {
-			return errors.Join(err, writer.Close())
-		}
-		if header.Typeflag == tar.TypeReg {
-			content, err := os.Open(name)
-			if err != nil {
-				return errors.Join(err, writer.Close())
-			}
-			_, copyErr := io.Copy(writer, content)
-			closeErr := content.Close()
-			if err := errors.Join(copyErr, closeErr); err != nil {
-				return errors.Join(err, writer.Close())
-			}
-		}
-	}
-	return writer.Close()
-}
-
-func pathWithin(root, candidate string) bool {
-	rel, err := filepath.Rel(root, candidate)
-	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel)
-}
-
-func hashReviewTree(root string) (string, error) {
-	var files []string
-	err := filepath.WalkDir(root, func(name string, entry fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if name == root {
-			return nil
-		}
-		if !entry.IsDir() {
-			files = append(files, name)
-		}
-		return nil
-	})
-	if err != nil {
-		return "", err
-	}
-	sort.Strings(files)
-	hash := sha256.New()
-	for _, name := range files {
-		info, err := os.Lstat(name)
-		if err != nil {
-			return "", fmt.Errorf("invalid file in isolated review evidence: %s", name)
-		}
-		rel, err := filepath.Rel(root, name)
-		if err != nil {
-			return "", err
-		}
-		gitMode := "100644"
-		if info.Mode()&os.ModeSymlink != 0 {
-			gitMode = "120000"
-		} else if info.Mode().IsRegular() && info.Mode().Perm()&0o111 != 0 {
-			gitMode = "100755"
-		} else if !info.Mode().IsRegular() {
-			return "", fmt.Errorf("unsupported file type in isolated review evidence: %s", name)
-		}
-		if _, err := io.WriteString(hash, filepath.ToSlash(rel)+"\x00"+gitMode+"\x00"); err != nil {
-			return "", err
-		}
-		if info.Mode()&os.ModeSymlink != 0 {
-			target, err := os.Readlink(name)
-			if err != nil {
-				return "", err
-			}
-			if _, err := io.WriteString(hash, target); err != nil {
-				return "", err
-			}
-			_, _ = hash.Write([]byte{0})
-			continue
-		}
-		file, err := os.Open(name)
-		if err != nil {
-			return "", err
-		}
-		_, copyErr := io.Copy(hash, file)
-		closeErr := file.Close()
-		if err := errors.Join(copyErr, closeErr); err != nil {
-			return "", err
-		}
-		_, _ = hash.Write([]byte{0})
-	}
-	return hex.EncodeToString(hash.Sum(nil)), nil
-}
-
-func makeReviewEvidenceReadOnly(rootPath string) (retErr error) {
-	root, err := os.OpenRoot(rootPath)
-	if err != nil {
-		return err
-	}
-	defer func() { retErr = errors.Join(retErr, root.Close()) }()
-	var directories []string
-	err = filepath.WalkDir(rootPath, func(name string, entry fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if entry.IsDir() {
-			directories = append(directories, name)
-			return nil
-		}
-		info, err := os.Lstat(name)
-		if err != nil {
-			return err
-		}
-		if info.Mode()&os.ModeSymlink != 0 {
-			return nil
-		}
-		mode := fs.FileMode(0o444)
-		if info.Mode().Perm()&0o111 != 0 {
-			mode = 0o555
-		}
-		rel, err := filepath.Rel(rootPath, name)
-		if err != nil {
-			return err
-		}
-		return root.Chmod(rel, mode)
-	})
-	if err != nil {
-		return err
-	}
-	for i := len(directories) - 1; i >= 0; i-- {
-		rel, err := filepath.Rel(rootPath, directories[i])
-		if err != nil {
-			return err
-		}
-		if err := root.Chmod(rel, 0o555); err != nil { //nolint:gosec // Evidence directories must be read-only to reviewers.
-			return err
-		}
-	}
-	return nil
-}
-
-func checkReviewEvidenceReadOnly(root string) error {
-	return filepath.WalkDir(root, func(name string, _ fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		info, err := os.Lstat(name)
-		if err != nil {
-			return err
-		}
-		if info.Mode()&os.ModeSymlink != 0 {
-			return nil
-		}
-		if info.Mode().Perm()&0o222 != 0 {
-			return fmt.Errorf("review evidence: writable path detected: %s", name)
-		}
-		return nil
-	})
-}
-
-func hashFile(filename string) (string, error) {
-	file, err := os.Open(filename)
-	if err != nil {
-		return "", err
-	}
-	hash := sha256.New()
-	_, copyErr := io.Copy(hash, file)
-	closeErr := file.Close()
-	if err := errors.Join(copyErr, closeErr); err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(hash.Sum(nil)), nil
 }
 
 func digestHex(value []byte) string {
@@ -1709,144 +1036,4 @@ func sameReviewPath(a, b string) bool {
 		return true
 	}
 	return strings.EqualFold(filepath.Clean(a), filepath.Clean(b))
-}
-
-// removeReviewTree deletes a read-only ephemeral tree. Directories are made
-// writable first (evidence is chmod 0555), and symlinks are removed, never
-// followed. It is best effort; reconciliation retries on the next pass.
-func removeReviewTree(root string) {
-	_ = filepath.WalkDir(root, func(name string, entry fs.DirEntry, err error) error {
-		if err == nil && entry.IsDir() && entry.Type()&fs.ModeSymlink == 0 {
-			_ = os.Chmod(name, 0o700) //nolint:gosec // Directories must be writable to be removed.
-		}
-		return nil
-	})
-	_ = os.RemoveAll(root)
-}
-
-// EphemeralReconcileReport summarizes one reconciliation pass.
-type EphemeralReconcileReport struct {
-	Removed        int
-	BytesReclaimed int64
-	Protected      int
-}
-
-// ReconcileEphemeral removes ephemeral materializations that no running review
-// needs. Entries named by activeEvidenceIDs/activeScopeDigests, and any entry
-// touched within grace (a concurrent reader, a launch whose run row is not yet
-// visible, or a restart with unknown liveness), are kept. Crash leftovers in
-// staging directories are removed after the same grace. It only ever deletes
-// direct children of its own root and never follows symlinks.
-func (s *GitReviewEvidenceStore) ReconcileEphemeral(ctx context.Context, activeEvidenceIDs, activeScopeDigests map[string]struct{}, grace time.Duration, now time.Time) (EphemeralReconcileReport, error) {
-	var report EphemeralReconcileReport
-	sweep := func(dir string, active map[string]struct{}) error {
-		entries, err := os.ReadDir(dir)
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		for _, entry := range entries {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			name := entry.Name()
-			if !entry.IsDir() || entry.Type()&fs.ModeSymlink != 0 || name == "impact-scopes" {
-				continue
-			}
-			if _, ok := active[strings.TrimPrefix(name, "sha256:")]; ok {
-				report.Protected++
-				continue
-			}
-			info, err := entry.Info()
-			if err != nil || now.Sub(info.ModTime()) < grace {
-				report.Protected++
-				continue
-			}
-			full := filepath.Join(dir, name)
-			size := reviewTreeSize(full)
-			removeReviewTree(full)
-			if _, statErr := os.Lstat(full); statErr == nil {
-				continue
-			}
-			report.Removed++
-			report.BytesReclaimed += size
-		}
-		return nil
-	}
-	if err := sweep(s.root, activeEvidenceIDs); err != nil {
-		return report, err
-	}
-	return report, sweep(filepath.Join(s.root, "impact-scopes"), activeScopeDigests)
-}
-
-func reviewTreeSize(root string) int64 {
-	var total int64
-	_ = filepath.WalkDir(root, func(_ string, entry fs.DirEntry, err error) error {
-		if err == nil && !entry.IsDir() {
-			if info, infoErr := entry.Info(); infoErr == nil {
-				total += info.Size()
-			}
-		}
-		return nil
-	})
-	return total
-}
-
-// RunningEvidenceRefs lists the evidence the daemon must keep for running reviews.
-type RunningEvidenceRefs interface {
-	ListRunningReviewEvidenceRefs(ctx context.Context) (evidenceIDs, scopeDigests []string, err error)
-}
-
-const (
-	// EphemeralReconcileInterval and EphemeralGrace bound how long a finished
-	// run's rebuildable input can linger on disk.
-	EphemeralReconcileInterval = 5 * time.Minute
-	EphemeralGrace             = 15 * time.Minute
-)
-
-// ReconcileOnce protects running reviews and recently used inputs, then removes
-// every other ephemeral materialization.
-func (s *GitReviewEvidenceStore) ReconcileOnce(ctx context.Context, refs RunningEvidenceRefs, now time.Time) (EphemeralReconcileReport, error) {
-	ids, digests, err := refs.ListRunningReviewEvidenceRefs(ctx)
-	if err != nil {
-		// Unknown liveness: delete nothing.
-		return EphemeralReconcileReport{}, err
-	}
-	activeIDs := make(map[string]struct{}, len(ids))
-	for _, id := range ids {
-		activeIDs[id] = struct{}{}
-	}
-	activeDigests := make(map[string]struct{}, len(digests))
-	for _, digest := range digests {
-		activeDigests[digest] = struct{}{}
-	}
-	return s.ReconcileEphemeral(ctx, activeIDs, activeDigests, EphemeralGrace, now)
-}
-
-// RunEphemeralReconciler reconciles at startup (crash recovery) and then on an
-// interval until ctx ends.
-func (s *GitReviewEvidenceStore) RunEphemeralReconciler(ctx context.Context, refs RunningEvidenceRefs, logf func(msg string, args ...any)) {
-	pass := func() {
-		report, err := s.ReconcileOnce(ctx, refs, time.Now())
-		if err != nil && ctx.Err() == nil {
-			logf("review ephemeral input reconciliation failed", "error", err)
-			return
-		}
-		if report.Removed > 0 {
-			logf("review ephemeral inputs reclaimed", "removed", report.Removed, "bytes", report.BytesReclaimed)
-		}
-	}
-	pass()
-	ticker := time.NewTicker(EphemeralReconcileInterval)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			pass()
-		}
-	}
 }

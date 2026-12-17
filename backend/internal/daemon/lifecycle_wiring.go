@@ -465,10 +465,7 @@ func startSessionWithReviewReceipts(ctx context.Context, cfg config.Config, ghAu
 	if cfg.ReviewerQuota != nil && cfg.ReviewerQuota.Primary != nil {
 		reviewerQuotaPrimary = domain.ReviewerHarness(cfg.ReviewerQuota.Primary.Harness)
 	}
-	reviewEvidence := reviewcore.NewGitReviewEvidenceStore(cfg.DataDir)
-	// Review inputs are rebuilt from Git on demand; reclaim the ephemeral copies
-	// that no running review needs (also covers crash leftovers).
-	go reviewEvidence.RunEphemeralReconciler(ctx, store, log.Info)
+	reviewEvidence := reviewcore.NewGitReviewEvidenceStore()
 	reviewPolicyProvider := reviewauthority.NewProvider(store, nil)
 	strictPilot := reviewauthority.NewPilot(reviewPolicyProvider, cfg.StrictFullReview, store, ghAuth.nativeReviewer != nil, trustedReceipts != nil)
 	var strictReceiptProducer reviewcore.StrictReceiptProducer

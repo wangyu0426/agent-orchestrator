@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"os/exec"
 	"strings"
 	"sync"
 	"testing"
@@ -471,6 +473,7 @@ type fakeReviewEvidence struct {
 	perPRErr   map[string]error
 	resolveErr error
 	captures   []EvidenceRequest
+	repoRoot   string
 }
 
 func TestTriggerFailsClosedWhenEvidenceCaptureIsUnavailable(t *testing.T) {
@@ -516,7 +519,7 @@ func TestReviewQueueRestoresPersistedEvidenceAndFailsClosed(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reviewQueue: %v", err)
 	}
-	if len(queue) != 1 || queue[0].Evidence != *run.EvidencePlan || queue[0].SnapshotPath != "/ao/review-evidence/evidence-run-queue/snapshot" {
+	if len(queue) != 1 || queue[0].Evidence != *run.EvidencePlan {
 		t.Fatalf("restored queue = %+v; want the persisted plan and content-addressed path", queue)
 	}
 	evidence.resolveErr = errors.New("retained snapshot is missing")
@@ -665,8 +668,21 @@ func (f *fakeReviewEvidence) Capture(_ context.Context, request EvidenceRequest)
 	if base == "" {
 		base = "base-sha"
 	}
+	if f.repoRoot == "" {
+		// A real (empty) repository stands in for the worker's repository so a
+		// real launcher can bind its git dir.
+		dir, err := os.MkdirTemp("", "fake-review-repo-")
+		if err != nil {
+			return domain.ReviewEvidencePlan{}, err
+		}
+		if out, err := exec.Command("git", "-C", dir, "init", "-q").CombinedOutput(); err != nil {
+			return domain.ReviewEvidencePlan{}, fmt.Errorf("git init: %w: %s", err, out)
+		}
+		f.repoRoot = dir
+	}
 	return domain.ReviewEvidencePlan{
-		Version: 1, RunID: request.RunID, RunPRURL: request.RunPRURL, PRURL: ref.URL, Provider: ref.Provider, Host: ref.Host,
+		SourceRepositoryRoot: f.repoRoot,
+		Version:              1, RunID: request.RunID, RunPRURL: request.RunPRURL, PRURL: ref.URL, Provider: ref.Provider, Host: ref.Host,
 		Repository: ref.Repository, PRNumber: ref.Number, BaseSHA: base, MergeBaseSHA: base,
 		HeadRepository: request.HeadRepository, WorkspaceRepositoryPath: ".",
 		TargetSHA: request.TargetSHA, TargetTreeSHA: "tree-sha", ArchiveSHA256: "archive-sha",
@@ -678,10 +694,7 @@ func (f *fakeReviewEvidence) Resolve(_ context.Context, plan domain.ReviewEviden
 	if f.resolveErr != nil {
 		return EvidenceView{}, f.resolveErr
 	}
-	return EvidenceView{
-		WorkspacePath: "/ao/review-evidence/" + plan.EvidenceID + "/snapshot",
-		PatchPath:     "/ao/review-evidence/" + plan.EvidenceID + "/patch.diff",
-	}, nil
+	return EvidenceView{}, nil
 }
 
 type chatReviewAdapter struct{}
@@ -1398,8 +1411,8 @@ func TestRestoreReviewerFailsRunningRunWhenNativeConversationIsUnavailable(t *te
 	if store.review.ReviewerHandleID != "review-mer-1" {
 		t.Fatalf("fresh idle reviewer handle = %q", store.review.ReviewerHandleID)
 	}
-	if got := launcher.gotSpec.WorkspacePath; got != "/ao/review-evidence/evidence-run-1/snapshot" {
-		t.Fatalf("restored running review workspace = %q, want the saved evidence snapshot", got)
+	if got := launcher.gotSpec.WorkspacePath; strings.Contains(got, "review-evidence") {
+		t.Fatalf("restored running review workspace = %q, never a snapshot", got)
 	}
 }
 

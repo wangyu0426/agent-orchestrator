@@ -158,18 +158,15 @@ type EvidenceRequest struct {
 	Repositories   []EvidenceRepository
 }
 
-// EvidenceView is an isolated tree snapshot plus its pinned diff.
+// EvidenceView is the verified identity of a pinned input: unchanged gitlink
+// facts only. Source content is read from Git, never from a copy.
 type EvidenceView struct {
-	WorkspacePath         string
-	PatchPath             string
-	BaselineWorkspacePath string
-	ScopeRoot             string
-	Gitlinks              []domain.ReviewEvidenceGitlink
+	Gitlinks []domain.ReviewEvidenceGitlink
 }
 
-// pinnedEvidenceResolver verifies exact Git objects without materializing source.
-type pinnedEvidenceResolver interface {
-	ResolvePinned(ctx stdctx.Context, plan domain.ReviewEvidencePlan) (EvidenceView, error)
+// SpanVerifier checks a source span against the pinned head commit's Git blob.
+type SpanVerifier interface {
+	VerifySpan(ctx stdctx.Context, plan domain.ReviewEvidencePlan, ref reviewcontract.EvidenceReference) bool
 }
 
 type reviewImpactPlanner interface {
@@ -1122,7 +1119,7 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 			return TriggerResult{}, failRuns(0, err)
 		}
 		defer releaseHarness()
-		if err := e.launcher.Preflight(ctx, harness, queue[0].SnapshotPath, selectedMode); err != nil {
+		if err := e.launcher.Preflight(ctx, harness, queue[0].Evidence.SourceRepositoryRoot, selectedMode); err != nil {
 			return TriggerResult{}, failRuns(0, fmt.Errorf("reviewer preflight: %w", err))
 		}
 		// A review owns one Chat controller. Stop it while its durable fence
@@ -1836,7 +1833,7 @@ func (e *Engine) recoveryEvidenceWorkspace(ctx stdctx.Context, runs []domain.Rev
 	if err != nil {
 		return "", err
 	}
-	return queue[0].SnapshotPath, nil
+	return queue[0].Evidence.SourceRepositoryRoot, nil
 }
 
 func (e *Engine) failRunningRestoredRuns(ctx stdctx.Context, runs []domain.ReviewRun, body string) error {
@@ -2017,14 +2014,7 @@ func (e *Engine) reviewQueue(ctx stdctx.Context, runs []domain.ReviewRun) ([]por
 		if !plan.MatchesRun(run) {
 			return nil, fmt.Errorf("review evidence: run %s does not match its persisted evidence plan", run.ID)
 		}
-		var view EvidenceView
-		var err error
-		if pinned, ok := e.evidence.(pinnedEvidenceResolver); ok && run.ReviewPlan != nil && run.ReviewPlan.Mode == domain.ReviewPlanModeIncremental {
-			// The reviewer only reads the bounded scope packet resolved below.
-			view, err = pinned.ResolvePinned(ctx, plan)
-		} else {
-			view, err = e.evidence.Resolve(ctx, plan)
-		}
+		view, err := e.evidence.Resolve(ctx, plan)
 		if err != nil {
 			return nil, fmt.Errorf("resolve immutable evidence for run %s: %w", run.ID, err)
 		}
@@ -2037,7 +2027,7 @@ func (e *Engine) reviewQueue(ctx stdctx.Context, runs []domain.ReviewRun) ([]por
 			if !ok {
 				return nil, fmt.Errorf("review impact scope: selected evidence store cannot resolve a bounded scope")
 			}
-			view, err = scoped.ResolveImpactScope(ctx, plan, *run.ReviewPlan.Impact)
+			_, err = scoped.ResolveImpactScope(ctx, plan, *run.ReviewPlan.Impact)
 			if err != nil {
 				return nil, fmt.Errorf("resolve bounded impact scope for run %s: %w", run.ID, err)
 			}
@@ -2080,8 +2070,7 @@ func (e *Engine) reviewQueue(ctx stdctx.Context, runs []domain.ReviewRun) ([]por
 			ReviewPlan: run.ReviewPlan,
 			Evidence:   plan, AssessmentContext: assessmentContext,
 			AvailableReceipts: availableReceipts,
-			SnapshotPath:      view.WorkspacePath, PatchPath: view.PatchPath, BaselineSnapshotPath: view.BaselineWorkspacePath,
-			Gitlinks: viewGitlinks,
+			Gitlinks:          viewGitlinks,
 		})
 	}
 	return queue, nil
@@ -2132,7 +2121,7 @@ func reviewLaunchSpec(
 ) LaunchSpec {
 	workspacePath := ""
 	if len(queue) > 0 {
-		workspacePath = queue[0].SnapshotPath
+		workspacePath = queue[0].Evidence.SourceRepositoryRoot
 	}
 	return LaunchSpec{
 		RunID:                  run.ID,

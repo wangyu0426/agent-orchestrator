@@ -1,14 +1,12 @@
 package reviewreceipt
 
 import (
-	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
 	"log/slog"
 	"os"
@@ -20,7 +18,6 @@ import (
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
-	"github.com/aoagents/agent-orchestrator/backend/internal/process"
 	reviewcore "github.com/aoagents/agent-orchestrator/backend/internal/review"
 	"github.com/aoagents/agent-orchestrator/backend/internal/reviewcontract"
 	"github.com/aoagents/agent-orchestrator/backend/internal/reviewledger"
@@ -477,12 +474,15 @@ func (s *Service) verifyPayloadSpans(ctx context.Context, run domain.ReviewRun, 
 	if len(payload.VerifiedSpans) == 0 {
 		return nil
 	}
-	view, err := s.evidence.Resolve(ctx, *run.EvidencePlan)
-	if err != nil {
+	if _, err := s.evidence.Resolve(ctx, *run.EvidencePlan); err != nil {
 		return fmt.Errorf("%w: resolve immutable evidence for receipt spans: %w", ErrInvalid, err)
 	}
+	verifier, ok := s.evidence.(reviewcore.SpanVerifier)
+	if !ok {
+		return fmt.Errorf("%w: evidence store cannot verify receipt spans from Git objects", ErrInvalid)
+	}
 	for _, span := range payload.VerifiedSpans {
-		if !reviewcore.VerifyPinnedSpan(view.WorkspacePath, run.TargetSHA, span) {
+		if !verifier.VerifySpan(ctx, *run.EvidencePlan, span) {
 			return fmt.Errorf("%w: receipt verified span %q failed snapshot verification", ErrInvalid, span.ID)
 		}
 	}
@@ -550,102 +550,12 @@ type verifierFindingPayload struct {
 	Spans   []reviewcontract.EvidenceReference `json:"spans,omitempty"`
 }
 
-func (s *Service) produceSnapshotVerifier(ctx context.Context, run domain.ReviewRun, policyDigest string, cp configuredProducer) error {
-	view, err := s.evidence.Resolve(ctx, *run.EvidencePlan)
-	if err != nil {
-		return fmt.Errorf("resolve pinned evidence: %w", err)
-	}
-	tmpRoot, err := os.MkdirTemp("", "ao-strict-verifier-*")
-	if err != nil {
-		return fmt.Errorf("create verifier temp workspace: %w", err)
-	}
-	defer func() { _ = os.RemoveAll(tmpRoot) }()
-
-	snapshotCopy := filepath.Join(tmpRoot, "snapshot")
-	if err := copyDirWritable(view.WorkspacePath, snapshotCopy); err != nil {
-		return fmt.Errorf("copy pinned snapshot for verifier: %w", err)
-	}
-	cmdCtx, cancel := context.WithTimeout(ctx, s.commandTimeout)
-	defer cancel()
-	cmd := process.CommandContext(cmdCtx, cp.cfg.Command[0], cp.cfg.Command[1:]...) // #nosec G204 -- Command comes exclusively from owner daemon config, never repo or reviewer input.
-	cmd.Dir = snapshotCopy
-	cmd.Env = append(os.Environ(),
-		"AO_REVIEW_RUN_ID="+run.ID,
-		"AO_REVIEW_PR_URL="+run.PRURL,
-		"AO_REVIEW_BASE_SHA="+run.EvidencePlan.BaseSHA,
-		"AO_REVIEW_TARGET_SHA="+run.TargetSHA,
-		"AO_REVIEW_PLAN_DIGEST="+run.StrictPlanDigest,
-		"AO_REVIEW_POLICY_DIGEST="+policyDigest,
-		"AO_REVIEW_EVIDENCE_ID="+run.EvidencePlan.EvidenceID,
-		"AO_REVIEW_SNAPSHOT_DIR="+snapshotCopy,
-		"AO_REVIEW_PATCH_PATH="+view.PatchPath,
-		"AO_REVIEW_REQUIRED_COVERAGE="+strings.Join(run.AssessmentAuthority.RequiredCoverage, ","),
-	)
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("snapshot verifier command failed: %w (%s)", err, strings.TrimSpace(stderr.String()))
-	}
-
-	raw := bytes.TrimSpace(stdout.Bytes())
-	if len(raw) == 0 {
-		return errors.New("snapshot verifier produced empty output")
-	}
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.DisallowUnknownFields()
-	var out verifierOutput
-	if err := dec.Decode(&out); err != nil {
-		return fmt.Errorf("decode snapshot verifier output: %w", err)
-	}
-	if err := dec.Decode(new(any)); err != io.EOF {
-		return errors.New("decode snapshot verifier output: trailing data")
-	}
-	if len(out.CoverageUnitIDs) == 0 {
-		return errors.New("snapshot verifier output omitted coverageUnitIds")
-	}
-
-	recs, err := s.buildCoverageReceipts(run, policyDigest, cp, out.CoverageUnitIDs, false, SourceSnapshotVerifier)
-	if err != nil {
-		return err
-	}
-	for i, item := range out.Findings {
-		if len(item.Spans) == 0 {
-			return fmt.Errorf("verifier finding[%d] requires at least one pinned source span", i)
-		}
-		for _, span := range item.Spans {
-			if span.Kind != reviewcontract.EvidenceSourceSpan || !reviewcore.VerifyPinnedSpan(view.WorkspacePath, run.TargetSHA, span) {
-				return fmt.Errorf("verifier finding span %q failed snapshot verification", span.ID)
-			}
-		}
-		encodedFinding, err := json.Marshal(item.Finding)
-		if err != nil {
-			return err
-		}
-		findingDigest := reviewcontract.TextDigest(string(encodedFinding))
-		payload := ReceiptPayload{
-			Version:        Version,
-			ProducerID:     cp.cfg.ID,
-			ProducerKind:   cp.cfg.Kind,
-			RunID:          run.ID,
-			PRURL:          run.PRURL,
-			BaseSHA:        run.EvidencePlan.BaseSHA,
-			TargetSHA:      run.TargetSHA,
-			PlanDigest:     run.StrictPlanDigest,
-			PolicyDigest:   policyDigest,
-			EvidencePlanID: run.EvidencePlan.EvidenceID,
-			SubjectSHA256:  findingDigest,
-			FindingDigest:  findingDigest,
-			VerifiedSpans:  item.Spans,
-			IssuedAt:       s.now().UTC(),
-		}
-		rec, err := s.signDaemonReceipt(run, payload, SourceSnapshotVerifier)
-		if err != nil {
-			return err
-		}
-		recs = append(recs, rec)
-	}
-	return translateStoreErr(s.store.RecordTrustedReviewReceipts(ctx, recs))
+// produceSnapshotVerifier is unsupported: it ran an external command against a
+// materialized copy of the source tree, and review inputs are no longer
+// materialized. The producer is held (no receipt) rather than regenerating a
+// snapshot; see docs/review-evidence-migration.md.
+func (s *Service) produceSnapshotVerifier(_ context.Context, run domain.ReviewRun, _ string, _ configuredProducer) error {
+	return fmt.Errorf("snapshot_verifier is unsupported for run %s: review inputs are read from Git objects and never materialized", run.ID)
 }
 
 func (s *Service) buildCoverageReceipts(run domain.ReviewRun, policyDigest string, cp configuredProducer, candidateUnits []string, filterToAllowed bool, sourceKind string) ([]RecordedReceipt, error) {
@@ -867,54 +777,6 @@ func sameCanonicalPR(left, right string) bool {
 	l, errL := domain.ParseChangeRequestURL(left)
 	r, errR := domain.ParseChangeRequestURL(right)
 	return errL == nil && errR == nil && l.Key() == r.Key()
-}
-
-func copyDirWritable(src, dst string) error {
-	if err := os.MkdirAll(dst, 0o750); err != nil {
-		return err
-	}
-	srcRoot, err := os.OpenRoot(src)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = srcRoot.Close() }()
-	dstRoot, err := os.OpenRoot(dst)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = dstRoot.Close() }()
-
-	srcFS := srcRoot.FS()
-	return fs.WalkDir(srcFS, ".", func(rel string, d fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
-		}
-		if rel == "." || d.Type()&os.ModeSymlink != 0 {
-			return nil
-		}
-		if d.IsDir() {
-			return dstRoot.MkdirAll(rel, 0o750)
-		}
-		in, err := srcRoot.Open(rel)
-		if err != nil {
-			return err
-		}
-		defer func() { _ = in.Close() }()
-		if parent := filepath.Dir(rel); parent != "." {
-			if err := dstRoot.MkdirAll(parent, 0o750); err != nil {
-				return err
-			}
-		}
-		out, err := dstRoot.OpenFile(rel, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
-		if err != nil {
-			return err
-		}
-		if _, err := io.Copy(out, in); err != nil {
-			_ = out.Close()
-			return err
-		}
-		return out.Close()
-	})
 }
 
 func nonNilSlice(in []string) []string {

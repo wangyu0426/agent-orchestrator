@@ -810,7 +810,7 @@ func (strictControllerEvidence) Capture(context.Context, reviewcore.EvidenceRequ
 }
 
 func (strictControllerEvidence) Resolve(context.Context, domain.ReviewEvidencePlan) (reviewcore.EvidenceView, error) {
-	return reviewcore.EvidenceView{WorkspacePath: "/ao/pinned-review/snapshot", PatchPath: "/ao/pinned-review/patch.diff"}, nil
+	return reviewcore.EvidenceView{}, nil
 }
 
 type strictControllerNativeReviewer struct{ validations, submissions int }
