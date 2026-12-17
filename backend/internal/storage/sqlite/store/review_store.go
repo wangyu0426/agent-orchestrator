@@ -989,6 +989,14 @@ func (s *Store) CommitNativeReviewVerdict(ctx context.Context, run domain.Review
 		}
 		updated = true
 		stored.Status, stored.Verdict = domain.ReviewRunComplete, run.Verdict
+		if stored.ReviewPlan != nil && stored.ReviewPlan.Native != nil {
+			// Ordinary native coverage is the reviewer's own declaration; it is
+			// recorded atomically with the verdict so a baseline never exists
+			// without an authorized, committed result.
+			if err := persistReviewPlanOutcomeTx(ctx, tx, stored, domain.ReviewPlanCoverageRecorded); err != nil {
+				return err
+			}
+		}
 		return recordAutomaticReviewVerdictTx(ctx, tx, stored, domain.ReviewRunComplete, run.Verdict)
 	})
 	return updated, err

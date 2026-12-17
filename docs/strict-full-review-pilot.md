@@ -4,6 +4,8 @@ Operator guide for configuring, verifying, adjudicating holds on, stopping, and 
 
 ## Release boundary and current limits
 
+Ordinary native review can use incremental scope without any of this strict machinery; see [native-incremental-review.md](native-incremental-review.md). That switch is independent and does not alter strict behavior.
+
 - **Default-off**: `AO_STRICT_FULL_REVIEW_ENABLED` and `AO_STRICT_FULL_REVIEW_INCREMENTAL_ENABLED` default to `off`; `AO_STRICT_FULL_REVIEW_COHORT` and `AO_STRICT_REVIEW_RECEIPT_*` default to empty. Incremental selection is effective only when the strict pilot is enabled, the profile is `structural_only`, the PR belongs to the bounded cohort, and required trusted receipts are ready.
 - **No silent legacy fallback**: Enrolled PRs (and PRs with prior strict continuity or active holds) fail closed on missing/revoked owner authority, missing native GitHub App transport, unready configured receipt dependencies, unsupported reviewer harness/transport, stale head/policy, or manual/agent bypass triggers.
 - **Authenticated trusted receipts (`#248`)**: When configured, the production daemon (`startSession`) wires `reviewreceipt.Service` (Ed25519 daemon signing key under `$AO_DATA_DIR/strict-receipt-key.json` + configured external Ed25519 public keys, `github_checks` via live SCM observation, and `snapshot_verifier` over an isolated temporary copy of the immutable snapshot). Missing, forged, stale, mismatched, or partial evidence withholds passing receipts and fails closed into a durable hold (`trusted_receipt_unavailable` / `trusted_receipt_unverified`). When unconfigured (`len(Producers) == 0`), `trustedReceiptReady` remains `false` and strict submissions hold with zero external side effects.

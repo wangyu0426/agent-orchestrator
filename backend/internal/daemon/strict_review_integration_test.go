@@ -1198,6 +1198,7 @@ func startRealProductionStrictHarness(
 	receiptsCfg config.StrictReviewReceiptConfig,
 	ghFake *strictFakeGitHubServer,
 	store *sqlite.Store,
+	cfgOpts ...func(*config.Config),
 ) (
 	*sqlite.Store,
 	*reviewsvc.Service,
@@ -1228,6 +1229,9 @@ func startRealProductionStrictHarness(
 		Agent:                string(domain.HarnessCodex),
 		StrictFullReview:     strictCfg,
 		StrictReviewReceipts: receiptsCfg,
+	}
+	for _, opt := range cfgOpts {
+		opt(&cfg)
 	}
 	t.Cleanup(func() {
 		_ = filepath.Walk(filepath.Join(dataDir, "review-evidence"), func(p string, info os.FileInfo, _ error) error {

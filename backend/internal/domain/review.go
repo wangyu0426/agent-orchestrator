@@ -159,7 +159,11 @@ const (
 	// ReviewPlanCoverageDeclared means all required coverage was structurally
 	// accepted from reviewer declarations, while only pinned deterministic
 	// receipt units were independently verified.
-	ReviewPlanCoverageDeclared    ReviewPlanCoverageOutcome = "declared"
+	ReviewPlanCoverageDeclared ReviewPlanCoverageOutcome = "declared"
+	// ReviewPlanCoverageRecorded marks an ordinary native review whose result
+	// was recorded through authorized daemon submission. The coverage is the
+	// reviewer's own declaration; nothing is independently verified.
+	ReviewPlanCoverageRecorded    ReviewPlanCoverageOutcome = "recorded"
 	ReviewPlanCoverageHeld        ReviewPlanCoverageOutcome = "held"
 	ReviewPlanCoverageUnqualified ReviewPlanCoverageOutcome = "unqualified"
 	ReviewPlanCoverageFailed      ReviewPlanCoverageOutcome = "failed"
@@ -176,15 +180,54 @@ type ReviewPlan struct {
 	BaselineRunID                string                              `json:"baselineRunId,omitempty"`
 	BaselineSHA                  string                              `json:"baselineSha,omitempty"`
 	BaselineQualificationProfile reviewcontract.QualificationProfile `json:"baselineQualificationProfile,omitempty" enum:"receipt_qualified,structural_only"`
-	BaselineCoverageOutcome      ReviewPlanCoverageOutcome           `json:"baselineCoverageOutcome,omitempty" enum:"complete,declared"`
+	BaselineCoverageOutcome      ReviewPlanCoverageOutcome           `json:"baselineCoverageOutcome,omitempty" enum:"complete,declared,recorded"`
 	BaseSHA                      string                              `json:"baseSha"`
 	MergeBaseSHA                 string                              `json:"mergeBaseSha"`
 	TargetSHA                    string                              `json:"targetSha"`
 	PolicyHash                   string                              `json:"policyHash,omitempty"`
 	FallbackReason               string                              `json:"fallbackReason,omitempty"`
-	CoverageOutcome              ReviewPlanCoverageOutcome           `json:"coverageOutcome" enum:"pending,complete,declared,held,unqualified,failed,cancelled"`
+	CoverageOutcome              ReviewPlanCoverageOutcome           `json:"coverageOutcome" enum:"pending,complete,declared,recorded,held,unqualified,failed,cancelled"`
 	QualificationProfile         reviewcontract.QualificationProfile `json:"qualificationProfile,omitempty" enum:"receipt_qualified,structural_only"`
 	Impact                       *ReviewImpactPlan                   `json:"impact,omitempty"`
+	// Native is set only for ordinary native (non-strict) scope plans. Strict
+	// plans never carry it and strict qualification never reads it.
+	Native *NativeReviewPlan `json:"native,omitempty"`
+}
+
+// NativeReviewProvenanceReviewerDeclared labels native baselines: the verdict
+// and findings are the reviewer's declaration, recorded through an authorized,
+// exact-head-bound daemon submission, and never independently verified.
+const NativeReviewProvenanceReviewerDeclared = "reviewer_declared"
+
+// MaxNativeIncrementalChain bounds consecutive incremental native runs before
+// a full review is required again.
+const MaxNativeIncrementalChain = 5
+
+// MaxNativeCarriedFindings bounds the obligations carried into one native run.
+const MaxNativeCarriedFindings = 50
+
+// NativeReviewPlan records the server-observed continuity of an ordinary
+// native review: how the baseline was established and which prior findings are
+// still outstanding. Carried findings are cleared only by an explicit approved
+// verdict on a later recorded run, never by omission or a closed thread.
+type NativeReviewPlan struct {
+	Version         int                    `json:"version"`
+	Provenance      string                 `json:"provenance"`
+	ChainDepth      int                    `json:"chainDepth"`
+	BaselineVerdict ReviewVerdict          `json:"baselineVerdict,omitempty"`
+	Carried         []NativeCarriedFinding `json:"carried"`
+}
+
+// NativeCarriedFinding is one outstanding inline finding from a recorded
+// changes-requested native review.
+type NativeCarriedFinding struct {
+	ID      string `json:"id"`
+	RunID   string `json:"runId"`
+	HeadSHA string `json:"headSha"`
+	Path    string `json:"path"`
+	Line    int    `json:"line"`
+	Side    string `json:"side"`
+	Body    string `json:"body"`
 }
 
 // ReviewRunDiagnostics is a bounded, read-only summary derived from one
@@ -203,12 +246,12 @@ type ReviewRunDiagnostics struct {
 	BaselineRunID                  string                              `json:"baselineRunId,omitempty"`
 	BaselineSHA                    string                              `json:"baselineSha,omitempty"`
 	BaselineQualificationProfile   reviewcontract.QualificationProfile `json:"baselineQualificationProfile,omitempty" enum:"receipt_qualified,structural_only"`
-	BaselineCoverageOutcome        ReviewPlanCoverageOutcome           `json:"baselineCoverageOutcome,omitempty" enum:"complete,declared"`
+	BaselineCoverageOutcome        ReviewPlanCoverageOutcome           `json:"baselineCoverageOutcome,omitempty" enum:"complete,declared,recorded"`
 	BaseSHA                        string                              `json:"baseSha,omitempty"`
 	MergeBaseSHA                   string                              `json:"mergeBaseSha,omitempty"`
 	ReviewedHeadSHA                string                              `json:"reviewedHeadSha"`
 	Mode                           ReviewPlanMode                      `json:"mode,omitempty" enum:"full,incremental,full_fallback"`
-	CoverageOutcome                ReviewPlanCoverageOutcome           `json:"coverageOutcome,omitempty" enum:"pending,complete,declared,held,unqualified,failed,cancelled"`
+	CoverageOutcome                ReviewPlanCoverageOutcome           `json:"coverageOutcome,omitempty" enum:"pending,complete,declared,recorded,held,unqualified,failed,cancelled"`
 	QualificationProfile           reviewcontract.QualificationProfile `json:"qualificationProfile,omitempty" enum:"receipt_qualified,structural_only"`
 	CoverageEvidenceState          string                              `json:"coverageEvidenceState" enum:"recorded,missing,unreadable,oversized"`
 	DeclaredCoverage               []string                            `json:"declaredCoverage"`

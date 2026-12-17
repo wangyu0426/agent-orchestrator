@@ -159,3 +159,26 @@ func TestStrictReviewReceiptsConfigParsesAndRejectsInvalid(t *testing.T) {
 		})
 	}
 }
+
+func TestNativeIncrementalReviewConfigIsIndependentAndDefaultsOff(t *testing.T) {
+	t.Setenv("AO_DATA_DIR", t.TempDir())
+	t.Setenv(NativeIncrementalReviewEnv, "")
+	t.Setenv(StrictFullReviewEnabledEnv, "")
+	t.Setenv(StrictFullReviewCohortEnv, "")
+	t.Setenv(StrictFullReviewQualificationProfileEnv, "")
+	t.Setenv(StrictFullReviewIncrementalEnv, "")
+	t.Setenv(StrictReviewReceiptConfigPathEnv, "")
+	cfg, err := Load()
+	if err != nil || cfg.NativeIncrementalReview {
+		t.Fatalf("default = (%v, %v), want off", cfg.NativeIncrementalReview, err)
+	}
+	t.Setenv(NativeIncrementalReviewEnv, "on")
+	cfg, err = Load()
+	if err != nil || !cfg.NativeIncrementalReview || cfg.StrictFullReview.Enabled || cfg.StrictFullReview.IncrementalEnabled {
+		t.Fatalf("on = (%+v, %v), want native on and strict untouched", cfg.NativeIncrementalReview, err)
+	}
+	t.Setenv(NativeIncrementalReviewEnv, "maybe")
+	if _, err := Load(); err == nil {
+		t.Fatal("invalid toggle was accepted")
+	}
+}

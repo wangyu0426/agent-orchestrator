@@ -23049,6 +23049,51 @@ components:
       - turnId
       - deliveredWithTurnId
       type: object
+    DomainNativeCarriedFinding:
+      properties:
+        body:
+          type: string
+        headSha:
+          type: string
+        id:
+          type: string
+        line:
+          type: integer
+        path:
+          type: string
+        runId:
+          type: string
+        side:
+          type: string
+      required:
+      - id
+      - runId
+      - headSha
+      - path
+      - line
+      - side
+      - body
+      type: object
+    DomainNativeReviewPlan:
+      properties:
+        baselineVerdict:
+          type: string
+        carried:
+          items:
+            $ref: '#/components/schemas/DomainNativeCarriedFinding'
+          type: array
+        chainDepth:
+          type: integer
+        provenance:
+          type: string
+        version:
+          type: integer
+      required:
+      - version
+      - provenance
+      - chainDepth
+      - carried
+      type: object
     DomainReviewerConfig:
       properties:
         agentConfig:
@@ -26868,6 +26913,7 @@ components:
           enum:
           - complete
           - declared
+          - recorded
           type: string
         baselineQualificationProfile:
           enum:
@@ -26883,6 +26929,7 @@ components:
           - pending
           - complete
           - declared
+          - recorded
           - held
           - unqualified
           - failed
@@ -26900,6 +26947,8 @@ components:
           - incremental
           - full_fallback
           type: string
+        native:
+          $ref: '#/components/schemas/DomainNativeReviewPlan'
         policyHash:
           type: string
         qualificationProfile:
@@ -27254,6 +27303,7 @@ components:
           enum:
           - complete
           - declared
+          - recorded
           type: string
         baselineQualificationProfile:
           enum:
@@ -27278,6 +27328,7 @@ components:
           - pending
           - complete
           - declared
+          - recorded
           - held
           - unqualified
           - failed

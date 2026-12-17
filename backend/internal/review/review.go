@@ -226,6 +226,10 @@ type Deps struct {
 	// AllowIncrementalReviewSelection is the owner-configured capability fence
 	// for incremental selection within the structural-only strict cohort.
 	AllowIncrementalReviewSelection bool
+	// NativeIncrementalReview opts ordinary native reviews into incremental
+	// scope. It needs daemon-owned native submission and is independent of
+	// strict enrollment, qualification profiles, and CI state.
+	NativeIncrementalReview bool
 
 	// Clock and NewID are injectable for deterministic tests.
 	Clock func() time.Time
@@ -251,6 +255,7 @@ type Engine struct {
 	strictInspector        StrictReviewInspector
 	strictReceiptProducer  StrictReceiptProducer
 	allowIncrementalReview bool
+	nativeIncremental      bool
 
 	chatRecoveryDone <-chan struct{}
 
@@ -292,6 +297,7 @@ func New(d Deps) *Engine {
 		strictInspector:        d.StrictReviewInspector,
 		strictReceiptProducer:  d.StrictReceiptProducer,
 		allowIncrementalReview: d.AllowIncrementalReviewSelection,
+		nativeIncremental:      d.NativeIncrementalReview,
 	}
 }
 
@@ -919,6 +925,14 @@ func (e *Engine) TriggerWithOptions(ctx stdctx.Context, workerID domain.SessionI
 			if bypassErr := e.ensureNoStrictLegacyBypass(ctx, worker.ProjectID, run.PRURL, runs); bypassErr != nil {
 				failErr := e.failRunningRestoredRuns(ctx, append(append([]domain.ReviewRun{}, restarted...), created...), bypassErr.Error())
 				return TriggerResult{}, errors.Join(bypassErr, failErr)
+			}
+		}
+		if run.ReviewPlan == nil && run.AssessmentAuthority == nil && e.nativeIncremental && e.nativeReviewSubmission && e.evidence != nil {
+			// Every strict, hold, and continuity refusal above has already run, so
+			// this run is an ordinary native review.
+			if planErr := e.planNativeReview(ctx, worker.Metadata.WorkspacePath, &run, runs, opts.ForceFullReview); planErr != nil {
+				failErr := e.failRunningRestoredRuns(ctx, append(append([]domain.ReviewRun{}, restarted...), created...), planErr.Error())
+				return TriggerResult{}, errors.Join(planErr, failErr)
 			}
 		}
 		var insertErr error
