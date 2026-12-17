@@ -7,7 +7,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"go/ast"
 	"go/format"
 	"go/parser"
@@ -98,10 +97,6 @@ func parseImpactTree(files map[string][]byte) (*impactTree, string) {
 	return tree, ""
 }
 
-var (
-	errImpactTreeOverflow = errors.New("impact tree bound exceeded")
-	errImpactStaleMapping = errors.New("impact source mapping is stale")
-)
 
 // selectImpactScope computes a conservative, deterministic source set from
 // pinned target trees. Unsupported or ambiguous reach returns a fallback
