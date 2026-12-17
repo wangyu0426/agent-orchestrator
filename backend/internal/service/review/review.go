@@ -1531,6 +1531,15 @@ func (s *Service) verifyReviewEvidence(ctx context.Context, run domain.ReviewRun
 	if s.evidence == nil {
 		return errors.New("review evidence verifier is unavailable")
 	}
+	// Verification needs the pinned Git identity, not a rebuilt source tree.
+	if pinned, ok := s.evidence.(interface {
+		ResolvePinned(context.Context, domain.ReviewEvidencePlan) (reviewcore.EvidenceView, error)
+	}); ok {
+		if _, err := pinned.ResolvePinned(ctx, *plan); err != nil {
+			return fmt.Errorf("review evidence is unavailable or changed: %w", err)
+		}
+		return nil
+	}
 	if _, err := s.evidence.Resolve(ctx, *plan); err != nil {
 		return fmt.Errorf("review evidence is unavailable or changed: %w", err)
 	}

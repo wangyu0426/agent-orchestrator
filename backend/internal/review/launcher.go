@@ -711,7 +711,7 @@ func (l *agentLauncher) terminalReviewEvidence(ctx context.Context, spec LaunchS
 			!task.Evidence.MatchesRun(queuedRun) {
 			return domain.ReviewEvidencePlan{}, "", false, errors.New("review evidence: terminal launch does not match its queued run")
 		}
-		view, err := store.Resolve(ctx, task.Evidence)
+		view, err := resolveEvidenceForPlan(ctx, store, task.Evidence, task.ReviewPlan)
 		if err != nil {
 			return domain.ReviewEvidencePlan{}, "", false, fmt.Errorf("resolve terminal review evidence for run %s: %w", task.RunID, err)
 		}
@@ -752,7 +752,7 @@ func (l *agentLauncher) terminalReviewEvidence(ctx context.Context, spec LaunchS
 		if run.EvidencePlan == nil || !run.EvidencePlan.MatchesRun(run) {
 			return domain.ReviewEvidencePlan{}, "", false, fmt.Errorf("review evidence: running review %s has no matching persisted evidence plan", run.ID)
 		}
-		view, err := store.Resolve(ctx, *run.EvidencePlan)
+		view, err := resolveEvidenceForPlan(ctx, store, *run.EvidencePlan, run.ReviewPlan)
 		if err != nil {
 			return domain.ReviewEvidencePlan{}, "", false, fmt.Errorf("resolve restored review evidence for run %s: %w", run.ID, err)
 		}
@@ -819,7 +819,7 @@ func (l *agentLauncher) terminalReviewEvidencePaths(ctx context.Context, spec La
 		if !item.plan.MatchesRun(item.run) {
 			return nil, fmt.Errorf("review evidence: task %s does not match its persisted evidence plan", item.run.ID)
 		}
-		view, err := store.Resolve(ctx, item.plan)
+		view, err := resolveEvidenceForPlan(ctx, store, item.plan, item.run.ReviewPlan)
 		if err != nil {
 			return nil, fmt.Errorf("resolve reviewer sandbox evidence for run %s: %w", item.run.ID, err)
 		}
@@ -1295,4 +1295,13 @@ func BatchMessageID(batchID string) string {
 		return ""
 	}
 	return "review-batch:" + batchID
+}
+
+// resolveEvidenceForPlan verifies a run's pinned input. An incremental run
+// only ever reads its bounded scope packet, so its full tree is not rebuilt.
+func resolveEvidenceForPlan(ctx context.Context, store *GitReviewEvidenceStore, plan domain.ReviewEvidencePlan, reviewPlan *domain.ReviewPlan) (EvidenceView, error) {
+	if reviewPlan != nil && reviewPlan.Mode == domain.ReviewPlanModeIncremental {
+		return store.ResolvePinned(ctx, plan)
+	}
+	return store.Resolve(ctx, plan)
 }

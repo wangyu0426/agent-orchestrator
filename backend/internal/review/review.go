@@ -167,6 +167,11 @@ type EvidenceView struct {
 	Gitlinks              []domain.ReviewEvidenceGitlink
 }
 
+// pinnedEvidenceResolver verifies exact Git objects without materializing source.
+type pinnedEvidenceResolver interface {
+	ResolvePinned(ctx stdctx.Context, plan domain.ReviewEvidencePlan) (EvidenceView, error)
+}
+
 type reviewImpactPlanner interface {
 	BuildImpactPlan(ctx stdctx.Context, workspaceRoot string, current, baseline domain.ReviewRun, ledger reviewledger.Ledger) (domain.ReviewImpactPlan, string, error)
 }
@@ -2012,7 +2017,14 @@ func (e *Engine) reviewQueue(ctx stdctx.Context, runs []domain.ReviewRun) ([]por
 		if !plan.MatchesRun(run) {
 			return nil, fmt.Errorf("review evidence: run %s does not match its persisted evidence plan", run.ID)
 		}
-		view, err := e.evidence.Resolve(ctx, plan)
+		var view EvidenceView
+		var err error
+		if pinned, ok := e.evidence.(pinnedEvidenceResolver); ok && run.ReviewPlan != nil && run.ReviewPlan.Mode == domain.ReviewPlanModeIncremental {
+			// The reviewer only reads the bounded scope packet resolved below.
+			view, err = pinned.ResolvePinned(ctx, plan)
+		} else {
+			view, err = e.evidence.Resolve(ctx, plan)
+		}
 		if err != nil {
 			return nil, fmt.Errorf("resolve immutable evidence for run %s: %w", run.ID, err)
 		}
