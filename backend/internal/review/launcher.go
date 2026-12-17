@@ -1074,7 +1074,11 @@ func (l *agentLauncher) Bound(ctx context.Context, handleID string, spec LaunchS
 		return false, err
 	}
 	have, ok := l.bindings.Load(handleID)
-	return ok && have.(string) == want, nil
+	if !ok {
+		return false, nil
+	}
+	haveDir, isString := have.(string)
+	return isString && haveDir == want, nil
 }
 
 func (l *agentLauncher) Alive(ctx context.Context, handleID, launchID string) (bool, error) {
