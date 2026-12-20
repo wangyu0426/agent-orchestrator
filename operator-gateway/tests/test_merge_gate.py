@@ -254,7 +254,7 @@ class MergeGateTests(unittest.TestCase):
     def test_audit_has_required_fields_and_never_the_token(self):
         self.post()
         self.post(token="wrong-secret-value")
-        record = self.audit_records()[0]
+        record = next(r for r in self.audit_records() if r["outcome"] == "merged")
         for field in ("ts", "tokenId", "prUrl", "expectedHeadSha", "actualHeadSha", "outcome", "status", "requestId"):
             self.assertIn(field, record)
         self.assertEqual(record["tokenId"], hashlib.sha256(TOKEN.encode()).hexdigest()[:12])
