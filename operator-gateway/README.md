@@ -143,6 +143,12 @@ Content-Type: application/json
   call; the same PR with a different head is 409. This journal is rebuilt from
   the audit log on start. A PR merged outside the gateway gets the daemon's own
   409 `PR_NOT_MERGEABLE`.
+- Audit is durable and fail-closed: an `attempt` record is fsynced before the
+  daemon is called; if it cannot be written the route returns 503 and nothing
+  is merged. If the result record is lost after a merge, the in-memory journal
+  still answers repeats; after a restart the unfinished attempt makes that PR
+  return 409 `outcome_unknown` instead of reaching the daemon, so the client
+  must read back PR state.
 - Merges are serialized by a single lock, so concurrent duplicates cannot both
   reach the daemon.
 - **Ambiguous outcomes (timeout, 502, dropped connection): the client must read

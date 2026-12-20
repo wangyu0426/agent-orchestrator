@@ -113,6 +113,19 @@ class GatewayHandler(BaseHTTPRequestHandler):
                     gate.audit(**audit, actualHeadSha=merged_head, outcome="head_mismatch", status=409)
                     self._send_json(409, {"error": "head_mismatch"})
                 return
+            if gate.in_doubt(pr_url):
+                # A previous attempt has no recorded outcome (e.g. crash or
+                # lost audit write): the PR may already be merged.
+                gate.audit(**audit, actualHeadSha=None, outcome="outcome_unknown", status=409)
+                self._send_json(409, {"error": "outcome_unknown"})
+                return
+            try:
+                # Durable attempt record first: fail closed if it cannot be
+                # persisted, so a merge never happens unaudited.
+                gate.audit(strict=True, **audit, outcome="attempt")
+            except OSError:
+                self._send_json(503, {"error": "audit_unavailable"})
+                return
             conn = http.client.HTTPConnection(
                 self.server.upstream_host,
                 self.server.upstream_port,

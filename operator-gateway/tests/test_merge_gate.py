@@ -186,6 +186,33 @@ class MergeGateTests(unittest.TestCase):
         self.upstream.truncate = False
         self.assertFalse(json.loads(self.post()[1]).get("alreadyMerged", False))
 
+    def test_unwritable_audit_fails_closed_before_any_merge(self):
+        blocker = self.dir / "blocker"
+        blocker.write_text("x")
+        self.gateway.merge_gate.audit_path = blocker / "state" / "merge-audit.jsonl"
+        self.assertEqual(self.post()[0], 503)
+        self.assertEqual(self.merge_calls(), [])
+
+    def test_lost_final_audit_write_is_not_re_merged_after_restart(self):
+        gate = self.gateway.merge_gate
+        real_audit = gate.audit
+
+        def flaky(strict=False, **fields):
+            if fields.get("outcome") == "merged":
+                return False  # simulate failed persistence of the result
+            return real_audit(strict=strict, **fields)
+
+        gate.audit = flaky
+        self.assertEqual(self.post()[0], 200)
+        self.assertEqual(self.post()[0], 200)  # in-memory journal
+        self.assertEqual(len(self.merge_calls()), 1)
+        self.gateway.shutdown()
+        self.gateway.server_close()
+        self.new_gateway()
+        status, body = self.post()
+        self.assertEqual((status, json.loads(body)["error"]), (409, "outcome_unknown"))
+        self.assertEqual(len(self.merge_calls()), 1)
+
     def test_repeat_merge_returns_already_merged_without_second_effect(self):
         self.assertEqual(self.post()[0], 200)
         status, body = self.post()

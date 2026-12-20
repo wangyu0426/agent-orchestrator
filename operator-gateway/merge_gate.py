@@ -116,6 +116,7 @@ class MergeGate:
         self.audit_path = directory / AUDIT_FILE
         self.lock = threading.Lock()
         self._merged: dict[str, str] = {}
+        self._in_doubt: set[str] = set()
         self._load_journal()
 
     def _load_journal(self) -> None:
@@ -123,13 +124,24 @@ class MergeGate:
             lines = self.audit_path.read_text(encoding="utf-8").splitlines()
         except OSError:
             return
+        pending: dict[str, str] = {}  # requestId -> prUrl with no final outcome
         for line in lines:
             try:
                 record = json.loads(line)
             except ValueError:
                 continue
+            request_id = record.get("requestId")
+            if record.get("outcome") == "attempt":
+                pending[request_id] = record.get("prUrl", "")
+                continue
+            pending.pop(request_id, None)
             if record.get("outcome") == "merged" and record.get("prUrl"):
                 self._merged[record["prUrl"]] = record.get("expectedHeadSha", "")
+        # An attempt with no recorded outcome may or may not have merged.
+        self._in_doubt = {url for url in pending.values() if url}
+
+    def in_doubt(self, pr_url: str) -> bool:
+        return pr_url in self._in_doubt and pr_url not in self._merged
 
     def merged_head(self, pr_url: str) -> str | None:
         return self._merged.get(pr_url)
@@ -137,8 +149,12 @@ class MergeGate:
     def record_merged(self, pr_url: str, head: str) -> None:
         self._merged[pr_url] = head
 
-    def audit(self, **fields) -> None:
-        """Append one audit record. Never receives the token or Authorization."""
+    def audit(self, strict: bool = False, **fields) -> bool:
+        """Append one durable audit record; never receives token/Authorization.
+
+        Returns False when the record could not be persisted. With ``strict``
+        the failure is raised so the caller can fail closed.
+        """
         record = {"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), **fields}
         line = json.dumps(record, sort_keys=True)
         print(line, file=sys.stderr, flush=True)
@@ -147,8 +163,14 @@ class MergeGate:
             fd = os.open(self.audit_path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
             with os.fdopen(fd, "a", encoding="utf-8") as handle:
                 handle.write(line + "\n")
-        except OSError:
-            pass
+                handle.flush()
+                os.fsync(handle.fileno())
+        except OSError as exc:
+            print(f"audit write failed: {type(exc).__name__}", file=sys.stderr, flush=True)
+            if strict:
+                raise
+            return False
+        return True
 
     @staticmethod
     def new_request_id() -> str:
