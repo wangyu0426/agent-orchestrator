@@ -30,6 +30,7 @@ class Upstream(ThreadingHTTPServer):
         self.calls = []
         self.status = 200
         self.truncate = False
+        self.truncate_declared = 0
         self.reply = b'{"ok":true,"prNumber":12,"method":"squash","state":"merged"}'
         super().__init__(("127.0.0.1", 0), UpstreamHandler)
 
@@ -42,7 +43,7 @@ class UpstreamHandler(BaseHTTPRequestHandler):
         data = self.server.reply if self.command == "POST" else b"{}"
         if self.server.truncate and self.command == "POST":
             self.send_response(200)
-            self.send_header("Content-Length", str(len(data) + 50))
+            self.send_header("Content-Length", str(self.server.truncate_declared or len(data) + 50))
             self.end_headers()
             self.wfile.write(data)
             self.close_connection = True
@@ -212,6 +213,12 @@ class MergeGateTests(unittest.TestCase):
         status, body = self.post()
         self.assertEqual((status, json.loads(body)["error"]), (409, "outcome_unknown"))
         self.assertEqual(len(self.merge_calls()), 1)
+
+    def test_truncated_response_declaring_more_than_the_cap_is_502(self):
+        self.upstream.truncate = True
+        self.upstream.truncate_declared = 9 * 1024 * 1024
+        self.assertEqual(self.post()[0], 502)
+        self.assertEqual(self.audit_records()[-1]["outcome"], "upstream_error")
 
     def test_repeat_merge_returns_already_merged_without_second_effect(self):
         self.assertEqual(self.post()[0], 200)

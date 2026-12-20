@@ -36,10 +36,12 @@ def _read_complete(response: http.client.HTTPResponse) -> bytes:
     early, so compare against Content-Length and raise IncompleteRead.
     """
     data = response.read(MAX_RESPONSE_BYTES + 1)
+    if len(data) > MAX_RESPONSE_BYTES:
+        return data  # over the cap; callers reject it
     declared = response.getheader("Content-Length")
     if declared is not None and declared.isdigit():
         expected = int(declared)
-        if expected <= MAX_RESPONSE_BYTES and len(data) < expected:
+        if len(data) < expected:
             raise http.client.IncompleteRead(data, expected - len(data))
     return data
 
