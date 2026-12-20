@@ -1,4 +1,4 @@
-# AO read-only operator gateway
+# AO operator gateway (read-only plus one merge route)
 
 This is the repository-managed source for the small Python gateway used by the
 operator-facing Muse integration. It stays a separate process and preserves
@@ -11,7 +11,7 @@ Muse client → operator-managed Tailscale HTTPS :8443
 ```
 
 The gateway does not configure Tailscale, change its HTTPS exposure or
-authentication, manage the AO daemon, or expose daemon write routes. The
+authentication, manage the AO daemon, or expose daemon write routes other than the single merge route below. The
 operator owns production installation and the tailnet. The daemon owns API
 semantics and project/session state. Muse is a client of the gateway; it does
 not decide which AO routes the gateway forwards.
@@ -109,6 +109,123 @@ The authored persistent unit uses `Restart=on-failure`; the observed transient
 unit used `Restart=no`. Restarting this gateway affects only gateway requests;
 the AO daemon and running agents remain separate processes. The unit binds no
 network socket itself, and the Python server still binds only loopback.
+
+## Trusted merge write path (issue #284)
+
+Exactly one write route is exposed: `POST /api/v1/prs/{n}/merge`. It is an
+execution path for an owner-approved merge, not auto-merge and not eligibility
+policy. Every other POST (comments, dispatch, resolve-comments, state, stack
+merge, session control) still returns 501 and is never forwarded, with or
+without a valid token. Read routes and the allowlist are unchanged. The gateway
+adds authentication, validation, audit, idempotency, and a kill switch; the
+daemon keeps its merge semantics (squash, expected-head guard, readiness).
+
+### Request contract
+
+```http
+POST /api/v1/prs/12/merge
+Authorization: Bearer <token>
+Content-Type: application/json
+
+{"prUrl":"https://github.com/<owner>/<repo>/pull/12","expectedHeadSha":"<40-hex>"}
+```
+
+- The body must have exactly `prUrl` and `expectedHeadSha`; unknown fields
+  (`method`, `allowNoChecks`, ...) are rejected with 400, as are non-JSON bodies,
+  bodies over 4 KiB, a non-strict `prUrl`, a non-40-hex SHA, or a PR number in
+  the URL that differs from the path. The validated bytes are forwarded as-is.
+- Missing or wrong token: 401 `{"error":"unauthorized"}`, identical for every
+  cause. Kill switch off or config missing/invalid: 403. The daemon is not called.
+- Head mismatch: the daemon refuses with 409 `PR_HEAD_CHANGED`; the gateway
+  passes it through and nothing is merged.
+- Repeat of a merge the gateway already performed for the same PR and head:
+  200 `{"ok":true,"alreadyMerged":true,"state":"merged",...}` with no daemon
+  call; the same PR with a different head is 409. This journal is rebuilt from
+  the audit log on start. A PR merged outside the gateway gets the daemon's own
+  409 `PR_NOT_MERGEABLE`.
+- Merges are serialized by a single lock, so concurrent duplicates cannot both
+  reach the daemon.
+- **Ambiguous outcomes (timeout, 502, dropped connection): the client must read
+  back authoritative PR state (e.g. `GET /api/v1/sessions/{id}/pr`) before any
+  retry. Never blind-retry.**
+
+### Token, hash-only storage, and config
+
+Configuration is `~/.config/ao-operator-gateway/merge.json` (override with
+`AO_GATEWAY_MERGE_CONFIG`), re-read on every request:
+
+```json
+{"enabled": true, "tokenSha256": "<64 lowercase hex>"}
+```
+
+Only the SHA-256 of the token is stored; comparison is constant time
+(`hmac.compare_digest`). Generate the token on the gateway host so only the
+hash is ever written; it is printed once and never stored:
+
+```bash
+umask 077; mkdir -p ~/.config/ao-operator-gateway
+python3 - <<'PY'
+import hashlib, json, secrets, os
+t = secrets.token_urlsafe(32)          # 256 bits
+print("TOKEN (shown once, give to owner):", t)
+p = os.path.expanduser("~/.config/ao-operator-gateway/merge.json")
+json.dump({"enabled": True, "tokenSha256": hashlib.sha256(t.encode()).hexdigest()}, open(p, "w"))
+PY
+```
+
+The owner enters the token into Muse's Secure Vault as a custom connector with
+`bearer_header` placement; the operator never sees it, and it must not appear
+in chat, the repo, helper code, command arguments, or logs. A missing,
+unreadable, or malformed config disables the route (fail closed).
+
+### Rotation, revocation, kill switch
+
+- **Rotate:** generate a new token and replace `tokenSha256` (as above); the old
+  token is invalid on the next request, no restart. The owner re-enters the new
+  token in Secure Vault; verify the old token now returns 401.
+- **Revoke:** set `"enabled": false` or delete the file.
+- **Kill switch:** `"enabled": false` returns 403 on the merge route only; read
+  routes are unaffected. Takes effect immediately.
+
+### Trusted HTTPS requirement
+
+Muse only injects the credential over `https://` to the registered host with a
+publicly trusted certificate. The self-signed certificate (read path uses
+`curl -k`) is not sufficient. Serve the merge route over HTTPS on
+`yuworker.tail339dd0.ts.net` (existing or dedicated port) with a publicly trusted
+certificate, e.g. `tailscale serve` with a Tailscale-issued cert. Do not use
+plain HTTP or a self-signed cert for this route. The operator owns this tailnet
+configuration; the gateway does not change it.
+
+### Audit
+
+Each attempt appends one JSON line to
+`~/.local/state/ao-operator-gateway/merge-audit.jsonl` (`AO_GATEWAY_STATE_DIR`;
+the unit's `StateDirectory=` makes it writable) and to stderr/journald, with
+`ts`, `requestId`, `tokenId` (first 12 hex of the token's SHA-256; null when
+unauthenticated), `prNumber`, `prUrl`, `expectedHeadSha`, `actualHeadSha`,
+`outcome`, `status`, and `reason` when rejected. `actualHeadSha` is the merged
+head on success/already-merged and null otherwise, because the daemon does not
+report the observed head on refusal. The token and `Authorization` header are
+never logged; the standard access log records only the request line.
+
+### Post-deploy verification
+
+```bash
+export GATEWAY_HTTPS_URL='https://yuworker.tail339dd0.ts.net:<port>'
+body='{"prUrl":"https://github.com/<owner>/<repo>/pull/<n>","expectedHeadSha":"<40-hex>"}'
+# 1. No credential: expect 401 (403 if the kill switch is on).
+curl -s -o /dev/null -w '%{http_code}\n' -X POST -d "$body" "$GATEWAY_HTTPS_URL/api/v1/prs/<n>/merge"
+# 2. Trusted certificate (no -k) succeeds on a read route.
+curl -s -o /dev/null -w '%{http_code}\n' "$GATEWAY_HTTPS_URL/healthz"
+# 3. Other POST routes denied: expect 501.
+curl -s -o /dev/null -w '%{http_code}\n' -X POST "$GATEWAY_HTTPS_URL/api/v1/prs/<n>/comments"
+```
+
+Then, via Muse (the token stays in Secure Vault): a request with a deliberately
+wrong `expectedHeadSha` must return 409 without merging; finally execute one
+owner-approved merge end to end and confirm AO shows the PR merged and the audit
+log has the record. After rotation, confirm the old token returns 401.
 
 ## Tests and route approval
 

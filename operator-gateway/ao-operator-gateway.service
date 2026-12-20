@@ -1,5 +1,5 @@
 [Unit]
-Description=AO read-only operator gateway
+Description=AO operator gateway (read-only plus one merge route)
 After=network.target
 
 [Service]
@@ -14,6 +14,8 @@ PrivateTmp=yes
 ProtectSystem=strict
 ProtectHome=read-only
 RestrictAddressFamilies=AF_INET
+StateDirectory=ao-operator-gateway
+StateDirectoryMode=0700
 TimeoutStopSec=5s
 
 [Install]

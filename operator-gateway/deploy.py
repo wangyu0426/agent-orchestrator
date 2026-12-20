@@ -24,6 +24,7 @@ RELEASE_FILES = {
     "VERSION",
     "gateway.py",
     "policy.py",
+    "merge_gate.py",
     "allowlist.json",
     UNIT_FILE,
     "README.md",
@@ -49,6 +50,7 @@ def validate_release_files(files: dict[str, bytes]) -> str:
             raise ValueError("version is not semantic x.y.z")
         compile(files["gateway.py"].decode("utf-8"), "gateway.py", "exec")
         compile(files["policy.py"].decode("utf-8"), "policy.py", "exec")
+        compile(files["merge_gate.py"].decode("utf-8"), "merge_gate.py", "exec")
         policy = json.loads(files["allowlist.json"].decode("utf-8"))
         if policy.get("version") != 1:
             raise ValueError("unsupported route-policy version")

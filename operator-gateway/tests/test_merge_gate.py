@@ -1,0 +1,223 @@
+import hashlib
+import http.client
+import io
+import json
+import sys
+import tempfile
+import threading
+import unittest
+from contextlib import redirect_stderr
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+
+COMPONENT_DIR = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(COMPONENT_DIR))
+
+from gateway import GatewayServer  # noqa: E402
+from merge_gate import MergeConfig, MergeGate  # noqa: E402
+
+TOKEN = "t" * 43  # stand-in for a 256-bit urlsafe token
+SHA = "a" * 40
+URL = "https://github.com/owner/repo/pull/12"
+PATH = "/api/v1/prs/12/merge"
+
+
+class Upstream(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def __init__(self):
+        self.calls = []
+        self.status = 200
+        self.reply = b'{"ok":true,"prNumber":12,"method":"squash","state":"merged"}'
+        super().__init__(("127.0.0.1", 0), UpstreamHandler)
+
+
+class UpstreamHandler(BaseHTTPRequestHandler):
+    def _reply(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        body = self.rfile.read(length)
+        self.server.calls.append((self.command, self.path, body, dict(self.headers)))
+        data = self.server.reply if self.command == "POST" else b"{}"
+        status = self.server.status if self.command == "POST" else 200
+        self.send_response(status)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    do_GET = do_POST = _reply
+
+    def log_message(self, *_):
+        return
+
+
+class MergeGateTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        self.config_path = self.dir / "merge.json"
+        self.write_config(enabled=True)
+        self.upstream = Upstream()
+        threading.Thread(target=self.upstream.serve_forever, daemon=True).start()
+        self.new_gateway()
+
+    def new_gateway(self):
+        gate = MergeGate(MergeConfig(str(self.config_path)), str(self.dir / "state"))
+        self.gateway = GatewayServer(
+            ("127.0.0.1", 0),
+            upstream_host="127.0.0.1",
+            upstream_port=self.upstream.server_address[1],
+            upstream_timeout_seconds=1,
+            merge_gate=gate,
+        )
+        threading.Thread(target=self.gateway.serve_forever, daemon=True).start()
+
+    def tearDown(self):
+        for server in (self.gateway, self.upstream):
+            server.shutdown()
+            server.server_close()
+        self.tmp.cleanup()
+
+    def write_config(self, enabled=True, token=TOKEN):
+        self.config_path.write_text(
+            json.dumps(
+                {"enabled": enabled, "tokenSha256": hashlib.sha256(token.encode()).hexdigest()}
+            )
+        )
+
+    def post(self, path=PATH, body=None, token=TOKEN, raw=None):
+        if raw is None:
+            raw = json.dumps(body if body is not None else {"prUrl": URL, "expectedHeadSha": SHA}).encode()
+        headers = {"Content-Type": "application/json"}
+        if token is not None:
+            headers["Authorization"] = f"Bearer {token}"
+        conn = http.client.HTTPConnection("127.0.0.1", self.gateway.server_address[1], timeout=3)
+        try:
+            with redirect_stderr(io.StringIO()) as err:
+                conn.request("POST", path, body=raw, headers=headers)
+                response = conn.getresponse()
+                data = response.read()
+            self.stderr = err.getvalue()
+            return response.status, data
+        finally:
+            conn.close()
+
+    def merge_calls(self):
+        return [c for c in self.upstream.calls if c[0] == "POST"]
+
+    def audit_records(self):
+        path = self.dir / "state" / "merge-audit.jsonl"
+        return [json.loads(line) for line in path.read_text().splitlines()]
+
+    def test_valid_request_forwards_one_merge_with_body_intact(self):
+        raw = json.dumps({"prUrl": URL, "expectedHeadSha": SHA}).encode()
+        status, _ = self.post(raw=raw)
+        self.assertEqual(status, 200)
+        calls = self.merge_calls()
+        self.assertEqual(len(calls), 1)
+        self.assertEqual((calls[0][1], calls[0][2]), (PATH, raw))
+        self.assertNotIn("Authorization", calls[0][3])
+
+    def test_missing_or_wrong_token_is_rejected_without_upstream_call(self):
+        for token in (None, "wrong", TOKEN + "x", ""):
+            with self.subTest(token=token):
+                status, body = self.post(token=token)
+                self.assertEqual(status, 401)
+                self.assertEqual(body, b'{"error": "unauthorized"}')
+        self.assertEqual(self.merge_calls(), [])
+
+    def test_other_post_routes_are_denied_even_with_valid_token(self):
+        for path in (
+            "/api/v1/prs/12/comments", "/api/v1/prs/12/resolve-comments",
+            "/api/v1/prs/12/state", "/api/v1/prs/12/stack/merge",
+            "/api/v1/sessions/s-1/dispatch", "/api/v1/prs/12/merge/", "/api/v1/prs/x/merge",
+            "/api/v1/prs/012/merge",
+        ):
+            with self.subTest(path=path):
+                self.assertEqual(self.post(path=path)[0], 501)
+        self.assertEqual(self.upstream.calls, [])
+
+    def test_malformed_bodies_are_rejected(self):
+        bad = [
+            {"prUrl": "http://github.com/owner/repo/pull/12", "expectedHeadSha": SHA},
+            {"prUrl": "https://github.com/owner/repo/pull/12/files", "expectedHeadSha": SHA},
+            {"prUrl": "https://github.com/owner/repo/pull/13", "expectedHeadSha": SHA},
+            {"prUrl": URL},
+            {"prUrl": URL, "expectedHeadSha": "abc123"},
+            {"prUrl": URL, "expectedHeadSha": "g" * 40},
+            {"prUrl": URL, "expectedHeadSha": SHA + "a"},
+            {"prUrl": URL, "expectedHeadSha": SHA, "method": "rebase"},
+            {"prUrl": URL, "expectedHeadSha": SHA, "allowNoChecks": True},
+            {"prUrl": 1, "expectedHeadSha": SHA},
+        ]
+        for body in bad:
+            with self.subTest(body=body):
+                self.assertEqual(self.post(body=body)[0], 400)
+        for raw in (b"not json", b"[]", b""):
+            with self.subTest(raw=raw):
+                self.assertEqual(self.post(raw=raw)[0], 400)
+        self.assertEqual(self.merge_calls(), [])
+
+    def test_head_mismatch_returns_409_and_is_not_recorded_as_merged(self):
+        self.upstream.status = 409
+        self.upstream.reply = b'{"error":{"code":"PR_HEAD_CHANGED"}}'
+        status, body = self.post()
+        self.assertEqual(status, 409)
+        self.assertIn(b"PR_HEAD_CHANGED", body)
+        self.assertEqual(self.audit_records()[-1]["outcome"], "head_mismatch")
+        self.upstream.status = 200
+        self.assertEqual(self.post()[0], 200)
+        self.assertEqual(len(self.merge_calls()), 2)
+
+    def test_repeat_merge_returns_already_merged_without_second_effect(self):
+        self.assertEqual(self.post()[0], 200)
+        status, body = self.post()
+        self.assertEqual(status, 200)
+        self.assertTrue(json.loads(body)["alreadyMerged"])
+        self.assertEqual(len(self.merge_calls()), 1)
+        self.assertEqual(self.post(body={"prUrl": URL, "expectedHeadSha": "b" * 40})[0], 409)
+        self.assertEqual(len(self.merge_calls()), 1)
+
+    def test_already_merged_survives_gateway_restart(self):
+        self.assertEqual(self.post()[0], 200)
+        self.gateway.shutdown()
+        self.gateway.server_close()
+        self.new_gateway()
+        self.assertTrue(json.loads(self.post()[1])["alreadyMerged"])
+        self.assertEqual(len(self.merge_calls()), 1)
+
+    def test_kill_switch_denies_merge_but_reads_still_work(self):
+        self.write_config(enabled=False)
+        self.assertEqual(self.post()[0], 403)
+        self.assertEqual(self.merge_calls(), [])
+        conn = http.client.HTTPConnection("127.0.0.1", self.gateway.server_address[1], timeout=3)
+        conn.request("GET", "/healthz")
+        self.assertEqual(conn.getresponse().status, 200)
+        conn.close()
+        self.write_config(enabled=True)
+        self.assertEqual(self.post()[0], 200)
+
+    def test_missing_config_fails_closed(self):
+        self.config_path.unlink()
+        self.assertEqual(self.post()[0], 403)
+        self.assertEqual(self.merge_calls(), [])
+
+    def test_rotation_invalidates_old_token_immediately(self):
+        self.write_config(token="n" * 43)
+        self.assertEqual(self.post()[0], 401)
+        self.assertEqual(self.post(token="n" * 43)[0], 200)
+
+    def test_audit_has_required_fields_and_never_the_token(self):
+        self.post()
+        self.post(token="wrong-secret-value")
+        record = self.audit_records()[0]
+        for field in ("ts", "tokenId", "prUrl", "expectedHeadSha", "actualHeadSha", "outcome", "status", "requestId"):
+            self.assertIn(field, record)
+        self.assertEqual(record["tokenId"], hashlib.sha256(TOKEN.encode()).hexdigest()[:12])
+        text = (self.dir / "state" / "merge-audit.jsonl").read_text() + self.stderr
+        for secret in (TOKEN, "wrong-secret-value", "Bearer", "Authorization"):
+            self.assertNotIn(secret, text)
+
+
+if __name__ == "__main__":
+    unittest.main()
