@@ -25,25 +25,54 @@ scripts. `ao-operator-gateway.service` and the versioned deployment manager in
 this directory are new repository-managed work; they are not presented as
 migrated files.
 
-The gateway preserves the deployed route set exactly:
+The gateway forwards the following read-only routes (`{id}` matches
+`[a-zA-Z0-9_-]+`; `{n}` is digits). The original nine are the deployed baseline
+from issue #89; the rest were added for issue #282.
 
-| Method | Approved path |
-| --- | --- |
-| `GET` | `/healthz` |
-| `GET` | `/readyz` |
-| `GET` | `/api/v1/identity` |
-| `GET` | `/api/v1/projects` |
-| `GET` | `/api/v1/sessions` |
-| `GET` | `/api/v1/orchestrators` |
-| `GET` | `/api/v1/sessions/{id}/pr` where `{id}` matches `[a-zA-Z0-9_-]+` |
-| `GET` | `/api/v1/sessions/{id}/reviews` where `{id}` matches `[a-zA-Z0-9_-]+` |
-| `GET` | `/api/v1/projects/{id}/dependency-graph` where `{id}` matches `[a-zA-Z0-9_-]+` |
+| Method | Approved path | Notes |
+| --- | --- | --- |
+| `GET` | `/healthz`, `/readyz`, `/api/v1/identity` | baseline |
+| `GET` | `/api/v1/projects`, `/api/v1/orchestrators` | baseline |
+| `GET` | `/api/v1/sessions` | baseline; optional query, see below |
+| `GET` | `/api/v1/sessions/{id}/pr`, `/api/v1/sessions/{id}/reviews` | baseline |
+| `GET` | `/api/v1/projects/{id}/dependency-graph` | baseline |
+| `GET` | `/api/v1/sessions/{id}` | single session |
+| `GET` | `/api/v1/sessions/{id}/pr/{n}/files` | PR changed-file list |
+| `GET` | `/api/v1/sessions/{id}/pr/{n}/file?path=...` | one PR file diff; `path` required, see below |
+| `GET` | `/api/v1/sessions/{id}/reviews/convergence`, `/api/v1/sessions/{id}/reviews/hold` | review loop state |
+| `GET` | `/api/v1/projects/{id}` | single project |
+| `GET` | `/api/v1/projects/{id}/roadmap`, `/api/v1/projects/{id}/roadmap/issues/{n}` | roadmap |
+| `GET` | `/api/v1/projects/{id}/scheduled-intakes`, `/api/v1/scheduled-intakes` | intake schedules |
+| `GET` | `/api/v1/prs/{id}/stack` | stacked-PR position |
+| `GET` | `/api/v1/orchestrators/{id}` | single orchestrator |
+| `GET` | `/api/v1/usage/report`, `/api/v1/usage/limit-windows`, `/api/v1/usage/sessions` | usage and quota |
+| `GET` | `/api/v1/agents`, `/api/v1/agents/readiness` | harness availability |
+| `GET` | `/api/v1/notifications` | attention queue |
 
-The six literal routes and the original full-match regex are in
+Exact literal routes and full-match regexes are in
 [`allowlist.json`](allowlist.json). Every other GET path returns 403. Methods
 without a handler keep `BaseHTTPRequestHandler` behavior (501) and are never
-forwarded. Query strings, encoded segments, dot segments, repeated separators,
-and unapproved suffixes do not match.
+forwarded. Encoded segments, dot segments, repeated separators, fragments, and
+unapproved suffixes do not match. Deliberately not exposed: conversation,
+history, workspace, events/streams, credential/account/settings/system routes,
+and every non-GET route.
+
+### Query-string policy
+
+A query string is denied on every route except two, which accept only the keys
+below (full-match values; unknown keys, repeated keys, empty values, and
+malformed pairs return 403):
+
+- `/api/v1/sessions`: `project` (`[a-zA-Z0-9_-]+`), `active` (`true|false`),
+  `kind` (`worker|orchestrator`), `limit` (1-999), `cursor`
+  (`[A-Za-z0-9_.~=-]{1,512}`). Use `?project=<id>` or `?limit=<n>` to keep the
+  list within the 10 s timeout / 8 MiB cap. The unfiltered list returned 502
+  from the gateway on 2026-12-20; the cause is presumed to be those limits and
+  is unconfirmed until verified against a deployed gateway.
+- `/api/v1/sessions/{id}/pr/{n}/file`: `path` (required), `previousPath`
+  (repository-relative, optionally percent-encoded; no empty, `.` or `..`
+  segments after decoding, no leading `/`, backslash or control characters), and
+  `commitSha` (7-64 hex characters).
 
 Forwarding preserves the deployed behavior: requests go to
 `127.0.0.1:3301` with a 10-second timeout; responses larger than 8 MiB become
@@ -59,7 +88,7 @@ single leading slash before calling `do_GET`. The deployed source therefore
 could forward an ambiguous `//api/...` target as an allowlisted `/api/...`
 path. This version compares the original request target with the parsed path
 and returns 403 if normalization changed it. The regression is covered by the
-gateway HTTP test. No other routes or write methods were added.
+gateway HTTP test. No write methods were added.
 
 The authored persistent unit uses `Restart=on-failure`; the observed transient
 unit used `Restart=no`. Restarting this gateway affects only gateway requests;

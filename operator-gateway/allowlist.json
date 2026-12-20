@@ -7,13 +7,44 @@
       "/api/v1/identity",
       "/api/v1/projects",
       "/api/v1/sessions",
-      "/api/v1/orchestrators"
+      "/api/v1/orchestrators",
+      "/api/v1/usage/report",
+      "/api/v1/usage/limit-windows",
+      "/api/v1/usage/sessions",
+      "/api/v1/agents",
+      "/api/v1/agents/readiness",
+      "/api/v1/notifications",
+      "/api/v1/scheduled-intakes"
     ]
   },
   "patterns": [
     {
       "method": "GET",
       "path": "(?:/api/v1/sessions/[a-zA-Z0-9_-]+/(pr|reviews)|/api/v1/projects/[a-zA-Z0-9_-]+/dependency-graph)"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/sessions/[a-zA-Z0-9_-]+"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/sessions/[a-zA-Z0-9_-]+/pr/[0-9]+/(files|file)"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/sessions/[a-zA-Z0-9_-]+/reviews/(convergence|hold)"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/projects/[a-zA-Z0-9_-]+(?:/roadmap|/roadmap/issues/[0-9]+|/scheduled-intakes)?"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/prs/[a-zA-Z0-9_-]+/stack"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/orchestrators/[a-zA-Z0-9_-]+"
     }
   ]
 }
