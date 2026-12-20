@@ -29,6 +29,7 @@ class Upstream(ThreadingHTTPServer):
     def __init__(self):
         self.calls = []
         self.status = 200
+        self.truncate = False
         self.reply = b'{"ok":true,"prNumber":12,"method":"squash","state":"merged"}'
         super().__init__(("127.0.0.1", 0), UpstreamHandler)
 
@@ -39,6 +40,13 @@ class UpstreamHandler(BaseHTTPRequestHandler):
         body = self.rfile.read(length)
         self.server.calls.append((self.command, self.path, body, dict(self.headers)))
         data = self.server.reply if self.command == "POST" else b"{}"
+        if self.server.truncate and self.command == "POST":
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(data) + 50))
+            self.end_headers()
+            self.wfile.write(data)
+            self.close_connection = True
+            return
         status = self.server.status if self.command == "POST" else 200
         self.send_response(status)
         self.send_header("Content-Length", str(len(data)))
@@ -168,6 +176,15 @@ class MergeGateTests(unittest.TestCase):
         self.upstream.status = 200
         self.assertEqual(self.post()[0], 200)
         self.assertEqual(len(self.merge_calls()), 2)
+
+    def test_truncated_upstream_response_is_audited_502_and_not_journaled(self):
+        self.upstream.truncate = True
+        status, _ = self.post()
+        self.assertEqual(status, 502)
+        record = self.audit_records()[-1]
+        self.assertEqual((record["outcome"], record["status"]), ("upstream_error", 502))
+        self.upstream.truncate = False
+        self.assertFalse(json.loads(self.post()[1]).get("alreadyMerged", False))
 
     def test_repeat_merge_returns_already_merged_without_second_effect(self):
         self.assertEqual(self.post()[0], 200)

@@ -112,7 +112,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 )
                 response = conn.getresponse()
                 data = response.read(MAX_RESPONSE_BYTES + 1)
-            except OSError:
+            except (OSError, http.client.HTTPException):
                 # Outcome unknown: the client must read back PR state before retrying.
                 gate.audit(**audit, actualHeadSha=None, outcome="upstream_error", status=502)
                 self._send_json(502, {"error": "bad_gateway"})
@@ -169,7 +169,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
-        except OSError:
+        except (OSError, http.client.HTTPException):
             self.send_error(502)
         finally:
             conn.close()
