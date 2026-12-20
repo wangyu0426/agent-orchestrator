@@ -39,11 +39,11 @@ from issue #89; the rest were added for issue #282.
 | `GET` | `/api/v1/sessions/{id}` | single session |
 | `GET` | `/api/v1/sessions/{id}/pr/{n}/files` | PR changed-file list |
 | `GET` | `/api/v1/sessions/{id}/pr/{n}/file?path=...` | one PR file diff; `path` required, see below |
-| `GET` | `/api/v1/sessions/{id}/reviews/convergence`, `/api/v1/sessions/{id}/reviews/hold` | review loop state |
+| `GET` | `/api/v1/sessions/{id}/reviews/convergence?prUrl=...` | review convergence; `prUrl` required |
 | `GET` | `/api/v1/projects/{id}` | single project |
 | `GET` | `/api/v1/projects/{id}/roadmap`, `/api/v1/projects/{id}/roadmap/issues/{n}` | roadmap |
 | `GET` | `/api/v1/projects/{id}/scheduled-intakes`, `/api/v1/scheduled-intakes` | intake schedules |
-| `GET` | `/api/v1/prs/{id}/stack` | stacked-PR position |
+| `GET` | `/api/v1/prs/{id}/stack?prUrl=...` | stacked-PR position; `prUrl` required |
 | `GET` | `/api/v1/orchestrators/{id}` | single orchestrator |
 | `GET` | `/api/v1/usage/report`, `/api/v1/usage/limit-windows`, `/api/v1/usage/sessions` | usage and quota |
 | `GET` | `/api/v1/agents`, `/api/v1/agents/readiness` | harness availability |
@@ -59,8 +59,8 @@ and every non-GET route.
 
 ### Query-string policy
 
-A query string is denied on every route except two, which accept only the keys
-below (full-match values; unknown keys, repeated keys, empty values, and
+A query string is denied on every route except those below, which accept only
+the listed keys (full-match values; unknown keys, repeated keys, empty values, and
 malformed pairs return 403):
 
 - `/api/v1/sessions`: `project` (`[a-zA-Z0-9_-]+`), `active` (`true|false`),
@@ -72,7 +72,22 @@ malformed pairs return 403):
 - `/api/v1/sessions/{id}/pr/{n}/file`: `path` (required), `previousPath`
   (repository-relative, optionally percent-encoded; no empty, `.` or `..`
   segments after decoding, no leading `/`, backslash or control characters), and
-  `commitSha` (7-64 hex characters).
+  `commitSha` (7-64 hex characters), `sourceUrl` (PR URL, below).
+- `/api/v1/sessions/{id}/pr/{n}/files`: `sourceUrl` only.
+- `/api/v1/sessions/{id}/reviews/convergence`: `prUrl` (required), `limit`
+  (1-50), `beforeRunId` (`[A-Za-z0-9_-]{1,128}`).
+- `/api/v1/prs/{id}/stack`: `prUrl` (required).
+
+`prUrl`/`sourceUrl` must decode (once) to exactly
+`https://github.com/<owner>/<repo>/pull/<number>`; they may be percent-encoded.
+Routes whose daemon contract requires `prUrl` are denied without it.
+
+### Deferred: `sessions/{id}/reviews/hold`
+
+The daemon requires an `Authorization` bearer header for this route, and the
+gateway forwards no request headers. Forwarding a credential is a
+credential-surface change that needs an owner decision, so the route is not
+allowlisted (403) and is deferred on issue #282.
 
 Forwarding preserves the deployed behavior: requests go to
 `127.0.0.1:3301` with a 10-second timeout; responses larger than 8 MiB become

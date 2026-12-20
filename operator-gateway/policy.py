@@ -20,32 +20,22 @@ PATTERN_ROUTES = tuple(
 
 
 _ID = r"[a-zA-Z0-9_-]+"
-_SESSIONS_LIST = "/api/v1/sessions"
-_PR_FILE = re.compile(rf"/api/v1/sessions/{_ID}/pr/[0-9]+/file")
-
 _ID_VALUE = re.compile(_ID)
 _BOOL_VALUE = re.compile(r"true|false")
 _KIND_VALUE = re.compile(r"worker|orchestrator")
 _LIMIT_VALUE = re.compile(r"[1-9][0-9]{0,2}")
+_LIMIT_50_VALUE = re.compile(r"[1-9]|[1-4][0-9]|50")
 _CURSOR_VALUE = re.compile(r"[A-Za-z0-9_.~=-]{1,512}")
+_RUN_ID_VALUE = re.compile(r"[A-Za-z0-9_-]{1,128}")
 _SHA_VALUE = re.compile(r"[0-9a-fA-F]{7,64}")
 # Repository-relative path, optionally percent-encoded (e.g. %2F, %20).
 _REPO_PATH_VALUE = re.compile(r"(?:[A-Za-z0-9._~@+/-]|%[0-9A-Fa-f]{2})+")
-
-# Query keys are approved per route; any other key (or any query on a route
-# without an entry) is denied. Value: key -> full-match value regex.
-_SESSIONS_QUERY = {
-    "project": _ID_VALUE,
-    "active": _BOOL_VALUE,
-    "kind": _KIND_VALUE,
-    "limit": _LIMIT_VALUE,
-    "cursor": _CURSOR_VALUE,
-}
-_PR_FILE_QUERY = {
-    "path": _REPO_PATH_VALUE,
-    "previousPath": _REPO_PATH_VALUE,
-    "commitSha": _SHA_VALUE,
-}
+# Raw PR URL value: URL-safe characters, optionally percent-encoded.
+_PR_URL_RAW = re.compile(r"(?:[A-Za-z0-9._~:/-]|%[0-9A-Fa-f]{2})+")
+_PR_URL_DECODED = re.compile(
+    r"https://github\.com/[A-Za-z0-9_][A-Za-z0-9_.-]*/[A-Za-z0-9_][A-Za-z0-9_.-]*"
+    r"/pull/[1-9][0-9]*"
+)
 
 
 def _repo_path_is_safe(value: str) -> bool:
@@ -57,23 +47,78 @@ def _repo_path_is_safe(value: str) -> bool:
     return all(seg not in ("", ".", "..") for seg in decoded.split("/"))
 
 
+def _pr_url_is_safe(value: str) -> bool:
+    return _PR_URL_DECODED.fullmatch(unquote(value)) is not None
+
+
+# Query keys are approved per route; a route without an entry takes no query.
+# key -> (full-match value regex, extra validator or None).
+_PATH_CHECK = _repo_path_is_safe
+_PR_URL_CHECK = _pr_url_is_safe
+
+_SESSIONS_QUERY = {
+    "project": (_ID_VALUE, None),
+    "active": (_BOOL_VALUE, None),
+    "kind": (_KIND_VALUE, None),
+    "limit": (_LIMIT_VALUE, None),
+    "cursor": (_CURSOR_VALUE, None),
+}
+_SOURCE_URL = ("sourceUrl", (_PR_URL_RAW, _PR_URL_CHECK))
+
+# (path regex, allowed keys, required keys). The daemon requires prUrl on
+# convergence and stack, so those routes are only usable (and only allowed)
+# with a strict GitHub pull-request URL.
+_QUERY_ROUTES = (
+    (re.compile("/api/v1/sessions"), _SESSIONS_QUERY, ()),
+    (
+        re.compile(rf"/api/v1/sessions/{_ID}/pr/[0-9]+/file"),
+        {
+            "path": (_REPO_PATH_VALUE, _PATH_CHECK),
+            "previousPath": (_REPO_PATH_VALUE, _PATH_CHECK),
+            "commitSha": (_SHA_VALUE, None),
+            _SOURCE_URL[0]: _SOURCE_URL[1],
+        },
+        ("path",),
+    ),
+    (
+        re.compile(rf"/api/v1/sessions/{_ID}/pr/[0-9]+/files"),
+        dict([_SOURCE_URL]),
+        (),
+    ),
+    (
+        re.compile(rf"/api/v1/sessions/{_ID}/reviews/convergence"),
+        {
+            "prUrl": (_PR_URL_RAW, _PR_URL_CHECK),
+            "limit": (_LIMIT_50_VALUE, None),
+            "beforeRunId": (_RUN_ID_VALUE, None),
+        },
+        ("prUrl",),
+    ),
+    (
+        re.compile(rf"/api/v1/prs/{_ID}/stack"),
+        {"prUrl": (_PR_URL_RAW, _PR_URL_CHECK)},
+        ("prUrl",),
+    ),
+)
+
+
+def _query_rule(path: str):
+    for pattern, spec, required in _QUERY_ROUTES:
+        if pattern.fullmatch(path):
+            return spec, required
+    return {}, ()
+
+
 def _query_allowed(path: str, query: str) -> bool:
-    if path == _SESSIONS_LIST:
-        spec, required = _SESSIONS_QUERY, ()
-    elif _PR_FILE.fullmatch(path):
-        spec, required = _PR_FILE_QUERY, ("path",)
-    else:
-        return False
+    spec, required = _query_rule(path)
     seen: set[str] = set()
     for pair in query.split("&"):
         key, sep, value = pair.partition("=")
         if not sep or key in seen or key not in spec:
             return False
-        if spec[key].fullmatch(value) is None:
+        regex, check = spec[key]
+        if regex.fullmatch(value) is None or (check and not check(value)):
             return False
-        if spec is _PR_FILE_QUERY and key != "commitSha":
-            if not _repo_path_is_safe(value):
-                return False
         seen.add(key)
     return all(key in seen for key in required)
 
@@ -96,6 +141,7 @@ def is_allowed(method: str, target: str) -> bool:
     path, has_query, query = target.partition("?")
     if not _route_allowed(method, path):
         return False
+    _, required = _query_rule(path)
     if not has_query:
-        return not _PR_FILE.fullmatch(path)  # file requires ?path=
+        return not required
     return _query_allowed(path, query)

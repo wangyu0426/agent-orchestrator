@@ -32,7 +32,7 @@
     },
     {
       "method": "GET",
-      "path": "/api/v1/sessions/[a-zA-Z0-9_-]+/reviews/(convergence|hold)"
+      "path": "/api/v1/sessions/[a-zA-Z0-9_-]+/reviews/convergence"
     },
     {
       "method": "GET",
