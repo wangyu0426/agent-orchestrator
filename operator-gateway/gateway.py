@@ -29,6 +29,21 @@ UPSTREAM_TIMEOUT_SECONDS = 10
 MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 
 
+def _read_complete(response: http.client.HTTPResponse) -> bytes:
+    """Read a capped body; a short read of a declared length is an error.
+
+    ``read(amt)`` returns what arrived without raising when the peer closes
+    early, so compare against Content-Length and raise IncompleteRead.
+    """
+    data = response.read(MAX_RESPONSE_BYTES + 1)
+    declared = response.getheader("Content-Length")
+    if declared is not None and declared.isdigit():
+        expected = int(declared)
+        if expected <= MAX_RESPONSE_BYTES and len(data) < expected:
+            raise http.client.IncompleteRead(data, expected - len(data))
+    return data
+
+
 class GatewayHandler(BaseHTTPRequestHandler):
     """Forward approved GET routes and the single merge POST to the AO daemon."""
 
@@ -111,7 +126,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
                     headers={"Content-Type": "application/json", "Content-Length": str(len(raw))},
                 )
                 response = conn.getresponse()
-                data = response.read(MAX_RESPONSE_BYTES + 1)
+                data = _read_complete(response)
             except (OSError, http.client.HTTPException):
                 # Outcome unknown: the client must read back PR state before retrying.
                 gate.audit(**audit, actualHeadSha=None, outcome="upstream_error", status=502)
@@ -159,7 +174,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
         try:
             conn.request("GET", self.path)
             response = conn.getresponse()
-            body = response.read(MAX_RESPONSE_BYTES + 1)
+            body = _read_complete(response)
             if len(body) > MAX_RESPONSE_BYTES:
                 self.send_error(502)
                 return
