@@ -185,7 +185,8 @@ class MergeGateTests(unittest.TestCase):
         record = self.audit_records()[-1]
         self.assertEqual((record["outcome"], record["status"]), ("upstream_error", 502))
         self.upstream.truncate = False
-        self.assertFalse(json.loads(self.post()[1]).get("alreadyMerged", False))
+        self.assertEqual(self.post()[0], 409)  # in doubt: no second daemon call
+        self.assertEqual(len(self.merge_calls()), 1)
 
     def test_unwritable_audit_fails_closed_before_any_merge(self):
         blocker = self.dir / "blocker"
@@ -219,6 +220,22 @@ class MergeGateTests(unittest.TestCase):
         self.upstream.truncate_declared = 9 * 1024 * 1024
         self.assertEqual(self.post()[0], 502)
         self.assertEqual(self.audit_records()[-1]["outcome"], "upstream_error")
+
+    def test_retry_after_502_is_blocked_across_restart_until_resolved(self):
+        self.upstream.truncate = True
+        self.assertEqual(self.post()[0], 502)
+        self.upstream.truncate = False
+        for _ in range(2):
+            status, body = self.post()
+            self.assertEqual((status, json.loads(body)["error"]), (409, "outcome_unknown"))
+            self.gateway.shutdown()
+            self.gateway.server_close()
+            self.new_gateway()
+        self.assertEqual(len(self.merge_calls()), 1)
+        gate = self.gateway.merge_gate
+        gate.audit(strict=True, requestId="r", route="merge", prUrl=URL, outcome="resolved", status=None)
+        self.assertEqual(self.post()[0], 200)  # live gate sees the resolution
+        self.assertEqual(len(self.merge_calls()), 2)
 
     def test_repeat_merge_returns_already_merged_without_second_effect(self):
         self.assertEqual(self.post()[0], 200)

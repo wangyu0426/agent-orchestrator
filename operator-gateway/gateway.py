@@ -144,13 +144,15 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 data = _read_complete(response)
             except (OSError, http.client.HTTPException):
                 # Outcome unknown: the client must read back PR state before retrying.
-                gate.audit(**audit, actualHeadSha=None, outcome="upstream_error", status=502)
+                if not gate.audit(**audit, actualHeadSha=None, outcome="upstream_error", status=502):
+                    gate.mark_in_doubt(pr_url)
                 self._send_json(502, {"error": "bad_gateway"})
                 return
             finally:
                 conn.close()
             if len(data) > MAX_RESPONSE_BYTES:
-                gate.audit(**audit, actualHeadSha=None, outcome="upstream_error", status=502)
+                if not gate.audit(**audit, actualHeadSha=None, outcome="upstream_error", status=502):
+                    gate.mark_in_doubt(pr_url)
                 self._send_json(502, {"error": "bad_gateway"})
                 return
             if response.status == 200:

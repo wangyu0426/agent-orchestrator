@@ -143,6 +143,11 @@ Content-Type: application/json
   call; the same PR with a different head is 409. This journal is rebuilt from
   the audit log on start. A PR merged outside the gateway gets the daemon's own
   409 `PR_NOT_MERGEABLE`.
+- An ambiguous outcome (timeout, truncated or over-cap response, 502) leaves
+  that PR in doubt, live and across restarts: retries return 409
+  `outcome_unknown` and never reach the daemon. After reading back
+  authoritative PR state and confirming it is not merged, the operator clears
+  it with `python3 merge_gate.py resolve <prUrl>` (takes effect immediately).
 - Audit is durable and fail-closed: an `attempt` record is fsynced before the
   daemon is called; if it cannot be written the route returns 503 and nothing
   is merged. If the result record is lost after a merge, the in-memory journal

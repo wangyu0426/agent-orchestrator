@@ -117,31 +117,48 @@ class MergeGate:
         self.lock = threading.Lock()
         self._merged: dict[str, str] = {}
         self._in_doubt: set[str] = set()
+        self._mem_doubt: set[str] = set()
         self._load_journal()
 
     def _load_journal(self) -> None:
+        """Rebuild merged and in-doubt state from the audit log.
+
+        An ``attempt`` stays in doubt unless a later record for the same
+        request proves it did not merge. ``upstream_error`` is ambiguous, so it
+        stays in doubt until an explicit ``resolved`` record for the PR.
+        """
         try:
             lines = self.audit_path.read_text(encoding="utf-8").splitlines()
         except OSError:
             return
-        pending: dict[str, str] = {}  # requestId -> prUrl with no final outcome
+        pending: dict[str, str] = {}  # requestId -> prUrl still in doubt
         for line in lines:
             try:
                 record = json.loads(line)
             except ValueError:
                 continue
-            request_id = record.get("requestId")
-            if record.get("outcome") == "attempt":
-                pending[request_id] = record.get("prUrl", "")
-                continue
-            pending.pop(request_id, None)
-            if record.get("outcome") == "merged" and record.get("prUrl"):
-                self._merged[record["prUrl"]] = record.get("expectedHeadSha", "")
-        # An attempt with no recorded outcome may or may not have merged.
+            request_id, outcome = record.get("requestId"), record.get("outcome")
+            url = record.get("prUrl", "")
+            if outcome == "attempt":
+                pending[request_id] = url
+            elif outcome == "resolved":
+                pending = {k: v for k, v in pending.items() if v != url}
+            elif outcome != "upstream_error":
+                pending.pop(request_id, None)
+            if outcome == "merged" and url:
+                self._merged[url] = record.get("expectedHeadSha", "")
         self._in_doubt = {url for url in pending.values() if url}
 
     def in_doubt(self, pr_url: str) -> bool:
-        return pr_url in self._in_doubt and pr_url not in self._merged
+        """True while a prior attempt's outcome is unknown (re-read each call)."""
+        self._load_journal()
+        return (pr_url in self._in_doubt or pr_url in self._mem_doubt) and (
+            pr_url not in self._merged
+        )
+
+    def mark_in_doubt(self, pr_url: str) -> None:
+        """Remember an ambiguous outcome even if its audit record was lost."""
+        self._mem_doubt.add(pr_url)
 
     def merged_head(self, pr_url: str) -> str | None:
         return self._merged.get(pr_url)
@@ -175,3 +192,18 @@ class MergeGate:
     @staticmethod
     def new_request_id() -> str:
         return uuid.uuid4().hex
+
+
+def main(argv: list[str]) -> int:
+    """``resolve <prUrl>``: clear an in-doubt PR after reading back its state."""
+    if len(argv) != 3 or argv[1] != "resolve" or PR_URL.fullmatch(argv[2]) is None:
+        print("usage: merge_gate.py resolve <https://github.com/o/r/pull/N>", file=sys.stderr)
+        return 2
+    gate = MergeGate()
+    gate.audit(strict=True, requestId=gate.new_request_id(), route="merge",
+               prUrl=argv[2], outcome="resolved", status=None)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
