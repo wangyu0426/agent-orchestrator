@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import unicodedata
 from pathlib import Path
 from urllib.parse import unquote
 
@@ -51,7 +52,7 @@ def _repo_path_is_safe(value: str) -> bool:
     decoded = unquote(value)
     if not decoded or decoded.startswith("/") or "\\" in decoded:
         return False
-    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in decoded):
+    if any(unicodedata.category(ch) == "Cc" for ch in decoded):
         return False
     return all(seg not in ("", ".", "..") for seg in decoded.split("/"))
 

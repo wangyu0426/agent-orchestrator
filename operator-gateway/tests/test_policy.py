@@ -69,7 +69,7 @@ class AllowlistContractTests(unittest.TestCase):
                 self.assertTrue(is_allowed("GET", base + "?" + q))
         for q in ("previousPath=a.go", "path=../etc/passwd", "path=a/../b", "path=%2e%2e/b",
                   "path=%2E%2E%2Fb", "path=/abs", "path=a//b", "path=a%5Cb", "path=a%00b",
-                  "path=a%0Ab", "path=a\\b", "path=a.go&path=b.go", "path=a.go&sourceUrl=x",
+                  "path=a%0Ab", "path=a%C2%85b", "path=a%C2%9Fb", "path=a%7Fb", "path=a\\b", "path=a.go&path=b.go", "path=a.go&sourceUrl=x",
                   "path=a.go&commitSha=zz", "path=a.go&commitSha=abc", "path=./a", "path=a b"):
             with self.subTest(q=q):
                 self.assertFalse(is_allowed("GET", base + "?" + q))
