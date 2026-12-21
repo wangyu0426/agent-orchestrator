@@ -678,20 +678,50 @@ PY
 
 resolve_target_sha() {
   local ref="$1"
+  local resolve_ref="${ref}"
   if [[ -z "${ref}" ]]; then
     git -C "${CFG_REPO_DIR}" fetch "${CFG_REMOTE}" "+refs/heads/${CFG_BRANCH}:refs/remotes/${CFG_REMOTE}/${CFG_BRANCH}" >/dev/null
-    ref="FETCH_HEAD"
-  else
-    # Ensure we try fetching if the ref is not yet present locally.
+    resolve_ref="FETCH_HEAD"
+  elif [[ "${ref}" =~ ^[0-9a-fA-F]{7,40}$ ]]; then
+    # Commit SHA: fetch only if not already present locally.
     if ! git -C "${CFG_REPO_DIR}" rev-parse --verify "${ref}^{commit}" >/dev/null 2>&1; then
       git -C "${CFG_REPO_DIR}" fetch "${CFG_REMOTE}" "${ref}" >/dev/null 2>&1 || \
         git -C "${CFG_REPO_DIR}" fetch "${CFG_REMOTE}" >/dev/null 2>&1 || true
     fi
+    resolve_ref="${ref}"
+  elif [[ "${ref}" == "${CFG_REMOTE}/"* ]]; then
+    local branch="${ref#${CFG_REMOTE}/}"
+    git -C "${CFG_REPO_DIR}" fetch "${CFG_REMOTE}" "+refs/heads/${branch}:refs/remotes/${CFG_REMOTE}/${branch}" >/dev/null
+    resolve_ref="FETCH_HEAD"
+  else
+    # Explicit branch or tag name: always try refreshing from remote so stale local refs aren't selected.
+    if git -C "${CFG_REPO_DIR}" fetch "${CFG_REMOTE}" "+refs/heads/${ref}:refs/remotes/${CFG_REMOTE}/${ref}" >/dev/null 2>&1; then
+      resolve_ref="FETCH_HEAD"
+    elif git -C "${CFG_REPO_DIR}" fetch "${CFG_REMOTE}" "${ref}" >/dev/null 2>&1; then
+      resolve_ref="FETCH_HEAD"
+    else
+      resolve_ref="${ref}"
+    fi
   fi
   local sha
-  sha="$(git -C "${CFG_REPO_DIR}" rev-parse --verify "${ref}^{commit}" 2>/dev/null || true)"
-  [[ "${sha}" =~ ^[0-9a-f]{40}$ ]] || die "could not resolve target ref '${ref}' to an immutable commit SHA"
+  sha="$(git -C "${CFG_REPO_DIR}" rev-parse --verify "${resolve_ref}^{commit}" 2>/dev/null || true)"
+  [[ "${sha}" =~ ^[0-9a-f]{40}$ ]] || die "could not resolve target ref '${ref:-${CFG_REMOTE}/${CFG_BRANCH}}' to an immutable commit SHA"
   printf '%s' "${sha}"
+}
+
+validate_gateway_deploy_py_defaults() {
+  local expected_root="${HOME}/.local/lib/ao-operator-gateway"
+  local actual_root="${CFG_GATEWAY_ROOT%/}"
+  local norm_expected="${expected_root%/}"
+  if [[ "${actual_root}" != "${norm_expected}" ]]; then
+    die "unsupported AO_GATEWAY_ROOT override '${CFG_GATEWAY_ROOT}': operator-gateway/deploy.py only manages '${expected_root}'"
+  fi
+  if [[ "${CFG_GATEWAY_SERVICE}" != "ao-operator-gateway.service" ]]; then
+    die "unsupported AO_GATEWAY_SERVICE override '${CFG_GATEWAY_SERVICE}': operator-gateway/deploy.py only manages 'ao-operator-gateway.service'"
+  fi
+  if [[ "${CFG_GATEWAY_PORT}" != "3311" ]]; then
+    die "unsupported AO_GATEWAY_PORT override '${CFG_GATEWAY_PORT}': operator-gateway/deploy.py only verifies port '3311'"
+  fi
 }
 
 classify_changes() {
@@ -1122,6 +1152,10 @@ PY
     die "transition ${tx_id} included or could not rule out SQLite migrations; automatic rollback is blocked for DB safety. Inspect DB backup/schema first, or pass --allow-migration-rollback if safe."
   fi
 
+  if [[ "${g_chg}" == "1" ]]; then
+    validate_gateway_deploy_py_defaults
+  fi
+
   local pre_merge="" pre_reg="" pre_send=""
   if [[ "${g_chg}" == "1" ]]; then
     read -r pre_merge pre_reg pre_send < <(probe_auth_matrix)
@@ -1129,6 +1163,8 @@ PY
 
   local rb_ok=1
   local rb_err=""
+
+  APPLY_IN_PROGRESS=1
 
   # Reverse order: gateway first, then daemon.
   if [[ "${g_chg}" == "1" ]]; then
@@ -1160,17 +1196,24 @@ PY
     fi
   fi
 
-  local rb_id
+  local rb_id rb_note=""
+  [[ -n "${PENDING_SIGNAL}" ]] && rb_note="completed after deferred SIG${PENDING_SIGNAL}"
   rb_id="rb-$(date -u +%Y%m%dT%H%M%SZ)-$$"
   if [[ "${rb_ok}" -eq 1 ]]; then
     record_history "$(make_history_json "${rb_id}" "rollback" "success" \
       "${tgt_d}" "${prev_d}" "${tgt_g}" "${prev_g}" \
-      "${d_chg}" "${g_chg}" "${backup_dir}" "${mig_present}" "")"
+      "${d_chg}" "${g_chg}" "${backup_dir}" "${mig_present}" "${rb_note}")"
+    APPLY_IN_PROGRESS=0
     log "Rollback succeeded."
+    if [[ -n "${PENDING_SIGNAL}" ]]; then
+      warn "exiting after completing deferred SIG${PENDING_SIGNAL} rollback"
+      exit 1
+    fi
   else
     record_history "$(make_history_json "${rb_id}" "rollback" "rollback_failed" \
       "${tgt_d}" "${prev_d}" "${tgt_g}" "${prev_g}" \
-      "${d_chg}" "${g_chg}" "${backup_dir}" "${mig_present}" "${rb_err}")"
+      "${d_chg}" "${g_chg}" "${backup_dir}" "${mig_present}" "${rb_err}${rb_note:+; ${rb_note}}")"
+    APPLY_IN_PROGRESS=0
     die "rollback FAILED: ${rb_err}"
   fi
 }
@@ -1254,6 +1297,10 @@ PY
   if [[ "${gw_conflict}" -eq 1 ]]; then
     gw_conflict_reason="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["gateway_conflict_reason"])' "${cls_json}")"
     die "${gw_conflict_reason}"
+  fi
+
+  if [[ "${mode}" == "apply" && "${gw_change}" -eq 1 ]]; then
+    validate_gateway_deploy_py_defaults
   fi
 
   local ci_strict=0

@@ -146,6 +146,11 @@ if cmd == "install":
         cur.unlink()
     cur.symlink_to(f"releases/{ver}")
 elif cmd == "rollback":
+    if os.environ.get("FAKE_TERM_ON_GW_ROLLBACK") == "1":
+        marker = pathlib.Path(os.environ["FAKE_LOG_DIR"]) / "termed_gw_rb"
+        if not marker.exists():
+            marker.write_text("1")
+            os.kill(os.getppid(), 15)
     if os.environ.get("FAKE_GW_ROLLBACK_FAIL") == "1":
         sys.stderr.write("simulated gateway rollback failure\n")
         raise SystemExit(1)
@@ -811,6 +816,84 @@ test_upgrade_rollback_reapply_gateway() {
   assert_eq "$(readlink "${sb}/home/.local/lib/ao-operator-gateway/current")" "releases/1.3.1" "reactivated 1.3.1"
 }
 
+test_explicit_ref_stale_tracking_ref() {
+  local sb="$1"
+  local base_sha new_sha
+  base_sha="$(cat "${sb}/base_sha")"
+
+  git clone -b main "${sb}/origin.git" "${sb}/other" >/dev/null 2>&1
+  git -C "${sb}/other" config user.email "test@example.com"
+  git -C "${sb}/other" config user.name "Test"
+  printf 'package main\n// remote explicit ref tip\n' > "${sb}/other/backend/cmd/ao/helper.go"
+  git -C "${sb}/other" add -A
+  git -C "${sb}/other" commit -m "remote advance explicit" >/dev/null
+  git -C "${sb}/other" push origin main >/dev/null 2>&1
+  new_sha="$(git -C "${sb}/other" rev-parse HEAD)"
+
+  # Make both local main and refs/remotes/origin/main stale at base_sha.
+  git -C "${sb}/repo" update-ref refs/remotes/origin/main "${base_sha}"
+  local out
+  out="$(run_deploy "${sb}" --plan --ref origin/main 2>&1)"
+  assert_contains "${out}" "Target SHA:      ${new_sha}" "--ref origin/main resolves fetched tip"
+  assert_not_contains "${out}" "Target SHA:      ${base_sha}" "--ref origin/main skips stale tracking ref"
+
+  git -C "${sb}/repo" update-ref refs/remotes/origin/main "${base_sha}"
+  out="$(run_deploy "${sb}" --plan --ref main 2>&1)"
+  assert_contains "${out}" "Target SHA:      ${new_sha}" "--ref main resolves fetched tip"
+  assert_not_contains "${out}" "Target SHA:      ${base_sha}" "--ref main skips stale local branch"
+}
+
+test_manual_rollback_defers_signal() {
+  local sb="$1"
+  local base_sha
+  base_sha="$(cat "${sb}/base_sha")"
+  printf 'package main\n// v2\n' > "${sb}/repo/backend/cmd/ao/helper.go"
+  printf '1.3.1\n' > "${sb}/repo/operator-gateway/VERSION"
+  printf '# gateway 1.3.1\n' > "${sb}/repo/operator-gateway/gateway.py"
+  git -C "${sb}/repo" add -A
+  git -C "${sb}/repo" commit -m "v2 combined" >/dev/null
+  git -C "${sb}/repo" push origin main >/dev/null 2>&1
+
+  local out
+  out="$(run_deploy "${sb}" --apply 2>&1)"
+  assert_contains "${out}" "Apply succeeded" "initial combined apply succeeds"
+
+  local rc=0
+  out="$(FAKE_TERM_ON_GW_ROLLBACK=1 run_deploy "${sb}" --rollback 2>&1)" || rc=$?
+  assert_eq "${rc}" "143" "manual rollback preserves SIGTERM exit 143"
+  assert_contains "${out}" "Rollback succeeded." "finishes both restores before exiting"
+  assert_eq "$(readlink "${sb}/home/.local/lib/ao-operator-gateway/current")" "releases/1.3.0" "gateway rolled back"
+  assert_contains "$("${sb}/home/orchestrator-eval/bin/ao" version)" "${base_sha}" "daemon rolled back too"
+  assert_contains "$(tail -n1 "${sb}/state/history.jsonl")" '"action":"rollback","status":"success"' "records rollback history"
+}
+
+test_rejects_unsupported_gateway_overrides() {
+  local sb="$1"
+  printf '1.3.1\n' > "${sb}/repo/operator-gateway/VERSION"
+  printf '# gateway 1.3.1\n' > "${sb}/repo/operator-gateway/gateway.py"
+  git -C "${sb}/repo" add -A
+  git -C "${sb}/repo" commit -m "gw 1.3.1" >/dev/null
+  git -C "${sb}/repo" push origin main >/dev/null 2>&1
+
+  local rc=0 out
+  rc=0
+  out="$(AO_DEPLOY_GATEWAY_ROOT="${sb}/alt-gw-root" run_deploy "${sb}" --apply 2>&1)" || rc=$?
+  assert_eq "${rc}" "1" "non-default AO_GATEWAY_ROOT rejected"
+  assert_contains "${out}" "unsupported AO_GATEWAY_ROOT override" "explains root mismatch"
+
+  rc=0
+  out="$(AO_DEPLOY_GATEWAY_SERVICE="custom-gw.service" run_deploy "${sb}" --apply 2>&1)" || rc=$?
+  assert_eq "${rc}" "1" "non-default AO_GATEWAY_SERVICE rejected"
+  assert_contains "${out}" "unsupported AO_GATEWAY_SERVICE override" "explains service mismatch"
+
+  rc=0
+  out="$(AO_DEPLOY_GATEWAY_PORT="4411" run_deploy "${sb}" --apply 2>&1)" || rc=$?
+  assert_eq "${rc}" "1" "non-default AO_GATEWAY_PORT rejected"
+  assert_contains "${out}" "unsupported AO_GATEWAY_PORT override" "explains port mismatch"
+
+  [[ ! -s "${sb}/logs/actions.log" ]] || { echo "override rejection mutated services" >&2; return 1; }
+}
+
 run_test "plan and check without service mutations" test_plan_and_check_no_service_mutations
 run_test "combined upgrade order, noop, and manual rollback" test_combined_upgrade_order_and_noop_rollback
 run_test "component-only upgrades" test_component_only_upgrades
@@ -827,6 +910,9 @@ run_test "partial gateway install failure rolls back both components" test_parti
 run_test "interrupt between switches rolls back and records history" test_interrupt_between_switches_rolls_back_and_records
 run_test "first-time gateway install partial failure rolls back cleanly" test_first_time_gateway_install_partial_fail_rolls_back
 run_test "upgrade, rollback, reapply reuses existing matching gateway release" test_upgrade_rollback_reapply_gateway
+run_test "explicit --ref resolves just-fetched tip despite stale refs" test_explicit_ref_stale_tracking_ref
+run_test "manual rollback defers signal through both restores and history" test_manual_rollback_defers_signal
+run_test "rejects unsupported gateway overrides before switching" test_rejects_unsupported_gateway_overrides
 
 echo ""
 echo "Summary: ${PASS} passed, ${FAIL} failed"
