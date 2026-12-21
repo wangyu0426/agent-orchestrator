@@ -999,6 +999,36 @@ func (o *Observer) release(ctx context.Context, project domain.ProjectRecord, re
 		}
 		defer release()
 	}
+	if reader, ok := o.store.(interface {
+		GetProject(ctx context.Context, id string) (domain.ProjectRecord, bool, error)
+	}); ok {
+		currentProject, found, readErr := reader.GetProject(ctx, project.ID)
+		if readErr != nil {
+			return "", fmt.Errorf("reload project %s before release: %w", project.ID, readErr)
+		}
+		if !found || !currentProject.ArchivedAt.IsZero() {
+			o.logger.Info("tracker dependency resolver: project unavailable before release", "project", project.ID, "issue", issue)
+			return releaseOutcomeNotReady, nil
+		}
+		intake, _ := currentProject.Config.EffectiveTrackerIntake(o.projectDefaults)
+		intake = intake.WithDefaults()
+		if !intake.Enabled || intake.Disabled {
+			o.logger.Info("tracker dependency resolver: tracker intake disabled before release", "project", project.ID, "issue", issue)
+			return releaseOutcomeNotReady, nil
+		}
+		configuredRoots = intake.DependencyRoots
+	}
+	stillConfigured := false
+	for _, root := range configuredRoots {
+		if root.Issue == candidate.root {
+			stillConfigured = true
+			break
+		}
+	}
+	if !stillConfigured {
+		o.logger.Info("tracker dependency resolver: root removed before release", "project", project.ID, "root", candidate.root, "issue", issue)
+		return releaseOutcomeNotReady, nil
+	}
 	fresh, err := readFreshRoots(ctx, dependencies, repo, configuredRoots)
 	if err != nil {
 		return "", fmt.Errorf("recheck root manifests: %w", err)
