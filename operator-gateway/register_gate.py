@@ -30,8 +30,11 @@ from merge_gate import (
 )
 
 
+# The daemon's project ID contract (service/project validateProjectID): starts
+# alphanumeric, then letters, digits, ".", "_" or "-", never "..".
+PROJECT_ID = r"[A-Za-z0-9](?:\.?[A-Za-z0-9_-])*\.?"
 REGISTER_PATH = re.compile(
-    r"/api/v1/projects/([a-zA-Z0-9_-]+)/dependency-graph/roots/([1-9][0-9]{0,9})/register"
+    rf"/api/v1/projects/({PROJECT_ID})/dependency-graph/roots/([1-9][0-9]{{0,9}})/register"
 )
 MANIFEST_HASH = re.compile(r"[0-9a-f]{64}")
 ALLOWED_FIELDS = frozenset(

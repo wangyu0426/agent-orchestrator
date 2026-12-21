@@ -260,6 +260,22 @@ class RegisterGateTests(unittest.TestCase):
         self.assertEqual(self.post(token=SHARED_TOKEN)[0], 403)
         self.assertEqual(len(self.register_calls()), 1)
 
+    def test_project_id_matches_daemon_contract(self):
+        for project_id in ("foo.bar", "a.b.c", "foo.", "p", "agent-orchestrator_1.2"):
+            path = f"/api/v1/projects/{project_id}/dependency-graph/roots/{ROOT}/register"
+            with self.subTest(valid_project=project_id):
+                status, _ = self.post(path=path)
+                self.assertEqual(status, 200)
+                self.assertEqual(self.upstream.calls[-1][1], path)
+
+        calls_before = len(self.upstream.calls)
+        for project_id in (".", "..", ".foo", "foo..bar", "foo..", "_foo", "-foo", "foo%2ebar"):
+            path = f"/api/v1/projects/{project_id}/dependency-graph/roots/{ROOT}/register"
+            with self.subTest(invalid_project=project_id):
+                status, _ = self.post(path=path)
+                self.assertEqual(status, 501)
+        self.assertEqual(len(self.upstream.calls), calls_before)
+
     def test_other_post_routes_and_ambiguous_paths_are_denied(self):
         for bad_path in (
             f"/api/v1/projects/{PROJECT}/dependency-graph/manifest-approval",
