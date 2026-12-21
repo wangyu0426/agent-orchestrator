@@ -458,9 +458,12 @@ gateway_service_active() {
 probe_auth_matrix() {
   local base="http://127.0.0.1:${CFG_GATEWAY_PORT}"
   local merge_code reg_code send_code
-  merge_code="$(http_status POST "${base}/api/v1/prs/1/merge" '{}')"
-  reg_code="$(http_status POST "${base}/api/v1/projects/deploy-probe/dependency-graph/roots/1/register" '{}')"
-  send_code="$(http_status POST "${base}/api/v1/sessions/deploy-probe/send" '{}')"
+  # Each write gate checks enabled (403) and bearer auth (401) before reading the body.
+  # Send intentionally malformed JSON ('{') to nonexistent sentinel IDs so even a
+  # regressed auth guard cannot pass body validation or invoke an upstream mutation.
+  merge_code="$(http_status POST "${base}/api/v1/prs/9999999999/merge" '{')"
+  reg_code="$(http_status POST "${base}/api/v1/projects/deploy-probe-nonexistent/dependency-graph/roots/9999999999/register" '{')"
+  send_code="$(http_status POST "${base}/api/v1/sessions/deploy-probe-nonexistent/send" '{')"
   printf '%s %s %s\n' "${merge_code}" "${reg_code}" "${send_code}"
 }
 
@@ -1380,23 +1383,22 @@ PY
   chmod 700 "${backup_dir}" 2>/dev/null || true
 
   if [[ "${daemon_change}" -eq 1 ]]; then
+    local backup_src=""
     if [[ -n "${daemon_exe}" && -f "${daemon_exe}" ]]; then
-      (
-        umask 077
-        cp "${daemon_exe}" "${backup_dir}/ao.prev"
-        chmod 600 "${backup_dir}/ao.prev"
-        sha256sum "${backup_dir}/ao.prev" > "${backup_dir}/ao.prev.sha256"
-      )
-      log "Backed up previous daemon binary to ${backup_dir}/ao.prev"
+      backup_src="${daemon_exe}"
     elif [[ -f "${CFG_AO_BIN}" ]]; then
-      (
-        umask 077
-        cp "${CFG_AO_BIN}" "${backup_dir}/ao.prev"
-        chmod 600 "${backup_dir}/ao.prev"
-        sha256sum "${backup_dir}/ao.prev" > "${backup_dir}/ao.prev.sha256"
-      )
-      log "Backed up previous daemon binary to ${backup_dir}/ao.prev"
+      backup_src="${CFG_AO_BIN}"
+    else
+      die "cannot back up existing daemon binary: neither '${daemon_exe:-<none>}' nor '${CFG_AO_BIN}' exists; refusing to switch without a rollback backup"
     fi
+    (
+      umask 077
+      cp "${backup_src}" "${backup_dir}/ao.prev"
+      chmod 600 "${backup_dir}/ao.prev"
+      (cd "${backup_dir}" && sha256sum ao.prev > ao.prev.sha256)
+      (cd "${backup_dir}" && sha256sum -c ao.prev.sha256 >/dev/null)
+    ) || die "failed to create and verify daemon backup at ${backup_dir}/ao.prev; refusing to switch"
+    log "Backed up and verified previous daemon binary at ${backup_dir}/ao.prev"
   fi
 
   if [[ "${gw_change}" -eq 1 ]]; then

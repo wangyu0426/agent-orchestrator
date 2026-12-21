@@ -312,13 +312,18 @@ EOF
 #!/usr/bin/env bash
 url=""
 method="GET"
+body=""
 write_code=0
 for arg in "$@"; do
   if [[ "${prev:-}" == "-X" ]]; then method="${arg}"; fi
+  if [[ "${prev:-}" == "-d" ]]; then body="${arg}"; fi
   if [[ "${arg}" == "http://"* ]]; then url="${arg}"; fi
   if [[ "${arg}" == "%{http_code}" ]]; then write_code=1; fi
   prev="${arg}"
 done
+if [[ "${method}" == "POST" ]]; then
+  echo "POST ${url} body=${body}" >> "${FAKE_LOG_DIR}/probes.log"
+fi
 count_file="${FAKE_LOG_DIR}/curl_calls"
 calls=0
 [[ -f "${count_file}" ]] && calls="$(cat "${count_file}")"
@@ -956,6 +961,40 @@ test_history_write_failure_rolls_back() {
   assert_contains "$("${sb}/home/orchestrator-eval/bin/ao" version)" "${base_sha}" "daemon restored to base SHA"
 }
 
+test_auth_probes_are_side_effect_free() {
+  local sb="$1"
+  printf '1.3.1\n' > "${sb}/repo/operator-gateway/VERSION"
+  printf '# gateway 1.3.1\n' > "${sb}/repo/operator-gateway/gateway.py"
+  git -C "${sb}/repo" add -A
+  git -C "${sb}/repo" commit -m "gw probe check" >/dev/null
+  git -C "${sb}/repo" push origin main >/dev/null 2>&1
+
+  local rc=0 out
+  out="$(FAKE_AUTH_DRIFT_MERGE=1 run_deploy "${sb}" --apply 2>&1)" || rc=$?
+  assert_eq "${rc}" "1" "auth regression exits 1"
+  assert_contains "${out}" "anonymous denial changed" "detects merge auth regression"
+  assert_contains "$(cat "${sb}/logs/probes.log")" "9999999999/merge body={" "merge probe uses sentinel ID and malformed JSON"
+  assert_contains "$(cat "${sb}/logs/probes.log")" "deploy-probe-nonexistent/dependency-graph/roots/9999999999/register body={" "register probe uses sentinel ID and malformed JSON"
+  assert_contains "$(cat "${sb}/logs/probes.log")" "deploy-probe-nonexistent/send body={" "send probe uses sentinel ID and malformed JSON"
+  assert_not_contains "$(cat "${sb}/logs/probes.log")" "body={}" "never sends valid empty JSON object"
+}
+
+test_refuses_daemon_switch_without_backup() {
+  local sb="$1"
+  rm -f "${sb}/home/orchestrator-eval/bin/ao"
+  printf 'package main\n// v2 no backup\n' > "${sb}/repo/backend/cmd/ao/helper.go"
+  git -C "${sb}/repo" add -A
+  git -C "${sb}/repo" commit -m "v2 no backup" >/dev/null
+  git -C "${sb}/repo" push origin main >/dev/null 2>&1
+
+  local rc=0 out
+  out="$(run_deploy "${sb}" --apply 2>&1)" || rc=$?
+  assert_eq "${rc}" "1" "missing prior daemon backup exits 1"
+  assert_contains "${out}" "cannot back up existing daemon binary" "reports missing backup source"
+  [[ ! -s "${sb}/logs/actions.log" ]] || { echo "missing backup switched services" >&2; return 1; }
+  [[ ! -e "${sb}/home/orchestrator-eval/bin/ao" ]] || { echo "daemon binary was created without backup" >&2; return 1; }
+}
+
 run_test "plan and check without service mutations" test_plan_and_check_no_service_mutations
 run_test "combined upgrade order, noop, and manual rollback" test_combined_upgrade_order_and_noop_rollback
 run_test "component-only upgrades" test_component_only_upgrades
@@ -978,6 +1017,8 @@ run_test "rejects unsupported gateway overrides before switching" test_rejects_u
 run_test "first install refuses pre-existing unmanaged unit" test_first_install_refuses_preexisting_unmanaged_unit
 run_test "retry after failed first install reuses existing release" test_retry_after_failed_first_install_reuses_release
 run_test "history write failure rolls back activated components" test_history_write_failure_rolls_back
+run_test "auth probes are side-effect free with sentinel IDs and malformed JSON" test_auth_probes_are_side_effect_free
+run_test "refuses daemon switch without verified prior backup" test_refuses_daemon_switch_without_backup
 
 echo ""
 echo "Summary: ${PASS} passed, ${FAIL} failed"
