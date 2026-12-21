@@ -130,6 +130,9 @@ if cmd == "install":
     arch = pathlib.Path(arg)
     ver = arch.name.removeprefix("ao-operator-gateway-").removesuffix(".tar.gz")
     rel = root / "releases" / ver
+    if rel.exists() or rel.is_symlink():
+        sys.stderr.write(f"release already exists: {ver}\n")
+        raise SystemExit(1)
     rel.mkdir(parents=True, exist_ok=True)
     src_dir = pathlib.Path(os.environ["FAKE_REPO_DIR"]) / "operator-gateway"
     for name in (
@@ -777,6 +780,37 @@ test_first_time_gateway_install_partial_fail_rolls_back() {
   assert_contains "$(cat "${sb}/state/history.jsonl")" '"status":"rolled_back"' "records rolled_back not rollback_failed"
 }
 
+test_upgrade_rollback_reapply_gateway() {
+  local sb="$1"
+  printf '1.3.1\n' > "${sb}/repo/operator-gateway/VERSION"
+  printf '# gateway 1.3.1\n' > "${sb}/repo/operator-gateway/gateway.py"
+  git -C "${sb}/repo" add -A
+  git -C "${sb}/repo" commit -m "gateway 1.3.1" >/dev/null
+  git -C "${sb}/repo" push origin main >/dev/null 2>&1
+
+  # Initial upgrade 1.3.0 -> 1.3.1 succeeds via install.
+  local out
+  out="$(run_deploy "${sb}" --apply 2>&1)"
+  assert_contains "${out}" "Apply succeeded" "initial gateway upgrade succeeds"
+  assert_eq "$(readlink "${sb}/home/.local/lib/ao-operator-gateway/current")" "releases/1.3.1" "at 1.3.1"
+
+  # Roll back to 1.3.0 (releases/1.3.1 remains on disk with matching contents).
+  out="$(run_deploy "${sb}" --rollback 2>&1)"
+  assert_contains "${out}" "Rollback succeeded" "rollback to 1.3.0 succeeds"
+  assert_eq "$(readlink "${sb}/home/.local/lib/ao-operator-gateway/current")" "releases/1.3.0" "back at 1.3.0"
+  [[ -d "${sb}/home/.local/lib/ao-operator-gateway/releases/1.3.1" ]] \
+    || { echo "releases/1.3.1 should still exist after rollback" >&2; return 1; }
+
+  # Reapply 1.3.1 reuses existing matching release via deploy.py rollback instead of failing in _write_release.
+  : > "${sb}/logs/actions.log"
+  out="$(run_deploy "${sb}" --apply 2>&1)"
+  assert_contains "${out}" "existing matching release releases/1.3.1 will be reactivated" "plan notes reuse"
+  assert_contains "${out}" "Reusing validated existing release operator-gateway 1.3.1" "reuses existing release"
+  assert_contains "${out}" "Apply succeeded" "reapply succeeds"
+  assert_contains "$(cat "${sb}/logs/actions.log")" "deploy.py rollback 1.3.1" "calls deploy.py rollback 1.3.1"
+  assert_eq "$(readlink "${sb}/home/.local/lib/ao-operator-gateway/current")" "releases/1.3.1" "reactivated 1.3.1"
+}
+
 run_test "plan and check without service mutations" test_plan_and_check_no_service_mutations
 run_test "combined upgrade order, noop, and manual rollback" test_combined_upgrade_order_and_noop_rollback
 run_test "component-only upgrades" test_component_only_upgrades
@@ -792,6 +826,7 @@ run_test "daemon restart failure restores backup binary" test_restart_failure_re
 run_test "partial gateway install failure rolls back both components" test_partial_gateway_install_failure_rolls_back_both
 run_test "interrupt between switches rolls back and records history" test_interrupt_between_switches_rolls_back_and_records
 run_test "first-time gateway install partial failure rolls back cleanly" test_first_time_gateway_install_partial_fail_rolls_back
+run_test "upgrade, rollback, reapply reuses existing matching gateway release" test_upgrade_rollback_reapply_gateway
 
 echo ""
 echo "Summary: ${PASS} passed, ${FAIL} failed"

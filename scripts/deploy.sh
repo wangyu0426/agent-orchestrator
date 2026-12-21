@@ -765,6 +765,7 @@ def compare_gateway_dir(release_dir: pathlib.Path, sha: str):
 gw_conflict = False
 gw_conflict_reason = ""
 gw_change = False
+gw_target_exists_match = False
 gw_reasons = []
 
 current_dir = gw_root / "current"
@@ -794,9 +795,13 @@ else:
                     f"gateway version/content conflict: releases/{gw_tgt_ver} already exists "
                     f"with different content: {', '.join(tdiffs)}"
                 )
+            else:
+                gw_target_exists_match = True
         if not gw_conflict:
             gw_change = True
             gw_reasons.append(f"gateway version change {gw_inst_ver} -> {gw_tgt_ver}")
+            if gw_target_exists_match:
+                gw_reasons.append(f"existing matching release releases/{gw_tgt_ver} will be reactivated")
             if diffs:
                 gw_reasons.append(f"differing files: {', '.join(diffs[:6])}" + (" ..." if len(diffs) > 6 else ""))
 
@@ -868,6 +873,7 @@ result = {
     "gateway_reasons": gw_reasons,
     "gateway_conflict": gw_conflict,
     "gateway_conflict_reason": gw_conflict_reason,
+    "gateway_target_exists_match": gw_target_exists_match,
     "migrations": migrations,
     "migrations_unknown": migrations_unknown,
     "changed_files_count": len(changed_files),
@@ -1188,8 +1194,8 @@ run_plan_check_or_apply() {
   local cls_json
   cls_json="$(classify_changes "${daemon_rev}" "${target_sha}" "${gw_inst_ver}" "${gw_tgt_ver}" "${CFG_GATEWAY_ROOT}" "${CFG_REPO_DIR}")"
 
-  local daemon_change gw_change gw_conflict gw_conflict_reason mig_count mig_unknown script_self_chg
-  read -r daemon_change gw_change gw_conflict mig_count mig_unknown script_self_chg < <(
+  local daemon_change gw_change gw_conflict gw_conflict_reason gw_target_exists_match mig_count mig_unknown script_self_chg
+  read -r daemon_change gw_change gw_conflict gw_target_exists_match mig_count mig_unknown script_self_chg < <(
     python3 - "${cls_json}" <<'PY'
 import json, sys
 c = json.loads(sys.argv[1])
@@ -1198,6 +1204,7 @@ print(
     b(c["daemon_change"]),
     b(c["gateway_change"]),
     b(c["gateway_conflict"]),
+    b(c.get("gateway_target_exists_match", False)),
     len(c["migrations"]),
     b(c.get("migrations_unknown", False)),
     b(c["script_self_changed"]),
@@ -1350,13 +1357,22 @@ PY
 
   # Switch gateway SECOND via existing operator-gateway/deploy.py.
   if [[ -z "${switch_err}" && "${gw_change}" -eq 1 ]]; then
-    local archive="${staged_gw_dir}/ao-operator-gateway-${gw_tgt_ver}.tar.gz"
-    log "Activating operator-gateway ${gw_tgt_ver} via deploy.py..."
-    # deploy.py install may fail after partially activating if its internal restore also fails;
+    # deploy.py install/rollback may fail after partially activating if its internal restore also fails;
     # mark switched before invoking so outer rollback always attempts restoration and verification.
     gw_switched=1
-    if ! python3 "${WORKTREE_DIR}/operator-gateway/deploy.py" install "${archive}"; then
-      switch_err="operator-gateway/deploy.py install failed for ${gw_tgt_ver}"
+    if [[ "${gw_target_exists_match}" -eq 1 ]]; then
+      # releases/<target> already exists with identical content (e.g. reapplying after --rollback);
+      # deploy.py install rejects existing destinations, so reactivate via deploy.py rollback.
+      log "Reusing validated existing release operator-gateway ${gw_tgt_ver} via deploy.py rollback..."
+      if ! python3 "${WORKTREE_DIR}/operator-gateway/deploy.py" rollback "${gw_tgt_ver}"; then
+        switch_err="operator-gateway/deploy.py rollback (reactivate) failed for ${gw_tgt_ver}"
+      fi
+    else
+      local archive="${staged_gw_dir}/ao-operator-gateway-${gw_tgt_ver}.tar.gz"
+      log "Activating operator-gateway ${gw_tgt_ver} via deploy.py..."
+      if ! python3 "${WORKTREE_DIR}/operator-gateway/deploy.py" install "${archive}"; then
+        switch_err="operator-gateway/deploy.py install failed for ${gw_tgt_ver}"
+      fi
     fi
   fi
 
