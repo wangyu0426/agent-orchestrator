@@ -283,7 +283,7 @@ class RegisterGateTests(unittest.TestCase):
             f"/api/v1/projects/{PROJECT}/dependency-graph/preview",
             f"/api/v1/projects/{PROJECT}/config",
             "/api/v1/prs/12/comments",
-            "/api/v1/sessions/s-1/send",
+            "/api/v1/sessions/s-1/conversation/messages",
             f"//api/v1/projects/{PROJECT}/dependency-graph/roots/{ROOT}/register",
             f"{PATH}?dryRun=true",
             f"/api/v1/projects/{PROJECT}/dependency-graph/roots/0{ROOT}/register",

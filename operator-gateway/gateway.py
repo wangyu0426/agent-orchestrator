@@ -1,8 +1,8 @@
 """Loopback HTTP gateway for the operator's Tailscale front door.
 
-Read-only except for two bearer-authenticated write routes sharing one operator
-token with independent per-route kill switches: PR merge (see merge_gate) and
-DAG root registration (see register_gate).
+Read-only except for three bearer-authenticated write routes sharing one operator
+token with independent per-route kill switches: PR merge (see merge_gate),
+DAG root registration (see register_gate), and session send (see send_gate).
 """
 
 from __future__ import annotations
@@ -27,6 +27,14 @@ from register_gate import (
     RegisterGate,
     is_register_path,
     validate_body as validate_register_body,
+)
+from send_gate import (
+    MAX_BODY_BYTES as SEND_MAX_BODY_BYTES,
+    SEND_PATH,
+    SendGate,
+    is_send_path,
+    message_digest,
+    validate_body as validate_send_body,
 )
 
 
@@ -73,7 +81,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_POST(self) -> None:
-        # Every POST other than the merge and root-register routes is unsupported.
+        # Every POST other than merge, root-register, and session send is unsupported.
         if self.raw_target != self.path:
             self.send_error(501)
             return
@@ -83,7 +91,108 @@ class GatewayHandler(BaseHTTPRequestHandler):
         if is_register_path(self.path):
             self._register_root()
             return
+        if is_send_path(self.path):
+            self._send_session_message()
+            return
         self.send_error(501)
+
+    def _send_session_message(self) -> None:
+        gate: SendGate = self.server.send_gate
+        request_id = gate.new_request_id()
+        session_id = SEND_PATH.fullmatch(self.path).group(1)
+        audit = {
+            "requestId": request_id,
+            "route": "send",
+            "sessionId": session_id,
+            "userAuthored": None,
+            "messageLength": None,
+            "messageSha256": None,
+        }
+        enabled = gate.config.enabled()
+        _, token_hash = self.server.merge_gate.config.load()
+        if not enabled or not token_hash:
+            gate.audit(**audit, outcome="disabled", status=403, tokenId=None)
+            self._send_json(403, {"error": "forbidden"})
+            return
+        if not bearer_matches(self.headers.get("Authorization"), token_hash):
+            gate.audit(**audit, outcome="unauthorized", status=401, tokenId=None)
+            self._send_json(401, {"error": "unauthorized"})
+            return
+        audit["tokenId"] = fingerprint(token_hash)
+
+        try:
+            length = int(self.headers.get("Content-Length", ""))
+        except ValueError:
+            length = -1
+        if length < 0 or length > SEND_MAX_BODY_BYTES:
+            gate.audit(**audit, outcome="rejected", reason="invalid_length", status=400)
+            self._send_json(400, {"error": "invalid_request", "reason": "invalid_length"})
+            return
+        raw = self.rfile.read(length)
+        if len(raw) != length:
+            gate.audit(**audit, outcome="rejected", reason="truncated_body", status=400)
+            self._send_json(400, {"error": "invalid_request", "reason": "truncated_body"})
+            return
+        body, reason = validate_send_body(raw)
+        if body is None:
+            gate.audit(**audit, outcome="rejected", reason=reason, status=400)
+            self._send_json(400, {"error": "invalid_request", "reason": reason})
+            return
+        message = body["message"]
+        audit.update(
+            userAuthored=body["userAuthored"],
+            messageLength=len(message),
+            messageSha256=message_digest(message),
+        )
+
+        with gate.lock:
+            try:
+                # Durable attempt record first: fail closed if it cannot be
+                # persisted, so a send attempt never runs unaudited.
+                gate.audit(strict=True, **audit, outcome="attempt", status=None)
+            except OSError:
+                self._send_json(503, {"error": "audit_unavailable"})
+                return
+            conn = http.client.HTTPConnection(
+                self.server.upstream_host,
+                self.server.upstream_port,
+                timeout=self.server.upstream_timeout_seconds,
+            )
+            try:
+                conn.request(
+                    "POST",
+                    self.path,
+                    body=raw,
+                    headers={
+                        "Content-Type": "application/json",
+                        "Content-Length": str(len(raw)),
+                    },
+                )
+                response = conn.getresponse()
+                data = _read_complete(response)
+            except (OSError, http.client.HTTPException):
+                gate.audit(**audit, outcome="upstream_error", status=502)
+                self._send_json(502, {"error": "bad_gateway"})
+                return
+            finally:
+                conn.close()
+            if len(data) > MAX_RESPONSE_BYTES:
+                gate.audit(**audit, outcome="upstream_error", status=502)
+                self._send_json(502, {"error": "bad_gateway"})
+                return
+            if response.status == 200:
+                outcome = "sent"
+            elif response.status == 404:
+                outcome = "not_found"
+            else:
+                outcome = "refused"
+            gate.audit(**audit, outcome=outcome, status=response.status)
+            self.send_response(response.status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
 
     def _register_root(self) -> None:
         gate: RegisterGate = self.server.register_gate
@@ -361,9 +470,11 @@ class GatewayServer(ThreadingHTTPServer):
         merge_upstream_timeout_seconds: float = MERGE_UPSTREAM_TIMEOUT_SECONDS,
         merge_gate: MergeGate | None = None,
         register_gate: RegisterGate | None = None,
+        send_gate: SendGate | None = None,
     ) -> None:
         self.merge_gate = merge_gate or MergeGate()
         self.register_gate = register_gate or RegisterGate()
+        self.send_gate = send_gate or SendGate()
         self.upstream_host = upstream_host
         self.upstream_port = upstream_port
         self.upstream_timeout_seconds = upstream_timeout_seconds
