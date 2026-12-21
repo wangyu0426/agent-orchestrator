@@ -35,6 +35,7 @@ LISTEN_PORT = 3311
 UPSTREAM_HOST = "127.0.0.1"
 UPSTREAM_PORT = 3301
 UPSTREAM_TIMEOUT_SECONDS = 10
+MERGE_UPSTREAM_TIMEOUT_SECONDS = 60
 MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 
 
@@ -266,7 +267,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
             conn = http.client.HTTPConnection(
                 self.server.upstream_host,
                 self.server.upstream_port,
-                timeout=self.server.upstream_timeout_seconds,
+                timeout=self.server.merge_upstream_timeout_seconds,
             )
             try:
                 conn.request(
@@ -302,7 +303,12 @@ class GatewayHandler(BaseHTTPRequestHandler):
             self.send_header("Cache-Control", "no-store")
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
-            self.wfile.write(data)
+            try:
+                self.wfile.write(data)
+            except OSError:
+                # The daemon outcome is already audited. The caller may have
+                # timed out while this slower route was still in flight.
+                pass
 
     def parse_request(self) -> bool:
         # BaseHTTPRequestHandler rewrites a request target beginning with "//"
@@ -352,6 +358,7 @@ class GatewayServer(ThreadingHTTPServer):
         upstream_host: str = UPSTREAM_HOST,
         upstream_port: int = UPSTREAM_PORT,
         upstream_timeout_seconds: float = UPSTREAM_TIMEOUT_SECONDS,
+        merge_upstream_timeout_seconds: float = MERGE_UPSTREAM_TIMEOUT_SECONDS,
         merge_gate: MergeGate | None = None,
         register_gate: RegisterGate | None = None,
     ) -> None:
@@ -360,6 +367,7 @@ class GatewayServer(ThreadingHTTPServer):
         self.upstream_host = upstream_host
         self.upstream_port = upstream_port
         self.upstream_timeout_seconds = upstream_timeout_seconds
+        self.merge_upstream_timeout_seconds = merge_upstream_timeout_seconds
         super().__init__(server_address, GatewayHandler)
 
 
