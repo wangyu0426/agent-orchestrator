@@ -148,7 +148,7 @@ func (c *ProjectsController) registerDependencyRoot(w http.ResponseWriter, r *ht
 }
 
 func parseDependencyRootIssueParam(raw string) (int, bool) {
-	if len(raw) == 0 || len(raw) > 10 || raw[0] < '1' || raw[0] > '9' {
+	if raw == "" || len(raw) > 10 || raw[0] < '1' || raw[0] > '9' {
 		return 0, false
 	}
 	for i := 1; i < len(raw); i++ {
