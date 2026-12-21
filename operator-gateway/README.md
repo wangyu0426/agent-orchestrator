@@ -1,4 +1,4 @@
-# AO operator gateway (read-only plus merge and root-register routes)
+# AO operator gateway (read-only plus merge, root-register, and session-send routes)
 
 This is the repository-managed source for the small Python gateway used by the
 operator-facing Muse integration. It stays a separate process and preserves
@@ -11,7 +11,11 @@ Muse client → operator-managed Tailscale HTTPS :8443
 ```
 
 The gateway does not configure Tailscale, change its HTTPS exposure or
-authentication, manage the AO daemon, or expose daemon write routes other than the two routes below sharing one operator bearer token (`POST /api/v1/prs/{n}/merge` and `POST /api/v1/projects/{id}/dependency-graph/roots/{root}/register`). The
+authentication, manage the AO daemon, or expose daemon write routes other than
+the three routes below sharing one operator bearer token
+(`POST /api/v1/prs/{n}/merge`,
+`POST /api/v1/projects/{id}/dependency-graph/roots/{root}/register`, and
+`POST /api/v1/sessions/{sessionId}/send`). The
 operator owns production installation and the tailnet. The daemon owns API
 semantics and project/session state. Muse is a client of the gateway; it does
 not decide which AO routes the gateway forwards.
@@ -363,7 +367,7 @@ self-signed certificates).
 
 ### Post-deploy verification (separate operator step)
 
-After deploying version `1.3.1` on the tailnet host:
+After deploying version `1.4.0` on the tailnet host:
 
 ```bash
 export GATEWAY_HTTPS_URL='https://<your-tailnet-host>:<port>'
@@ -381,6 +385,98 @@ curl -s -o /dev/null -w '%{http_code}\n' -X POST \
 Then via Muse (with the token in Secure Vault): verify a wrong-hash call returns
 409, run a `dryRun: true` check against a real root, execute one owner-approved
 registration end to end, and read back `configuredRoots[].approvedManifestHash`.
+
+## Trusted session send write path (issue #295)
+
+One additional narrow write route is exposed, reusing the **same shared
+operator bearer token** as #284/#286 (`merge.json`), with its own **independent
+kill switch** (`send.json`):
+
+```http
+POST /api/v1/sessions/{sessionId}/send
+Authorization: Bearer <shared-operator-token>
+Content-Type: application/json
+
+{
+  "message": "Please address the P2 review comment on PR #12.",
+  "userAuthored": true
+}
+```
+
+- It wakes an idle AO worker session by delivering a prompt as a user-authored
+  message, avoiding manual "Send to agent" pokes after review comments are
+  posted.
+- **TUI-mode and chat-mode verification**: the daemon already handles both
+  session modes internally on `POST /api/v1/sessions/{sessionId}/send` —
+  `SessionManager.sendWithConfirmationStop` routes chat-mode sessions directly
+  to `sendChat` (`RelaySessionChatTurn`, preserving `options.AuthoredByUser`)
+  and TUI-mode sessions through the messenger. No second write route (such as
+  `conversation/messages`) is needed or exposed.
+- Strict schema:
+  - `sessionId` must match `[A-Za-z0-9_-]{1,128}`.
+  - Body keys must be **exact**: `{"message", "userAuthored"}`.
+  - `message` must be a string of 1–4096 characters (and at most 4096 UTF-8
+    bytes to match the daemon's `maxMessageLen`).
+  - `userAuthored` must be a boolean.
+  - `attachment`, `senderSessionId`, any extra keys, duplicate JSON keys,
+    non-JSON constants, and bodies over 32 KiB are rejected with 400 before
+    reaching the daemon.
+- Missing/invalid token returns 401 `{"error":"unauthorized"}`. Kill switch off
+  or config missing/invalid (or missing `merge.json`) returns 403
+  `{"error":"forbidden"}`. The daemon is not called.
+- Nonexistent session returns the daemon's 404 unchanged (audited as
+  `not_found`), not a gateway 500.
+- All other POST routes (including `conversation/messages`, kill, restore,
+  comments, dispatch, and state mutation) continue to return 501. No
+  conversation/history read routes are exposed.
+
+### Shared operator token and independent kill switch
+
+This route reuses the shared operator bearer token hash from
+`~/.config/ao-operator-gateway/merge.json` (`AO_GATEWAY_MERGE_CONFIG`). Its
+independent kill switch lives in `~/.config/ao-operator-gateway/send.json`
+(override with `AO_GATEWAY_SEND_CONFIG`), re-read on every request and **default
+off** until enabled by the operator:
+
+```bash
+umask 077; mkdir -p ~/.config/ao-operator-gateway
+printf '{"enabled": true}\n' > ~/.config/ao-operator-gateway/send.json
+```
+
+- Disabling send (`"enabled": false`, or removing/corrupting `send.json`)
+  denies only the send route with 403; read routes, merge, and register stay
+  up.
+- Rotating the token in `merge.json` immediately invalidates the old token on
+  all three write routes.
+- **Audit**: every attempt is fsynced to
+  `~/.local/state/ao-operator-gateway/send-audit.jsonl` (mode `0600`, or
+  `AO_GATEWAY_STATE_DIR/send-audit.jsonl`) before the daemon is called.
+  Records include `ts`, `requestId`, `route` (`"send"`), `tokenId` (first 12
+  hex of the token SHA-256; null when disabled/unauthorized), `sessionId`,
+  `userAuthored`, `messageLength`, `messageSha256`, `outcome` (`attempt`,
+  `sent`, `not_found`, `refused`, `upstream_error`, `rejected`, `disabled`,
+  `unauthorized`), `status`, and `reason` when rejected. Never contains the
+  token, `Authorization` header, or full message body. If the audit file
+  cannot be written, the route fails closed with 503.
+
+### Post-deploy verification (separate operator step)
+
+After deploying version `1.4.0` on the tailnet host and enabling `send.json`:
+
+```bash
+export GATEWAY_HTTPS_URL='https://<your-tailnet-host>:<port>'
+body='{"message":"ping","userAuthored":true}'
+# 1. No credential: expect 401 (403 if kill switch is off).
+curl -s -o /dev/null -w '%{http_code}\n' -X POST -H 'Content-Type: application/json' \
+  -d "$body" "$GATEWAY_HTTPS_URL/api/v1/sessions/<sessionId>/send"
+# 2. Other POST routes denied: expect 501.
+curl -s -o /dev/null -w '%{http_code}\n' -X POST \
+  "$GATEWAY_HTTPS_URL/api/v1/sessions/<sessionId>/conversation/messages"
+```
+
+Then via Muse (with the token in Secure Vault): verify a nonexistent session
+returns 404, verify an oversized message or extra key returns 400, and send one
+approved prompt to an idle worker session to confirm it wakes and acts on it.
 
 ## Tests and route approval
 
