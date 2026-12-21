@@ -632,3 +632,46 @@ func TestRegisterRootManifestFailsClosedOnAmbiguousOrMissingAssigneeAndLimit(t *
 		t.Fatalf("full project = %v, want ErrDependencyRootLimitReached", err)
 	}
 }
+
+func TestRemoveTrackerDependencyRootClearsConfigAndApproval(t *testing.T) {
+	store := sqlitetest.MustOpen(t)
+	ctx := context.Background()
+	a := strings.Repeat("a", 64)
+	b := strings.Repeat("b", 64)
+	project := approvalProject(
+		domain.TrackerDependencyRoot{Issue: 100, ReleaseAssignee: "alice", ApprovedManifestHash: a},
+		domain.TrackerDependencyRoot{Issue: 177, ReleaseAssignee: "alice", ApprovedManifestHash: b},
+	)
+	if err := store.UpsertProject(ctx, project); err != nil {
+		t.Fatal(err)
+	}
+
+	// Removing an unconfigured root is a no-op with removed=false.
+	removed, prev, remaining, err := store.RemoveTrackerDependencyRoot(ctx, "demo", 999)
+	if err != nil || removed || prev != "" || remaining != 2 {
+		t.Fatalf("remove missing = (%v, %q, %d, %v), want (false, \"\", 2, nil)", removed, prev, remaining, err)
+	}
+
+	// Removing root #177 removes both config entry and its approved manifest hash.
+	removed, prev, remaining, err = store.RemoveTrackerDependencyRoot(ctx, "demo", 177)
+	if err != nil || !removed || prev != b || remaining != 1 {
+		t.Fatalf("remove #177 = (%v, %q, %d, %v), want (true, %q, 1, nil)", removed, prev, remaining, err, b)
+	}
+	got, _, err := store.GetProject(ctx, "demo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Config.TrackerIntake.DependencyRoots) != 1 || got.Config.TrackerIntake.DependencyRoots[0].Issue != 100 || got.Config.TrackerIntake.DependencyRoots[0].ApprovedManifestHash != a {
+		t.Fatalf("roots after removing #177 = %#v", got.Config.TrackerIntake.DependencyRoots)
+	}
+
+	// Removing the last root leaves an empty slice.
+	removed, prev, remaining, err = store.RemoveTrackerDependencyRoot(ctx, "demo", 100)
+	if err != nil || !removed || prev != a || remaining != 0 {
+		t.Fatalf("remove #100 = (%v, %q, %d, %v), want (true, %q, 0, nil)", removed, prev, remaining, err, a)
+	}
+	got, _, _ = store.GetProject(ctx, "demo")
+	if len(got.Config.TrackerIntake.DependencyRoots) != 0 {
+		t.Fatalf("roots after removing last = %#v, want empty", got.Config.TrackerIntake.DependencyRoots)
+	}
+}

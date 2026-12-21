@@ -1105,3 +1105,32 @@ func TestProjectDependencyGraphApproveManifestPreviewsThenApprovesExactRevision(
 		t.Fatalf("approve output = %s", out)
 	}
 }
+
+func TestProjectDependencyGraphRemoveRootCallsDeleteEndpoint(t *testing.T) {
+	cfg := setConfigEnv(t)
+	prev := strings.Repeat("b", 64)
+	srv, capture := projectServer(t, http.StatusOK, `{"projectId":"demo","root":177,"removed":true,"previousApprovedManifestHash":"`+prev+`","remainingRoots":15,"rescanTriggered":true}`)
+	writeRunFileFor(t, cfg, srv)
+	deps := Deps{ProcessAlive: func(int) bool { return true }}
+
+	if _, _, err := executeCLI(t, deps, "project", "dependency-graph", "remove-root", "demo"); err == nil {
+		t.Fatalf("remove-root without --root must return a usage error")
+	}
+	out, errOut, err := executeCLI(t, deps, "project", "dependency-graph", "remove-root", "demo", "--root", "177")
+	if err != nil {
+		t.Fatalf("remove-root: %v\nstderr=%s", err, errOut)
+	}
+	if capture.method != http.MethodDelete || capture.path != "/api/v1/projects/demo/dependency-graph/roots/177" {
+		t.Fatalf("request = %s %s, want DELETE /api/v1/projects/demo/dependency-graph/roots/177", capture.method, capture.path)
+	}
+	if !strings.Contains(out, "Removed dependency root #177") || !strings.Contains(out, "remaining roots: 15") {
+		t.Fatalf("output = %s", out)
+	}
+	out, errOut, err = executeCLI(t, deps, "project", "dependency-graph", "remove-root", "demo", "--root", "177", "--json")
+	if err != nil {
+		t.Fatalf("remove-root --json: %v\nstderr=%s", err, errOut)
+	}
+	if !strings.Contains(out, `"removed": true`) || !strings.Contains(out, `"remainingRoots": 15`) {
+		t.Fatalf("json output = %s", out)
+	}
+}

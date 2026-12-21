@@ -232,6 +232,30 @@ func (s *plannerStoreFake) RegisterTrackerDependencyRootManifest(_ context.Conte
 	return true, assignee, nil
 }
 
+func (s *plannerStoreFake) RemoveTrackerDependencyRoot(_ context.Context, _ domain.ProjectID, root int) (bool, string, int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	roots := s.project.Config.TrackerIntake.DependencyRoots
+	filtered := make([]domain.TrackerDependencyRoot, 0, len(roots))
+	removed := false
+	prev := ""
+	for _, r := range roots {
+		if r.Issue == root {
+			if !removed {
+				prev = r.ApprovedManifestHash
+			}
+			removed = true
+			continue
+		}
+		filtered = append(filtered, r)
+	}
+	if !removed {
+		return false, "", len(roots), nil
+	}
+	s.project.Config.TrackerIntake.DependencyRoots = filtered
+	return true, prev, len(filtered), nil
+}
+
 func (s *plannerStoreFake) PublishTrackerDependencyGraphOperation(_ context.Context, operationID string, now time.Time, _ domain.ProjectDefaults) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1574,5 +1598,52 @@ func TestRegisterRootManifestRejectsInvalidBodiesWithoutMutation(t *testing.T) {
 				t.Fatalf("%s: mutated approved hash to %q", name, configuredApproval(store))
 			}
 		})
+	}
+}
+
+func TestRemoveRootClearsConfigApprovalAndTriggersRescanWithoutDispatch(t *testing.T) {
+	ctx := context.Background()
+	valid := dagmanifest.Manifest{Nodes: map[int][]int{101: {}, 102: {101}}}
+	planner, store, writer := approvalPlannerFixture(t, valid, valid.Hash())
+	// Seed a second root (simulating a broken PR root #177) so we verify only #177 is removed.
+	store.mu.Lock()
+	store.project.Config.TrackerIntake.DependencyRoots = append(store.project.Config.TrackerIntake.DependencyRoots, domain.TrackerDependencyRoot{
+		Issue:           177,
+		ReleaseAssignee: "alice",
+	})
+	store.mu.Unlock()
+	rescans := 0
+	planner.SetRescanTrigger(func() bool { rescans++; return true })
+
+	// Remove unapproved root #177.
+	res, err := planner.RemoveRoot(ctx, "demo", 177)
+	if err != nil {
+		t.Fatalf("RemoveRoot #177: %v", err)
+	}
+	if !res.Removed || res.Root != 177 || res.PreviousApprovedManifestHash != nil || res.RemainingRoots != 1 || !res.RescanTriggered || rescans != 1 {
+		t.Fatalf("remove #177 result = %#v rescans=%d", res, rescans)
+	}
+	// Removing #177 again fails with 404.
+	if _, err := planner.RemoveRoot(ctx, "demo", 177); apiErrKind(err) != apierr.KindNotFound {
+		t.Fatalf("second remove #177 err=%v kind=%v, want KindNotFound", err, apiErrKind(err))
+	}
+
+	// Remove approved root #100 (which has member issues #101 and #102 — simulating in-flight members).
+	// Removing a root clears its approval record and leaves member issues/sessions untouched with zero GitHub writes.
+	res100, err := planner.RemoveRoot(ctx, "demo", 100)
+	if err != nil {
+		t.Fatalf("RemoveRoot #100: %v", err)
+	}
+	if !res100.Removed || res100.Root != 100 || res100.PreviousApprovedManifestHash == nil || *res100.PreviousApprovedManifestHash != valid.Hash() || res100.RemainingRoots != 0 || !res100.RescanTriggered || rescans != 2 {
+		t.Fatalf("remove #100 result = %#v rescans=%d", res100, rescans)
+	}
+	store.mu.Lock()
+	remainingRoots := len(store.project.Config.TrackerIntake.DependencyRoots)
+	store.mu.Unlock()
+	if remainingRoots != 0 {
+		t.Fatalf("roots still present after remove: %d", remainingRoots)
+	}
+	if writer.createCalls != 0 || writer.nativeCalls != 0 {
+		t.Fatalf("RemoveRoot performed unexpected GitHub writes: create=%d native=%d", writer.createCalls, writer.nativeCalls)
 	}
 }

@@ -10,6 +10,7 @@ import (
 	"os"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"text/tabwriter"
 	"time"
@@ -503,6 +504,7 @@ func newProjectDependencyGraphCommand(ctx *commandContext) *cobra.Command {
 	cmd.AddCommand(newProjectDependencyGraphPreviewCommand(ctx))
 	cmd.AddCommand(newProjectDependencyGraphApplyCommand(ctx))
 	cmd.AddCommand(newProjectDependencyGraphApproveManifestCommand(ctx))
+	cmd.AddCommand(newProjectDependencyGraphRemoveRootCommand(ctx))
 	cmd.AddCommand(newProjectDependencyGraphOperationCommand(ctx))
 	cmd.AddCommand(newProjectDependencyGraphRecoverCommand(ctx))
 	return cmd
@@ -695,6 +697,58 @@ func newProjectDependencyGraphApproveManifestCommand(ctx *commandContext) *cobra
 	cmd.Flags().StringVar(&opts.previousHash, "previous-hash", "", "The currently approved hash from the preview (empty for the first approval)")
 	cmd.Flags().StringVar(&opts.approvedIdentity, "approved-identity", "", "GitHub identity that approved the revision")
 	cmd.Flags().StringVar(&opts.approvalToken, "approval-token", "", "Short-lived approvalToken returned by the preview")
+	cmd.Flags().BoolVar(&opts.json, "json", false, "Output as JSON")
+	return cmd
+}
+
+type dependencyRootRemoveOptions struct {
+	root int
+	json bool
+}
+
+func newProjectDependencyGraphRemoveRootCommand(ctx *commandContext) *cobra.Command {
+	var opts dependencyRootRemoveOptions
+	cmd := &cobra.Command{
+		Use:   "remove-root <id>",
+		Short: "Remove a configured dependency root and clear its approval record",
+		Long: "Removes one configured dependency root and its approvedManifestHash from AO project configuration and triggers a non-blocking resolver rescan. " +
+			"It never dispatches or releases issues, never writes to GitHub, and leaves any in-flight member sessions running untouched.",
+		Args: func(cmd *cobra.Command, args []string) error {
+			if err := cobra.ExactArgs(1)(cmd, args); err != nil {
+				return usageError{err}
+			}
+			if strings.TrimSpace(args[0]) == "" || opts.root <= 0 {
+				return usageError{errors.New("usage: project dependency-graph remove-root <id> --root <issue> [--json]")}
+			}
+			return nil
+		},
+		RunE: func(cmd *cobra.Command, args []string) error {
+			id := strings.TrimSpace(args[0])
+			path := "projects/" + url.PathEscape(id) + "/dependency-graph/roots/" + strconv.Itoa(opts.root)
+			var response struct {
+				ProjectID                    string  `json:"projectId"`
+				Root                         int     `json:"root"`
+				Removed                      bool    `json:"removed"`
+				PreviousApprovedManifestHash *string `json:"previousApprovedManifestHash,omitempty"`
+				RemainingRoots               int     `json:"remainingRoots"`
+				RescanTriggered              bool    `json:"rescanTriggered"`
+			}
+			if err := ctx.deleteJSON(cmd.Context(), path, &response); err != nil {
+				return err
+			}
+			if opts.json {
+				return writeJSON(cmd.OutOrStdout(), response)
+			}
+			prev := ""
+			if response.PreviousApprovedManifestHash != nil {
+				prev = *response.PreviousApprovedManifestHash
+			}
+			_, err := fmt.Fprintf(cmd.OutOrStdout(), "Removed dependency root #%d from %s (previously approved: %q, remaining roots: %d, rescan triggered: %t).\n",
+				response.Root, response.ProjectID, prev, response.RemainingRoots, response.RescanTriggered)
+			return err
+		},
+	}
+	cmd.Flags().IntVar(&opts.root, "root", 0, "Configured dependency root issue number to remove")
 	cmd.Flags().BoolVar(&opts.json, "json", false, "Output as JSON")
 	return cmd
 }

@@ -115,6 +115,36 @@ func (f *dependencyGraphPlannerFake) RegisterRootManifest(_ context.Context, pro
 	}, nil
 }
 
+func (f *dependencyGraphPlannerFake) RemoveRoot(_ context.Context, project domain.ProjectID, root int) (domain.TrackerDependencyRootRemoveResult, error) {
+	f.project, f.registerRoot = project, root
+	return domain.TrackerDependencyRootRemoveResult{
+		ProjectID:       project,
+		Root:            root,
+		Removed:         true,
+		RemainingRoots:  15,
+		RescanTriggered: true,
+	}, nil
+}
+
+func TestProjectsRemoveRootEndpoint(t *testing.T) {
+	planner := &dependencyGraphPlannerFake{}
+	router := chi.NewRouter()
+	(&controllers.ProjectsController{DependencyGraphPlans: planner}).Register(router)
+
+	ok := httptest.NewRecorder()
+	router.ServeHTTP(ok, httptest.NewRequest(http.MethodDelete, "/projects/demo/dependency-graph/roots/177", nil))
+	if ok.Code != http.StatusOK || planner.project != "demo" || planner.registerRoot != 177 {
+		t.Fatalf("remove status=%d project=%q root=%d body=%s", ok.Code, planner.project, planner.registerRoot, ok.Body.String())
+	}
+	for _, root := range []string{"0", "-1", "01", "abc"} {
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, httptest.NewRequest(http.MethodDelete, "/projects/demo/dependency-graph/roots/"+root, nil))
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("root=%s status=%d, want 400", root, rec.Code)
+		}
+	}
+}
+
 func TestProjectsRegisterRootEndpointIsStrict(t *testing.T) {
 	planner := &dependencyGraphPlannerFake{}
 	router := chi.NewRouter()

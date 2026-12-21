@@ -890,6 +890,9 @@ func (m *Service) UpdateSettings(ctx context.Context, id domain.ProjectID, in Up
 	if err := in.Config.ValidateCanonicalRepository(row.RepoOriginURL); err != nil {
 		return Project{}, apierr.Invalid("INVALID_PROJECT_CONFIG", err.Error(), nil)
 	}
+	if err := m.rejectPullRequestDependencyRoots(ctx, row.RepoOriginURL, row.Config, in.Config); err != nil {
+		return Project{}, err
+	}
 	updated, err := m.store.UpdateProjectSettingsIfUnchanged(ctx, string(id), row.DisplayName, row.Config, inDisplayName, in.Config)
 	if err != nil {
 		return Project{}, apierr.Internal("PROJECT_SETTINGS_UPDATE_FAILED", "Failed to update project settings")
@@ -927,6 +930,9 @@ func (m *Service) SetConfig(ctx context.Context, id domain.ProjectID, in SetConf
 	}
 	if err := in.Config.ValidateCanonicalRepository(row.RepoOriginURL); err != nil {
 		return Project{}, apierr.Invalid("INVALID_PROJECT_CONFIG", err.Error(), nil)
+	}
+	if err := m.rejectPullRequestDependencyRoots(ctx, row.RepoOriginURL, row.Config, in.Config); err != nil {
+		return Project{}, err
 	}
 	updated, err := m.store.UpdateProjectSettingsIfUnchanged(ctx, string(id), row.DisplayName, row.Config, row.DisplayName, in.Config)
 	if err != nil {
@@ -993,6 +999,46 @@ func preserveProjectDependencyRoots(current, requested domain.ProjectConfig) dom
 	}
 	requested.TrackerIntake.DependencyRoots = merged
 	return requested
+}
+
+// rejectPullRequestDependencyRoots refuses to add a new dependency root that
+// resolves to a pull request on GitHub. Already-configured roots are skipped so
+// unrelated project config edits remain possible while an operator removes a
+// legacy invalid root.
+func (m *Service) rejectPullRequestDependencyRoots(ctx context.Context, repoOriginURL string, current, requested domain.ProjectConfig) error {
+	depTracker, ok := m.tracker.(ports.GitHubDependencyTracker)
+	if !ok || depTracker == nil {
+		return nil
+	}
+	if len(requested.TrackerIntake.DependencyRoots) == 0 {
+		return nil
+	}
+	existing := make(map[int]struct{}, len(current.TrackerIntake.DependencyRoots))
+	for _, root := range current.TrackerIntake.DependencyRoots {
+		existing[root.Issue] = struct{}{}
+	}
+	intake, _ := requested.EffectiveTrackerIntake(m.projectDefaults)
+	intake = intake.WithDefaults()
+	repository, err := domain.ResolveGitHubDependencyRepository(repoOriginURL, intake)
+	if err != nil {
+		return nil
+	}
+	repo := domain.TrackerRepo{Provider: domain.TrackerProviderGitHub, Native: repository}
+	for _, root := range requested.TrackerIntake.DependencyRoots {
+		if _, already := existing[root.Issue]; already {
+			continue
+		}
+		issue, err := depTracker.GetDependencyIssue(ctx, repo, root.Issue)
+		if err != nil {
+			m.logger.Warn("project config: could not verify dependency root is not a pull request",
+				"repo", repository, "root", root.Issue, "err", err)
+			continue
+		}
+		if issue.IsPullRequest {
+			return apierr.Invalid("DEPENDENCY_MANIFEST_INVALID", fmt.Sprintf("Dependency root #%d is a pull request; configure an issue instead", root.Issue), nil)
+		}
+	}
+	return nil
 }
 
 func validateScratchProjectConfig(cfg domain.ProjectConfig) error {

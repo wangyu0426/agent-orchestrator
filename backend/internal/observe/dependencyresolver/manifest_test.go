@@ -62,7 +62,44 @@ func TestInvalidRootManifestFailsOnlyThatRoot(t *testing.T) {
 					t.Fatalf("manifest report %+v inconsistent", m)
 				}
 			}
+			if !strings.Contains(store.observations["demo"].LastScanError, "root #100") {
+				t.Fatalf("lastScanError = %q, want blocking root #100 named", store.observations["demo"].LastScanError)
+			}
 		})
+	}
+}
+
+func TestPullRequestRootIsReportedAndNamedInLastScanError(t *testing.T) {
+	tracker := newResolverFakeTracker()
+	tracker.issues[100] = ports.GitHubDependencyIssue{Number: 100, State: "merged", IsPullRequest: true}
+	tracker.issues[200] = ports.GitHubDependencyIssue{Number: 200, State: "open"}
+	tracker.children[200] = []ports.GitHubIssueReference{ref(201)}
+	tracker.observations[201] = openObservation(201)
+	store := &resolverFakeStore{projects: []domain.ProjectRecord{twoRootProject()}}
+	o := New(resolverFake{tracker: tracker}, store, Config{Logger: discardLogger()})
+
+	if err := o.Poll(context.Background()); err != nil {
+		t.Fatalf("Poll: %v", err)
+	}
+	if got := tracker.assignedNumbers(); !equalInts(got, []int{201}) {
+		t.Fatalf("assignments = %v, want healthy root #201 still released", got)
+	}
+	scanErr := store.observations["demo"].LastScanError
+	if !strings.Contains(scanErr, "root #100") || !strings.Contains(scanErr, "pull request") {
+		t.Fatalf("lastScanError = %q, want root #100 pull request reason", scanErr)
+	}
+	status, ok := o.TrackerDependencySchedulerStatus("demo")
+	if !ok {
+		t.Fatalf("missing scheduler status")
+	}
+	found := false
+	for _, reason := range status.Reasons {
+		if reason.Code == domain.TrackerDependencySchedulerManifestInvalid && reason.Issue == 100 {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("reasons = %+v, want manifest_invalid for root #100", status.Reasons)
 	}
 }
 
