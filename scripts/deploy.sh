@@ -672,8 +672,8 @@ PY
 resolve_target_sha() {
   local ref="$1"
   if [[ -z "${ref}" ]]; then
-    git -C "${CFG_REPO_DIR}" fetch "${CFG_REMOTE}" "${CFG_BRANCH}" >/dev/null
-    ref="${CFG_REMOTE}/${CFG_BRANCH}"
+    git -C "${CFG_REPO_DIR}" fetch "${CFG_REMOTE}" "+refs/heads/${CFG_BRANCH}:refs/remotes/${CFG_REMOTE}/${CFG_BRANCH}" >/dev/null
+    ref="FETCH_HEAD"
   else
     # Ensure we try fetching if the ref is not yet present locally.
     if ! git -C "${CFG_REPO_DIR}" rev-parse --verify "${ref}^{commit}" >/dev/null 2>&1; then
@@ -797,6 +797,7 @@ else:
 daemon_change = False
 daemon_reasons = []
 migrations = []
+migrations_unknown = False
 skipped_files = []
 script_self_changed = False
 changed_files = []
@@ -810,6 +811,7 @@ if base_sha and base_sha != "unknown":
 
 if not base_valid:
     daemon_change = True
+    migrations_unknown = True
     daemon_reasons.append("live daemon revision unknown or not in local git history")
 elif base_sha == target_sha:
     daemon_change = False
@@ -818,6 +820,7 @@ else:
     diff_res = git("diff", "--name-only", f"{base_sha}..{target_sha}", check=False)
     if diff_res.returncode != 0:
         daemon_change = True
+        migrations_unknown = True
         daemon_reasons.append("could not compute git diff from live daemon revision")
     else:
         changed_files = [ln.strip() for ln in diff_res.stdout.splitlines() if ln.strip()]
@@ -859,6 +862,7 @@ result = {
     "gateway_conflict": gw_conflict,
     "gateway_conflict_reason": gw_conflict_reason,
     "migrations": migrations,
+    "migrations_unknown": migrations_unknown,
     "changed_files_count": len(changed_files),
     "changed_files_sample": changed_files[:20],
     "skipped_files_count": len(skipped_files),
@@ -1080,7 +1084,7 @@ PY
   log "Backup:  ${backup_dir:-none}"
 
   if [[ "${mig_present}" == "1" && "${ALLOW_MIGRATION_ROLLBACK}" -ne 1 ]]; then
-    die "transition ${tx_id} included SQLite migrations; automatic rollback is blocked for DB safety. Inspect DB backup/schema first, or pass --allow-migration-rollback if safe."
+    die "transition ${tx_id} included or could not rule out SQLite migrations; automatic rollback is blocked for DB safety. Inspect DB backup/schema first, or pass --allow-migration-rollback if safe."
   fi
 
   local pre_merge="" pre_reg="" pre_send=""
@@ -1147,13 +1151,20 @@ run_plan_check_or_apply() {
   local cls_json
   cls_json="$(classify_changes "${daemon_rev}" "${target_sha}" "${gw_inst_ver}" "${gw_tgt_ver}" "${CFG_GATEWAY_ROOT}" "${CFG_REPO_DIR}")"
 
-  local daemon_change gw_change gw_conflict gw_conflict_reason mig_count script_self_chg
-  read -r daemon_change gw_change gw_conflict mig_count script_self_chg < <(
+  local daemon_change gw_change gw_conflict gw_conflict_reason mig_count mig_unknown script_self_chg
+  read -r daemon_change gw_change gw_conflict mig_count mig_unknown script_self_chg < <(
     python3 - "${cls_json}" <<'PY'
 import json, sys
 c = json.loads(sys.argv[1])
 def b(v): return "1" if v else "0"
-print(b(c["daemon_change"]), b(c["gateway_change"]), b(c["gateway_conflict"]), len(c["migrations"]), b(c["script_self_changed"]))
+print(
+    b(c["daemon_change"]),
+    b(c["gateway_change"]),
+    b(c["gateway_conflict"]),
+    len(c["migrations"]),
+    b(c.get("migrations_unknown", False)),
+    b(c["script_self_changed"]),
+)
 PY
   )
 
@@ -1187,6 +1198,8 @@ if c["migrations"]:
     print("WARNING: SQLite migration(s) detected in delta (rollback unsafe without DB recovery):")
     for m in c["migrations"]:
         print(f"  - {m}")
+elif c.get("migrations_unknown"):
+    print("WARNING: Prior daemon revision is unknown or unreadable; migration status cannot be verified (rollback will be blocked for DB safety).")
 if c["script_self_changed"]:
     print("NOTE: scripts/deploy.sh changed in target commit; update your local checkout to use the new script.")
 PY
@@ -1276,17 +1289,19 @@ PY
   local gw_switched=0
   local switch_err=""
   local mig_flag=0
-  [[ "${mig_count}" -gt 0 ]] && mig_flag=1
+  [[ "${mig_count}" -gt 0 || "${mig_unknown}" -eq 1 ]] && mig_flag=1
 
   # Switch daemon FIRST on combined upgrades.
   if [[ "${daemon_change}" -eq 1 ]]; then
     log "Activating new AO daemon (${target_sha})..."
     if ! install_daemon_binary "${staged_ao}" "${CFG_AO_BIN}"; then
       switch_err="failed to install daemon binary to ${CFG_AO_BIN}"
-    elif ! restart_daemon_service; then
-      switch_err="failed to restart ${CFG_AO_SERVICE}"
     else
+      # Binary is now replaced on disk; mark switched so restart failure restores the backup.
       daemon_switched=1
+      if ! restart_daemon_service; then
+        switch_err="failed to restart ${CFG_AO_SERVICE}"
+      fi
     fi
   fi
 
@@ -1294,10 +1309,11 @@ PY
   if [[ -z "${switch_err}" && "${gw_change}" -eq 1 ]]; then
     local archive="${staged_gw_dir}/ao-operator-gateway-${gw_tgt_ver}.tar.gz"
     log "Activating operator-gateway ${gw_tgt_ver} via deploy.py..."
+    # deploy.py install may fail after partially activating if its internal restore also fails;
+    # mark switched before invoking so outer rollback always attempts restoration and verification.
+    gw_switched=1
     if ! python3 "${WORKTREE_DIR}/operator-gateway/deploy.py" install "${archive}"; then
       switch_err="operator-gateway/deploy.py install failed for ${gw_tgt_ver}"
-    else
-      gw_switched=1
     fi
   fi
 

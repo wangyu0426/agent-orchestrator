@@ -103,6 +103,24 @@ arg = sys.argv[2]
 with log.open("a") as f:
     f.write(f"deploy.py {cmd} {arg}\n")
 if cmd == "install":
+    if os.environ.get("FAKE_GW_INSTALL_PARTIAL_FAIL") == "1":
+        arch = pathlib.Path(arg)
+        ver = arch.name.removeprefix("ao-operator-gateway-").removesuffix(".tar.gz")
+        rel = root / "releases" / ver
+        rel.mkdir(parents=True, exist_ok=True)
+        src_dir = pathlib.Path(os.environ["FAKE_REPO_DIR"]) / "operator-gateway"
+        for name in (
+            "VERSION", "gateway.py", "policy.py", "merge_gate.py",
+            "register_gate.py", "send_gate.py", "allowlist.json",
+            "ao-operator-gateway.service", "README.md",
+        ):
+            (rel / name).write_bytes((src_dir / name).read_bytes())
+        cur = root / "current"
+        if cur.is_symlink() or cur.exists():
+            cur.unlink()
+        cur.symlink_to(f"releases/{ver}")
+        sys.stderr.write("simulated partial gateway activation failure\n")
+        raise SystemExit(1)
     if os.environ.get("FAKE_GW_INSTALL_FAIL") == "1":
         sys.stderr.write("simulated gateway install failure\n")
         raise SystemExit(1)
@@ -173,6 +191,14 @@ case "${1:-}" in
     if [[ "$*" == *"MainPID"* ]]; then echo "0"; fi ;;
   restart)
     echo "systemctl restart ${2:-}" >> "${log}"
+    # Fail only on the first restart call when FAKE_DAEMON_RESTART_FAIL_ONCE=1
+    if [[ "${FAKE_DAEMON_RESTART_FAIL_ONCE:-0}" == "1" ]]; then
+      marker="${FAKE_LOG_DIR}/restart_failed_once"
+      if [[ ! -e "${marker}" ]]; then
+        : > "${marker}"
+        exit 1
+      fi
+    fi
     if [[ "${FAKE_DAEMON_RESTART_FAIL:-0}" == "1" ]]; then
       exit 1
     fi
@@ -599,6 +625,94 @@ test_migration_flag_blocks_rollback() {
   assert_contains "${out}" "blocked for DB safety" "explains DB safety block"
 }
 
+test_stale_tracking_ref_resolves_fetched_tip() {
+  local sb="$1"
+  local base_sha new_sha
+  base_sha="$(cat "${sb}/base_sha")"
+
+  # Advance origin/main from a separate clone so repo's refs/remotes/origin/main stays stale.
+  git clone -b main "${sb}/origin.git" "${sb}/other" >/dev/null 2>&1
+  git -C "${sb}/other" config user.email "test@example.com"
+  git -C "${sb}/other" config user.name "Test"
+  printf 'package main\n// remote tip\n' > "${sb}/other/backend/cmd/ao/helper.go"
+  git -C "${sb}/other" add -A
+  git -C "${sb}/other" commit -m "remote advance" >/dev/null
+  git -C "${sb}/other" push origin main >/dev/null 2>&1
+  new_sha="$(git -C "${sb}/other" rev-parse HEAD)"
+
+  # Ensure local tracking ref is strictly stale at base_sha.
+  git -C "${sb}/repo" update-ref refs/remotes/origin/main "${base_sha}"
+  # Disable default remote fetch refspec to simulate a repo where plain `git fetch origin main`
+  # updates FETCH_HEAD without refreshing refs/remotes/origin/main.
+  git -C "${sb}/repo" config --unset-all remote.origin.fetch
+
+  local out
+  out="$(run_deploy "${sb}" --plan 2>&1)"
+  assert_contains "${out}" "Target SHA:      ${new_sha}" "resolves just-fetched commit despite stale tracking ref"
+  assert_not_contains "${out}" "Target SHA:      ${base_sha}" "does not select stale tracking ref"
+}
+
+test_unknown_prior_revision_blocks_rollback() {
+  local sb="$1"
+  # Simulate live daemon binary with no embedded or printable revision.
+  cat > "${sb}/home/orchestrator-eval/bin/ao" <<'EOF'
+#!/usr/bin/env bash
+echo "dev"
+EOF
+  chmod 755 "${sb}/home/orchestrator-eval/bin/ao"
+
+  printf 'package main\n// v2 no migration\n' > "${sb}/repo/backend/cmd/ao/helper.go"
+  git -C "${sb}/repo" add -A
+  git -C "${sb}/repo" commit -m "v2" >/dev/null
+  git -C "${sb}/repo" push origin main >/dev/null 2>&1
+
+  local out
+  out="$(run_deploy "${sb}" --apply 2>&1)"
+  assert_contains "${out}" "migration status cannot be verified" "warns on unknown prior revision"
+  assert_contains "${out}" "Apply succeeded" "apply still succeeds"
+
+  local rc=0
+  out="$(run_deploy "${sb}" --rollback 2>&1)" || rc=$?
+  assert_eq "${rc}" "1" "unknown prior revision blocks rollback by default"
+  assert_contains "${out}" "blocked for DB safety" "explains fail-closed migration guard"
+}
+
+test_restart_failure_restores_daemon_binary() {
+  local sb="$1"
+  local base_sha
+  base_sha="$(cat "${sb}/base_sha")"
+  printf 'package main\n// v2\n' > "${sb}/repo/backend/cmd/ao/helper.go"
+  git -C "${sb}/repo" add -A
+  git -C "${sb}/repo" commit -m "v2" >/dev/null
+  git -C "${sb}/repo" push origin main >/dev/null 2>&1
+
+  local rc=0 out
+  out="$(FAKE_DAEMON_RESTART_FAIL_ONCE=1 run_deploy "${sb}" --apply 2>&1)" || rc=$?
+  assert_eq "${rc}" "1" "restart failure exits 1"
+  assert_contains "${out}" "Automatic rollback completed" "rolls back on restart failure"
+  assert_contains "$("${sb}/home/orchestrator-eval/bin/ao" version)" "${base_sha}" "restored original daemon binary"
+}
+
+test_partial_gateway_install_failure_rolls_back_both() {
+  local sb="$1"
+  local base_sha
+  base_sha="$(cat "${sb}/base_sha")"
+  printf 'package main\n// v2\n' > "${sb}/repo/backend/cmd/ao/helper.go"
+  printf '1.3.1\n' > "${sb}/repo/operator-gateway/VERSION"
+  printf '# gateway 1.3.1\n' > "${sb}/repo/operator-gateway/gateway.py"
+  git -C "${sb}/repo" add -A
+  git -C "${sb}/repo" commit -m "v2 combined" >/dev/null
+  git -C "${sb}/repo" push origin main >/dev/null 2>&1
+
+  local rc=0 out
+  out="$(FAKE_GW_INSTALL_PARTIAL_FAIL=1 run_deploy "${sb}" --apply 2>&1)" || rc=$?
+  assert_eq "${rc}" "1" "partial gateway install failure exits 1"
+  assert_contains "${out}" "Rolling back operator-gateway to 1.3.0" "attempts gateway rollback after nonzero install"
+  assert_contains "${out}" "Automatic rollback completed" "both components rolled back and verified"
+  assert_eq "$(readlink "${sb}/home/.local/lib/ao-operator-gateway/current")" "releases/1.3.0" "gateway restored to 1.3.0"
+  assert_contains "$("${sb}/home/orchestrator-eval/bin/ao" version)" "${base_sha}" "daemon restored to base SHA"
+}
+
 run_test "plan and check without service mutations" test_plan_and_check_no_service_mutations
 run_test "combined upgrade order, noop, and manual rollback" test_combined_upgrade_order_and_noop_rollback
 run_test "component-only upgrades" test_component_only_upgrades
@@ -608,6 +722,10 @@ run_test "lock contention" test_lock_contention
 run_test "failed second switch and auth drift automatic rollback" test_failed_second_switch_and_health_rollback
 run_test "build temp storage isolation, override, cleanup, and quota failure" test_build_tmp_isolation_and_quota
 run_test "migration flag blocks unsafe rollback" test_migration_flag_blocks_rollback
+run_test "stale tracking ref resolves just-fetched tip" test_stale_tracking_ref_resolves_fetched_tip
+run_test "unknown prior revision fails closed on rollback" test_unknown_prior_revision_blocks_rollback
+run_test "daemon restart failure restores backup binary" test_restart_failure_restores_daemon_binary
+run_test "partial gateway install failure rolls back both components" test_partial_gateway_install_failure_rolls_back_both
 
 echo ""
 echo "Summary: ${PASS} passed, ${FAIL} failed"
