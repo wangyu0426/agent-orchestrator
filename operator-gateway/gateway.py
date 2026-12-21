@@ -124,7 +124,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
             try:
                 # Durable attempt record first: fail closed if it cannot be
                 # persisted, so a merge never happens unaudited.
-                gate.audit(strict=True, **audit, outcome="attempt")
+                gate.audit(strict=True, **audit, outcome="attempt", status=None)
             except OSError:
                 self._send_json(503, {"error": "audit_unavailable"})
                 return
