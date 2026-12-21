@@ -48,18 +48,26 @@ func (p *Planner) readRootManifest(ctx context.Context, projectID domain.Project
 		return domain.TrackerRepo{}, domain.TrackerDependencyRoot{}, dagmanifest.Manifest{}, apierr.Invalid("DEPENDENCY_GRAPH_INVALID", "project has no valid GitHub repository scope", nil)
 	}
 	repo := domain.TrackerRepo{Provider: domain.TrackerProviderGitHub, Native: repository}
+	manifest, err := p.fetchAndParseRootManifest(ctx, repo, rootNumber)
+	if err != nil {
+		return domain.TrackerRepo{}, domain.TrackerDependencyRoot{}, dagmanifest.Manifest{}, err
+	}
+	return repo, *configured, manifest, nil
+}
+
+func (p *Planner) fetchAndParseRootManifest(ctx context.Context, repo domain.TrackerRepo, rootNumber int) (dagmanifest.Manifest, error) {
 	issue, err := p.tracker.GetDependencyIssue(ctx, repo, rootNumber)
 	if err != nil {
-		return domain.TrackerRepo{}, domain.TrackerDependencyRoot{}, dagmanifest.Manifest{}, apierr.Unavailable("DEPENDENCY_MANIFEST_READ", "Could not read the root issue")
+		return dagmanifest.Manifest{}, apierr.Unavailable("DEPENDENCY_MANIFEST_READ", "Could not read the root issue")
 	}
 	if issue.IsPullRequest {
-		return domain.TrackerRepo{}, domain.TrackerDependencyRoot{}, dagmanifest.Manifest{}, apierr.Invalid("DEPENDENCY_MANIFEST_INVALID", "The configured root is a pull request", nil)
+		return dagmanifest.Manifest{}, apierr.Invalid("DEPENDENCY_MANIFEST_INVALID", "The configured root is a pull request", nil)
 	}
 	manifest, err := dagmanifest.Extract(issue.Body, rootNumber)
 	if err != nil {
-		return domain.TrackerRepo{}, domain.TrackerDependencyRoot{}, dagmanifest.Manifest{}, apierr.Invalid("DEPENDENCY_MANIFEST_INVALID", "The root issue has no valid ao-dag manifest: "+err.Error(), nil)
+		return dagmanifest.Manifest{}, apierr.Invalid("DEPENDENCY_MANIFEST_INVALID", "The root issue has no valid ao-dag manifest: "+err.Error(), nil)
 	}
-	return repo, *configured, manifest, nil
+	return manifest, nil
 }
 
 // PreviewManifestApproval is read-only. It reads the root's current manifest
@@ -136,4 +144,150 @@ func (p *Planner) ApproveManifest(ctx context.Context, projectID domain.ProjectI
 		ManifestHash: request.ManifestHash, PreviousHash: request.PreviousHash, Nodes: len(manifest.Nodes), Edges: manifest.EdgeCount(),
 		ManifestBlock: manifest.Block(), Approved: true,
 	}, nil
+}
+
+// RegisterRootManifest validates the ao-dag manifest freshly fetched from the
+// root issue body and atomically registers a new root or updates an existing
+// root's approved manifest hash using compare-and-swap on the previous hash.
+// It writes AO configuration only; GitHub is never written.
+func (p *Planner) RegisterRootManifest(
+	ctx context.Context,
+	projectID domain.ProjectID,
+	rootNumber int,
+	request domain.TrackerDependencyRootRegisterRequest,
+) (domain.TrackerDependencyRootRegisterResult, error) {
+	if rootNumber <= 0 || rootNumber >= dagmanifest.MaxIssueNumber {
+		return domain.TrackerDependencyRootRegisterResult{}, apierr.Invalid("INVALID_ROOT_ISSUE", "Root issue number must be a positive integer", nil)
+	}
+	if !domain.ValidManifestHash(request.ExpectedManifestHash) {
+		return domain.TrackerDependencyRootRegisterResult{}, apierr.Invalid("DEPENDENCY_MANIFEST_HASH", "expectedManifestHash must be 64 lowercase hex characters", nil)
+	}
+	if request.ExpectedPreviousApprovedManifestHash != nil && !domain.ValidManifestHash(*request.ExpectedPreviousApprovedManifestHash) {
+		return domain.TrackerDependencyRootRegisterResult{}, apierr.Invalid("DEPENDENCY_MANIFEST_HASH", "expectedPreviousApprovedManifestHash must be null or 64 lowercase hex characters", nil)
+	}
+
+	lock := p.projectLock(projectID)
+	lock.Lock()
+	defer lock.Unlock()
+
+	project, found, err := p.store.GetProject(ctx, string(projectID))
+	if err != nil {
+		return domain.TrackerDependencyRootRegisterResult{}, apierr.InternalCause("DEPENDENCY_GRAPH_PROJECT_READ", "Could not read project configuration", err)
+	}
+	if !found {
+		return domain.TrackerDependencyRootRegisterResult{}, apierr.NotFound("PROJECT_NOT_FOUND", "Unknown project")
+	}
+	if !project.ArchivedAt.IsZero() {
+		return domain.TrackerDependencyRootRegisterResult{}, apierr.Conflict("PROJECT_ARCHIVED", "Archived projects cannot register dependency roots", nil)
+	}
+	configured := project.Config.TrackerIntake
+	if !configured.Enabled || configured.Disabled {
+		return domain.TrackerDependencyRootRegisterResult{}, apierr.Invalid("DEPENDENCY_ROOT_INTAKE_DISABLED", domain.ErrDependencyRootIntakeDisabled.Error(), nil)
+	}
+	intake, _ := project.Config.EffectiveTrackerIntake(p.defaults)
+	intake = intake.WithDefaults()
+	if intake.Provider != "" && intake.Provider != domain.TrackerProviderGitHub {
+		return domain.TrackerDependencyRootRegisterResult{}, apierr.Invalid("DEPENDENCY_ROOT_PROVIDER_UNSUPPORTED", domain.ErrDependencyRootProviderUnsupported.Error(), nil)
+	}
+	repository, err := domain.ResolveGitHubDependencyRepository(project.RepoOriginURL, intake)
+	if err != nil {
+		return domain.TrackerDependencyRootRegisterResult{}, apierr.Invalid("DEPENDENCY_GRAPH_INVALID", "project has no valid GitHub repository scope", nil)
+	}
+
+	var match *domain.TrackerDependencyRoot
+	for i := range configured.DependencyRoots {
+		if configured.DependencyRoots[i].Issue == rootNumber {
+			if match != nil {
+				return domain.TrackerDependencyRootRegisterResult{}, apierr.Conflict("DEPENDENCY_ROOT_DUPLICATE", domain.ErrDependencyRootDuplicate.Error(), nil)
+			}
+			match = &configured.DependencyRoots[i]
+		}
+	}
+
+	var previousApproved *string
+	if match != nil {
+		if match.ApprovedManifestHash != "" {
+			prev := match.ApprovedManifestHash
+			previousApproved = &prev
+		}
+		if previousApproved == nil && request.ExpectedPreviousApprovedManifestHash != nil {
+			return domain.TrackerDependencyRootRegisterResult{}, apierr.Conflict("DEPENDENCY_MANIFEST_STALE", "expectedPreviousApprovedManifestHash must be null or omitted for an unapproved root", nil)
+		}
+		if previousApproved != nil && (request.ExpectedPreviousApprovedManifestHash == nil || *request.ExpectedPreviousApprovedManifestHash != *previousApproved) {
+			return domain.TrackerDependencyRootRegisterResult{}, apierr.Conflict("DEPENDENCY_MANIFEST_STALE", "expectedPreviousApprovedManifestHash does not match the currently approved manifest hash", nil)
+		}
+	} else {
+		if request.ExpectedPreviousApprovedManifestHash != nil {
+			return domain.TrackerDependencyRootRegisterResult{}, apierr.Conflict("DEPENDENCY_MANIFEST_STALE", "expectedPreviousApprovedManifestHash must be null or omitted for a first registration", nil)
+		}
+		if len(configured.DependencyRoots) >= domain.MaxTrackerDependencyRoots {
+			return domain.TrackerDependencyRootRegisterResult{}, apierr.Conflict("DEPENDENCY_ROOT_LIMIT_REACHED", domain.ErrDependencyRootLimitReached.Error(), nil)
+		}
+		if _, err := domain.ResolveDependencyRootReleaseAssignee(intake); err != nil {
+			return domain.TrackerDependencyRootRegisterResult{}, mapRootRegistrationError(err)
+		}
+	}
+
+	repo := domain.TrackerRepo{Provider: domain.TrackerProviderGitHub, Native: repository}
+	manifest, err := p.fetchAndParseRootManifest(ctx, repo, rootNumber)
+	if err != nil {
+		return domain.TrackerDependencyRootRegisterResult{}, err
+	}
+	hash := manifest.Hash()
+	if hash != request.ExpectedManifestHash {
+		return domain.TrackerDependencyRootRegisterResult{}, apierr.Conflict("DEPENDENCY_MANIFEST_STALE", "The root issue manifest hash does not match expectedManifestHash", nil)
+	}
+
+	wouldChange := previousApproved == nil || *previousApproved != hash
+	result := domain.TrackerDependencyRootRegisterResult{
+		ProjectID:                    projectID,
+		Repository:                   repository,
+		Root:                         rootNumber,
+		PreviousApprovedManifestHash: previousApproved,
+		ApprovedManifestHash:         hash,
+		Changed:                      wouldChange,
+		DryRun:                       request.DryRun,
+		Nodes:                        len(manifest.Nodes),
+		Edges:                        manifest.EdgeCount(),
+		RescanTriggered:              false,
+	}
+	if request.DryRun || !wouldChange {
+		return result, nil
+	}
+
+	changed, _, err := p.store.RegisterTrackerDependencyRootManifest(ctx, projectID, rootNumber, request.ExpectedPreviousApprovedManifestHash, hash, p.defaults)
+	if err != nil {
+		return domain.TrackerDependencyRootRegisterResult{}, mapRootRegistrationError(err)
+	}
+	result.Changed = changed
+	if changed {
+		p.lockMu.Lock()
+		trigger := p.rescanTrigger
+		p.lockMu.Unlock()
+		if trigger != nil {
+			result.RescanTriggered = trigger()
+		}
+	}
+	return result, nil
+}
+
+func mapRootRegistrationError(err error) error {
+	switch {
+	case errors.Is(err, domain.ErrManifestApprovalStale):
+		return apierr.Conflict("DEPENDENCY_MANIFEST_STALE", err.Error(), nil)
+	case errors.Is(err, domain.ErrDependencyRootAssigneeAmbiguous):
+		return apierr.Conflict("DEPENDENCY_ROOT_ASSIGNEE_AMBIGUOUS", err.Error(), nil)
+	case errors.Is(err, domain.ErrDependencyRootAssigneeMissing):
+		return apierr.Invalid("DEPENDENCY_ROOT_ASSIGNEE_MISSING", err.Error(), nil)
+	case errors.Is(err, domain.ErrDependencyRootLimitReached):
+		return apierr.Conflict("DEPENDENCY_ROOT_LIMIT_REACHED", err.Error(), nil)
+	case errors.Is(err, domain.ErrDependencyRootDuplicate):
+		return apierr.Conflict("DEPENDENCY_ROOT_DUPLICATE", err.Error(), nil)
+	case errors.Is(err, domain.ErrDependencyRootIntakeDisabled):
+		return apierr.Invalid("DEPENDENCY_ROOT_INTAKE_DISABLED", err.Error(), nil)
+	case errors.Is(err, domain.ErrDependencyRootProviderUnsupported):
+		return apierr.Invalid("DEPENDENCY_ROOT_PROVIDER_UNSUPPORTED", err.Error(), nil)
+	default:
+		return apierr.InternalCause("DEPENDENCY_ROOT_REGISTER_WRITE", "Could not register the dependency root manifest", err)
+	}
 }

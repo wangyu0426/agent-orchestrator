@@ -61,6 +61,8 @@ type dependencyGraphPlannerFake struct {
 	apply          domain.TrackerDependencyGraphApplyRequest
 	recovery       domain.TrackerDependencyGraphRecoveryRequest
 	approval       domain.TrackerDependencyManifestApprovalRequest
+	register       domain.TrackerDependencyRootRegisterRequest
+	registerRoot   int
 	project        domain.ProjectID
 	operationID    string
 	idempotencyKey string
@@ -99,6 +101,57 @@ func (f *dependencyGraphPlannerFake) PreviewManifestApproval(_ context.Context, 
 func (f *dependencyGraphPlannerFake) ApproveManifest(_ context.Context, project domain.ProjectID, request domain.TrackerDependencyManifestApprovalRequest) (domain.TrackerDependencyManifestApproval, error) {
 	f.project, f.approval = project, request
 	return domain.TrackerDependencyManifestApproval{ProjectID: project, Root: request.Root, ManifestHash: request.ManifestHash, Approved: true}, nil
+}
+
+func (f *dependencyGraphPlannerFake) RegisterRootManifest(_ context.Context, project domain.ProjectID, root int, request domain.TrackerDependencyRootRegisterRequest) (domain.TrackerDependencyRootRegisterResult, error) {
+	f.project, f.registerRoot, f.register = project, root, request
+	return domain.TrackerDependencyRootRegisterResult{
+		ProjectID:                    project,
+		Root:                         root,
+		PreviousApprovedManifestHash: request.ExpectedPreviousApprovedManifestHash,
+		ApprovedManifestHash:         request.ExpectedManifestHash,
+		Changed:                      !request.DryRun,
+		DryRun:                       request.DryRun,
+	}, nil
+}
+
+func TestProjectsRegisterRootEndpointIsStrict(t *testing.T) {
+	planner := &dependencyGraphPlannerFake{}
+	router := chi.NewRouter()
+	(&controllers.ProjectsController{DependencyGraphPlans: planner}).Register(router)
+	hash := strings.Repeat("a", 64)
+	prev := strings.Repeat("b", 64)
+
+	ok := httptest.NewRecorder()
+	router.ServeHTTP(ok, httptest.NewRequest(http.MethodPost, "/projects/demo/dependency-graph/roots/737/register", strings.NewReader(`{"expectedManifestHash":"`+hash+`","expectedPreviousApprovedManifestHash":"`+prev+`","dryRun":true}`)))
+	if ok.Code != http.StatusOK || planner.project != "demo" || planner.registerRoot != 737 || planner.register.ExpectedManifestHash != hash || planner.register.ExpectedPreviousApprovedManifestHash == nil || *planner.register.ExpectedPreviousApprovedManifestHash != prev || !planner.register.DryRun {
+		t.Fatalf("register status=%d project=%q root=%d req=%#v body=%s", ok.Code, planner.project, planner.registerRoot, planner.register, ok.Body.String())
+	}
+
+	for _, body := range []string{
+		`{"expectedManifestHash":"` + hash + `","manifest":"injected"}`,
+		`{"expectedManifestHash":"` + hash + `","releaseAssignee":"bob"}`,
+		`{"expectedManifestHash":"` + hash + `","nodes":{}}`,
+		`{"expectedManifestHash":"invalid","expectedManifestHash":"` + hash + `"}`,
+		`{"expectedManifestHash":"invalid","ExpectedManifestHash":"` + hash + `"}`,
+		`{"expectedManifestHash":"` + hash + `","expectedPreviousApprovedManifestHash":"invalid","expectedPreviousApprovedManifestHash":"` + prev + `"}`,
+		`{"expectedManifestHash":"` + hash + `","expectedPreviousApprovedManifestHash":"invalid","ExpectedPreviousApprovedManifestHash":"` + prev + `"}`,
+		`{"expectedManifestHash":"` + hash + `"} {}`,
+	} {
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/projects/demo/dependency-graph/roots/737/register", strings.NewReader(body)))
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("body=%s status=%d, want 400", body, rec.Code)
+		}
+	}
+
+	for _, root := range []string{"0", "-1", "01", "abc"} {
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/projects/demo/dependency-graph/roots/"+root+"/register", strings.NewReader(`{"expectedManifestHash":"`+hash+`"}`)))
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("root=%s status=%d, want 400", root, rec.Code)
+		}
+	}
 }
 
 func TestProjectsManifestApprovalEndpointsAreProjectScopedAndStrict(t *testing.T) {

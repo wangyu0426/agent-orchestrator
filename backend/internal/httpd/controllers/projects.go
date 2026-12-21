@@ -5,13 +5,18 @@
 package controllers
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
+	"strconv"
+	"strings"
 	"sync"
 
 	"github.com/go-chi/chi/v5"
 
+	"github.com/aoagents/agent-orchestrator/backend/internal/dagmanifest"
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/apispec"
 	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/envelope"
@@ -48,6 +53,7 @@ func (c *ProjectsController) Register(r chi.Router) {
 	r.Post("/projects/{id}/dependency-graph/apply", c.applyDependencyGraph)
 	r.Post("/projects/{id}/dependency-graph/manifest-approval/preview", c.previewManifestApproval)
 	r.Post("/projects/{id}/dependency-graph/manifest-approval", c.approveManifest)
+	r.Post("/projects/{id}/dependency-graph/roots/{root}/register", c.registerDependencyRoot)
 	r.Get("/projects/{id}/review-authority/{sourceID}", c.inspectReviewAuthority)
 	r.Put("/projects/{id}/review-authority/{sourceID}", c.registerReviewAuthority)
 	r.Post("/projects/{id}/review-authority/{sourceID}/revoke", c.revokeReviewAuthority)
@@ -116,6 +122,120 @@ func (c *ProjectsController) manifestApproval(w http.ResponseWriter, r *http.Req
 		return
 	}
 	envelope.WriteJSON(w, http.StatusOK, out)
+}
+
+func (c *ProjectsController) registerDependencyRoot(w http.ResponseWriter, r *http.Request) {
+	if c.DependencyGraphPlans == nil {
+		apispec.NotImplemented(w, r, "POST", "/api/v1/projects/{id}/dependency-graph/roots/{root}/register")
+		return
+	}
+	rootRaw := chi.URLParam(r, "root")
+	root, ok := parseDependencyRootIssueParam(rootRaw)
+	if !ok {
+		envelope.WriteAPIError(w, r, http.StatusBadRequest, "bad_request", "INVALID_ROOT_ISSUE", "Root issue number must be a positive integer without leading zeros", nil)
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 4096)
+	var in domain.TrackerDependencyRootRegisterRequest
+	if err := decodeSingleJSONStrict(r, &in); err != nil {
+		envelope.WriteAPIError(w, r, http.StatusBadRequest, "bad_request", "INVALID_JSON", "Invalid, unknown-field, or oversized JSON body", nil)
+		return
+	}
+	out, err := c.DependencyGraphPlans.RegisterRootManifest(r.Context(), projectID(r), root, in)
+	if err != nil {
+		envelope.WriteError(w, r, err)
+		return
+	}
+	envelope.WriteJSON(w, http.StatusOK, out)
+}
+
+func parseDependencyRootIssueParam(raw string) (int, bool) {
+	if raw == "" || len(raw) > 10 || raw[0] < '1' || raw[0] > '9' {
+		return 0, false
+	}
+	for i := 1; i < len(raw); i++ {
+		if raw[i] < '0' || raw[i] > '9' {
+			return 0, false
+		}
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n <= 0 || n >= dagmanifest.MaxIssueNumber {
+		return 0, false
+	}
+	return n, true
+}
+
+func decodeSingleJSONStrict(r *http.Request, out any) error {
+	raw, err := io.ReadAll(r.Body)
+	if err != nil {
+		return err
+	}
+	if err := rejectDuplicateJSONKeys(raw); err != nil {
+		return err
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(out); err != nil {
+		return err
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		return fmt.Errorf("unexpected trailing JSON data")
+	}
+	return nil
+}
+
+func rejectDuplicateJSONKeys(raw []byte) error {
+	return rejectDuplicateJSONValue(json.NewDecoder(bytes.NewReader(raw)))
+}
+
+func rejectDuplicateJSONValue(dec *json.Decoder) error {
+	token, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	delim, ok := token.(json.Delim)
+	if !ok {
+		return nil
+	}
+	switch delim {
+	case '{':
+		seen := make(map[string]struct{})
+		for dec.More() {
+			keyToken, err := dec.Token()
+			if err != nil {
+				return err
+			}
+			key, ok := keyToken.(string)
+			if !ok {
+				return fmt.Errorf("JSON object key is not a string")
+			}
+			if _, exists := seen[key]; exists {
+				return fmt.Errorf("duplicate JSON object key %q", key)
+			}
+			for existing := range seen {
+				if strings.EqualFold(existing, key) {
+					return fmt.Errorf("case-insensitive duplicate JSON object key %q", key)
+				}
+			}
+			seen[key] = struct{}{}
+			if err := rejectDuplicateJSONValue(dec); err != nil {
+				return err
+			}
+		}
+		_, err := dec.Token()
+		return err
+	case '[':
+		for dec.More() {
+			if err := rejectDuplicateJSONValue(dec); err != nil {
+				return err
+			}
+		}
+		_, err := dec.Token()
+		return err
+	default:
+		return fmt.Errorf("unexpected JSON delimiter %q", delim)
+	}
 }
 
 func (c *ProjectsController) applyDependencyGraph(w http.ResponseWriter, r *http.Request) {

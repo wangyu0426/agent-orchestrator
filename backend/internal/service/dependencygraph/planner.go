@@ -44,6 +44,10 @@ type PlannerStore interface {
 	// root's approved manifest revision from previous to next, failing with
 	// ErrManifestApprovalStale if the stored revision is not previous.
 	ApproveTrackerDependencyRootManifest(ctx context.Context, projectID domain.ProjectID, root int, previous, next string) error
+	// RegisterTrackerDependencyRootManifest atomically registers a new root or
+	// updates an existing root's approved manifest revision using CAS on
+	// previous (nil for a first registration or unapproved root).
+	RegisterTrackerDependencyRootManifest(ctx context.Context, projectID domain.ProjectID, root int, previous *string, next string, defaults domain.ProjectDefaults) (changed bool, releaseAssignee string, err error)
 }
 
 // Planner validates a declarative DAG and safely materializes it through the
@@ -56,8 +60,17 @@ type Planner struct {
 	operatorLogin string
 	approvalKey   []byte
 	clock         func() time.Time
+	rescanTrigger func() bool
 	lockMu        sync.Mutex
 	projectLocks  map[domain.ProjectID]*sync.Mutex
+}
+
+// SetRescanTrigger installs an optional non-blocking callback invoked after a
+// root registration changes an approved manifest hash.
+func (p *Planner) SetRescanTrigger(fn func() bool) {
+	p.lockMu.Lock()
+	defer p.lockMu.Unlock()
+	p.rescanTrigger = fn
 }
 
 // NewPlanner constructs a planner with process-local, short-lived approval signing.

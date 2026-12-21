@@ -190,6 +190,48 @@ func (s *plannerStoreFake) ApproveTrackerDependencyRootManifest(_ context.Contex
 	return errors.New("not a configured root")
 }
 
+func (s *plannerStoreFake) RegisterTrackerDependencyRootManifest(_ context.Context, _ domain.ProjectID, root int, previous *string, next string, defaults domain.ProjectDefaults) (bool, string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	configured := s.project.Config.TrackerIntake
+	if !configured.Enabled || configured.Disabled {
+		return false, "", domain.ErrDependencyRootIntakeDisabled
+	}
+	effective, _ := s.project.Config.EffectiveTrackerIntake(defaults)
+	for i := range configured.DependencyRoots {
+		if configured.DependencyRoots[i].Issue != root {
+			continue
+		}
+		cur := configured.DependencyRoots[i].ApprovedManifestHash
+		if (cur == "" && previous != nil) || (cur != "" && (previous == nil || *previous != cur)) {
+			return false, "", domain.ErrManifestApprovalStale
+		}
+		if cur == next {
+			return false, configured.DependencyRoots[i].ReleaseAssignee, nil
+		}
+		configured.DependencyRoots[i].ApprovedManifestHash = next
+		s.project.Config.TrackerIntake = configured
+		return true, configured.DependencyRoots[i].ReleaseAssignee, nil
+	}
+	if previous != nil {
+		return false, "", domain.ErrManifestApprovalStale
+	}
+	if len(configured.DependencyRoots) >= domain.MaxTrackerDependencyRoots {
+		return false, "", domain.ErrDependencyRootLimitReached
+	}
+	assignee, err := domain.ResolveDependencyRootReleaseAssignee(effective)
+	if err != nil {
+		return false, "", err
+	}
+	configured.DependencyRoots = append(configured.DependencyRoots, domain.TrackerDependencyRoot{
+		Issue:                root,
+		ReleaseAssignee:      assignee,
+		ApprovedManifestHash: next,
+	})
+	s.project.Config.TrackerIntake = configured
+	return true, assignee, nil
+}
+
 func (s *plannerStoreFake) PublishTrackerDependencyGraphOperation(_ context.Context, operationID string, now time.Time, _ domain.ProjectDefaults) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1370,5 +1412,167 @@ func TestManifestApprovalRejectsUnconfiguredRootsAndInvalidManifests(t *testing.
 	}
 	if _, err := planner.ApproveManifest(ctx, "demo", domain.TrackerDependencyManifestApprovalRequest{Root: 100, ManifestHash: "short"}); err == nil {
 		t.Fatal("accepted a malformed hash")
+	}
+}
+
+func TestRegisterRootManifestLifecycleCASDryRunAndIdempotency(t *testing.T) {
+	ctx := context.Background()
+	first := dagmanifest.Manifest{Nodes: map[int][]int{101: {}, 102: {101}}}
+	second := dagmanifest.Manifest{Nodes: map[int][]int{101: {}, 102: {101}, 103: {102}}}
+	planner, store, writer := approvalPlannerFixture(t, first, "")
+	// Start with no configured roots to test first registration end-to-end.
+	store.mu.Lock()
+	store.project.Config.TrackerIntake.DependencyRoots = nil
+	store.project.Config.TrackerIntake.Assignee = "*"
+	store.mu.Unlock()
+	if _, err := planner.RegisterRootManifest(ctx, "demo", 100, domain.TrackerDependencyRootRegisterRequest{
+		ExpectedManifestHash: first.Hash(),
+		DryRun:               true,
+	}); apiErrKind(err) != apierr.KindInvalid {
+		t.Fatalf("wildcard-only assignee err=%v kind=%v, want KindInvalid", err, apiErrKind(err))
+	}
+	store.mu.Lock()
+	store.project.Config.TrackerIntake.Assignee = "alice"
+	store.mu.Unlock()
+	rescans := 0
+	planner.SetRescanTrigger(func() bool {
+		rescans++
+		return true
+	})
+
+	// Dry-run validates and reports would-change without mutating store or triggering rescan.
+	dry, err := planner.RegisterRootManifest(ctx, "demo", 100, domain.TrackerDependencyRootRegisterRequest{
+		ExpectedManifestHash: first.Hash(),
+		DryRun:               true,
+	})
+	if err != nil {
+		t.Fatalf("dryRun register: %v", err)
+	}
+	if !dry.DryRun || !dry.Changed || dry.PreviousApprovedManifestHash != nil || dry.ApprovedManifestHash != first.Hash() || dry.Nodes != 2 || dry.Edges != 1 || dry.RescanTriggered {
+		t.Fatalf("dryRun result = %#v", dry)
+	}
+	if len(store.project.Config.TrackerIntake.DependencyRoots) != 0 || rescans != 0 {
+		t.Fatalf("dryRun mutated state or triggered rescan: roots=%#v rescans=%d", store.project.Config.TrackerIntake.DependencyRoots, rescans)
+	}
+
+	// First registration with matching hash succeeds and triggers rescan.
+	reg, err := planner.RegisterRootManifest(ctx, "demo", 100, domain.TrackerDependencyRootRegisterRequest{
+		ExpectedManifestHash: first.Hash(),
+	})
+	if err != nil {
+		t.Fatalf("first register: %v", err)
+	}
+	if !reg.Changed || reg.DryRun || reg.PreviousApprovedManifestHash != nil || reg.ApprovedManifestHash != first.Hash() || !reg.RescanTriggered || rescans != 1 {
+		t.Fatalf("first register result = %#v rescans=%d", reg, rescans)
+	}
+
+	// Hash parity with ApproveManifest / dagmanifest.Hash().
+	preview, err := planner.PreviewManifestApproval(ctx, "demo", domain.TrackerDependencyManifestApprovalRequest{Root: 100})
+	if err != nil || preview.ManifestHash != reg.ApprovedManifestHash || !preview.Approved {
+		t.Fatalf("parity check preview=%#v err=%v", preview, err)
+	}
+
+	// Re-registering the same hash with matching previous is a no-op with changed=false.
+	prevFirst := first.Hash()
+	noop, err := planner.RegisterRootManifest(ctx, "demo", 100, domain.TrackerDependencyRootRegisterRequest{
+		ExpectedManifestHash:                 first.Hash(),
+		ExpectedPreviousApprovedManifestHash: &prevFirst,
+	})
+	if err != nil || noop.Changed || noop.RescanTriggered || noop.PreviousApprovedManifestHash == nil || *noop.PreviousApprovedManifestHash != first.Hash() || rescans != 1 {
+		t.Fatalf("noop result=%#v err=%v rescans=%d", noop, err, rescans)
+	}
+
+	// Missing previous hash on an already-approved root returns 409.
+	if _, err := planner.RegisterRootManifest(ctx, "demo", 100, domain.TrackerDependencyRootRegisterRequest{
+		ExpectedManifestHash: first.Hash(),
+	}); apiErrKind(err) != apierr.KindConflict {
+		t.Fatalf("missing previous hash err=%v kind=%v, want KindConflict", err, apiErrKind(err))
+	}
+
+	// Body manifest hash mismatch returns 409 and leaves approved hash untouched.
+	setRootManifest(t, writer, second)
+	if _, err := planner.RegisterRootManifest(ctx, "demo", 100, domain.TrackerDependencyRootRegisterRequest{
+		ExpectedManifestHash:                 first.Hash(),
+		ExpectedPreviousApprovedManifestHash: &prevFirst,
+	}); apiErrKind(err) != apierr.KindConflict {
+		t.Fatalf("body hash mismatch err=%v kind=%v, want KindConflict", err, apiErrKind(err))
+	}
+	if configuredApproval(store) != first.Hash() {
+		t.Fatalf("mismatch mutated approved hash to %q", configuredApproval(store))
+	}
+
+	// Update with stale previous returns 409 and leaves approved hash untouched.
+	stale := strings.Repeat("c", 64)
+	if _, err := planner.RegisterRootManifest(ctx, "demo", 100, domain.TrackerDependencyRootRegisterRequest{
+		ExpectedManifestHash:                 second.Hash(),
+		ExpectedPreviousApprovedManifestHash: &stale,
+	}); apiErrKind(err) != apierr.KindConflict {
+		t.Fatalf("stale previous err=%v kind=%v, want KindConflict", err, apiErrKind(err))
+	}
+	if configuredApproval(store) != first.Hash() {
+		t.Fatalf("stale previous mutated approved hash to %q", configuredApproval(store))
+	}
+
+	// Valid update transitions first -> second and triggers rescan.
+	upd, err := planner.RegisterRootManifest(ctx, "demo", 100, domain.TrackerDependencyRootRegisterRequest{
+		ExpectedManifestHash:                 second.Hash(),
+		ExpectedPreviousApprovedManifestHash: &prevFirst,
+	})
+	if err != nil {
+		t.Fatalf("update register: %v", err)
+	}
+	if !upd.Changed || upd.PreviousApprovedManifestHash == nil || *upd.PreviousApprovedManifestHash != first.Hash() || upd.ApprovedManifestHash != second.Hash() || upd.Nodes != 3 || upd.Edges != 2 || !upd.RescanTriggered || rescans != 2 {
+		t.Fatalf("update result=%#v rescans=%d", upd, rescans)
+	}
+
+	// Empty string previous hash is rejected with 400 (never defaulted to nil).
+	empty := ""
+	if _, err := planner.RegisterRootManifest(ctx, "demo", 100, domain.TrackerDependencyRootRegisterRequest{
+		ExpectedManifestHash:                 second.Hash(),
+		ExpectedPreviousApprovedManifestHash: &empty,
+	}); apiErrKind(err) != apierr.KindInvalid {
+		t.Fatalf("empty previous hash err=%v kind=%v, want KindInvalid", err, apiErrKind(err))
+	}
+}
+
+func apiErrKind(err error) apierr.Kind {
+	var apiErr *apierr.Error
+	if errors.As(err, &apiErr) {
+		return apiErr.Kind
+	}
+	return apierr.KindInternal
+}
+
+func TestRegisterRootManifestRejectsInvalidBodiesWithoutMutation(t *testing.T) {
+	ctx := context.Background()
+	valid := dagmanifest.Manifest{Nodes: map[int][]int{101: {}}}
+	planner, store, writer := approvalPlannerFixture(t, valid, valid.Hash())
+	prev := valid.Hash()
+	badBodies := map[string]string{
+		"missing":         "no manifest block here",
+		"duplicated":      valid.Block() + "\n" + valid.Block(),
+		"malformed":       "<!-- ao-dag:begin -->\n```yaml\nschema: ao-dag/v1\nnodes: bad\n```\n<!-- ao-dag:end -->",
+		"cyclic":          "<!-- ao-dag:begin -->\n```yaml\nschema: ao-dag/v1\nnodes:\n  101: [102]\n  102: [101]\n```\n<!-- ao-dag:end -->",
+		"undeclared_edge": "<!-- ao-dag:begin -->\n```yaml\nschema: ao-dag/v1\nnodes:\n  101: [999]\n```\n<!-- ao-dag:end -->",
+		"root_as_node":    "<!-- ao-dag:begin -->\n```yaml\nschema: ao-dag/v1\nnodes:\n  100: []\n```\n<!-- ao-dag:end -->",
+	}
+	for name, body := range badBodies {
+		t.Run(name, func(t *testing.T) {
+			writer.mu.Lock()
+			issue := writer.issues[100]
+			issue.Body = body
+			writer.issues[100] = issue
+			writer.mu.Unlock()
+			_, err := planner.RegisterRootManifest(ctx, "demo", 100, domain.TrackerDependencyRootRegisterRequest{
+				ExpectedManifestHash:                 valid.Hash(),
+				ExpectedPreviousApprovedManifestHash: &prev,
+			})
+			if apiErrKind(err) != apierr.KindInvalid {
+				t.Fatalf("%s: err=%v kind=%v, want KindInvalid", name, err, apiErrKind(err))
+			}
+			if configuredApproval(store) != valid.Hash() {
+				t.Fatalf("%s: mutated approved hash to %q", name, configuredApproval(store))
+			}
+		})
 	}
 }

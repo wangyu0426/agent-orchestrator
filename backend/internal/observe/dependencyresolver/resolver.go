@@ -125,6 +125,8 @@ type Observer struct {
 	// withTimeout derives bounded phase contexts. Tests substitute a
 	// virtual-clock implementation so budgets are deterministic.
 	withTimeout func(context.Context, time.Duration) (context.Context, context.CancelFunc)
+	// trigger wakes the poll loop immediately after an approved root change.
+	trigger chan struct{}
 }
 
 // New creates a dependency observer with safe default scan bounds.
@@ -138,7 +140,7 @@ func New(resolver TrackerResolver, store Store, cfg Config) *Observer {
 		caches: make(map[string]*projectObservationCache), clock: cfg.Clock, logger: cfg.Logger,
 		projectDefaults: cfg.ProjectDefaults, backoffUntil: make(map[string]time.Time),
 		candidates: make(map[string]*candidateState), withTimeout: context.WithTimeout,
-		status: make(map[string]*projectStatus),
+		status: make(map[string]*projectStatus), trigger: make(chan struct{}, 1),
 	}
 	if o.tick <= 0 {
 		o.tick = DefaultTickInterval
@@ -182,7 +184,20 @@ func New(resolver TrackerResolver, store Store, cfg Config) *Observer {
 // Start begins the immediate scan and periodic resolver loop.
 func (o *Observer) Start(ctx context.Context) <-chan struct{} {
 	o.markStarted(o.clock().UTC())
-	return observe.StartPollLoop(ctx, o.tick, o.Poll, o.logger, "tracker dependency resolver")
+	return observe.StartTriggeredPollLoop(ctx, o.tick, o.trigger, o.Poll, o.logger, "tracker dependency resolver")
+}
+
+// Trigger requests an immediate non-blocking reconciliation scan. It returns
+// true when the observer accepted or already had a pending scan trigger.
+func (o *Observer) Trigger() bool {
+	if o == nil || o.trigger == nil {
+		return false
+	}
+	select {
+	case o.trigger <- struct{}{}:
+	default:
+	}
+	return true
 }
 
 // Poll performs one reconciliation cycle: for each project, a bounded

@@ -22,4 +22,5 @@ type DependencyGraphPlannerService interface {
 	Recover(context.Context, domain.ProjectID, string, domain.TrackerDependencyGraphRecoveryRequest) (domain.TrackerDependencyGraphOperation, error)
 	PreviewManifestApproval(context.Context, domain.ProjectID, domain.TrackerDependencyManifestApprovalRequest) (domain.TrackerDependencyManifestApproval, error)
 	ApproveManifest(context.Context, domain.ProjectID, domain.TrackerDependencyManifestApprovalRequest) (domain.TrackerDependencyManifestApproval, error)
+	RegisterRootManifest(context.Context, domain.ProjectID, int, domain.TrackerDependencyRootRegisterRequest) (domain.TrackerDependencyRootRegisterResult, error)
 }

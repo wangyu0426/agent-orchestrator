@@ -1,4 +1,4 @@
-# AO operator gateway (read-only plus one merge route)
+# AO operator gateway (read-only plus merge and root-register routes)
 
 This is the repository-managed source for the small Python gateway used by the
 operator-facing Muse integration. It stays a separate process and preserves
@@ -11,7 +11,7 @@ Muse client → operator-managed Tailscale HTTPS :8443
 ```
 
 The gateway does not configure Tailscale, change its HTTPS exposure or
-authentication, manage the AO daemon, or expose daemon write routes other than the single merge route below. The
+authentication, manage the AO daemon, or expose daemon write routes other than the two routes below sharing one operator bearer token (`POST /api/v1/prs/{n}/merge` and `POST /api/v1/projects/{id}/dependency-graph/roots/{root}/register`). The
 operator owns production installation and the tailnet. The daemon owns API
 semantics and project/session state. Muse is a client of the gateway; it does
 not decide which AO routes the gateway forwards.
@@ -238,6 +238,139 @@ Then, via Muse (the token stays in Secure Vault): a request with a deliberately
 wrong `expectedHeadSha` must return 409 without merging; finally execute one
 owner-approved merge end to end and confirm AO shows the PR merged and the audit
 log has the record. After rotation, confirm the old token returns 401.
+
+## Trusted DAG root register/update write path (issue #286)
+
+One additional write route is exposed, reusing the **same shared operator
+bearer token** as #284 (`merge.json`), with its own **independent kill switch**
+(`register.json`):
+
+```http
+POST /api/v1/projects/{projectId}/dependency-graph/roots/{rootIssue}/register
+Authorization: Bearer <shared-operator-token>
+Content-Type: application/json
+
+{
+  "expectedManifestHash": "<64 lowercase hex>",
+  "expectedPreviousApprovedManifestHash": "<64 lowercase hex or null>",
+  "dryRun": false
+}
+```
+
+- It is an execution path only: the caller identifies the root and the exact
+  hashes it read back; **the caller never supplies manifest content, release
+  assignee overrides, or dispatch flags**. The AO daemon fetches the root issue
+  body from GitHub itself, parses and validates the single `ao-dag/v1` manifest,
+  and atomically registers or updates `approvedManifestHash` inside SQLite.
+- `expectedManifestHash` is required (64 lowercase hex). If the body manifest
+  hash differs at registration time, the daemon returns 409 and changes nothing.
+- `expectedPreviousApprovedManifestHash` is required when updating an already-
+  approved root (compare-and-swap against concurrent registration); mismatch or
+  omission returns 409. For a first registration (or an unapproved root), it
+  must be explicitly `null` or omitted (never `""`).
+- `dryRun: true` validates everything and reports what would change without
+  writing project config or triggering a rescan.
+- Strict schema: unknown fields (such as `manifest`, `nodes`, `edges`,
+  `releaseAssignee`, `dispatch`), duplicate JSON keys, trailing data, and
+  bodies over 4 KiB are rejected with 400.
+- Idempotency: registering the already-approved hash with matching
+  `expectedPreviousApprovedManifestHash` returns 200 with `changed: false` and
+  `rescanTriggered: false`.
+- Every other POST route (including `manifest-approval`, `apply`, `preview`,
+  comments, dispatch, and session mutation) returns 501. Read routes and the
+  allowlist are unchanged.
+- **Ambiguous timeouts / 502 / dropped connections**: read back
+  `configuredRoots[].approvedManifestHash` from
+  `GET /api/v1/projects/{projectId}/dependency-graph` before any retry. Never
+  blind-retry.
+
+### Shared operator token and independent kill switch
+
+Per owner decision (2026-12-21 on #286), this route reuses the #284 merge
+route's bearer token hash from `~/.config/ao-operator-gateway/merge.json`
+(`AO_GATEWAY_MERGE_CONFIG`) as-is. No second token, scope, or role system is
+created; the owner enters the single operator token into Muse's Secure Vault
+once. The accepted blast radius is mitigated by per-route kill switches and the
+CAS/hash guards on each route.
+
+The register route's independent kill switch lives in
+`~/.config/ao-operator-gateway/register.json` (override with
+`AO_GATEWAY_REGISTER_CONFIG`), re-read on every request:
+
+```json
+{"enabled": true}
+```
+
+- Disabling register (`"enabled": false`, or removing/corrupting
+  `register.json`) denies only the register route with 403; read routes and the
+  merge route stay up.
+- Disabling merge (`"enabled": false` in `merge.json`) denies only the merge
+  route with 403; read routes and the register route stay up as long as
+  `merge.json` still contains a valid `tokenSha256`.
+- Only the SHA-256 digest of the shared token is stored on disk (in
+  `merge.json`); comparison is constant-time (`hmac.compare_digest`). Enable the
+  register kill switch after the #284 token is configured:
+
+```bash
+umask 077; mkdir -p ~/.config/ao-operator-gateway
+printf '{"enabled": true}\n' > ~/.config/ao-operator-gateway/register.json
+```
+
+The same deployment prerequisite as #284 applies: credential-bearing calls
+must use publicly trusted HTTPS on the MagicDNS name (no plain HTTP or
+self-signed certificates).
+
+- **Kill switch**: set `"enabled": false` in `register.json` (effective on the
+  next request, no restart).
+- **Rotation**: rotate the single token in `merge.json` using the #284
+  generator and update Muse's Secure Vault; the old token immediately returns
+  401 on both routes.
+- **Revocation**: delete `merge.json` to revoke the shared token on both routes,
+  or delete/disable `register.json` to disable only registration.
+- **Audit**: every attempt is fsynced to
+  `~/.local/state/ao-operator-gateway/register-audit.jsonl` (mode `0600`, or
+  `AO_GATEWAY_STATE_DIR/register-audit.jsonl`) before the daemon is called.
+  Records include `ts`, `requestId`, `route`, `tokenId` (first 12 hex of the
+  hash only), `projectId`, `rootIssue`, `expectedManifestHash`,
+  `expectedPreviousApprovedManifestHash`, `resultingApprovedManifestHash`,
+  `changed`, `dryRun`, `outcome`, and `status`. Never contains the token or
+  `Authorization` header. If the audit file cannot be written, the route fails
+  closed with 503.
+
+### CAS client flow
+
+1. Read the root issue body from GitHub, extract its single `ao-dag/v1` block,
+   and compute its canonical SHA-256 (`expectedManifestHash`).
+2. Read current state via `GET /api/v1/projects/{projectId}/dependency-graph`
+   and take `configuredRoots[].approvedManifestHash` (or `null` for a first
+   registration) as `expectedPreviousApprovedManifestHash`.
+3. Optionally call `POST .../roots/{rootIssue}/register` with `"dryRun": true`
+   to verify parsing, counts, and transition without mutating config.
+4. Call `POST .../roots/{rootIssue}/register` with `"dryRun": false`.
+5. Read back `GET /api/v1/projects/{projectId}/dependency-graph` and confirm
+   `configuredRoots[].approvedManifestHash` matches the expected hash. On any
+   timeout or 502, perform this read-back before deciding whether to retry.
+
+### Post-deploy verification (separate operator step)
+
+After deploying version `1.3.0` on the tailnet host:
+
+```bash
+export GATEWAY_HTTPS_URL='https://<your-tailnet-host>:<port>'
+body='{"expectedManifestHash":"'"$(printf '0%.0s' {1..64})"'","dryRun":true}'
+# 1. No credential: expect 401 (403 if kill switch is on).
+curl -s -o /dev/null -w '%{http_code}\n' -X POST -H 'Content-Type: application/json' \
+  -d "$body" "$GATEWAY_HTTPS_URL/api/v1/projects/<project>/dependency-graph/roots/<root>/register"
+# 2. Trusted cert (no -k) succeeds on read route.
+curl -s -o /dev/null -w '%{http_code}\n' "$GATEWAY_HTTPS_URL/healthz"
+# 3. Other POST routes denied: expect 501.
+curl -s -o /dev/null -w '%{http_code}\n' -X POST \
+  "$GATEWAY_HTTPS_URL/api/v1/projects/<project>/dependency-graph/manifest-approval"
+```
+
+Then via Muse (with the token in Secure Vault): verify a wrong-hash call returns
+409, run a `dryRun: true` check against a real root, execute one owner-approved
+registration end to end, and read back `configuredRoots[].approvedManifestHash`.
 
 ## Tests and route approval
 
