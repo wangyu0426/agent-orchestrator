@@ -1018,15 +1018,19 @@ func (o *Observer) release(ctx context.Context, project domain.ProjectRecord, re
 		}
 		configuredRoots = intake.DependencyRoots
 	}
-	stillConfigured := false
-	for _, root := range configuredRoots {
-		if root.Issue == candidate.root {
-			stillConfigured = true
+	var currentRoot *domain.TrackerDependencyRoot
+	for i := range configuredRoots {
+		if configuredRoots[i].Issue == candidate.root {
+			currentRoot = &configuredRoots[i]
 			break
 		}
 	}
-	if !stillConfigured {
+	if currentRoot == nil {
 		o.logger.Info("tracker dependency resolver: root removed before release", "project", project.ID, "root", candidate.root, "issue", issue)
+		return releaseOutcomeNotReady, nil
+	}
+	if !strings.EqualFold(strings.TrimSpace(currentRoot.ReleaseAssignee), strings.TrimSpace(login)) {
+		o.logger.Info("tracker dependency resolver: root release assignee changed before release", "project", project.ID, "root", candidate.root, "issue", issue, "previous", login, "current", currentRoot.ReleaseAssignee)
 		return releaseOutcomeNotReady, nil
 	}
 	fresh, err := readFreshRoots(ctx, dependencies, repo, configuredRoots)
