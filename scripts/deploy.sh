@@ -39,6 +39,8 @@ RUN_TMP_DIR=""
 WORKTREE_DIR=""
 CREATED_WORKTREE=0
 SIGNAL_CAUGHT=""
+APPLY_IN_PROGRESS=0
+PENDING_SIGNAL=""
 
 usage() {
   cat <<'EOF'
@@ -260,6 +262,11 @@ cleanup() {
 on_signal() {
   local sig="$1"
   SIGNAL_CAUGHT="${sig}"
+  if [[ "${APPLY_IN_PROGRESS}" -eq 1 ]]; then
+    PENDING_SIGNAL="${sig}"
+    warn "received SIG${sig} during apply; deferring exit until rollback and history recording complete"
+    return 0
+  fi
   warn "received SIG${sig}; cleaning up temporary state"
   exit 1
 }
@@ -1018,11 +1025,33 @@ restore_daemon() {
 restore_gateway() {
   local prev_ver="$1"
   local deploy_py="$2"
-  log "Rolling back operator-gateway to ${prev_ver} via deploy.py..."
   if [[ "${prev_ver}" == "none" || -z "${prev_ver}" ]]; then
-    err "no previous operator-gateway version to roll back to"
-    return 1
+    log "Deactivating first-time operator-gateway install (no previous release)..."
+    local unit_path="${HOME}/.config/systemd/user/${CFG_GATEWAY_SERVICE}"
+    local current_link="${CFG_GATEWAY_ROOT}/current"
+    local fail=0
+    if command -v systemctl >/dev/null 2>&1; then
+      systemctl --user disable --now "${CFG_GATEWAY_SERVICE}" >/dev/null 2>&1 || true
+      if gateway_service_active; then
+        err "first-time gateway service ${CFG_GATEWAY_SERVICE} is still active after disable --now"
+        fail=1
+      fi
+    fi
+    if [[ -L "${current_link}" ]]; then
+      rm -f "${current_link}" || fail=1
+    elif [[ -e "${current_link}" ]]; then
+      err "refusing to remove non-symlink gateway current path: ${current_link}"
+      fail=1
+    fi
+    if [[ -f "${unit_path}" && ! -L "${unit_path}" ]]; then
+      rm -f "${unit_path}" || fail=1
+    fi
+    if command -v systemctl >/dev/null 2>&1; then
+      systemctl --user daemon-reload >/dev/null 2>&1 || fail=1
+    fi
+    return "${fail}"
   fi
+  log "Rolling back operator-gateway to ${prev_ver} via deploy.py..."
   python3 "${deploy_py}" rollback "${prev_ver}" || return 1
   return 0
 }
@@ -1111,9 +1140,17 @@ PY
   fi
 
   if [[ "${rb_ok}" -eq 1 ]]; then
-    if ! verify_health_and_auth "${d_chg}" "${g_chg}" "" "" ""; then
+    local verify_gw="${g_chg}"
+    [[ "${g_chg}" == "1" && ( "${prev_g}" == "none" || -z "${prev_g}" ) ]] && verify_gw="0"
+    if [[ "${d_chg}" == "1" || "${verify_gw}" == "1" ]]; then
+      if ! verify_health_and_auth "${d_chg}" "${verify_gw}" "" "" ""; then
+        rb_ok=0
+        rb_err="post-rollback health/auth verification failed"
+      fi
+    fi
+    if [[ "${g_chg}" == "1" && "${verify_gw}" == "0" ]] && gateway_service_active; then
       rb_ok=0
-      rb_err="post-rollback health/auth verification failed"
+      rb_err="${rb_err:+${rb_err}; }first-time gateway still active after rollback"
     fi
   fi
 
@@ -1291,6 +1328,8 @@ PY
   local mig_flag=0
   [[ "${mig_count}" -gt 0 || "${mig_unknown}" -eq 1 ]] && mig_flag=1
 
+  APPLY_IN_PROGRESS=1
+
   # Switch daemon FIRST on combined upgrades.
   if [[ "${daemon_change}" -eq 1 ]]; then
     log "Activating new AO daemon (${target_sha})..."
@@ -1305,6 +1344,10 @@ PY
     fi
   fi
 
+  if [[ -z "${switch_err}" && -n "${PENDING_SIGNAL}" ]]; then
+    switch_err="interrupted by SIG${PENDING_SIGNAL} before gateway activation"
+  fi
+
   # Switch gateway SECOND via existing operator-gateway/deploy.py.
   if [[ -z "${switch_err}" && "${gw_change}" -eq 1 ]]; then
     local archive="${staged_gw_dir}/ao-operator-gateway-${gw_tgt_ver}.tar.gz"
@@ -1317,6 +1360,10 @@ PY
     fi
   fi
 
+  if [[ -z "${switch_err}" && -n "${PENDING_SIGNAL}" ]]; then
+    switch_err="interrupted by SIG${PENDING_SIGNAL} before verification"
+  fi
+
   # Post-activation verification.
   if [[ -z "${switch_err}" ]]; then
     log "Verifying post-activation health, readiness, identity, and anonymous write denials..."
@@ -1325,10 +1372,15 @@ PY
     fi
   fi
 
+  if [[ -z "${switch_err}" && -n "${PENDING_SIGNAL}" ]]; then
+    switch_err="interrupted by SIG${PENDING_SIGNAL} before commit"
+  fi
+
   if [[ -z "${switch_err}" ]]; then
     record_history "$(make_history_json "${tx_id}" "apply" "success" \
       "${daemon_rev}" "${target_sha}" "${gw_inst_ver}" "${gw_tgt_ver}" \
       "${daemon_change}" "${gw_change}" "${backup_dir}" "${mig_flag}" "")"
+    APPLY_IN_PROGRESS=0
     log ""
     log "Apply succeeded (${tx_id})."
     log "Recovery command: ${SCRIPT_DIR}/deploy.sh --rollback"
@@ -1356,9 +1408,17 @@ PY
   fi
 
   if [[ "${rb_ok}" -eq 1 && ( "${gw_switched}" -eq 1 || "${daemon_switched}" -eq 1 ) ]]; then
-    if ! verify_health_and_auth "${daemon_switched}" "${gw_switched}" "${pre_merge}" "${pre_reg}" "${pre_send}"; then
+    local verify_gw="${gw_switched}"
+    [[ "${gw_switched}" -eq 1 && ( "${gw_inst_ver}" == "none" || -z "${gw_inst_ver}" ) ]] && verify_gw="0"
+    if [[ "${daemon_switched}" -eq 1 || "${verify_gw}" == "1" ]]; then
+      if ! verify_health_and_auth "${daemon_switched}" "${verify_gw}" "${pre_merge}" "${pre_reg}" "${pre_send}"; then
+        rb_ok=0
+        rb_err="post-rollback verification failed"
+      fi
+    fi
+    if [[ "${gw_switched}" -eq 1 && "${verify_gw}" == "0" ]] && gateway_service_active; then
       rb_ok=0
-      rb_err="post-rollback verification failed"
+      rb_err="${rb_err:+${rb_err}; }first-time gateway still active after rollback"
     fi
   fi
 
@@ -1374,6 +1434,7 @@ PY
     err "CRITICAL: automatic rollback FAILED: ${rb_err}"
     err "Manual recovery backup: ${backup_dir}"
   fi
+  APPLY_IN_PROGRESS=0
   exit 1
 }
 

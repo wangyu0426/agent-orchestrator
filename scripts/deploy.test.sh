@@ -115,6 +115,9 @@ if cmd == "install":
             "ao-operator-gateway.service", "README.md",
         ):
             (rel / name).write_bytes((src_dir / name).read_bytes())
+        unit_dir = home / ".config/systemd/user"
+        unit_dir.mkdir(parents=True, exist_ok=True)
+        (unit_dir / "ao-operator-gateway.service").write_text("[Unit]\nDescription=fake\n")
         cur = root / "current"
         if cur.is_symlink() or cur.exists():
             cur.unlink()
@@ -186,11 +189,30 @@ EOF
 log="${FAKE_LOG_DIR}/actions.log"
 if [[ "${1:-}" == "--user" ]]; then shift; fi
 case "${1:-}" in
-  is-active) echo "active" ;;
+  is-active)
+    if [[ "${2:-}" == "ao-operator-gateway.service" && -f "${FAKE_LOG_DIR}/gw_disabled" ]]; then
+      echo "inactive"
+      exit 3
+    fi
+    echo "active"
+    ;;
+  disable)
+    echo "systemctl disable ${*:2}" >> "${log}"
+    if [[ "$*" == *"ao-operator-gateway.service"* ]]; then
+      : > "${FAKE_LOG_DIR}/gw_disabled"
+    fi
+    ;;
   show)
     if [[ "$*" == *"MainPID"* ]]; then echo "0"; fi ;;
   restart)
     echo "systemctl restart ${2:-}" >> "${log}"
+    if [[ "${FAKE_TERM_ON_DAEMON_RESTART:-0}" == "1" ]]; then
+      marker="${FAKE_LOG_DIR}/termed_once"
+      if [[ ! -e "${marker}" ]]; then
+        : > "${marker}"
+        kill -TERM "${PPID}"
+      fi
+    fi
     # Fail only on the first restart call when FAKE_DAEMON_RESTART_FAIL_ONCE=1
     if [[ "${FAKE_DAEMON_RESTART_FAIL_ONCE:-0}" == "1" ]]; then
       marker="${FAKE_LOG_DIR}/restart_failed_once"
@@ -713,6 +735,48 @@ test_partial_gateway_install_failure_rolls_back_both() {
   assert_contains "$("${sb}/home/orchestrator-eval/bin/ao" version)" "${base_sha}" "daemon restored to base SHA"
 }
 
+test_interrupt_between_switches_rolls_back_and_records() {
+  local sb="$1"
+  local base_sha
+  base_sha="$(cat "${sb}/base_sha")"
+  printf 'package main\n// v2\n' > "${sb}/repo/backend/cmd/ao/helper.go"
+  printf '1.3.1\n' > "${sb}/repo/operator-gateway/VERSION"
+  printf '# gateway 1.3.1\n' > "${sb}/repo/operator-gateway/gateway.py"
+  git -C "${sb}/repo" add -A
+  git -C "${sb}/repo" commit -m "v2 combined interrupt" >/dev/null
+  git -C "${sb}/repo" push origin main >/dev/null 2>&1
+
+  local rc=0 out
+  out="$(FAKE_TERM_ON_DAEMON_RESTART=1 run_deploy "${sb}" --apply 2>&1)" || rc=$?
+  assert_eq "${rc}" "143" "SIGTERM exits 143 after rollback"
+  assert_contains "${out}" "deferring exit until rollback and history recording complete" "defers SIGTERM during apply"
+  assert_contains "${out}" "interrupted by SIGTERM before gateway activation" "stops before gateway activation"
+  assert_contains "${out}" "Automatic rollback completed" "rolls back daemon cleanly"
+  assert_not_contains "$(cat "${sb}/logs/actions.log")" "deploy.py install" "gateway was never switched"
+  assert_contains "$("${sb}/home/orchestrator-eval/bin/ao" version)" "${base_sha}" "daemon binary restored to base SHA"
+  assert_contains "$(cat "${sb}/state/history.jsonl")" '"status":"rolled_back"' "records rolled_back in history"
+  local leftovers
+  leftovers="$(find "${sb}/build-tmp" -maxdepth 1 -name 'ao-deploy-*')"
+  [[ -z "${leftovers}" ]] || { echo "leftover temp dir after SIGTERM: ${leftovers}" >&2; return 1; }
+}
+
+test_first_time_gateway_install_partial_fail_rolls_back() {
+  local sb="$1"
+  rm -rf "${sb}/home/.local/lib/ao-operator-gateway/current" "${sb}/home/.local/lib/ao-operator-gateway/releases"
+  mkdir -p "${sb}/home/.local/lib/ao-operator-gateway"
+
+  local rc=0 out
+  out="$(FAKE_GW_INSTALL_PARTIAL_FAIL=1 run_deploy "${sb}" --apply 2>&1)" || rc=$?
+  assert_eq "${rc}" "1" "first-time partial gateway failure exits 1"
+  assert_contains "${out}" "Deactivating first-time operator-gateway install" "deactivates first-time install"
+  assert_contains "${out}" "Automatic rollback completed" "first-time rollback completes cleanly"
+  [[ ! -e "${sb}/home/.local/lib/ao-operator-gateway/current" && ! -L "${sb}/home/.local/lib/ao-operator-gateway/current" ]] \
+    || { echo "current symlink still present after first-time rollback" >&2; return 1; }
+  [[ ! -e "${sb}/home/.config/systemd/user/ao-operator-gateway.service" ]] \
+    || { echo "unit file still present after first-time rollback" >&2; return 1; }
+  assert_contains "$(cat "${sb}/state/history.jsonl")" '"status":"rolled_back"' "records rolled_back not rollback_failed"
+}
+
 run_test "plan and check without service mutations" test_plan_and_check_no_service_mutations
 run_test "combined upgrade order, noop, and manual rollback" test_combined_upgrade_order_and_noop_rollback
 run_test "component-only upgrades" test_component_only_upgrades
@@ -726,6 +790,8 @@ run_test "stale tracking ref resolves just-fetched tip" test_stale_tracking_ref_
 run_test "unknown prior revision fails closed on rollback" test_unknown_prior_revision_blocks_rollback
 run_test "daemon restart failure restores backup binary" test_restart_failure_restores_daemon_binary
 run_test "partial gateway install failure rolls back both components" test_partial_gateway_install_failure_rolls_back_both
+run_test "interrupt between switches rolls back and records history" test_interrupt_between_switches_rolls_back_and_records
+run_test "first-time gateway install partial failure rolls back cleanly" test_first_time_gateway_install_partial_fail_rolls_back
 
 echo ""
 echo "Summary: ${PASS} passed, ${FAIL} failed"
