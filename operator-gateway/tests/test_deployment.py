@@ -189,6 +189,62 @@ class DeploymentTests(unittest.TestCase):
         with self.assertRaisesRegex(deploy.DeploymentError, "exactly the reviewed files"):
             deploy.read_bundle(archive_path)
 
+    def _seed_release(self, manager, version, file_set):
+        manager.releases.mkdir(parents=True, exist_ok=True)
+        release = manager.releases / version
+        release.mkdir()
+        for name in file_set:
+            content = (COMPONENT_DIR / name).read_bytes()
+            if name == "VERSION":
+                content = f"{version}\n".encode("ascii")
+            (release / name).write_bytes(content)
+        if manager.current.is_symlink():
+            manager.current.unlink()
+        manager.current.symlink_to(f"releases/{version}")
+        manager.unit_dir.mkdir(parents=True, exist_ok=True)
+        manager.unit_path.write_bytes((COMPONENT_DIR / deploy.UNIT_FILE).read_bytes())
+        return release
+
+    def test_upgrade_and_rollback_support_legacy_1_1_and_1_2_layouts(self):
+        legacy_sets = (
+            ("1.1.0", deploy._BASE_RELEASE_FILES),
+            ("1.2.0", deploy._BASE_RELEASE_FILES | {"merge_gate.py"}),
+        )
+        for old_version, file_set in legacy_sets:
+            with self.subTest(old_version=old_version):
+                home = self.base / f"home-{old_version}"
+                runner = FakeSystemd(active=True, enabled=True)
+                manager = deploy.GatewayDeployment(
+                    home, run=runner, listener_check=lambda _timeout: True
+                )
+                self._seed_release(manager, old_version, file_set)
+                with patch("deploy.shutil.which", return_value="/usr/bin/fake"):
+                    installed = manager.install(self.archive)
+                self.assertEqual(Path(installed).name, "1.3.0")
+                self.assertEqual(manager.current.readlink(), Path("releases/1.3.0"))
+
+                with patch("deploy.shutil.which", return_value="/usr/bin/fake"):
+                    rolled = manager.rollback(old_version)
+                self.assertEqual(Path(rolled).name, old_version)
+                self.assertEqual(manager.current.readlink(), Path(f"releases/{old_version}"))
+
+    def test_upgrade_rejects_incomplete_or_unexpected_managed_release_layout(self):
+        for label, mutate in (
+            ("missing_policy", lambda d: (d / "policy.py").unlink()),
+            ("unexpected_file", lambda d: (d / "extra.py").write_text("x = 1\n", encoding="utf-8")),
+        ):
+            with self.subTest(case=label):
+                home = self.base / f"bad-{label}"
+                runner = FakeSystemd(active=True, enabled=True)
+                manager = deploy.GatewayDeployment(
+                    home, run=runner, listener_check=lambda _timeout: True
+                )
+                release = self._seed_release(manager, "1.1.0", deploy._BASE_RELEASE_FILES)
+                mutate(release)
+                with patch("deploy.shutil.which", return_value="/usr/bin/fake"):
+                    with self.assertRaisesRegex(deploy.DeploymentError, "supported release layout"):
+                        manager.install(self.archive)
+
 
 if __name__ == "__main__":
     unittest.main()

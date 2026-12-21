@@ -20,16 +20,26 @@ from typing import Callable
 
 UNIT_NAME = "ao-operator-gateway.service"
 UNIT_FILE = "ao-operator-gateway.service"
-RELEASE_FILES = {
+_BASE_RELEASE_FILES = frozenset({
     "VERSION",
     "gateway.py",
     "policy.py",
-    "merge_gate.py",
-    "register_gate.py",
     "allowlist.json",
     UNIT_FILE,
     "README.md",
+})
+RELEASE_FILES = {
+    *_BASE_RELEASE_FILES,
+    "merge_gate.py",
+    "register_gate.py",
 }
+# Accepted file sets for already-installed releases during upgrade or rollback:
+# 1.1.0 and earlier (read-only), 1.2.0 (+ merge_gate.py), and 1.3.0+ (+ register_gate.py).
+COMPATIBLE_RELEASE_FILE_SETS = (
+    _BASE_RELEASE_FILES,
+    _BASE_RELEASE_FILES | {"merge_gate.py"},
+    frozenset(RELEASE_FILES),
+)
 VERSION_PATTERN = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+(?:[-+][A-Za-z0-9.-]+)?\Z")
 MAX_MEMBER_BYTES = 256 * 1024
 MAX_ARCHIVE_BYTES = 2 * 1024 * 1024
@@ -39,20 +49,24 @@ class DeploymentError(RuntimeError):
     pass
 
 
-def validate_release_files(files: dict[str, bytes]) -> str:
-    if set(files) != RELEASE_FILES:
-        missing = sorted(RELEASE_FILES - set(files))
-        extra = sorted(set(files) - RELEASE_FILES)
+def validate_release_files(
+    files: dict[str, bytes],
+    *,
+    expected_files: set[str] | frozenset[str] | None = None,
+) -> str:
+    expected = RELEASE_FILES if expected_files is None else expected_files
+    if set(files) != expected:
+        missing = sorted(expected - set(files))
+        extra = sorted(set(files) - expected)
         raise DeploymentError(f"release contents mismatch; missing={missing}, extra={extra}")
 
     try:
         version = files["VERSION"].decode("ascii").strip()
         if VERSION_PATTERN.fullmatch(version) is None:
             raise ValueError("version is not semantic x.y.z")
-        compile(files["gateway.py"].decode("utf-8"), "gateway.py", "exec")
-        compile(files["policy.py"].decode("utf-8"), "policy.py", "exec")
-        compile(files["merge_gate.py"].decode("utf-8"), "merge_gate.py", "exec")
-        compile(files["register_gate.py"].decode("utf-8"), "register_gate.py", "exec")
+        for name in sorted(expected):
+            if name.endswith(".py"):
+                compile(files[name].decode("utf-8"), name, "exec")
         policy = json.loads(files["allowlist.json"].decode("utf-8"))
         if policy.get("version") != 1:
             raise ValueError("unsupported route-policy version")
@@ -221,6 +235,24 @@ class GatewayDeployment:
         temporary_unit.chmod(0o644)
         os.replace(temporary_unit, self.unit_path)
 
+    def _read_installed_release_files(
+        self, release_dir: Path, label: str
+    ) -> tuple[dict[str, bytes], set[str] | frozenset[str]]:
+        actual_names = {entry.name for entry in release_dir.iterdir()}
+        expected_files = next(
+            (file_set for file_set in COMPATIBLE_RELEASE_FILE_SETS if actual_names == file_set),
+            None,
+        )
+        if expected_files is None:
+            raise DeploymentError(f"{label} does not match a supported release layout")
+        files = {}
+        for name in sorted(expected_files):
+            path = release_dir / name
+            if path.is_symlink() or not path.is_file():
+                raise DeploymentError(f"{label} is missing a regular {name} file")
+            files[name] = path.read_bytes()
+        return files, expected_files
+
     def _validate_managed_state(self, old_target: str | None, old_unit: bytes | None) -> None:
         if old_target is None:
             if old_unit is not None:
@@ -237,13 +269,10 @@ class GatewayDeployment:
         release_dir = self.releases / version
         if not release_dir.is_dir() or release_dir.is_symlink():
             raise DeploymentError("current points to an unavailable managed release")
-        files = {}
-        for name in RELEASE_FILES:
-            path = release_dir / name
-            if path.is_symlink() or not path.is_file():
-                raise DeploymentError(f"managed current release is missing a regular {name} file")
-            files[name] = path.read_bytes()
-        if validate_release_files(files) != version:
+        files, expected_files = self._read_installed_release_files(
+            release_dir, "managed current release"
+        )
+        if validate_release_files(files, expected_files=expected_files) != version:
             raise DeploymentError("managed current release version does not match its directory")
         if old_unit is not None and old_unit != files[UNIT_FILE]:
             raise DeploymentError("persistent gateway unit differs from the managed release")
@@ -332,8 +361,10 @@ class GatewayDeployment:
         release_dir = self.releases / version
         if not release_dir.is_dir() or release_dir.is_symlink():
             raise DeploymentError(f"installed release is unavailable: {version}")
-        files = {name: (release_dir / name).read_bytes() for name in RELEASE_FILES}
-        release_version = validate_release_files(files)
+        files, expected_files = self._read_installed_release_files(
+            release_dir, "installed release"
+        )
+        release_version = validate_release_files(files, expected_files=expected_files)
         if release_version != version:
             raise DeploymentError(
                 f"release directory version mismatch: requested {version}, contains {release_version}"
