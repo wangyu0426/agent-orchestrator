@@ -144,16 +144,22 @@ class MergeGate:
                 continue
             request_id, outcome = record.get("requestId"), record.get("outcome")
             url = record.get("prUrl", "")
+            if not isinstance(outcome, str) or not isinstance(url, str):
+                continue
             if outcome == "attempt":
-                pending[request_id] = url
+                if isinstance(request_id, str) and request_id:
+                    pending[request_id] = url
             elif outcome == "resolved":
-                pending = {k: v for k, v in pending.items() if v != url}
                 if url:
+                    pending = {k: v for k, v in pending.items() if v != url}
                     resolved_counts[url] = resolved_counts.get(url, 0) + 1
             elif outcome != "upstream_error":
-                pending.pop(request_id, None)
+                if isinstance(request_id, str):
+                    pending.pop(request_id, None)
             if outcome == "merged" and url:
-                self._merged[url] = record.get("expectedHeadSha", "")
+                sha = record.get("expectedHeadSha", "")
+                if isinstance(sha, str):
+                    self._merged[url] = sha
         self._in_doubt = {url for url in pending.values() if url}
         self._resolved_counts = resolved_counts
         for url in list(self._mem_doubt):

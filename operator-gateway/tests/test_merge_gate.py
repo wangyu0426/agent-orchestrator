@@ -276,10 +276,18 @@ class MergeGateTests(unittest.TestCase):
             "42",
             "null",
             "true",
+            json.dumps({"outcome": "attempt", "requestId": [], "prUrl": URL}),
+            json.dumps({"outcome": "attempt", "requestId": None, "prUrl": URL}),
+            json.dumps({"outcome": "attempt", "requestId": "bad-url", "prUrl": []}),
+            json.dumps({"outcome": "resolved", "prUrl": []}),
+            json.dumps({"outcome": "refused", "requestId": {}, "prUrl": URL}),
+            json.dumps({"outcome": [], "requestId": "a1", "prUrl": URL}),
+            json.dumps({"outcome": "merged", "requestId": "bad-sha", "prUrl": URL, "expectedHeadSha": []}),
             json.dumps({"requestId": "a1", "route": "merge", "prUrl": URL, "outcome": "attempt", "status": None}),
         ]
         gate.audit_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
         self.assertTrue(gate.in_doubt(URL))
+        self.assertIsNone(gate.merged_head(URL))
         gate.audit(strict=True, requestId="r1", route="merge", prUrl=URL, outcome="resolved", status=None)
         self.assertFalse(gate.in_doubt(URL))
 
