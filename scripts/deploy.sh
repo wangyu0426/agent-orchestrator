@@ -724,6 +724,19 @@ validate_gateway_deploy_py_defaults() {
   fi
 }
 
+validate_gateway_first_install_state() {
+  local gw_inst_ver="$1"
+  [[ "${gw_inst_ver}" == "none" ]] || return 0
+  local unit_path="${HOME}/.config/systemd/user/${CFG_GATEWAY_SERVICE}"
+  local current_link="${CFG_GATEWAY_ROOT}/current"
+  if [[ -e "${current_link}" && ! -L "${current_link}" ]]; then
+    die "unmanaged gateway state: non-symlink current path exists at ${current_link}; inspect it before installing"
+  fi
+  if [[ -L "${unit_path}" || -f "${unit_path}" ]]; then
+    die "unmanaged gateway state: persistent unit ${unit_path} exists without a managed current release; inspect it before replacing"
+  fi
+}
+
 classify_changes() {
   local base_sha="$1"
   local target_sha="$2"
@@ -800,8 +813,22 @@ gw_reasons = []
 
 current_dir = gw_root / "current"
 if gw_inst_ver == "none" or not current_dir.is_dir():
-    gw_change = True
-    gw_reasons.append("no installed gateway release found")
+    existing_tgt_dir = gw_root / "releases" / gw_tgt_ver
+    if existing_tgt_dir.exists():
+        tstate, tdiffs = compare_gateway_dir(existing_tgt_dir, target_sha)
+        if tstate == "diff":
+            gw_conflict = True
+            gw_conflict_reason = (
+                f"gateway version/content conflict: releases/{gw_tgt_ver} already exists "
+                f"with different content: {', '.join(tdiffs)}"
+            )
+        else:
+            gw_target_exists_match = True
+    if not gw_conflict:
+        gw_change = True
+        gw_reasons.append("no installed gateway release found")
+        if gw_target_exists_match:
+            gw_reasons.append(f"existing matching release releases/{gw_tgt_ver} will be reactivated")
 else:
     state, diffs = compare_gateway_dir(current_dir, target_sha)
     if gw_inst_ver == gw_tgt_ver:
@@ -1301,6 +1328,7 @@ PY
 
   if [[ "${mode}" == "apply" && "${gw_change}" -eq 1 ]]; then
     validate_gateway_deploy_py_defaults
+    validate_gateway_first_install_state "${gw_inst_ver}"
   fi
 
   local ci_strict=0

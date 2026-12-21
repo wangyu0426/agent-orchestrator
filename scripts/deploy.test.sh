@@ -894,6 +894,45 @@ test_rejects_unsupported_gateway_overrides() {
   [[ ! -s "${sb}/logs/actions.log" ]] || { echo "override rejection mutated services" >&2; return 1; }
 }
 
+test_first_install_refuses_preexisting_unmanaged_unit() {
+  local sb="$1"
+  rm -rf "${sb}/home/.local/lib/ao-operator-gateway/current" "${sb}/home/.local/lib/ao-operator-gateway/releases"
+  mkdir -p "${sb}/home/.local/lib/ao-operator-gateway" "${sb}/home/.config/systemd/user"
+  printf '[Unit]\nDescription=pre-existing unmanaged\n' > "${sb}/home/.config/systemd/user/ao-operator-gateway.service"
+
+  local rc=0 out
+  out="$(run_deploy "${sb}" --apply 2>&1)" || rc=$?
+  assert_eq "${rc}" "1" "refuses pre-existing unmanaged unit"
+  assert_contains "${out}" "unmanaged gateway state" "reports unmanaged gateway state"
+  [[ -f "${sb}/home/.config/systemd/user/ao-operator-gateway.service" ]] \
+    || { echo "pre-existing unit file was removed" >&2; return 1; }
+  [[ ! -s "${sb}/logs/actions.log" ]] || { echo "unmanaged unit check touched services" >&2; return 1; }
+}
+
+test_retry_after_failed_first_install_reuses_release() {
+  local sb="$1"
+  rm -rf "${sb}/home/.local/lib/ao-operator-gateway/current" "${sb}/home/.local/lib/ao-operator-gateway/releases"
+  mkdir -p "${sb}/home/.local/lib/ao-operator-gateway"
+
+  # First attempt partially activates then fails, leaving releases/1.3.0 behind.
+  local rc=0 out
+  out="$(FAKE_GW_INSTALL_PARTIAL_FAIL=1 run_deploy "${sb}" --apply 2>&1)" || rc=$?
+  assert_eq "${rc}" "1" "first install partial failure exits 1"
+  assert_contains "${out}" "Automatic rollback completed" "first install cleaned up"
+  [[ -d "${sb}/home/.local/lib/ao-operator-gateway/releases/1.3.0" ]] \
+    || { echo "expected releases/1.3.0 to exist after partial first install" >&2; return 1; }
+
+  # Retry same target reuses validated releases/1.3.0 via deploy.py rollback instead of failing in _write_release.
+  : > "${sb}/logs/actions.log"
+  rm -f "${sb}/logs/gw_disabled"
+  out="$(run_deploy "${sb}" --apply 2>&1)"
+  assert_contains "${out}" "existing matching release releases/1.3.0 will be reactivated" "plan detects existing matching release"
+  assert_contains "${out}" "Reusing validated existing release operator-gateway 1.3.0" "reuses existing release on retry"
+  assert_contains "${out}" "Apply succeeded" "retry after failed first install succeeds"
+  assert_contains "$(cat "${sb}/logs/actions.log")" "deploy.py rollback 1.3.0" "calls deploy.py rollback 1.3.0"
+  assert_eq "$(readlink "${sb}/home/.local/lib/ao-operator-gateway/current")" "releases/1.3.0" "current linked to 1.3.0"
+}
+
 run_test "plan and check without service mutations" test_plan_and_check_no_service_mutations
 run_test "combined upgrade order, noop, and manual rollback" test_combined_upgrade_order_and_noop_rollback
 run_test "component-only upgrades" test_component_only_upgrades
@@ -913,6 +952,8 @@ run_test "upgrade, rollback, reapply reuses existing matching gateway release" t
 run_test "explicit --ref resolves just-fetched tip despite stale refs" test_explicit_ref_stale_tracking_ref
 run_test "manual rollback defers signal through both restores and history" test_manual_rollback_defers_signal
 run_test "rejects unsupported gateway overrides before switching" test_rejects_unsupported_gateway_overrides
+run_test "first install refuses pre-existing unmanaged unit" test_first_install_refuses_preexisting_unmanaged_unit
+run_test "retry after failed first install reuses existing release" test_retry_after_failed_first_install_reuses_release
 
 echo ""
 echo "Summary: ${PASS} passed, ${FAIL} failed"
