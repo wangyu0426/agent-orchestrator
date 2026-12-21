@@ -675,3 +675,66 @@ func TestRemoveTrackerDependencyRootClearsConfigAndApproval(t *testing.T) {
 		t.Fatalf("roots after removing last = %#v, want empty", got.Config.TrackerIntake.DependencyRoots)
 	}
 }
+
+func TestUpdateProjectSettingsIfUnchangedBlocksOnDependencyGraphIssueGate(t *testing.T) {
+	store := sqlitetest.MustOpen(t)
+	ctx := context.Background()
+	a := strings.Repeat("a", 64)
+	project := approvalProject(
+		domain.TrackerDependencyRoot{Issue: 100, ReleaseAssignee: "alice", ApprovedManifestHash: a},
+	)
+	if err := store.UpsertProject(ctx, project); err != nil {
+		t.Fatal(err)
+	}
+
+	release, allowed, err := store.AcquireTrackerDependencyGraphIssueGate(ctx, "demo", 101, "body")
+	if err != nil || !allowed {
+		t.Fatalf("AcquireTrackerDependencyGraphIssueGate = (%v, %v), want allowed", allowed, err)
+	}
+
+	cleared := project.Config
+	cleared.TrackerIntake.DependencyRoots = []domain.TrackerDependencyRoot{}
+	done := make(chan error, 1)
+	go func() {
+		updated, err := store.UpdateProjectSettingsIfUnchanged(ctx, "demo", project.DisplayName, project.Config, project.DisplayName, cleared)
+		if err == nil && !updated {
+			err = errors.New("expected settings update to succeed after gate release")
+		}
+		done <- err
+	}()
+
+	select {
+	case err := <-done:
+		release()
+		t.Fatalf("UpdateProjectSettingsIfUnchanged bypassed dependency graph issue gate (err=%v)", err)
+	case <-time.After(75 * time.Millisecond):
+	}
+
+	// While the release lease is held, the root must still be present.
+	got, _, err := store.GetProject(ctx, "demo")
+	if err != nil {
+		release()
+		t.Fatal(err)
+	}
+	if len(got.Config.TrackerIntake.DependencyRoots) != 1 {
+		release()
+		t.Fatalf("roots cleared while issue gate was held: %#v", got.Config.TrackerIntake.DependencyRoots)
+	}
+
+	release()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("UpdateProjectSettingsIfUnchanged after gate release: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("UpdateProjectSettingsIfUnchanged remained blocked after gate release")
+	}
+	got, _, err = store.GetProject(ctx, "demo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Config.TrackerIntake.DependencyRoots) != 0 {
+		t.Fatalf("roots after gate release and settings clear = %#v, want empty", got.Config.TrackerIntake.DependencyRoots)
+	}
+}

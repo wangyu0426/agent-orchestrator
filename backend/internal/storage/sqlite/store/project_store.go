@@ -219,6 +219,9 @@ func (s *Store) UpdateProjectSettings(ctx context.Context, id, displayName strin
 	if err != nil {
 		return false, err
 	}
+	gate := s.dependencyGraphGate(id)
+	gate.Lock()
+	defer gate.Unlock()
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 	rows, err := s.qw.UpdateProjectSettings(ctx, gen.UpdateProjectSettingsParams{
@@ -245,6 +248,9 @@ func (s *Store) UpdateProjectSettingsIfUnchanged(ctx context.Context, id, expect
 	if err != nil {
 		return false, err
 	}
+	gate := s.dependencyGraphGate(id)
+	gate.Lock()
+	defer gate.Unlock()
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 	rows, err := s.qw.UpdateProjectSettingsIfUnchanged(ctx, gen.UpdateProjectSettingsIfUnchangedParams{
