@@ -1021,7 +1021,8 @@ func (m *Service) rejectPullRequestDependencyRoots(ctx context.Context, repoOrig
 	intake = intake.WithDefaults()
 	repository, err := domain.ResolveGitHubDependencyRepository(repoOriginURL, intake)
 	if err != nil {
-		return nil
+		m.logger.Debug("project config: skipping PR-root check without resolved GitHub repository", "err", err)
+		return nil //nolint:nilerr // remote PR check is best-effort when repo scope cannot be resolved
 	}
 	repo := domain.TrackerRepo{Provider: domain.TrackerProviderGitHub, Native: repository}
 	for _, root := range requested.TrackerIntake.DependencyRoots {
