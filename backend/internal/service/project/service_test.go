@@ -1185,6 +1185,99 @@ func TestManager_SetConfigCanAddAndExplicitlyClearDependencyRoots(t *testing.T) 
 	}
 }
 
+type prGuardFakeTracker struct {
+	ports.Tracker
+	issues map[int]ports.GitHubDependencyIssue
+}
+
+var _ ports.GitHubDependencyTracker = prGuardFakeTracker{}
+
+func (f prGuardFakeTracker) GetDependencyIssue(_ context.Context, _ domain.TrackerRepo, issue int) (ports.GitHubDependencyIssue, error) {
+	got, ok := f.issues[issue]
+	if !ok {
+		return ports.GitHubDependencyIssue{}, errors.New("not found")
+	}
+	return got, nil
+}
+
+func (f prGuardFakeTracker) ObserveDependencyIssue(context.Context, domain.TrackerRepo, int, string) (ports.GitHubDependencyObservation, error) {
+	return ports.GitHubDependencyObservation{}, nil
+}
+
+func (f prGuardFakeTracker) DefaultBranch(context.Context, domain.TrackerRepo) (string, error) {
+	return "main", nil
+}
+
+func (f prGuardFakeTracker) ValidateAssignee(context.Context, domain.TrackerRepo, string) error {
+	return nil
+}
+
+func (f prGuardFakeTracker) AddAssignee(context.Context, domain.TrackerRepo, int, string) (ports.GitHubDependencyIssue, error) {
+	return ports.GitHubDependencyIssue{}, nil
+}
+
+func TestManager_SetConfigRejectsPullRequestDependencyRoot(t *testing.T) {
+	ctx := context.Background()
+	store, err := sqlitetest.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	baseConfig := domain.ProjectConfig{
+		DefaultBranch: "auto",
+		TrackerIntake: domain.TrackerIntakeConfig{
+			Enabled: true, Provider: domain.TrackerProviderGitHub, Repo: "acme/demo", Assignee: "*",
+			NoPRCompletionPolicy: domain.TrackerNoPRCompletionClosedCompleted,
+		},
+	}
+	if err := store.UpsertProject(ctx, domain.ProjectRecord{
+		ID: "demo", Path: "/tmp/demo", RepoOriginURL: "https://github.com/acme/demo.git",
+		DisplayName: "Demo", RegisteredAt: time.Now().UTC(), Config: baseConfig,
+	}); err != nil {
+		t.Fatalf("seed project: %v", err)
+	}
+	tracker := prGuardFakeTracker{
+		issues: map[int]ports.GitHubDependencyIssue{
+			177: {Number: 177, State: "merged", IsPullRequest: true},
+			200: {Number: 200, State: "open", IsPullRequest: false},
+		},
+	}
+	manager := project.NewWithDeps(project.Deps{Store: store, Tracker: tracker})
+
+	// Adding a PR root via SetConfig is rejected.
+	prCfg := baseConfig
+	prCfg.TrackerIntake.DependencyRoots = []domain.TrackerDependencyRoot{{Issue: 177, ReleaseAssignee: "alice"}}
+	if _, err := manager.SetConfig(ctx, "demo", project.SetConfigInput{Config: prCfg}); err == nil {
+		t.Fatal("SetConfig accepted a pull request as a dependency root")
+	} else {
+		wantCode(t, err, "DEPENDENCY_MANIFEST_INVALID")
+	}
+
+	// Adding a PR root via UpdateSettings is also rejected.
+	if _, err := manager.UpdateSettings(ctx, "demo", project.UpdateSettingsInput{DisplayName: "Demo", Config: prCfg}); err == nil {
+		t.Fatal("UpdateSettings accepted a pull request as a dependency root")
+	} else {
+		wantCode(t, err, "DEPENDENCY_MANIFEST_INVALID")
+	}
+
+	// Adding a regular issue root succeeds.
+	okCfg := baseConfig
+	okCfg.TrackerIntake.DependencyRoots = []domain.TrackerDependencyRoot{{Issue: 200, ReleaseAssignee: "alice"}}
+	if _, err := manager.SetConfig(ctx, "demo", project.SetConfigInput{Config: okCfg}); err != nil {
+		t.Fatalf("SetConfig rejected a valid issue root: %v", err)
+	}
+
+	// Editing unrelated config when a legacy PR root is already stored still succeeds.
+	legacyCfg := baseConfig
+	legacyCfg.TrackerIntake.DependencyRoots = []domain.TrackerDependencyRoot{{Issue: 177, ReleaseAssignee: "alice"}}
+	if _, err := store.UpdateProjectSettings(ctx, "demo", "Demo", legacyCfg); err != nil {
+		t.Fatalf("seed legacy PR root: %v", err)
+	}
+	if _, err := manager.UpdateSettings(ctx, "demo", project.UpdateSettingsInput{DisplayName: "Renamed Demo", Config: legacyCfg}); err != nil {
+		t.Fatalf("unrelated UpdateSettings blocked by legacy PR root: %v", err)
+	}
+}
+
 // approvedManifestHash is authority to dispatch whatever a root body says, so
 // generic project writes can neither set it for a new root nor change it for an
 // existing one; only the approval operation or an approved plan publication can.

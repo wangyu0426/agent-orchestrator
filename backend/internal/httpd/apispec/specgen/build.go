@@ -3720,6 +3720,19 @@ func projectOperations() []operation {
 				{http.StatusServiceUnavailable, envelope.APIError{}},
 			},
 		}, {
+			method: http.MethodDelete, path: "/api/v1/projects/{id}/dependency-graph/roots/{root}", id: "removeProjectDependencyRoot", tag: "projects",
+			summary:    "Remove a configured dependency root and clear its approved manifest hash without dispatching or stopping member sessions",
+			pathParams: []any{controllers.ProjectIDParam{}, controllers.DependencyRootIssueParam{}},
+			resps: []respUnit{
+				{http.StatusOK, domain.TrackerDependencyRootRemoveResult{}},
+				{http.StatusBadRequest, envelope.APIError{}},
+				{http.StatusNotFound, envelope.APIError{}},
+				{http.StatusConflict, envelope.APIError{}},
+				{http.StatusNotImplemented, envelope.APIError{}},
+				{http.StatusInternalServerError, envelope.APIError{}},
+				{http.StatusServiceUnavailable, envelope.APIError{}},
+			},
+		}, {
 			method: http.MethodPost, path: "/api/v1/projects/{id}/dependency-graph/apply", id: "applyProjectDependencyGraph", tag: "projects",
 			summary:    "Apply an explicitly approved and identity-bound GitHub dependency graph plan",
 			pathParams: []any{controllers.ProjectIDParam{}},

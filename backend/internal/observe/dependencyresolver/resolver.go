@@ -399,7 +399,11 @@ func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord
 					o.logger.Error("tracker dependency resolver: release assignee validation failed", "project", project.ID, "root", root.Issue, "assignee", root.ReleaseAssignee, "scope", "root", "err", err)
 				}
 			}
-			manifests.add(root.Issue, rootIssue.Body, root.ApprovedManifestHash)
+			if rootIssue.IsPullRequest {
+				manifests.invalid[root.Issue] = "configured root is a pull request"
+			} else {
+				manifests.add(root.Issue, rootIssue.Body, root.ApprovedManifestHash)
+			}
 			rootObservations = append(rootObservations, configuredRootObservation{config: root, issue: rootIssue, fenced: rootFenced})
 		}
 		cycle.manifests = manifests.summaries(cfg.DependencyRoots)
@@ -656,7 +660,7 @@ func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord
 	}
 	if invalid := manifests.invalidRootNumbers(); len(invalid) > 0 {
 		cycle.partialReason = manifestFailure(invalid[0], manifests.invalid[invalid[0]])
-		return errors.New("one or more configured roots has a missing or invalid ao-dag manifest; project snapshot is incomplete")
+		return fmt.Errorf("incomplete project snapshot: invalid ao-dag manifest for %s", formatInvalidRoots(invalid, manifests.invalid))
 	}
 	if hasFencedRoot {
 		cycle.partialReason = "a configured root overlaps a fenced dependency graph publication"
@@ -994,6 +998,40 @@ func (o *Observer) release(ctx context.Context, project domain.ProjectRecord, re
 			return releaseOutcomeFenced, nil
 		}
 		defer release()
+	}
+	if reader, ok := o.store.(interface {
+		GetProject(ctx context.Context, id string) (domain.ProjectRecord, bool, error)
+	}); ok {
+		currentProject, found, readErr := reader.GetProject(ctx, project.ID)
+		if readErr != nil {
+			return "", fmt.Errorf("reload project %s before release: %w", project.ID, readErr)
+		}
+		if !found || !currentProject.ArchivedAt.IsZero() {
+			o.logger.Info("tracker dependency resolver: project unavailable before release", "project", project.ID, "issue", issue)
+			return releaseOutcomeNotReady, nil
+		}
+		intake, _ := currentProject.Config.EffectiveTrackerIntake(o.projectDefaults)
+		intake = intake.WithDefaults()
+		if !intake.Enabled || intake.Disabled {
+			o.logger.Info("tracker dependency resolver: tracker intake disabled before release", "project", project.ID, "issue", issue)
+			return releaseOutcomeNotReady, nil
+		}
+		configuredRoots = intake.DependencyRoots
+	}
+	var currentRoot *domain.TrackerDependencyRoot
+	for i := range configuredRoots {
+		if configuredRoots[i].Issue == candidate.root {
+			currentRoot = &configuredRoots[i]
+			break
+		}
+	}
+	if currentRoot == nil {
+		o.logger.Info("tracker dependency resolver: root removed before release", "project", project.ID, "root", candidate.root, "issue", issue)
+		return releaseOutcomeNotReady, nil
+	}
+	if !strings.EqualFold(strings.TrimSpace(currentRoot.ReleaseAssignee), strings.TrimSpace(login)) {
+		o.logger.Info("tracker dependency resolver: root release assignee changed before release", "project", project.ID, "root", candidate.root, "issue", issue, "previous", login, "current", currentRoot.ReleaseAssignee)
+		return releaseOutcomeNotReady, nil
 	}
 	fresh, err := readFreshRoots(ctx, dependencies, repo, configuredRoots)
 	if err != nil {

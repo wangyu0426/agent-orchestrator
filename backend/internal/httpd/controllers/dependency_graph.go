@@ -23,4 +23,5 @@ type DependencyGraphPlannerService interface {
 	PreviewManifestApproval(context.Context, domain.ProjectID, domain.TrackerDependencyManifestApprovalRequest) (domain.TrackerDependencyManifestApproval, error)
 	ApproveManifest(context.Context, domain.ProjectID, domain.TrackerDependencyManifestApprovalRequest) (domain.TrackerDependencyManifestApproval, error)
 	RegisterRootManifest(context.Context, domain.ProjectID, int, domain.TrackerDependencyRootRegisterRequest) (domain.TrackerDependencyRootRegisterResult, error)
+	RemoveRoot(context.Context, domain.ProjectID, int) (domain.TrackerDependencyRootRemoveResult, error)
 }

@@ -5796,6 +5796,72 @@ paths:
         writes
       tags:
       - projects
+  /api/v1/projects/{id}/dependency-graph/roots/{root}:
+    delete:
+      operationId: removeProjectDependencyRoot
+      parameters:
+      - description: Project identifier (registry key).
+        in: path
+        name: id
+        required: true
+        schema:
+          description: Project identifier (registry key).
+          type: string
+      - description: Positive GitHub issue number for the dependency root.
+        in: path
+        name: root
+        required: true
+        schema:
+          description: Positive GitHub issue number for the dependency root.
+          minimum: 1
+          type: integer
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DomainTrackerDependencyRootRemoveResult'
+          description: OK
+        "400":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Bad Request
+        "404":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Found
+        "409":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Conflict
+        "500":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Internal Server Error
+        "501":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Implemented
+        "503":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Service Unavailable
+      summary: Remove a configured dependency root and clear its approved manifest
+        hash without dispatching or stopping member sessions
+      tags:
+      - projects
   /api/v1/projects/{id}/dependency-graph/roots/{root}/register:
     post:
       operationId: registerProjectDependencyRoot
@@ -23284,6 +23350,29 @@ components:
       - done
       - error
       - lastVerifiedAt
+      type: object
+    DomainTrackerDependencyRootRemoveResult:
+      properties:
+        previousApprovedManifestHash:
+          type:
+          - "null"
+          - string
+        projectId:
+          type: string
+        remainingRoots:
+          type: integer
+        removed:
+          type: boolean
+        rescanTriggered:
+          type: boolean
+        root:
+          type: integer
+      required:
+      - projectId
+      - root
+      - removed
+      - remainingRoots
+      - rescanTriggered
       type: object
     DomainTrackerDependencySchedulerFrontier:
       properties:

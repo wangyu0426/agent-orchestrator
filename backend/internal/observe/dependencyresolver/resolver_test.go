@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -96,6 +97,127 @@ type fencedReleaseResolverStore struct {
 func (s *fencedReleaseResolverStore) AcquireTrackerDependencyGraphIssueGate(_ context.Context, _ string, issue int, _ string) (func(), bool, error) {
 	s.gateCalls++
 	return func() {}, issue != s.fencedIssue, nil
+}
+
+type rootRemovalRaceStore struct {
+	*resolverFakeStore
+	removedRoot int
+	gateMu      sync.RWMutex
+	onGate      func(issue int)
+	gateCalls   int
+}
+
+func (s *rootRemovalRaceStore) AcquireTrackerDependencyGraphIssueGate(_ context.Context, _ string, issue int, _ string) (func(), bool, error) {
+	if s.onGate != nil {
+		s.onGate(issue)
+	}
+	s.gateMu.RLock()
+	s.gateCalls++
+	return s.gateMu.RUnlock, true, nil
+}
+
+func (s *rootRemovalRaceStore) GetProject(_ context.Context, id string) (domain.ProjectRecord, bool, error) {
+	s.gateMu.RLock()
+	defer s.gateMu.RUnlock()
+	for _, p := range s.projects {
+		if p.ID == id {
+			return p, true, nil
+		}
+	}
+	return domain.ProjectRecord{}, false, nil
+}
+
+func (s *rootRemovalRaceStore) removeRoot(projectID string, root int) {
+	s.gateMu.Lock()
+	defer s.gateMu.Unlock()
+	for i := range s.projects {
+		if s.projects[i].ID != projectID {
+			continue
+		}
+		roots := s.projects[i].Config.TrackerIntake.DependencyRoots
+		filtered := make([]domain.TrackerDependencyRoot, 0, len(roots))
+		for _, r := range roots {
+			if r.Issue != root {
+				filtered = append(filtered, r)
+			}
+		}
+		s.projects[i].Config.TrackerIntake.DependencyRoots = filtered
+	}
+}
+
+func TestResolverSkipsReleaseWhenRootRemovedDuringInFlightCycle(t *testing.T) {
+	tracker := newResolverFakeTracker()
+	tracker.issues[200] = ports.GitHubDependencyIssue{Number: 200, State: "open"}
+	tracker.children[100] = []ports.GitHubIssueReference{ref(101)}
+	tracker.children[200] = []ports.GitHubIssueReference{ref(201)}
+	tracker.observations[101] = openObservation(101)
+	tracker.observations[201] = openObservation(201)
+
+	project := twoRootProject()
+	project.Config.TrackerIntake.DependencyRoots[0].ApprovedManifestHash = tracker.servedManifestHash(100)
+	project.Config.TrackerIntake.DependencyRoots[1].ApprovedManifestHash = tracker.servedManifestHash(200)
+	store := &rootRemovalRaceStore{
+		resolverFakeStore: &resolverFakeStore{projects: []domain.ProjectRecord{project}, forbidApproval: true},
+		removedRoot:       100,
+	}
+	var once sync.Once
+	// Simulate RemoveTrackerDependencyRoot winning the gate lock after observation
+	// captured root #100 and its READY child #101, while GitHub still serves root #100's manifest.
+	store.onGate = func(issue int) {
+		if issue == 101 {
+			once.Do(func() {
+				store.removeRoot("demo", 100)
+			})
+		}
+	}
+	o := New(resolverFake{tracker: tracker}, store, Config{Logger: discardLogger()})
+	if err := o.Poll(context.Background()); err != nil {
+		t.Fatalf("Poll: %v", err)
+	}
+	if got := tracker.assignedNumbers(); !equalInts(got, []int{201}) {
+		t.Fatalf("assigned = %v, want only healthy remaining root's #201 (removed root #100's #101 must not be assigned)", got)
+	}
+	if store.gateCalls == 0 {
+		t.Fatal("expected release to acquire the dependency graph issue gate")
+	}
+}
+
+func TestResolverSkipsReleaseWhenRootAssigneeChangedDuringInFlightCycle(t *testing.T) {
+	tracker := newResolverFakeTracker()
+	tracker.issues[200] = ports.GitHubDependencyIssue{Number: 200, State: "open"}
+	tracker.children[100] = []ports.GitHubIssueReference{ref(101)}
+	tracker.children[200] = []ports.GitHubIssueReference{ref(201)}
+	tracker.observations[101] = openObservation(101)
+	tracker.observations[201] = openObservation(201)
+
+	project := twoRootProject()
+	project.Config.TrackerIntake.DependencyRoots[0].ApprovedManifestHash = tracker.servedManifestHash(100)
+	project.Config.TrackerIntake.DependencyRoots[1].ApprovedManifestHash = tracker.servedManifestHash(200)
+	store := &rootRemovalRaceStore{
+		resolverFakeStore: &resolverFakeStore{projects: []domain.ProjectRecord{project}, forbidApproval: true},
+	}
+	var once sync.Once
+	// Simulate a settings update changing root #100's release assignee after
+	// observation captured #101 with "alice", before release acquires the gate.
+	store.onGate = func(issue int) {
+		if issue == 101 {
+			once.Do(func() {
+				store.gateMu.Lock()
+				store.projects[0].Config.TrackerIntake.DependencyRoots[0].ReleaseAssignee = "bob"
+				store.gateMu.Unlock()
+			})
+		}
+	}
+	o := New(resolverFake{tracker: tracker}, store, Config{Logger: discardLogger()})
+	if err := o.Poll(context.Background()); err != nil {
+		t.Fatalf("Poll: %v", err)
+	}
+	if got := tracker.assignedNumbers(); !equalInts(got, []int{201}) {
+		t.Fatalf("assigned = %v, want only unchanged root #200's #201 (stale assignee for #101 must not be assigned)", got)
+	}
+	if store.gateCalls == 0 {
+		t.Fatal("expected release to acquire the dependency graph issue gate")
+	}
 }
 
 func TestResolverSkipsReleaseWhenPublicationGateFencesReadyIssue(t *testing.T) {

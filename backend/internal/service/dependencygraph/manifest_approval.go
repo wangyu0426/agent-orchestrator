@@ -3,6 +3,7 @@ package dependencygraph
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strconv"
 	"strings"
 
@@ -267,6 +268,59 @@ func (p *Planner) RegisterRootManifest(
 		if trigger != nil {
 			result.RescanTriggered = trigger()
 		}
+	}
+	return result, nil
+}
+
+// RemoveRoot atomically removes a configured dependency root and clears its
+// approved manifest hash from AO project configuration. It never writes to
+// GitHub, never dispatches or releases issues, and leaves any in-flight member
+// sessions running untouched.
+func (p *Planner) RemoveRoot(
+	ctx context.Context,
+	projectID domain.ProjectID,
+	rootNumber int,
+) (domain.TrackerDependencyRootRemoveResult, error) {
+	if rootNumber <= 0 || rootNumber >= dagmanifest.MaxIssueNumber {
+		return domain.TrackerDependencyRootRemoveResult{}, apierr.Invalid("INVALID_ROOT_ISSUE", "Root issue number must be a positive integer", nil)
+	}
+	lock := p.projectLock(projectID)
+	lock.Lock()
+	defer lock.Unlock()
+
+	project, found, err := p.store.GetProject(ctx, string(projectID))
+	if err != nil {
+		return domain.TrackerDependencyRootRemoveResult{}, apierr.InternalCause("DEPENDENCY_GRAPH_PROJECT_READ", "Could not read project configuration", err)
+	}
+	if !found {
+		return domain.TrackerDependencyRootRemoveResult{}, apierr.NotFound("PROJECT_NOT_FOUND", "Unknown project")
+	}
+	if !project.ArchivedAt.IsZero() {
+		return domain.TrackerDependencyRootRemoveResult{}, apierr.Conflict("PROJECT_ARCHIVED", "Archived projects cannot remove dependency roots", nil)
+	}
+
+	removed, prevHash, remaining, err := p.store.RemoveTrackerDependencyRoot(ctx, projectID, rootNumber)
+	if err != nil {
+		return domain.TrackerDependencyRootRemoveResult{}, apierr.InternalCause("DEPENDENCY_ROOT_REMOVE_WRITE", "Could not remove the dependency root", err)
+	}
+	if !removed {
+		return domain.TrackerDependencyRootRemoveResult{}, apierr.NotFound("DEPENDENCY_ROOT_NOT_FOUND", fmt.Sprintf("Issue #%d is not a configured dependency root of this project", rootNumber))
+	}
+	result := domain.TrackerDependencyRootRemoveResult{
+		ProjectID:      projectID,
+		Root:           rootNumber,
+		Removed:        true,
+		RemainingRoots: remaining,
+	}
+	if prevHash != "" {
+		prev := prevHash
+		result.PreviousApprovedManifestHash = &prev
+	}
+	p.lockMu.Lock()
+	trigger := p.rescanTrigger
+	p.lockMu.Unlock()
+	if trigger != nil {
+		result.RescanTriggered = trigger()
 	}
 	return result, nil
 }

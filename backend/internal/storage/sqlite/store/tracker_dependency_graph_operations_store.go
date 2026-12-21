@@ -528,6 +528,73 @@ func (s *Store) ApproveTrackerDependencyRootManifest(ctx context.Context, projec
 	})
 }
 
+// RemoveTrackerDependencyRoot atomically removes a configured dependency root
+// and its approvedManifestHash record from the project's config. Any in-flight
+// member sessions are untouched. If the root is not configured, removed is
+// false and no row is written.
+func (s *Store) RemoveTrackerDependencyRoot(
+	ctx context.Context,
+	projectID domain.ProjectID,
+	root int,
+) (removed bool, previousApprovedHash string, remainingRoots int, err error) {
+	gate := s.dependencyGraphGate(string(projectID))
+	gate.Lock()
+	defer gate.Unlock()
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	err = s.inTx(ctx, "remove tracker dependency root", func(q *gen.Queries) error {
+		stored, err := q.GetProject(ctx, projectID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("project %q not found", projectID)
+		}
+		if stored.ArchivedAt.Valid {
+			return errors.New("project is archived")
+		}
+		if err != nil {
+			return err
+		}
+		project := projectRowFromGen(stored)
+		roots := project.Config.TrackerIntake.DependencyRoots
+		filtered := make([]domain.TrackerDependencyRoot, 0, len(roots))
+		for _, r := range roots {
+			if r.Issue == root {
+				if !removed {
+					previousApprovedHash = r.ApprovedManifestHash
+				}
+				removed = true
+				continue
+			}
+			filtered = append(filtered, r)
+		}
+		remainingRoots = len(filtered)
+		if !removed {
+			return nil
+		}
+		if len(filtered) == 0 {
+			project.Config.TrackerIntake.DependencyRoots = []domain.TrackerDependencyRoot{}
+		} else {
+			project.Config.TrackerIntake.DependencyRoots = filtered
+		}
+		encoded, err := marshalProjectConfig(project.Config)
+		if err != nil {
+			return err
+		}
+		rows, err := q.UpdateProjectSettings(ctx, gen.UpdateProjectSettingsParams{
+			ID:          projectID,
+			DisplayName: project.DisplayName,
+			Config:      encoded,
+		})
+		if err != nil {
+			return err
+		}
+		if rows != 1 {
+			return errors.New("project disappeared during dependency root removal")
+		}
+		return nil
+	})
+	return removed, previousApprovedHash, remainingRoots, err
+}
+
 // RegisterTrackerDependencyRootManifest atomically registers a new dependency
 // root or updates an existing root's approved manifest revision from previous
 // to next inside a single transaction. When the root is already approved with

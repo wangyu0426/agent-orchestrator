@@ -48,6 +48,9 @@ type PlannerStore interface {
 	// updates an existing root's approved manifest revision using CAS on
 	// previous (nil for a first registration or unapproved root).
 	RegisterTrackerDependencyRootManifest(ctx context.Context, projectID domain.ProjectID, root int, previous *string, next string, defaults domain.ProjectDefaults) (changed bool, releaseAssignee string, err error)
+	// RemoveTrackerDependencyRoot atomically removes a configured dependency root
+	// and clears its approved manifest hash without touching member sessions.
+	RemoveTrackerDependencyRoot(ctx context.Context, projectID domain.ProjectID, root int) (removed bool, previousApprovedHash string, remainingRoots int, err error)
 }
 
 // Planner validates a declarative DAG and safely materializes it through the

@@ -89,3 +89,15 @@ type TrackerDependencyRootRegisterResult struct {
 	Edges                        int       `json:"edges"`
 	RescanTriggered              bool      `json:"rescanTriggered"`
 }
+
+// TrackerDependencyRootRemoveResult reports the outcome of removing a
+// configured dependency root and clearing its approved manifest revision.
+// Removing a root never dispatches, releases, or terminates member sessions.
+type TrackerDependencyRootRemoveResult struct {
+	ProjectID                    ProjectID `json:"projectId"`
+	Root                         int       `json:"root"`
+	Removed                      bool      `json:"removed"`
+	PreviousApprovedManifestHash *string   `json:"previousApprovedManifestHash,omitempty"`
+	RemainingRoots               int       `json:"remainingRoots"`
+	RescanTriggered              bool      `json:"rescanTriggered"`
+}

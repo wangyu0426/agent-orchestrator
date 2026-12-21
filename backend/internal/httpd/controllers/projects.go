@@ -54,6 +54,7 @@ func (c *ProjectsController) Register(r chi.Router) {
 	r.Post("/projects/{id}/dependency-graph/manifest-approval/preview", c.previewManifestApproval)
 	r.Post("/projects/{id}/dependency-graph/manifest-approval", c.approveManifest)
 	r.Post("/projects/{id}/dependency-graph/roots/{root}/register", c.registerDependencyRoot)
+	r.Delete("/projects/{id}/dependency-graph/roots/{root}", c.removeDependencyRoot)
 	r.Get("/projects/{id}/review-authority/{sourceID}", c.inspectReviewAuthority)
 	r.Put("/projects/{id}/review-authority/{sourceID}", c.registerReviewAuthority)
 	r.Post("/projects/{id}/review-authority/{sourceID}/revoke", c.revokeReviewAuthority)
@@ -142,6 +143,25 @@ func (c *ProjectsController) registerDependencyRoot(w http.ResponseWriter, r *ht
 		return
 	}
 	out, err := c.DependencyGraphPlans.RegisterRootManifest(r.Context(), projectID(r), root, in)
+	if err != nil {
+		envelope.WriteError(w, r, err)
+		return
+	}
+	envelope.WriteJSON(w, http.StatusOK, out)
+}
+
+func (c *ProjectsController) removeDependencyRoot(w http.ResponseWriter, r *http.Request) {
+	if c.DependencyGraphPlans == nil {
+		apispec.NotImplemented(w, r, "DELETE", "/api/v1/projects/{id}/dependency-graph/roots/{root}")
+		return
+	}
+	rootRaw := chi.URLParam(r, "root")
+	root, ok := parseDependencyRootIssueParam(rootRaw)
+	if !ok {
+		envelope.WriteAPIError(w, r, http.StatusBadRequest, "bad_request", "INVALID_ROOT_ISSUE", "Root issue number must be a positive integer without leading zeros", nil)
+		return
+	}
+	out, err := c.DependencyGraphPlans.RemoveRoot(r.Context(), projectID(r), root)
 	if err != nil {
 		envelope.WriteError(w, r, err)
 		return

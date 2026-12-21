@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"sort"
+	"strings"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/dagmanifest"
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
@@ -172,6 +173,25 @@ func membershipOf(root int, manifest dagmanifest.Manifest) (children map[int]boo
 // manifestFailure formats a root-scoped manifest failure for logs and status.
 func manifestFailure(root int, reason string) string {
 	return fmt.Sprintf("root #%d manifest: %s", root, reason)
+}
+
+const maxInlineInvalidRoots = 5
+
+// formatInvalidRoots lists the blocking root numbers and reasons for scan error
+// messages so lastScanError identifies the exact root(s) withholding a snapshot.
+func formatInvalidRoots(roots []int, reasons map[int]string) string {
+	limit := len(roots)
+	if limit > maxInlineInvalidRoots {
+		limit = maxInlineInvalidRoots
+	}
+	parts := make([]string, 0, limit+1)
+	for _, root := range roots[:limit] {
+		parts = append(parts, fmt.Sprintf("root #%d (%s)", root, reasons[root]))
+	}
+	if len(roots) > limit {
+		parts = append(parts, fmt.Sprintf("and %d more", len(roots)-limit))
+	}
+	return strings.Join(parts, ", ")
 }
 
 // invalidRootNumbers returns invalid roots in ascending order.
