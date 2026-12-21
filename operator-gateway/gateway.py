@@ -1,10 +1,23 @@
-"""Read-only loopback HTTP gateway for the operator's Tailscale front door."""
+"""Loopback HTTP gateway for the operator's Tailscale front door.
+
+Read-only except for one bearer-authenticated merge route (see merge_gate).
+"""
 
 from __future__ import annotations
 
 import http.client
+import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+from merge_gate import (
+    MAX_BODY_BYTES,
+    MergeGate,
+    bearer_matches,
+    fingerprint,
+    is_merge_path,
+    validate_body,
+    MERGE_PATH,
+)
 from policy import is_allowed
 
 
@@ -16,8 +29,145 @@ UPSTREAM_TIMEOUT_SECONDS = 10
 MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 
 
+def _read_complete(response: http.client.HTTPResponse) -> bytes:
+    """Read a capped body; a short read of a declared length is an error.
+
+    ``read(amt)`` returns what arrived without raising when the peer closes
+    early, so compare against Content-Length and raise IncompleteRead.
+    """
+    data = response.read(MAX_RESPONSE_BYTES + 1)
+    if len(data) > MAX_RESPONSE_BYTES:
+        return data  # over the cap; callers reject it
+    declared = response.getheader("Content-Length")
+    if declared is not None and declared.isdigit():
+        expected = int(declared)
+        if len(data) < expected:
+            raise http.client.IncompleteRead(data, expected - len(data))
+    return data
+
+
 class GatewayHandler(BaseHTTPRequestHandler):
-    """Forward only approved GET routes to the local AO daemon."""
+    """Forward approved GET routes and the single merge POST to the AO daemon."""
+
+    def log_message(self, format, *args):  # noqa: A002
+        # Request line and status only; headers (Authorization) are never logged.
+        super().log_message(format, *args)
+
+    def _send_json(self, status: int, payload: dict) -> None:
+        body = json.dumps(payload).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_POST(self) -> None:
+        # Every POST other than the merge route is unsupported, as before.
+        if self.raw_target != self.path or not is_merge_path(self.path):
+            self.send_error(501)
+            return
+        self._merge()
+
+    def _merge(self) -> None:
+        gate: MergeGate = self.server.merge_gate
+        request_id = gate.new_request_id()
+        number = MERGE_PATH.fullmatch(self.path).group(1)
+        audit = {"requestId": request_id, "route": "merge", "prNumber": int(number)}
+        enabled, token_hash = gate.config.load()
+        if not enabled:
+            gate.audit(**audit, outcome="disabled", status=403, tokenId=None)
+            self._send_json(403, {"error": "forbidden"})
+            return
+        if not bearer_matches(self.headers.get("Authorization"), token_hash):
+            gate.audit(**audit, outcome="unauthorized", status=401, tokenId=None)
+            self._send_json(401, {"error": "unauthorized"})
+            return
+        audit["tokenId"] = fingerprint(token_hash)
+
+        try:
+            length = int(self.headers.get("Content-Length", ""))
+        except ValueError:
+            length = -1
+        if length < 0 or length > MAX_BODY_BYTES:
+            gate.audit(**audit, outcome="rejected", reason="invalid_length", status=400)
+            self._send_json(400, {"error": "invalid_request"})
+            return
+        raw = self.rfile.read(length)
+        body, reason = validate_body(raw, number)
+        if body is None:
+            gate.audit(**audit, outcome="rejected", reason=reason, status=400)
+            self._send_json(400, {"error": "invalid_request", "reason": reason})
+            return
+        pr_url, head = body["prUrl"], body["expectedHeadSha"].lower()
+        audit.update(prUrl=pr_url, expectedHeadSha=head)
+
+        with gate.lock:
+            merged_head = gate.merged_head(pr_url)
+            if merged_head is not None:
+                if merged_head == head:
+                    gate.audit(**audit, actualHeadSha=head, outcome="already_merged", status=200)
+                    self._send_json(
+                        200,
+                        {"ok": True, "alreadyMerged": True, "prNumber": int(number), "state": "merged"},
+                    )
+                else:
+                    gate.audit(**audit, actualHeadSha=merged_head, outcome="head_mismatch", status=409)
+                    self._send_json(409, {"error": "head_mismatch"})
+                return
+            if gate.in_doubt(pr_url):
+                # A previous attempt has no recorded outcome (e.g. crash or
+                # lost audit write): the PR may already be merged.
+                gate.audit(**audit, actualHeadSha=None, outcome="outcome_unknown", status=409)
+                self._send_json(409, {"error": "outcome_unknown"})
+                return
+            try:
+                # Durable attempt record first: fail closed if it cannot be
+                # persisted, so a merge never happens unaudited.
+                gate.audit(strict=True, **audit, outcome="attempt")
+            except OSError:
+                self._send_json(503, {"error": "audit_unavailable"})
+                return
+            conn = http.client.HTTPConnection(
+                self.server.upstream_host,
+                self.server.upstream_port,
+                timeout=self.server.upstream_timeout_seconds,
+            )
+            try:
+                conn.request(
+                    "POST",
+                    self.path,
+                    body=raw,
+                    headers={"Content-Type": "application/json", "Content-Length": str(len(raw))},
+                )
+                response = conn.getresponse()
+                data = _read_complete(response)
+            except (OSError, http.client.HTTPException):
+                # Outcome unknown: the client must read back PR state before retrying.
+                if not gate.audit(**audit, actualHeadSha=None, outcome="upstream_error", status=502):
+                    gate.mark_in_doubt(pr_url)
+                self._send_json(502, {"error": "bad_gateway"})
+                return
+            finally:
+                conn.close()
+            if len(data) > MAX_RESPONSE_BYTES:
+                if not gate.audit(**audit, actualHeadSha=None, outcome="upstream_error", status=502):
+                    gate.mark_in_doubt(pr_url)
+                self._send_json(502, {"error": "bad_gateway"})
+                return
+            if response.status == 200:
+                gate.record_merged(pr_url, head)
+                outcome, actual = "merged", head
+            else:
+                outcome = "head_mismatch" if response.status == 409 and b"PR_HEAD_CHANGED" in data else "refused"
+                actual = None
+            gate.audit(**audit, actualHeadSha=actual, outcome=outcome, status=response.status)
+            self.send_response(response.status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
 
     def parse_request(self) -> bool:
         # BaseHTTPRequestHandler rewrites a request target beginning with "//"
@@ -41,7 +191,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
         try:
             conn.request("GET", self.path)
             response = conn.getresponse()
-            body = response.read(MAX_RESPONSE_BYTES + 1)
+            body = _read_complete(response)
             if len(body) > MAX_RESPONSE_BYTES:
                 self.send_error(502)
                 return
@@ -51,7 +201,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
-        except OSError:
+        except (OSError, http.client.HTTPException):
             self.send_error(502)
         finally:
             conn.close()
@@ -67,7 +217,9 @@ class GatewayServer(ThreadingHTTPServer):
         upstream_host: str = UPSTREAM_HOST,
         upstream_port: int = UPSTREAM_PORT,
         upstream_timeout_seconds: float = UPSTREAM_TIMEOUT_SECONDS,
+        merge_gate: MergeGate | None = None,
     ) -> None:
+        self.merge_gate = merge_gate or MergeGate()
         self.upstream_host = upstream_host
         self.upstream_port = upstream_port
         self.upstream_timeout_seconds = upstream_timeout_seconds

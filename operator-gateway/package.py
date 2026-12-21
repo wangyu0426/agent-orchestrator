@@ -18,6 +18,7 @@ RELEASE_FILES = (
     "VERSION",
     "gateway.py",
     "policy.py",
+    "merge_gate.py",
     "allowlist.json",
     "ao-operator-gateway.service",
     "README.md",
