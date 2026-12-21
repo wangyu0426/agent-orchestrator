@@ -147,7 +147,8 @@ Content-Type: application/json
   that PR in doubt, live and across restarts: retries return 409
   `outcome_unknown` and never reach the daemon. After reading back
   authoritative PR state and confirming it is not merged, the operator clears
-  it with `python3 merge_gate.py resolve <prUrl>` (takes effect immediately).
+  it with `python3 merge_gate.py resolve <prUrl>` (takes effect on the next
+  request with no restart, clearing both persisted and in-memory in-doubt state).
 - Audit is durable and fail-closed: an `attempt` record is fsynced before the
   daemon is called; if it cannot be written the route returns 503 and nothing
   is merged. If the result record is lost after a merge, the in-memory journal

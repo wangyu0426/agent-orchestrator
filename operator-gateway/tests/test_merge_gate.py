@@ -237,6 +237,52 @@ class MergeGateTests(unittest.TestCase):
         self.assertEqual(self.post()[0], 200)  # live gate sees the resolution
         self.assertEqual(len(self.merge_calls()), 2)
 
+    def test_resolve_clears_in_memory_in_doubt_without_restart(self):
+        gate = self.gateway.merge_gate
+        real_audit = gate.audit
+
+        def flaky(strict=False, **fields):
+            if fields.get("outcome") == "upstream_error":
+                return False  # simulate failed persistence of the ambiguous outcome
+            return real_audit(strict=strict, **fields)
+
+        gate.audit = flaky
+        self.upstream.truncate = True
+        self.assertEqual(self.post()[0], 502)
+        self.assertTrue(gate.in_doubt(URL))
+        self.upstream.truncate = False
+        status, body = self.post()
+        self.assertEqual((status, json.loads(body)["error"]), (409, "outcome_unknown"))
+        self.assertEqual(len(self.merge_calls()), 1)
+        real_audit(strict=True, requestId="r", route="merge", prUrl=URL, outcome="resolved", status=None)
+        self.assertFalse(gate.in_doubt(URL))
+        self.assertEqual(self.post()[0], 200)
+        self.assertEqual(len(self.merge_calls()), 2)
+
+    def test_resolve_does_not_clear_subsequent_in_memory_doubt(self):
+        gate = self.gateway.merge_gate
+        gate.audit(strict=True, requestId="r1", route="merge", prUrl=URL, outcome="resolved", status=None)
+        gate.mark_in_doubt(URL)
+        self.assertTrue(gate.in_doubt(URL))
+        gate.audit(strict=True, requestId="r2", route="merge", prUrl=URL, outcome="resolved", status=None)
+        self.assertFalse(gate.in_doubt(URL))
+
+    def test_load_journal_skips_non_object_json_records(self):
+        gate = self.gateway.merge_gate
+        gate.audit_path.parent.mkdir(parents=True, exist_ok=True)
+        lines = [
+            "[]",
+            '"text"',
+            "42",
+            "null",
+            "true",
+            json.dumps({"requestId": "a1", "route": "merge", "prUrl": URL, "outcome": "attempt", "status": None}),
+        ]
+        gate.audit_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        self.assertTrue(gate.in_doubt(URL))
+        gate.audit(strict=True, requestId="r1", route="merge", prUrl=URL, outcome="resolved", status=None)
+        self.assertFalse(gate.in_doubt(URL))
+
     def test_repeat_merge_returns_already_merged_without_second_effect(self):
         self.assertEqual(self.post()[0], 200)
         status, body = self.post()
@@ -281,6 +327,9 @@ class MergeGateTests(unittest.TestCase):
         record = next(r for r in self.audit_records() if r["outcome"] == "merged")
         for field in ("ts", "tokenId", "prUrl", "expectedHeadSha", "actualHeadSha", "outcome", "status", "requestId"):
             self.assertIn(field, record)
+        attempt = next(r for r in self.audit_records() if r["outcome"] == "attempt")
+        self.assertIn("status", attempt)
+        self.assertIsNone(attempt["status"])
         self.assertEqual(record["tokenId"], hashlib.sha256(TOKEN.encode()).hexdigest()[:12])
         text = (self.dir / "state" / "merge-audit.jsonl").read_text() + self.stderr
         for secret in (TOKEN, "wrong-secret-value", "Bearer", "Authorization"):

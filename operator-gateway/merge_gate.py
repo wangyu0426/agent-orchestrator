@@ -117,7 +117,8 @@ class MergeGate:
         self.lock = threading.Lock()
         self._merged: dict[str, str] = {}
         self._in_doubt: set[str] = set()
-        self._mem_doubt: set[str] = set()
+        self._mem_doubt: dict[str, int] = {}
+        self._resolved_counts: dict[str, int] = {}
         self._load_journal()
 
     def _load_journal(self) -> None:
@@ -125,17 +126,21 @@ class MergeGate:
 
         An ``attempt`` stays in doubt unless a later record for the same
         request proves it did not merge. ``upstream_error`` is ambiguous, so it
-        stays in doubt until an explicit ``resolved`` record for the PR.
+        stays in doubt until an explicit ``resolved`` record for the PR, which
+        also clears any prior in-memory doubt for that PR.
         """
         try:
             lines = self.audit_path.read_text(encoding="utf-8").splitlines()
         except OSError:
             return
         pending: dict[str, str] = {}  # requestId -> prUrl still in doubt
+        resolved_counts: dict[str, int] = {}
         for line in lines:
             try:
                 record = json.loads(line)
             except ValueError:
+                continue
+            if not isinstance(record, dict):
                 continue
             request_id, outcome = record.get("requestId"), record.get("outcome")
             url = record.get("prUrl", "")
@@ -143,11 +148,17 @@ class MergeGate:
                 pending[request_id] = url
             elif outcome == "resolved":
                 pending = {k: v for k, v in pending.items() if v != url}
+                if url:
+                    resolved_counts[url] = resolved_counts.get(url, 0) + 1
             elif outcome != "upstream_error":
                 pending.pop(request_id, None)
             if outcome == "merged" and url:
                 self._merged[url] = record.get("expectedHeadSha", "")
         self._in_doubt = {url for url in pending.values() if url}
+        self._resolved_counts = resolved_counts
+        for url in list(self._mem_doubt):
+            if resolved_counts.get(url, 0) > self._mem_doubt[url]:
+                self._mem_doubt.pop(url, None)
 
     def in_doubt(self, pr_url: str) -> bool:
         """True while a prior attempt's outcome is unknown (re-read each call)."""
@@ -158,7 +169,8 @@ class MergeGate:
 
     def mark_in_doubt(self, pr_url: str) -> None:
         """Remember an ambiguous outcome even if its audit record was lost."""
-        self._mem_doubt.add(pr_url)
+        self._load_journal()
+        self._mem_doubt[pr_url] = self._resolved_counts.get(pr_url, 0)
 
     def merged_head(self, pr_url: str) -> str | None:
         return self._merged.get(pr_url)
