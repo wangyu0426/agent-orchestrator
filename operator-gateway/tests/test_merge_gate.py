@@ -5,6 +5,7 @@ import json
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from contextlib import redirect_stderr
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -31,6 +32,7 @@ class Upstream(ThreadingHTTPServer):
         self.status = 200
         self.truncate = False
         self.truncate_declared = 0
+        self.post_delay = 0
         self.reply = b'{"ok":true,"prNumber":12,"method":"squash","state":"merged"}'
         super().__init__(("127.0.0.1", 0), UpstreamHandler)
 
@@ -40,6 +42,8 @@ class UpstreamHandler(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length") or 0)
         body = self.rfile.read(length)
         self.server.calls.append((self.command, self.path, body, dict(self.headers)))
+        if self.command == "POST" and self.server.post_delay:
+            time.sleep(self.server.post_delay)
         data = self.server.reply if self.command == "POST" else b"{}"
         if self.server.truncate and self.command == "POST":
             self.send_response(200)
@@ -52,7 +56,10 @@ class UpstreamHandler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
-        self.wfile.write(data)
+        try:
+            self.wfile.write(data)
+        except OSError:
+            pass
 
     do_GET = do_POST = _reply
 
@@ -68,15 +75,21 @@ class MergeGateTests(unittest.TestCase):
         self.write_config(enabled=True)
         self.upstream = Upstream()
         threading.Thread(target=self.upstream.serve_forever, daemon=True).start()
-        self.new_gateway()
+        self.new_gateway(
+            upstream_timeout_seconds=0.1,
+            merge_upstream_timeout_seconds=0.5,
+        )
 
-    def new_gateway(self):
+    def new_gateway(
+        self, upstream_timeout_seconds=1, merge_upstream_timeout_seconds=60
+    ):
         gate = MergeGate(MergeConfig(str(self.config_path)), str(self.dir / "state"))
         self.gateway = GatewayServer(
             ("127.0.0.1", 0),
             upstream_host="127.0.0.1",
             upstream_port=self.upstream.server_address[1],
-            upstream_timeout_seconds=1,
+            upstream_timeout_seconds=upstream_timeout_seconds,
+            merge_upstream_timeout_seconds=merge_upstream_timeout_seconds,
             merge_gate=gate,
         )
         threading.Thread(target=self.gateway.serve_forever, daemon=True).start()
@@ -126,6 +139,45 @@ class MergeGateTests(unittest.TestCase):
         self.assertEqual(len(calls), 1)
         self.assertEqual((calls[0][1], calls[0][2]), (PATH, raw))
         self.assertNotIn("Authorization", calls[0][3])
+
+    def test_merge_uses_longer_timeout_than_shared_upstream_timeout(self):
+        self.upstream.post_delay = 0.3
+
+        status, _ = self.post()
+
+        self.assertEqual(status, 200)
+        self.assertEqual(self.audit_records()[-1]["outcome"], "merged")
+
+    def test_caller_timeout_still_audits_completed_merge(self):
+        self.upstream.post_delay = 0.2
+        raw = json.dumps({"prUrl": URL, "expectedHeadSha": SHA}).encode()
+        connection = http.client.HTTPConnection(
+            "127.0.0.1", self.gateway.server_address[1], timeout=0.05
+        )
+        try:
+            with self.assertRaises(TimeoutError):
+                connection.request(
+                    "POST",
+                    PATH,
+                    body=raw,
+                    headers={
+                        "Content-Type": "application/json",
+                        "Authorization": f"Bearer {TOKEN}",
+                    },
+                )
+                connection.getresponse()
+        finally:
+            connection.close()
+
+        deadline = time.monotonic() + 2
+        records = self.audit_records()
+        while not any(record.get("outcome") == "merged" for record in records):
+            if time.monotonic() >= deadline:
+                self.fail("gateway did not audit the completed merge after caller timeout")
+            time.sleep(0.01)
+            records = self.audit_records()
+        merged = next(record for record in records if record.get("outcome") == "merged")
+        self.assertEqual(merged["actualHeadSha"], SHA)
 
     def test_missing_or_wrong_token_is_rejected_without_upstream_call(self):
         for token in (None, "wrong", TOKEN + "x", ""):

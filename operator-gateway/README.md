@@ -89,13 +89,14 @@ gateway forwards no request headers. Forwarding a credential is a
 credential-surface change that needs an owner decision, so the route is not
 allowlisted (403) and is deferred on issue #282.
 
-Forwarding preserves the deployed behavior: requests go to
-`127.0.0.1:3301` with a 10-second timeout; responses larger than 8 MiB become
-502; upstream status and body are preserved; response headers are limited to
-JSON content type, `Cache-Control: no-store`, and content length; socket errors
-become 502. A graph response with stale or unavailable snapshot data remains a
-successful upstream response. An unknown project remains the daemon's 404 API
-error.
+Forwarding sends requests to `127.0.0.1:3301` with a 10-second timeout for read
+routes and root registration. The merge route has a separate 60-second upstream
+timeout because the daemon waits on GitHub's merge API. Responses larger than
+8 MiB become 502; upstream status and body are preserved; response headers are
+limited to JSON content type, `Cache-Control: no-store`, and content length;
+socket errors become 502. A graph response with stale or unavailable snapshot
+data remains a successful upstream response. An unknown project remains the
+daemon's 404 API error.
 
 One explicit hardening difference is intentional. Python's
 `BaseHTTPRequestHandler` normalizes a request target beginning with `//` to a
@@ -138,12 +139,18 @@ Content-Type: application/json
   cause. Kill switch off or config missing/invalid: 403. The daemon is not called.
 - Head mismatch: the daemon refuses with 409 `PR_HEAD_CHANGED`; the gateway
   passes it through and nothing is merged.
+- The gateway waits up to 60 seconds for the daemon's merge response. Read
+  routes and root registration keep their 10-second upstream timeout. If the
+  caller's own timeout expires first and the daemon returns within that window,
+  the gateway continues the call and writes the result to the audit log before
+  attempting the response.
 - Repeat of a merge the gateway already performed for the same PR and head:
   200 `{"ok":true,"alreadyMerged":true,"state":"merged",...}` with no daemon
   call; the same PR with a different head is 409. This journal is rebuilt from
   the audit log on start. A PR merged outside the gateway gets the daemon's own
   409 `PR_NOT_MERGEABLE`.
-- An ambiguous outcome (timeout, truncated or over-cap response, 502) leaves
+- A gateway upstream timeout, truncated or over-cap response, or dropped
+  upstream connection leaves
   that PR in doubt, live and across restarts: retries return 409
   `outcome_unknown` and never reach the daemon. After reading back
   authoritative PR state and confirming it is not merged, the operator clears
@@ -218,7 +225,10 @@ the unit's `StateDirectory=` makes it writable) and to stderr/journald, with
 unauthenticated), `prNumber`, `prUrl`, `expectedHeadSha`, `actualHeadSha`,
 `outcome`, `status`, and `reason` when rejected. `actualHeadSha` is the merged
 head on success/already-merged and null otherwise, because the daemon does not
-report the observed head on refusal. The token and `Authorization` header are
+report the observed head on refusal. An `upstream_error` outcome means the
+gateway did not receive a complete result and cannot tell whether the merge
+landed; it is not evidence that the daemon refused the merge. The client must
+read back PR state before retrying. The token and `Authorization` header are
 never logged; the standard access log records only the request line.
 
 ### Post-deploy verification
@@ -353,7 +363,7 @@ self-signed certificates).
 
 ### Post-deploy verification (separate operator step)
 
-After deploying version `1.3.0` on the tailnet host:
+After deploying version `1.3.1` on the tailnet host:
 
 ```bash
 export GATEWAY_HTTPS_URL='https://<your-tailnet-host>:<port>'
