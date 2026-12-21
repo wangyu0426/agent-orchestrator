@@ -957,6 +957,9 @@ func Run(buildVersion string) (retErr error) {
 		if err != nil {
 			return fmt.Errorf("initialize dependency graph planner: %w", err)
 		}
+		if dependencyResolver != nil {
+			dependencyGraphPlanner.SetRescanTrigger(dependencyResolver.Trigger)
+		}
 	}
 	go projectSvc.WarmCanonicalRepos(ctx)
 	reportSessions, ok := sessMgr.(reportSemanticSession)

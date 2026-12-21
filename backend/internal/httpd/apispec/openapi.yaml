@@ -5796,6 +5796,79 @@ paths:
         writes
       tags:
       - projects
+  /api/v1/projects/{id}/dependency-graph/roots/{root}/register:
+    post:
+      operationId: registerProjectDependencyRoot
+      parameters:
+      - description: Project identifier (registry key).
+        in: path
+        name: id
+        required: true
+        schema:
+          description: Project identifier (registry key).
+          type: string
+      - description: Positive GitHub issue number for the dependency root.
+        in: path
+        name: root
+        required: true
+        schema:
+          description: Positive GitHub issue number for the dependency root.
+          minimum: 1
+          type: integer
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TrackerDependencyRootRegisterRequest'
+        required: true
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TrackerDependencyRootRegisterResult'
+          description: OK
+        "400":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Bad Request
+        "404":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Found
+        "409":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Conflict
+        "500":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Internal Server Error
+        "501":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Implemented
+        "503":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Service Unavailable
+      summary: Validate a root issue's ao-dag manifest from GitHub and atomically
+        register or update its approved revision (AO configuration only; GitHub is
+        never written)
+      tags:
+      - projects
   /api/v1/projects/{id}/permissions:
     delete:
       operationId: forgetProjectPermissions
@@ -31800,6 +31873,55 @@ components:
       required:
       - issue
       - releaseAssignee
+      type: object
+    TrackerDependencyRootRegisterRequest:
+      properties:
+        dryRun:
+          type: boolean
+        expectedManifestHash:
+          type: string
+        expectedPreviousApprovedManifestHash:
+          type:
+          - "null"
+          - string
+      required:
+      - expectedManifestHash
+      type: object
+    TrackerDependencyRootRegisterResult:
+      properties:
+        approvedManifestHash:
+          type: string
+        changed:
+          type: boolean
+        dryRun:
+          type: boolean
+        edges:
+          type: integer
+        nodes:
+          type: integer
+        previousApprovedManifestHash:
+          type:
+          - "null"
+          - string
+        projectId:
+          type: string
+        repository:
+          type: string
+        rescanTriggered:
+          type: boolean
+        root:
+          type: integer
+      required:
+      - projectId
+      - repository
+      - root
+      - previousApprovedManifestHash
+      - approvedManifestHash
+      - changed
+      - dryRun
+      - nodes
+      - edges
+      - rescanTriggered
       type: object
     TrackerDependencySchedulerBudgets:
       properties:

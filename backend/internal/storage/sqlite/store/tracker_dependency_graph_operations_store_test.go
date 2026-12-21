@@ -526,3 +526,109 @@ func TestApproveRootManifestIsACompareAndSetFromThePreviousRevision(t *testing.T
 		t.Fatalf("approval clobbered other config: %#v", project.Config)
 	}
 }
+
+func TestRegisterRootManifestIsAtomicCASAndInfersReleaseAssignee(t *testing.T) {
+	store := sqlitetest.MustOpen(t)
+	ctx := context.Background()
+	a, b := strings.Repeat("a", 64), strings.Repeat("b", 64)
+	ptr := func(s string) *string { return &s }
+
+	if err := store.UpsertProject(ctx, approvalProject(
+		domain.TrackerDependencyRoot{Issue: 100, ReleaseAssignee: "alice", ApprovedManifestHash: a},
+	)); err != nil {
+		t.Fatal(err)
+	}
+
+	// First registration with non-nil previous fails without mutating roots.
+	if _, _, err := store.RegisterTrackerDependencyRootManifest(ctx, "demo", 200, ptr(a), b, domain.ProjectDefaults{}); !errors.Is(err, domain.ErrManifestApprovalStale) {
+		t.Fatalf("new root with previous hash = %v, want ErrManifestApprovalStale", err)
+	}
+	project, _, _ := store.GetProject(ctx, "demo")
+	if len(project.Config.TrackerIntake.DependencyRoots) != 1 {
+		t.Fatalf("failed registration mutated roots: %#v", project.Config.TrackerIntake.DependencyRoots)
+	}
+
+	// First registration with nil previous infers the existing releaseAssignee.
+	changed, assignee, err := store.RegisterTrackerDependencyRootManifest(ctx, "demo", 200, nil, b, domain.ProjectDefaults{})
+	if err != nil || !changed || assignee != "alice" {
+		t.Fatalf("register new root = (changed=%v, assignee=%q, err=%v), want (true, alice, nil)", changed, assignee, err)
+	}
+	project, _, _ = store.GetProject(ctx, "demo")
+	roots := project.Config.TrackerIntake.DependencyRoots
+	if len(roots) != 2 || roots[1].Issue != 200 || roots[1].ReleaseAssignee != "alice" || roots[1].ApprovedManifestHash != b {
+		t.Fatalf("roots after first register = %#v", roots)
+	}
+	if project.Config.SessionPrefix != "preserve-this" {
+		t.Fatalf("registration clobbered other config: %#v", project.Config)
+	}
+
+	// Idempotent repeat returns changed=false.
+	changed, _, err = store.RegisterTrackerDependencyRootManifest(ctx, "demo", 200, ptr(b), b, domain.ProjectDefaults{})
+	if err != nil || changed {
+		t.Fatalf("repeat register = (changed=%v, err=%v), want (false, nil)", changed, err)
+	}
+
+	// Stale or nil previous on an already-approved root fails closed.
+	if _, _, err := store.RegisterTrackerDependencyRootManifest(ctx, "demo", 200, nil, a, domain.ProjectDefaults{}); !errors.Is(err, domain.ErrManifestApprovalStale) {
+		t.Fatalf("update with nil previous = %v, want ErrManifestApprovalStale", err)
+	}
+	if _, _, err := store.RegisterTrackerDependencyRootManifest(ctx, "demo", 200, ptr(a), a, domain.ProjectDefaults{}); !errors.Is(err, domain.ErrManifestApprovalStale) {
+		t.Fatalf("update with stale previous = %v, want ErrManifestApprovalStale", err)
+	}
+
+	// Update with matching previous succeeds.
+	changed, _, err = store.RegisterTrackerDependencyRootManifest(ctx, "demo", 200, ptr(b), a, domain.ProjectDefaults{})
+	if err != nil || !changed {
+		t.Fatalf("update root = (changed=%v, err=%v), want (true, nil)", changed, err)
+	}
+	project, _, _ = store.GetProject(ctx, "demo")
+	if got := project.Config.TrackerIntake.DependencyRoots[1].ApprovedManifestHash; got != a {
+		t.Fatalf("updated hash = %q, want %q", got, a)
+	}
+}
+
+func TestRegisterRootManifestFailsClosedOnAmbiguousOrMissingAssigneeAndLimit(t *testing.T) {
+	store := sqlitetest.MustOpen(t)
+	ctx := context.Background()
+	a := strings.Repeat("a", 64)
+
+	ambiguous := approvalProject(
+		domain.TrackerDependencyRoot{Issue: 100, ReleaseAssignee: "alice", ApprovedManifestHash: a},
+		domain.TrackerDependencyRoot{Issue: 101, ReleaseAssignee: "bob", ApprovedManifestHash: a},
+	)
+	ambiguous.ID = "ambiguous"
+	ambiguous.Config.TrackerIntake.Assignee = "*"
+	if err := store.UpsertProject(ctx, ambiguous); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := store.RegisterTrackerDependencyRootManifest(ctx, "ambiguous", 200, nil, a, domain.ProjectDefaults{}); !errors.Is(err, domain.ErrDependencyRootAssigneeAmbiguous) {
+		t.Fatalf("ambiguous assignees = %v, want ErrDependencyRootAssigneeAmbiguous", err)
+	}
+	got, _, _ := store.GetProject(ctx, "ambiguous")
+	if len(got.Config.TrackerIntake.DependencyRoots) != 2 {
+		t.Fatalf("ambiguous failure mutated roots: %#v", got.Config.TrackerIntake.DependencyRoots)
+	}
+
+	wildcard := approvalProject()
+	wildcard.ID = "wildcard"
+	wildcard.Config.TrackerIntake.Assignee = "*"
+	if err := store.UpsertProject(ctx, wildcard); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := store.RegisterTrackerDependencyRootManifest(ctx, "wildcard", 200, nil, a, domain.ProjectDefaults{}); !errors.Is(err, domain.ErrDependencyRootAssigneeMissing) {
+		t.Fatalf("wildcard-only assignee = %v, want ErrDependencyRootAssigneeMissing", err)
+	}
+
+	fullRoots := make([]domain.TrackerDependencyRoot, domain.MaxTrackerDependencyRoots)
+	for i := range fullRoots {
+		fullRoots[i] = domain.TrackerDependencyRoot{Issue: i + 1, ReleaseAssignee: "alice", ApprovedManifestHash: a}
+	}
+	full := approvalProject(fullRoots...)
+	full.ID = "full"
+	if err := store.UpsertProject(ctx, full); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := store.RegisterTrackerDependencyRootManifest(ctx, "full", 999, nil, a, domain.ProjectDefaults{}); !errors.Is(err, domain.ErrDependencyRootLimitReached) {
+		t.Fatalf("full project = %v, want ErrDependencyRootLimitReached", err)
+	}
+}

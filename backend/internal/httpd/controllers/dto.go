@@ -164,6 +164,11 @@ type DependencyGraphIdempotencyKeyParam struct {
 	IdempotencyKey string `path:"idempotencyKey" description:"Exact idempotency key returned by dependency graph preview."`
 }
 
+// DependencyRootIssueParam identifies one GitHub root issue number.
+type DependencyRootIssueParam struct {
+	Root int `path:"root" description:"Positive GitHub issue number for the dependency root." minimum:"1"`
+}
+
 // TaskPreparationTokenParam identifies an unclaimed speculative task workspace.
 type TaskPreparationTokenParam struct {
 	Token string `path:"token" description:"Opaque speculative task-worktree token."`

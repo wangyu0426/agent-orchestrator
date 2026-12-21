@@ -7,11 +7,14 @@ package controllers
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
+	"strconv"
 	"sync"
 
 	"github.com/go-chi/chi/v5"
 
+	"github.com/aoagents/agent-orchestrator/backend/internal/dagmanifest"
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/apispec"
 	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/envelope"
@@ -48,6 +51,7 @@ func (c *ProjectsController) Register(r chi.Router) {
 	r.Post("/projects/{id}/dependency-graph/apply", c.applyDependencyGraph)
 	r.Post("/projects/{id}/dependency-graph/manifest-approval/preview", c.previewManifestApproval)
 	r.Post("/projects/{id}/dependency-graph/manifest-approval", c.approveManifest)
+	r.Post("/projects/{id}/dependency-graph/roots/{root}/register", c.registerDependencyRoot)
 	r.Get("/projects/{id}/review-authority/{sourceID}", c.inspectReviewAuthority)
 	r.Put("/projects/{id}/review-authority/{sourceID}", c.registerReviewAuthority)
 	r.Post("/projects/{id}/review-authority/{sourceID}/revoke", c.revokeReviewAuthority)
@@ -116,6 +120,60 @@ func (c *ProjectsController) manifestApproval(w http.ResponseWriter, r *http.Req
 		return
 	}
 	envelope.WriteJSON(w, http.StatusOK, out)
+}
+
+func (c *ProjectsController) registerDependencyRoot(w http.ResponseWriter, r *http.Request) {
+	if c.DependencyGraphPlans == nil {
+		apispec.NotImplemented(w, r, "POST", "/api/v1/projects/{id}/dependency-graph/roots/{root}/register")
+		return
+	}
+	rootRaw := chi.URLParam(r, "root")
+	root, ok := parseDependencyRootIssueParam(rootRaw)
+	if !ok {
+		envelope.WriteAPIError(w, r, http.StatusBadRequest, "bad_request", "INVALID_ROOT_ISSUE", "Root issue number must be a positive integer without leading zeros", nil)
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 4096)
+	var in domain.TrackerDependencyRootRegisterRequest
+	if err := decodeSingleJSONStrict(r, &in); err != nil {
+		envelope.WriteAPIError(w, r, http.StatusBadRequest, "bad_request", "INVALID_JSON", "Invalid, unknown-field, or oversized JSON body", nil)
+		return
+	}
+	out, err := c.DependencyGraphPlans.RegisterRootManifest(r.Context(), projectID(r), root, in)
+	if err != nil {
+		envelope.WriteError(w, r, err)
+		return
+	}
+	envelope.WriteJSON(w, http.StatusOK, out)
+}
+
+func parseDependencyRootIssueParam(raw string) (int, bool) {
+	if len(raw) == 0 || len(raw) > 10 || raw[0] < '1' || raw[0] > '9' {
+		return 0, false
+	}
+	for i := 1; i < len(raw); i++ {
+		if raw[i] < '0' || raw[i] > '9' {
+			return 0, false
+		}
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n <= 0 || n >= dagmanifest.MaxIssueNumber {
+		return 0, false
+	}
+	return n, true
+}
+
+func decodeSingleJSONStrict(r *http.Request, out any) error {
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(out); err != nil {
+		return err
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		return fmt.Errorf("unexpected trailing JSON data")
+	}
+	return nil
 }
 
 func (c *ProjectsController) applyDependencyGraph(w http.ResponseWriter, r *http.Request) {

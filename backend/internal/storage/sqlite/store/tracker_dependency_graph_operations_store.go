@@ -527,3 +527,127 @@ func (s *Store) ApproveTrackerDependencyRootManifest(ctx context.Context, projec
 		return fmt.Errorf("issue #%d is not a configured dependency root", root)
 	})
 }
+
+// RegisterTrackerDependencyRootManifest atomically registers a new dependency
+// root or updates an existing root's approved manifest revision from previous
+// to next inside a single transaction. When the root is already approved with
+// next and previous matches, no config row is written and changed is false.
+// On failure, no partial root configuration is persisted.
+func (s *Store) RegisterTrackerDependencyRootManifest(
+	ctx context.Context,
+	projectID domain.ProjectID,
+	root int,
+	previous *string,
+	next string,
+	defaults domain.ProjectDefaults,
+) (changed bool, releaseAssignee string, err error) {
+	if !domain.ValidManifestHash(next) || (previous != nil && !domain.ValidManifestHash(*previous)) {
+		return false, "", errors.New("manifest hashes must be 64 lowercase hex characters")
+	}
+	gate := s.dependencyGraphGate(string(projectID))
+	gate.Lock()
+	defer gate.Unlock()
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	err = s.inTx(ctx, "register tracker dependency root manifest", func(q *gen.Queries) error {
+		stored, err := q.GetProject(ctx, projectID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("project %q not found", projectID)
+		}
+		if stored.ArchivedAt.Valid {
+			return errors.New("project is archived")
+		}
+		if err != nil {
+			return err
+		}
+		project := projectRowFromGen(stored)
+		configured := project.Config.TrackerIntake
+		if !configured.Enabled || configured.Disabled {
+			return domain.ErrDependencyRootIntakeDisabled
+		}
+		effectiveIntake, _ := project.Config.EffectiveTrackerIntake(defaults)
+		effectiveIntake = effectiveIntake.WithDefaults()
+		if effectiveIntake.Provider != "" && effectiveIntake.Provider != domain.TrackerProviderGitHub {
+			return domain.ErrDependencyRootProviderUnsupported
+		}
+
+		roots := configured.DependencyRoots
+		matchIdx := -1
+		for i := range roots {
+			if roots[i].Issue == root {
+				if matchIdx >= 0 {
+					return domain.ErrDependencyRootDuplicate
+				}
+				matchIdx = i
+			}
+		}
+
+		if matchIdx >= 0 {
+			currentPrev := roots[matchIdx].ApprovedManifestHash
+			if (currentPrev == "" && previous != nil) || (currentPrev != "" && (previous == nil || *previous != currentPrev)) {
+				return domain.ErrManifestApprovalStale
+			}
+			releaseAssignee = roots[matchIdx].ReleaseAssignee
+			if currentPrev == next {
+				changed = false
+				return nil
+			}
+			roots[matchIdx].ApprovedManifestHash = next
+			project.Config.TrackerIntake.DependencyRoots = roots
+			effectiveCopy := append([]domain.TrackerDependencyRoot(nil), effectiveIntake.DependencyRoots...)
+			for i := range effectiveCopy {
+				if effectiveCopy[i].Issue == root {
+					effectiveCopy[i].ApprovedManifestHash = next
+				}
+			}
+			effectiveIntake.DependencyRoots = effectiveCopy
+		} else {
+			if previous != nil {
+				return domain.ErrManifestApprovalStale
+			}
+			if len(configured.DependencyRoots) >= domain.MaxTrackerDependencyRoots {
+				return domain.ErrDependencyRootLimitReached
+			}
+			assignee, err := domain.ResolveDependencyRootReleaseAssignee(effectiveIntake)
+			if err != nil {
+				return err
+			}
+			releaseAssignee = assignee
+			if strings.TrimSpace(configured.Assignee) == "" {
+				configured.Assignee = effectiveIntake.Assignee
+			}
+			newRoot := domain.TrackerDependencyRoot{
+				Issue:                root,
+				ReleaseAssignee:      assignee,
+				ApprovedManifestHash: next,
+			}
+			configured.DependencyRoots = append(configured.DependencyRoots, newRoot)
+			effectiveIntake.DependencyRoots = append(append([]domain.TrackerDependencyRoot(nil), effectiveIntake.DependencyRoots...), newRoot)
+			project.Config.TrackerIntake = configured
+		}
+
+		validationConfig := project.Config
+		validationConfig.TrackerIntake = effectiveIntake
+		if err := validationConfig.Validate(); err != nil {
+			return fmt.Errorf("updated project dependency roots are invalid: %w", err)
+		}
+		encoded, err := marshalProjectConfig(project.Config)
+		if err != nil {
+			return err
+		}
+		rows, err := q.UpdateProjectSettings(ctx, gen.UpdateProjectSettingsParams{
+			ID:          projectID,
+			DisplayName: project.DisplayName,
+			Config:      encoded,
+		})
+		if err != nil {
+			return err
+		}
+		if rows != 1 {
+			return errors.New("project disappeared during manifest registration")
+		}
+		changed = true
+		return nil
+	})
+	return changed, releaseAssignee, err
+}

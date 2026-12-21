@@ -2233,6 +2233,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/projects/{id}/dependency-graph/roots/{root}/register": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Validate a root issue's ao-dag manifest from GitHub and atomically register or update its approved revision (AO configuration only; GitHub is never written) */
+        post: operations["registerProjectDependencyRoot"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/projects/{id}/permissions": {
         parameters: {
             query?: never;
@@ -11151,6 +11168,23 @@ export interface components {
             issue: number;
             releaseAssignee: string;
         };
+        TrackerDependencyRootRegisterRequest: {
+            dryRun?: boolean;
+            expectedManifestHash: string;
+            expectedPreviousApprovedManifestHash?: null | string;
+        };
+        TrackerDependencyRootRegisterResult: {
+            approvedManifestHash: string;
+            changed: boolean;
+            dryRun: boolean;
+            edges: number;
+            nodes: number;
+            previousApprovedManifestHash: null | string;
+            projectId: string;
+            repository: string;
+            rescanTriggered: boolean;
+            root: number;
+        };
         TrackerDependencySchedulerBudgets: {
             /** Format: int64 */
             candidateBackoffMaxMillis: number;
@@ -19347,6 +19381,89 @@ export interface operations {
             };
             /** @description Forbidden */
             403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Not Implemented */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+        };
+    };
+    registerProjectDependencyRoot: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Project identifier (registry key). */
+                id: string;
+                /** @description Positive GitHub issue number for the dependency root. */
+                root: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TrackerDependencyRootRegisterRequest"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TrackerDependencyRootRegisterResult"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
                 headers: {
                     [name: string]: unknown;
                 };

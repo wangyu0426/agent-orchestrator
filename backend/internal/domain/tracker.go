@@ -325,6 +325,39 @@ func validManifestHash(value string) bool {
 // accept an approval hash as input.
 func ValidManifestHash(value string) bool { return validManifestHash(value) }
 
+// ResolveDependencyRootReleaseAssignee infers the release assignee for a newly
+// registered dependency root from existing project configuration, matching the
+// owner registration script: use the single shared releaseAssignee from
+// existing roots, or fall back to trackerIntake.assignee when no roots exist.
+// Multiple distinct assignees or a missing/wildcard assignee fail closed.
+func ResolveDependencyRootReleaseAssignee(intake TrackerIntakeConfig) (string, error) {
+	seen := make(map[string]string)
+	for _, root := range intake.DependencyRoots {
+		login := strings.TrimSpace(root.ReleaseAssignee)
+		if login == "" {
+			continue
+		}
+		key := strings.ToLower(login)
+		if _, ok := seen[key]; !ok {
+			seen[key] = login
+		}
+	}
+	if len(seen) > 1 {
+		return "", ErrDependencyRootAssigneeAmbiguous
+	}
+	var assignee string
+	for _, login := range seen {
+		assignee = login
+	}
+	if assignee == "" {
+		assignee = strings.TrimSpace(intake.Assignee)
+	}
+	if assignee == "" || assignee == "*" || strings.EqualFold(assignee, "none") || strings.ContainsAny(assignee, " \t\n\r") {
+		return "", ErrDependencyRootAssigneeMissing
+	}
+	return assignee, nil
+}
+
 // Validate rejects accidental broad intake and unknown providers. An empty
 // provider is accepted here and inferred from the repo URL at use time.
 func (c TrackerIntakeConfig) Validate() error {
