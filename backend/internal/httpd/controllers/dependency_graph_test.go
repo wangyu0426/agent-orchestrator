@@ -132,6 +132,8 @@ func TestProjectsRegisterRootEndpointIsStrict(t *testing.T) {
 		`{"expectedManifestHash":"` + hash + `","manifest":"injected"}`,
 		`{"expectedManifestHash":"` + hash + `","releaseAssignee":"bob"}`,
 		`{"expectedManifestHash":"` + hash + `","nodes":{}}`,
+		`{"expectedManifestHash":"invalid","expectedManifestHash":"` + hash + `"}`,
+		`{"expectedManifestHash":"` + hash + `","expectedPreviousApprovedManifestHash":"invalid","expectedPreviousApprovedManifestHash":"` + prev + `"}`,
 		`{"expectedManifestHash":"` + hash + `"} {}`,
 	} {
 		rec := httptest.NewRecorder()
