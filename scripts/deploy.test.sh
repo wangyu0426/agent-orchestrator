@@ -933,6 +933,29 @@ test_retry_after_failed_first_install_reuses_release() {
   assert_eq "$(readlink "${sb}/home/.local/lib/ao-operator-gateway/current")" "releases/1.3.0" "current linked to 1.3.0"
 }
 
+test_history_write_failure_rolls_back() {
+  local sb="$1"
+  local base_sha
+  base_sha="$(cat "${sb}/base_sha")"
+  printf 'package main\n// v2\n' > "${sb}/repo/backend/cmd/ao/helper.go"
+  printf '1.3.1\n' > "${sb}/repo/operator-gateway/VERSION"
+  printf '# gateway 1.3.1\n' > "${sb}/repo/operator-gateway/gateway.py"
+  git -C "${sb}/repo" add -A
+  git -C "${sb}/repo" commit -m "v2 history fail" >/dev/null
+  git -C "${sb}/repo" push origin main >/dev/null 2>&1
+
+  # Force history.jsonl appends to fail by placing a directory at that path.
+  mkdir -p "${sb}/state/history.jsonl"
+
+  local rc=0 out
+  out="$(run_deploy "${sb}" --apply 2>&1)" || rc=$?
+  assert_eq "${rc}" "1" "history append failure exits 1"
+  assert_contains "${out}" "failed to record apply success" "reports history write failure"
+  assert_contains "${out}" "Automatic rollback completed" "rolls back both components on history failure"
+  assert_eq "$(readlink "${sb}/home/.local/lib/ao-operator-gateway/current")" "releases/1.3.0" "gateway restored to 1.3.0"
+  assert_contains "$("${sb}/home/orchestrator-eval/bin/ao" version)" "${base_sha}" "daemon restored to base SHA"
+}
+
 run_test "plan and check without service mutations" test_plan_and_check_no_service_mutations
 run_test "combined upgrade order, noop, and manual rollback" test_combined_upgrade_order_and_noop_rollback
 run_test "component-only upgrades" test_component_only_upgrades
@@ -954,6 +977,7 @@ run_test "manual rollback defers signal through both restores and history" test_
 run_test "rejects unsupported gateway overrides before switching" test_rejects_unsupported_gateway_overrides
 run_test "first install refuses pre-existing unmanaged unit" test_first_install_refuses_preexisting_unmanaged_unit
 run_test "retry after failed first install reuses existing release" test_retry_after_failed_first_install_reuses_release
+run_test "history write failure rolls back activated components" test_history_write_failure_rolls_back
 
 echo ""
 echo "Summary: ${PASS} passed, ${FAIL} failed"

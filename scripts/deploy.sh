@@ -967,12 +967,12 @@ show_status() {
 
 record_history() {
   local json_line="$1"
-  (umask 077 && mkdir -p "${CFG_STATE_DIR}")
+  (umask 077 && mkdir -p "${CFG_STATE_DIR}") || return 1
   chmod 700 "${CFG_STATE_DIR}" 2>/dev/null || true
   local hist="${CFG_STATE_DIR}/history.jsonl"
   (
     umask 077
-    printf '%s\n' "${json_line}" >> "${hist}"
+    printf '%s\n' "${json_line}" >> "${hist}" || exit 1
     chmod 600 "${hist}" 2>/dev/null || true
   )
 }
@@ -1468,14 +1468,17 @@ PY
   fi
 
   if [[ -z "${switch_err}" ]]; then
-    record_history "$(make_history_json "${tx_id}" "apply" "success" \
+    if ! record_history "$(make_history_json "${tx_id}" "apply" "success" \
       "${daemon_rev}" "${target_sha}" "${gw_inst_ver}" "${gw_tgt_ver}" \
-      "${daemon_change}" "${gw_change}" "${backup_dir}" "${mig_flag}" "")"
-    APPLY_IN_PROGRESS=0
-    log ""
-    log "Apply succeeded (${tx_id})."
-    log "Recovery command: ${SCRIPT_DIR}/deploy.sh --rollback"
-    return 0
+      "${daemon_change}" "${gw_change}" "${backup_dir}" "${mig_flag}" "")"; then
+      switch_err="failed to record apply success in ${CFG_STATE_DIR}/history.jsonl"
+    else
+      APPLY_IN_PROGRESS=0
+      log ""
+      log "Apply succeeded (${tx_id})."
+      log "Recovery command: ${SCRIPT_DIR}/deploy.sh --rollback"
+      return 0
+    fi
   fi
 
   # --- AUTOMATIC ROLLBACK (reverse order: gateway first, then daemon) ---
@@ -1516,12 +1519,14 @@ PY
   if [[ "${rb_ok}" -eq 1 ]]; then
     record_history "$(make_history_json "${tx_id}" "apply" "rolled_back" \
       "${daemon_rev}" "${target_sha}" "${gw_inst_ver}" "${gw_tgt_ver}" \
-      "${daemon_change}" "${gw_change}" "${backup_dir}" "${mig_flag}" "${switch_err}")"
+      "${daemon_change}" "${gw_change}" "${backup_dir}" "${mig_flag}" "${switch_err}")" \
+      || warn "failed to record rolled_back status in ${CFG_STATE_DIR}/history.jsonl"
     err "Automatic rollback completed and health rechecked."
   else
     record_history "$(make_history_json "${tx_id}" "apply" "rollback_failed" \
       "${daemon_rev}" "${target_sha}" "${gw_inst_ver}" "${gw_tgt_ver}" \
-      "${daemon_change}" "${gw_change}" "${backup_dir}" "${mig_flag}" "${switch_err}; rollback: ${rb_err}")"
+      "${daemon_change}" "${gw_change}" "${backup_dir}" "${mig_flag}" "${switch_err}; rollback: ${rb_err}")" \
+      || warn "failed to record rollback_failed status in ${CFG_STATE_DIR}/history.jsonl"
     err "CRITICAL: automatic rollback FAILED: ${rb_err}"
     err "Manual recovery backup: ${backup_dir}"
   fi
