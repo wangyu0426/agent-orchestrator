@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync"
 
 	"github.com/go-chi/chi/v5"
@@ -211,6 +212,11 @@ func rejectDuplicateJSONValue(dec *json.Decoder) error {
 			}
 			if _, exists := seen[key]; exists {
 				return fmt.Errorf("duplicate JSON object key %q", key)
+			}
+			for existing := range seen {
+				if strings.EqualFold(existing, key) {
+					return fmt.Errorf("case-insensitive duplicate JSON object key %q", key)
+				}
 			}
 			seen[key] = struct{}{}
 			if err := rejectDuplicateJSONValue(dec); err != nil {
