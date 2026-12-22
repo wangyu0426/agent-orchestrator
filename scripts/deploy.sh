@@ -419,7 +419,16 @@ discover_daemon_revision() {
   [[ -n "${bin_path}" && -f "${bin_path}" ]] || { printf 'unknown'; return 0; }
   local rev=""
   if command -v go >/dev/null 2>&1; then
-    rev="$(go version -m "${bin_path}" 2>/dev/null | awk '$1 == "build" && $2 == "vcs.revision" {print $3; exit}' || true)"
+    rev="$(go version -m "${bin_path}" 2>/dev/null | awk '
+      $1 == "build" && NF == 2 && index($2, "vcs.revision=") == 1 {
+        sub(/\r$/, "", $2)
+        val = substr($2, length("vcs.revision=") + 1)
+        if (val ~ /^[0-9a-fA-F]{7,40}$/) {
+          print tolower(val)
+          exit
+        }
+      }
+    ' || true)"
   fi
   if [[ -z "${rev}" && -x "${bin_path}" ]]; then
     # Parse "<version> commit <sha> ..." from `ao version`

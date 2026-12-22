@@ -244,12 +244,66 @@ EOF
 log="${FAKE_LOG_DIR}/env.log"
 case "${1:-}" in
   version)
-    # ao revision discovery
+    # ao revision discovery using realistic `go version -m` formatting.
     if [[ "${2:-}" == "-m" && -f "${3:-}" ]]; then
-      rev="$(grep -oE '[0-9a-f]{40}' "${3}" | head -n1 || true)"
-      if [[ -n "${rev}" ]]; then
-        printf '\tbuild\tvcs.revision=%s\n' "${rev}"
-      fi
+      case "${FAKE_GO_META_MODE:-normal}" in
+        fail)
+          echo "go: failed to read build info" >&2
+          exit 1
+          ;;
+        missing)
+          printf '%s: go1.24.0\n' "${3}"
+          printf '\tmod\tgithub.com/aoagents/agent-orchestrator/backend\t(devel)\n'
+          printf '\tbuild\tvcs=git\n'
+          printf '\tbuild\tvcs.modified=false\n'
+          exit 0
+          ;;
+        empty)
+          printf '%s: go1.24.0\n' "${3}"
+          printf '\tbuild\tvcs.revision=\n'
+          printf '\tbuild\tvcs.modified=false\n'
+          exit 0
+          ;;
+        malformed)
+          printf '%s: go1.24.0\n' "${3}"
+          printf '\tbuild\tvcs.revision=not-a-valid-sha\n'
+          printf '\tbuild\tvcs.modified=false\n'
+          exit 0
+          ;;
+        wrong_key)
+          rev="$(grep -oE '[0-9a-f]{40}' "${3}" | head -n1 || true)"
+          printf '%s: go1.24.0\n' "${3}"
+          printf '\tbuild\tvcs.revision_extra=%s\n' "${rev:-deadbeefdeadbeefdeadbeefdeadbeefdeadbeef}"
+          printf '\tbuild\tother.vcs.revision=%s\n' "${rev:-deadbeefdeadbeefdeadbeefdeadbeefdeadbeef}"
+          printf '\tbuild\tvcs.modified=false\n'
+          exit 0
+          ;;
+        spaces)
+          rev="$(grep -oE '[0-9a-f]{40}' "${3}" | head -n1 || true)"
+          if [[ -n "${rev}" ]]; then
+            printf '%s: go1.24.0\n' "${3}"
+            printf '  mod  github.com/aoagents/agent-orchestrator/backend  (devel)\n'
+            printf '  build  vcs=git\n'
+            printf '  build  vcs.revision=%s\n' "${rev}"
+            printf '  build  vcs.time=2026-12-21T00:00:00Z\n'
+            printf '  build  vcs.modified=false\n'
+          fi
+          exit 0
+          ;;
+        *)
+          rev="$(grep -oE '[0-9a-f]{40}' "${3}" | head -n1 || true)"
+          if [[ -n "${rev}" ]]; then
+            printf '%s: go1.24.0\n' "${3}"
+            printf '\tpath\tgithub.com/aoagents/agent-orchestrator/backend/cmd/ao\n'
+            printf '\tmod\tgithub.com/aoagents/agent-orchestrator/backend\t(devel)\n'
+            printf '\tbuild\tvcs=git\n'
+            printf '\tbuild\tvcs.revision=%s\n' "${rev}"
+            printf '\tbuild\tvcs.time=2026-12-21T00:00:00Z\n'
+            printf '\tbuild\tvcs.modified=false\n'
+          fi
+          exit 0
+          ;;
+      esac
     fi
     exit 0
     ;;
@@ -1217,6 +1271,74 @@ test_large_session_best_effort_unavailable() {
   assert_contains "${out}" "Plan complete" "plan still completes when sessions malformed"
 }
 
+test_daemon_revision_from_go_version_metadata() {
+  local sb="$1"
+  local base_sha
+  base_sha="$(cat "${sb}/base_sha")"
+
+  # Replace fake live daemon binary so `ao version` prints NO commit SHA.
+  # This proves discovery uses `go version -m` instead of the `ao version` fallback.
+  cat > "${sb}/home/orchestrator-eval/bin/ao" <<EOF
+#!/usr/bin/env bash
+# embedded-build-rev: ${base_sha}
+echo "dev"
+EOF
+  chmod 755 "${sb}/home/orchestrator-eval/bin/ao"
+
+  # Gateway-only delta (simulating b70e401 -> 1a8334c: gateway upgraded, backend untouched).
+  printf '1.3.1\n' > "${sb}/repo/operator-gateway/VERSION"
+  printf '# gateway 1.3.1\n' > "${sb}/repo/operator-gateway/gateway.py"
+  git -C "${sb}/repo" add -A
+  git -C "${sb}/repo" commit -m "gateway-only 1.3.1" >/dev/null
+  git -C "${sb}/repo" push origin main >/dev/null 2>&1
+
+  # Tab-separated real `go version -m` output with adjacent metadata.
+  local out
+  out="$(FAKE_GO_META_MODE="normal" run_deploy "${sb}" --plan 2>&1)"
+  assert_contains "${out}" "Daemon current:  ${base_sha}" "parses tab-separated vcs.revision=<sha>"
+  assert_contains "${out}" "Delta files:     2 total" "shows nonempty diff"
+  assert_contains "${out}" "Planned daemon action:  SKIP" "skips daemon on gateway-only delta"
+  assert_contains "${out}" "Planned gateway action: TEST, PACKAGE & UPGRADE" "upgrades gateway"
+  assert_not_contains "${out}" "migration status cannot be verified" "no spurious unknown-migration warning"
+  [[ ! -s "${sb}/logs/actions.log" ]] || { echo "plan mutated services" >&2; return 1; }
+
+  # Space-separated `go version -m` output also parses cleanly.
+  out="$(FAKE_GO_META_MODE="spaces" run_deploy "${sb}" --plan 2>&1)"
+  assert_contains "${out}" "Daemon current:  ${base_sha}" "parses space-separated vcs.revision=<sha>"
+  assert_contains "${out}" "Planned daemon action:  SKIP" "skips daemon with space-separated metadata"
+  assert_not_contains "${out}" "migration status cannot be verified" "no unknown-migration warning (spaces)"
+
+  # Simulated --apply on gateway-only delta performs NO daemon build/test/replacement/restart.
+  : > "${sb}/logs/actions.log"
+  : > "${sb}/logs/env.log"
+  out="$(FAKE_GO_META_MODE="normal" run_deploy "${sb}" --apply 2>&1)"
+  assert_contains "${out}" "Apply succeeded" "gateway-only apply succeeds"
+  assert_not_contains "$(cat "${sb}/logs/actions.log")" "systemctl restart" "daemon not restarted"
+  assert_not_contains "$(cat "${sb}/logs/env.log")" "go-build" "daemon not rebuilt"
+  assert_not_contains "$(cat "${sb}/logs/env.log")" "go-test" "daemon tests not run"
+  assert_contains "$(cat "${sb}/logs/actions.log")" "deploy.py install" "gateway installed"
+
+  # Missing/empty/malformed/wrong-key/failed metadata must fail closed to unknown + rebuild + warning.
+  local mode
+  for mode in missing empty malformed wrong_key fail; do
+    out="$(FAKE_GO_META_MODE="${mode}" run_deploy "${sb}" --plan 2>&1)"
+    assert_contains "${out}" "Daemon current:  unknown" "metadata mode '${mode}' reports unknown"
+    assert_contains "${out}" "Planned daemon action:  REBUILD & RESTART" "metadata mode '${mode}' plans daemon rebuild"
+    assert_contains "${out}" "migration status cannot be verified" "metadata mode '${mode}' warns unknown migration"
+  done
+
+  # Real backend runtime change on top of valid metadata must plan daemon rebuild.
+  printf 'package main\n// runtime change\n' > "${sb}/repo/backend/cmd/ao/helper.go"
+  git -C "${sb}/repo" add -A
+  git -C "${sb}/repo" commit -m "backend runtime change" >/dev/null
+  git -C "${sb}/repo" push origin main >/dev/null 2>&1
+
+  out="$(FAKE_GO_META_MODE="normal" run_deploy "${sb}" --plan 2>&1)"
+  assert_contains "${out}" "Daemon current:  ${base_sha}" "reads real base SHA on backend delta"
+  assert_contains "${out}" "Planned daemon action:  REBUILD & RESTART" "plans daemon rebuild on backend change"
+  assert_not_contains "${out}" "migration status cannot be verified" "known history has no unknown-migration warning"
+}
+
 run_test "plan and check without service mutations" test_plan_and_check_no_service_mutations
 run_test "combined upgrade order, noop, and manual rollback" test_combined_upgrade_order_and_noop_rollback
 run_test "component-only upgrades" test_component_only_upgrades
@@ -1244,6 +1366,7 @@ run_test "refuses daemon switch without verified prior backup" test_refuses_daem
 run_test "large >1 MiB session and multi-page CI payloads stream cleanly across plan/check/apply" test_large_session_and_paginated_ci_payloads
 run_test "large >1 MiB multi-page CI refuses apply on later-page failure/pending/missing and gh error" test_large_paginated_ci_refuses_apply
 run_test "unavailable or malformed session response stays best-effort in plan" test_large_session_best_effort_unavailable
+run_test "parses real go version -m vcs.revision= metadata without fallback" test_daemon_revision_from_go_version_metadata
 
 echo ""
 echo "Summary: ${PASS} passed, ${FAIL} failed"
