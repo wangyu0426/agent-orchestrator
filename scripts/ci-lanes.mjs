@@ -13,11 +13,11 @@ export const LANES = {
   'product-ui': [/^packages\/product-ui\//],
   mobile: [/^packages\/(mobile|shared)\//],
   'operator-gateway': [/^operator-gateway\//],
-  'mac-native': [/^frontend\/native\//, /^frontend\/scripts\/build-(mac|update|wake|dictation)/, /^frontend\/assets\/(icon\.icns$|dmg\/)/],
+  // mac-native lane removed - macOS CI disabled, no Mac environment to test, persistent red: [/^frontend\/native\//, /^frontend\/scripts\/build-(mac|update|wake|dictation)/, /^frontend\/assets\/(icon\.icns$|dmg\/)/],
   config: [/^\.github\//, /^scripts\//],
 };
 
-export const FRONTEND_WORKFLOW_LANES = ['frontend', 'docs', 'boundary', 'cloud', 'product-ui', 'mac-native'];
+export const FRONTEND_WORKFLOW_LANES = ['frontend', 'docs', 'boundary', 'cloud', 'product-ui'];
 
 const EVERY_LANE = /^(\.github\/(workflows|actions)\/|scripts\/ci-lanes\.mjs$)/;
 const ALL_VITEST = /^(frontend\/(package(-lock)?\.json|vite[^/]*\.ts|vitest[^/]*\.ts|tsconfig[^/]*\.json|src\/renderer\/test\/|scripts\/)|packages\/(product-ui|shared)\/)/;
@@ -28,15 +28,15 @@ export function pickLanes({ event, draft = false, base = 'main', fork = false, l
     throw new Error(`This fork PR targets ${base}. CI cannot re-run it when it moves to main, so ci-ok stays red: target main and push again.`);
   }
   if (event === 'pull_request' && (draft || base !== 'main')) {
-    return { lanes: [], full: false, macos: false, vitest: '' };
+    return { lanes: [], full: false, vitest: '' };
   }
   const full = event !== 'pull_request' || labels.includes('ci:full');
   const paths = files.flatMap(file => [file.filename, file.previous_filename].filter(Boolean));
   const every = full || files.length >= FILE_LIMIT || paths.some(path => EVERY_LANE.test(path));
   const hit = lane => paths.some(path => LANES[lane].some(rule => rule.test(path)));
-  const macos = full || labels.includes('ci:macos') || hit('mac-native');
-  const lanes = Object.keys(LANES).filter(lane => (lane === 'mac-native' ? macos : every || hit(lane)));
-  return { lanes, full, macos, vitest: vitestTarget(lanes, every || paths.some(path => ALL_VITEST.test(path)), files) };
+  // macOS CI disabled: no mac-native lane or ci:macos label handling.
+  const lanes = Object.keys(LANES).filter(lane => every || hit(lane));
+  return { lanes, full, vitest: vitestTarget(lanes, every || paths.some(path => ALL_VITEST.test(path)), files) };
 }
 
 function vitestTarget(lanes, all, files) {
