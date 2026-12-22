@@ -995,6 +995,228 @@ test_refuses_daemon_switch_without_backup() {
   [[ ! -e "${sb}/home/orchestrator-eval/bin/ao" ]] || { echo "daemon binary was created without backup" >&2; return 1; }
 }
 
+install_large_payload_fakes() {
+  local sb="$1"
+  # Replace fake curl so /api/v1/sessions streams a >1 MiB valid JSON fixture directly
+  # to stdout without ever putting the payload in argv or env.
+  cat > "${sb}/bin/curl" <<'EOF'
+#!/usr/bin/env bash
+url=""
+method="GET"
+body=""
+write_code=0
+for arg in "$@"; do
+  if [[ "${prev:-}" == "-X" ]]; then method="${arg}"; fi
+  if [[ "${prev:-}" == "-d" ]]; then body="${arg}"; fi
+  if [[ "${arg}" == "http://"* ]]; then url="${arg}"; fi
+  if [[ "${arg}" == "%{http_code}" ]]; then write_code=1; fi
+  prev="${arg}"
+done
+if [[ "${method}" == "POST" ]]; then
+  echo "POST ${url} body=${body}" >> "${FAKE_LOG_DIR}/probes.log"
+  if [[ "${url}" == *"/merge"* ]]; then
+    printf '%s' "${FAKE_AUTH_MERGE:-401}"
+  else
+    printf '403'
+  fi
+  exit 0
+fi
+if [[ "${url}" == *"/api/v1/sessions"* ]]; then
+  case "${FAKE_SESSION_MODE:-large}" in
+    unavailable)
+      exit 7
+      ;;
+    malformed)
+      printf '{not-valid-json'
+      exit 0
+      ;;
+    large)
+      python3 -c '
+import json, sys
+pad = "SECRET_SESSION_PAYLOAD_SENTINEL_9f3c2a_" * 16000
+sessions = [
+    {"id": "s1", "status": "working", "padding": pad},
+    {"id": "s2", "status": "idle", "padding": pad},
+    {"id": "s3", "status": "done", "padding": "x"},
+    {"id": "s4", "status": "working", "isTerminated": True, "padding": "x"},
+]
+payload = json.dumps({"sessions": sessions})
+assert len(payload.encode("utf-8")) > 1024 * 1024
+sys.stdout.write(payload)
+'
+      exit 0
+      ;;
+  esac
+fi
+if [[ "${write_code}" -eq 1 ]]; then
+  printf '200'
+fi
+EOF
+  chmod 755 "${sb}/bin/curl"
+
+  # Replace fake gh so check-runs streams >1 MiB multi-page concatenated JSON directly
+  # to stdout without passing fixtures through argv or env.
+  cat > "${sb}/bin/gh" <<'EOF'
+#!/usr/bin/env bash
+python3 - "${FAKE_CI_LARGE_MODE:-later_page_success}" <<'PY'
+import json, sys
+mode = sys.argv[1]
+pad = "SECRET_CI_PAYLOAD_SENTINEL_7e4b1d_" * 1000
+filler = [
+    {
+        "name": f"filler-check-{i}",
+        "status": "completed",
+        "conclusion": "success",
+        "started_at": "2026-12-20T00:00:00Z",
+        "output": {"title": "ok", "summary": pad},
+    }
+    for i in range(40)
+]
+assert len(json.dumps({"check_runs": filler}).encode("utf-8")) > 1024 * 1024
+
+if mode == "later_page_success":
+    page1 = {"check_runs": [
+        {"name": "ci-ok", "status": "completed", "conclusion": "failure", "started_at": "2026-12-21T00:00:00Z"},
+        *filler,
+    ]}
+    page2 = {"check_runs": [
+        {"name": "ci-ok", "status": "completed", "conclusion": "success", "started_at": "2026-12-21T01:00:00Z"},
+    ]}
+    sys.stdout.write(json.dumps(page1) + "\n" + json.dumps(page2) + "\n")
+elif mode == "later_page_failure":
+    page1 = {"check_runs": [
+        {"name": "ci-ok", "status": "completed", "conclusion": "success", "started_at": "2026-12-21T00:00:00Z"},
+        *filler,
+    ]}
+    page2 = {"check_runs": [
+        {"name": "ci-ok", "status": "completed", "conclusion": "failure", "started_at": "2026-12-21T01:00:00Z"},
+    ]}
+    sys.stdout.write(json.dumps(page1) + "\n" + json.dumps(page2) + "\n")
+elif mode == "later_page_pending":
+    page1 = {"check_runs": [
+        {"name": "ci-ok", "status": "completed", "conclusion": "success", "started_at": "2026-12-21T00:00:00Z"},
+        *filler,
+    ]}
+    page2 = {"check_runs": [
+        {"name": "ci-ok", "status": "in_progress", "conclusion": None, "started_at": "2026-12-21T01:00:00Z"},
+    ]}
+    sys.stdout.write(json.dumps(page1) + "\n" + json.dumps(page2) + "\n")
+elif mode == "missing_across_pages":
+    page1 = {"check_runs": filler[:20]}
+    page2 = {"check_runs": filler[20:]}
+    sys.stdout.write(json.dumps(page1) + "\n" + json.dumps(page2) + "\n")
+elif mode == "gh_fail_large_stdout":
+    sys.stdout.write(json.dumps({"check_runs": filler}) + "\n")
+    sys.stderr.write("gh api simulated failure\n")
+    raise SystemExit(1)
+else:
+    raise SystemExit(f"unknown mode: {mode}")
+PY
+EOF
+  chmod 755 "${sb}/bin/gh"
+}
+
+test_large_session_and_paginated_ci_payloads() {
+  local sb="$1"
+  install_large_payload_fakes "${sb}"
+
+  # Gateway-only commit so daemon action is SKIP.
+  printf '1.3.1\n' > "${sb}/repo/operator-gateway/VERSION"
+  printf '# gateway 1.3.1\n' > "${sb}/repo/operator-gateway/gateway.py"
+  git -C "${sb}/repo" add -A
+  git -C "${sb}/repo" commit -m "gateway 1.3.1 only" >/dev/null
+  git -C "${sb}/repo" push origin main >/dev/null 2>&1
+
+  local tmp_dir="${sb}/private-tmp"
+  mkdir -p "${tmp_dir}"
+
+  # --plan with >1 MiB sessions + >1 MiB multi-page check-runs (latest run on page 2 succeeds).
+  local out
+  out="$(FAKE_INHERITED_TMPDIR="${tmp_dir}" FAKE_CI_LARGE_MODE="later_page_success" \
+    run_deploy "${sb}" --plan 2>&1)"
+  assert_contains "${out}" "Planned daemon action:  SKIP" "plan skips daemon on gateway-only commit"
+  assert_contains "${out}" "Planned gateway action: TEST, PACKAGE & UPGRADE" "plan upgrades gateway"
+  assert_contains "${out}" "Active work: 2 active session(s) out of 4 returned" "counts active sessions accurately"
+  assert_contains "${out}" "CI check 'ci-ok'" "reports required check"
+  assert_contains "${out}" ": success" "selects latest check run from later page"
+  assert_not_contains "${out}" "SECRET_SESSION_PAYLOAD_SENTINEL_9f3c2a" "no session payload leak in plan"
+  assert_not_contains "${out}" "SECRET_CI_PAYLOAD_SENTINEL_7e4b1d" "no CI payload leak in plan"
+  [[ ! -s "${sb}/logs/actions.log" ]] || { echo "plan mutated services" >&2; return 1; }
+  [[ -z "$(find "${tmp_dir}" -maxdepth 1 -name 'ao-deploy-ci-*')" ]] || { echo "leftover ci temp files after plan" >&2; return 1; }
+
+  # --check with >1 MiB payloads.
+  out="$(FAKE_INHERITED_TMPDIR="${tmp_dir}" FAKE_CI_LARGE_MODE="later_page_success" \
+    run_deploy "${sb}" --check 2>&1)"
+  assert_contains "${out}" "Check complete" "check completes with large payloads"
+  assert_contains "${out}" "Active work: 2 active session(s) out of 4 returned" "check counts active sessions"
+  assert_not_contains "${out}" "SECRET_SESSION_PAYLOAD_SENTINEL_9f3c2a" "no session payload leak in check"
+  assert_not_contains "${out}" "SECRET_CI_PAYLOAD_SENTINEL_7e4b1d" "no CI payload leak in check"
+  [[ ! -s "${sb}/logs/actions.log" ]] || { echo "check mutated services" >&2; return 1; }
+  [[ -z "$(find "${tmp_dir}" -maxdepth 1 -name 'ao-deploy-ci-*')" ]] || { echo "leftover ci temp files after check" >&2; return 1; }
+
+  # --apply with >1 MiB payloads succeeds for gateway-only upgrade without restarting daemon.
+  out="$(FAKE_INHERITED_TMPDIR="${tmp_dir}" FAKE_CI_LARGE_MODE="later_page_success" \
+    run_deploy "${sb}" --apply 2>&1)"
+  assert_contains "${out}" "Apply succeeded" "apply succeeds with large payloads"
+  assert_contains "${out}" "Active work: 2 active session(s) out of 4 returned" "apply counts active sessions"
+  assert_not_contains "$(cat "${sb}/logs/actions.log")" "systemctl restart" "daemon untouched on gateway-only apply"
+  assert_contains "$(cat "${sb}/logs/actions.log")" "deploy.py install" "gateway installed on apply"
+  assert_not_contains "${out}" "SECRET_SESSION_PAYLOAD_SENTINEL_9f3c2a" "no session payload leak in apply"
+  assert_not_contains "${out}" "SECRET_CI_PAYLOAD_SENTINEL_7e4b1d" "no CI payload leak in apply"
+  assert_not_contains "$(cat "${sb}/state/history.jsonl")" "SECRET_SESSION_PAYLOAD_SENTINEL_9f3c2a" "no session leak in history"
+  assert_not_contains "$(cat "${sb}/state/history.jsonl")" "SECRET_CI_PAYLOAD_SENTINEL_7e4b1d" "no CI leak in history"
+  [[ -z "$(find "${tmp_dir}" -maxdepth 1 -name 'ao-deploy-ci-*')" ]] || { echo "leftover ci temp files after apply" >&2; return 1; }
+}
+
+test_large_paginated_ci_refuses_apply() {
+  local sb="$1"
+  install_large_payload_fakes "${sb}"
+
+  printf '1.3.1\n' > "${sb}/repo/operator-gateway/VERSION"
+  printf '# gateway 1.3.1\n' > "${sb}/repo/operator-gateway/gateway.py"
+  git -C "${sb}/repo" add -A
+  git -C "${sb}/repo" commit -m "gateway 1.3.1 ci refusal" >/dev/null
+  git -C "${sb}/repo" push origin main >/dev/null 2>&1
+
+  local tmp_dir="${sb}/private-tmp"
+  mkdir -p "${tmp_dir}"
+
+  local mode rc out expected
+  for mode in later_page_failure later_page_pending missing_across_pages gh_fail_large_stdout; do
+    case "${mode}" in
+      later_page_failure) expected="FAILED (failure)" ;;
+      later_page_pending) expected="PENDING (in_progress)" ;;
+      missing_across_pages) expected="MISSING" ;;
+      gh_fail_large_stdout) expected="gh api simulated failure" ;;
+    esac
+    rc=0
+    out="$(FAKE_INHERITED_TMPDIR="${tmp_dir}" FAKE_CI_LARGE_MODE="${mode}" \
+      run_deploy "${sb}" --apply 2>&1)" || rc=$?
+    assert_eq "${rc}" "1" "large CI ${mode} refuses apply"
+    assert_contains "${out}" "${expected}" "large CI ${mode} reports ${expected}"
+    assert_not_contains "${out}" "SECRET_SESSION_PAYLOAD_SENTINEL_9f3c2a" "no session leak on ${mode}"
+    assert_not_contains "${out}" "SECRET_CI_PAYLOAD_SENTINEL_7e4b1d" "no CI leak on ${mode}"
+    [[ ! -s "${sb}/logs/actions.log" ]] || { echo "large CI ${mode} mutated services" >&2; return 1; }
+    [[ -z "$(find "${tmp_dir}" -maxdepth 1 -name 'ao-deploy-ci-*')" ]] || { echo "leftover ci temp files after ${mode}" >&2; return 1; }
+  done
+}
+
+test_large_session_best_effort_unavailable() {
+  local sb="$1"
+  install_large_payload_fakes "${sb}"
+
+  local out
+  out="$(FAKE_SESSION_MODE="unavailable" FAKE_CI_LARGE_MODE="later_page_success" \
+    run_deploy "${sb}" --plan 2>&1)"
+  assert_contains "${out}" "Active work: unable to query" "handles unavailable sessions gracefully"
+  assert_contains "${out}" "Plan complete" "plan still completes when sessions unavailable"
+
+  out="$(FAKE_SESSION_MODE="malformed" FAKE_CI_LARGE_MODE="later_page_success" \
+    run_deploy "${sb}" --plan 2>&1)"
+  assert_contains "${out}" "Active work: response could not be parsed" "handles malformed sessions gracefully"
+  assert_contains "${out}" "Plan complete" "plan still completes when sessions malformed"
+}
+
 run_test "plan and check without service mutations" test_plan_and_check_no_service_mutations
 run_test "combined upgrade order, noop, and manual rollback" test_combined_upgrade_order_and_noop_rollback
 run_test "component-only upgrades" test_component_only_upgrades
@@ -1019,6 +1241,9 @@ run_test "retry after failed first install reuses existing release" test_retry_a
 run_test "history write failure rolls back activated components" test_history_write_failure_rolls_back
 run_test "auth probes are side-effect free with sentinel IDs and malformed JSON" test_auth_probes_are_side_effect_free
 run_test "refuses daemon switch without verified prior backup" test_refuses_daemon_switch_without_backup
+run_test "large >1 MiB session and multi-page CI payloads stream cleanly across plan/check/apply" test_large_session_and_paginated_ci_payloads
+run_test "large >1 MiB multi-page CI refuses apply on later-page failure/pending/missing and gh error" test_large_paginated_ci_refuses_apply
+run_test "unavailable or malformed session response stays best-effort in plan" test_large_session_best_effort_unavailable
 
 echo ""
 echo "Summary: ${PASS} passed, ${FAIL} failed"

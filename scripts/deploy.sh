@@ -36,6 +36,8 @@ LOCK_ACQUIRED=0
 LOCK_KIND=""
 LOCK_DIR_PATH=""
 RUN_TMP_DIR=""
+GH_CI_OUT_FILE=""
+GH_CI_ERR_FILE=""
 WORKTREE_DIR=""
 CREATED_WORKTREE=0
 SIGNAL_CAUGHT=""
@@ -234,6 +236,15 @@ cleanup() {
     git -C "${CFG_REPO_DIR}" worktree remove --force "${WORKTREE_DIR}" >/dev/null 2>&1 || true
     rm -rf "${WORKTREE_DIR}" 2>/dev/null || true
     CREATED_WORKTREE=0
+  fi
+
+  if [[ -n "${GH_CI_OUT_FILE}" && -f "${GH_CI_OUT_FILE}" ]]; then
+    rm -f "${GH_CI_OUT_FILE}" 2>/dev/null || true
+    GH_CI_OUT_FILE=""
+  fi
+  if [[ -n "${GH_CI_ERR_FILE}" && -f "${GH_CI_ERR_FILE}" ]]; then
+    rm -f "${GH_CI_ERR_FILE}" 2>/dev/null || true
+    GH_CI_ERR_FILE=""
   fi
 
   # Remove only this invocation's private temp directory, never the base or siblings.
@@ -552,16 +563,20 @@ wait_for_http_200() {
 
 report_active_work() {
   local url="http://127.0.0.1:${CFG_DAEMON_PORT}/api/v1/sessions"
-  local body
-  body="$(curl -sS -m 5 "${url}" 2>/dev/null || true)"
-  if [[ -z "${body}" ]]; then
-    log "Active work: unable to query ${url}"
-    return 0
-  fi
-  python3 - "${body}" <<'PY'
+  # Stream curl stdout directly to python3 so large responses never enter argv/env/logs.
+  (curl -sS -m 5 "${url}" 2>/dev/null || true) | python3 -c '
 import json, sys
+url = sys.argv[1]
 try:
-    data = json.loads(sys.argv[1])
+    raw = sys.stdin.read()
+except Exception:
+    print("Active work: response could not be parsed")
+    raise SystemExit(0)
+if not raw:
+    print(f"Active work: unable to query {url}")
+    raise SystemExit(0)
+try:
+    data = json.loads(raw)
 except Exception:
     print("Active work: response could not be parsed")
     raise SystemExit(0)
@@ -578,7 +593,7 @@ for item in items:
         continue
     active += 1
 print(f"Active work: {active} active session(s) out of {len(items)} returned")
-PY
+' "${url}"
 }
 
 derive_github_repo() {
@@ -617,23 +632,54 @@ verify_github_ci() {
     return 0
   fi
 
-  local out=""
-  local rc=0
-  out="$(gh api "repos/${repo}/commits/${sha}/check-runs" --paginate 2>&1)" || rc=$?
-  if [[ "${rc}" -ne 0 ]]; then
+  # Write paginated gh stdout and stderr to private temp files so large payloads
+  # never enter argv/env/logs and stderr stays bounded on error.
+  local tmp_base="${RUN_TMP_DIR:-${TMPDIR:-/tmp}}"
+  local ci_out_file="" ci_err_file=""
+  ci_out_file="$(umask 077 && mktemp "${tmp_base}/ao-deploy-ci-out-XXXXXX")" || {
     if [[ "${strict}" -eq 1 ]]; then
-      die "failed to query GitHub check-runs for ${repo}@${sha}: ${out}"
+      die "failed to create temp file for GitHub check-runs verification"
     fi
-    warn "could not query GitHub check-runs for ${repo}@${sha}: ${out}"
+    warn "could not create temp file for GitHub check-runs verification"
+    return 0
+  }
+  GH_CI_OUT_FILE="${ci_out_file}"
+  ci_err_file="$(umask 077 && mktemp "${tmp_base}/ao-deploy-ci-err-XXXXXX")" || {
+    rm -f "${ci_out_file}"
+    GH_CI_OUT_FILE=""
+    if [[ "${strict}" -eq 1 ]]; then
+      die "failed to create temp file for GitHub check-runs stderr"
+    fi
+    warn "could not create temp file for GitHub check-runs stderr"
+    return 0
+  }
+  GH_CI_ERR_FILE="${ci_err_file}"
+
+  local rc=0
+  gh api "repos/${repo}/commits/${sha}/check-runs" --paginate >"${ci_out_file}" 2>"${ci_err_file}" || rc=$?
+  if [[ "${rc}" -ne 0 ]]; then
+    local err_msg=""
+    err_msg="$(head -c 2048 "${ci_err_file}" 2>/dev/null || true)"
+    rm -f "${ci_out_file}" "${ci_err_file}"
+    GH_CI_OUT_FILE=""
+    GH_CI_ERR_FILE=""
+    if [[ "${strict}" -eq 1 ]]; then
+      die "failed to query GitHub check-runs for ${repo}@${sha}: ${err_msg:-exit ${rc}}"
+    fi
+    warn "could not query GitHub check-runs for ${repo}@${sha}: ${err_msg:-exit ${rc}}"
     return 0
   fi
 
-  python3 - "${out}" "${CFG_REQUIRED_CHECKS}" "${sha}" "${strict}" <<'PY'
-import json, sys
+  local parse_rc=0
+  python3 - "${CFG_REQUIRED_CHECKS}" "${sha}" "${strict}" 3<"${ci_out_file}" <<'PY' || parse_rc=$?
+import json, os, sys
 
-raw, required_csv, sha, strict_s = sys.argv[1:5]
+required_csv, sha, strict_s = sys.argv[1:4]
 strict = strict_s == "1"
 required = [c.strip() for c in required_csv.split(",") if c.strip()]
+
+with os.fdopen(3, encoding="utf-8") as fh:
+    raw = fh.read()
 
 # gh api --paginate may concatenate multiple JSON objects.
 decoder = json.JSONDecoder()
@@ -677,6 +723,10 @@ for name in required:
 if not ok and strict:
     raise SystemExit(1)
 PY
+  rm -f "${ci_out_file}" "${ci_err_file}"
+  GH_CI_OUT_FILE=""
+  GH_CI_ERR_FILE=""
+  return "${parse_rc}"
 }
 
 resolve_target_sha() {
@@ -1155,9 +1205,10 @@ PY
 
   local tx_id prev_d tgt_d prev_g tgt_g d_chg g_chg backup_dir mig_present
   read -r tx_id prev_d tgt_d prev_g tgt_g d_chg g_chg backup_dir mig_present < <(
-    python3 - "${entry}" <<'PY'
-import json, sys
-o = json.loads(sys.argv[1])
+    python3 - 3<<<"${entry}" <<'PY'
+import json, os, sys
+with os.fdopen(3, encoding="utf-8") as fh:
+    o = json.load(fh)
 def b(v): return "1" if v else "0"
 print(
     o.get("id", ""),
@@ -1269,9 +1320,10 @@ run_plan_check_or_apply() {
 
   local daemon_change gw_change gw_conflict gw_conflict_reason gw_target_exists_match mig_count mig_unknown script_self_chg
   read -r daemon_change gw_change gw_conflict gw_target_exists_match mig_count mig_unknown script_self_chg < <(
-    python3 - "${cls_json}" <<'PY'
-import json, sys
-c = json.loads(sys.argv[1])
+    python3 - 3<<<"${cls_json}" <<'PY'
+import json, os, sys
+with os.fdopen(3, encoding="utf-8") as fh:
+    c = json.load(fh)
 def b(v): return "1" if v else "0"
 print(
     b(c["daemon_change"]),
@@ -1294,9 +1346,10 @@ PY
   log "Gateway target:  ${gw_tgt_ver}"
   log ""
 
-  python3 - "${cls_json}" <<'PY'
-import json, sys
-c = json.loads(sys.argv[1])
+  python3 - 3<<<"${cls_json}" <<'PY'
+import json, os, sys
+with os.fdopen(3, encoding="utf-8") as fh:
+    c = json.load(fh)
 print(f"Delta files:     {c['changed_files_count']} total, {c['skipped_files_count']} skipped non-runtime")
 for f in c["changed_files_sample"]:
     print(f"  - {f}")
@@ -1325,7 +1378,7 @@ PY
   report_active_work
 
   if [[ "${gw_conflict}" -eq 1 ]]; then
-    gw_conflict_reason="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["gateway_conflict_reason"])' "${cls_json}")"
+    gw_conflict_reason="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["gateway_conflict_reason"])' <<< "${cls_json}")"
     die "${gw_conflict_reason}"
   fi
 
