@@ -111,6 +111,35 @@ END;
 -- +goose StatementEnd
 
 -- +goose Down
--- Deliberately keeps the mappings: they are additive, earlier builds ignore
--- them, and dropping them would lose lineage that cannot be derived again.
-SELECT 1;
+-- Refuse once the ledger holds rows: dropping them would lose lineage that
+-- cannot be derived again. The failed check rolls everything back, so the
+-- migration stays recorded as applied. Earlier builds run on this schema as is.
+CREATE TABLE task_ledger_down_guard (
+    ledger_rows INTEGER NOT NULL,
+    CONSTRAINT task_ledger_must_be_empty CHECK (ledger_rows = 0)
+);
+INSERT INTO task_ledger_down_guard (ledger_rows)
+SELECT (SELECT COUNT(*) FROM task_ledger_tasks) + (SELECT COUNT(*) FROM task_ledger_quarantine);
+DROP TABLE task_ledger_down_guard;
+
+DROP TRIGGER task_ledger_pr_alias_update;
+DROP TRIGGER task_ledger_pr_alias_insert;
+DROP TRIGGER sessions_revision_update;
+-- +goose StatementBegin
+CREATE TRIGGER sessions_revision_update
+AFTER UPDATE ON sessions
+WHEN NEW.revision = OLD.revision
+BEGIN
+    UPDATE sessions SET revision = OLD.revision + 1 WHERE id = NEW.id;
+END;
+-- +goose StatementEnd
+DROP INDEX idx_pr_task_ledger_pending;
+DROP INDEX idx_session_worktrees_task_ledger_pending;
+DROP INDEX idx_sessions_task_ledger_pending;
+ALTER TABLE pr DROP COLUMN task_attempt_id;
+ALTER TABLE session_worktrees DROP COLUMN task_attempt_id;
+ALTER TABLE sessions DROP COLUMN task_attempt_id;
+DROP TABLE task_ledger_quarantine;
+DROP TABLE task_ledger_claims;
+DROP TABLE task_ledger_attempts;
+DROP TABLE task_ledger_tasks;

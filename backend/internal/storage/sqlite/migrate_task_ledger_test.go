@@ -3,6 +3,7 @@ package sqlite
 import (
 	"context"
 	"database/sql"
+	"strings"
 	"testing"
 	"time"
 
@@ -11,7 +12,7 @@ import (
 
 const taskLedgerPriorMigration = 20261216041436898
 
-func TestTaskLedgerMigrationIsAdditive(t *testing.T) {
+func TestTaskLedgerMigrationRoundTrip(t *testing.T) {
 	dir := t.TempDir()
 	db, err := sql.Open("sqlite", databaseURI(dir)+pragmas)
 	if err != nil {
@@ -19,13 +20,8 @@ func TestTaskLedgerMigrationIsAdditive(t *testing.T) {
 	}
 	db.SetMaxOpenConns(1)
 	t.Cleanup(func() { _ = db.Close() })
-	goose.SetBaseFS(migrationsFS)
-	if err := goose.SetDialect("sqlite3"); err != nil {
-		t.Fatal(err)
-	}
-	if err := goose.UpTo(db, "migrations", taskLedgerPriorMigration, goose.WithAllowMissing()); err != nil {
-		t.Fatal(err)
-	}
+	upTo(t, db, taskLedgerPriorMigration)
+	schemaBefore := taskLedgerTestSchema(t, db)
 	for _, query := range []string{
 		`INSERT INTO projects (id, path, registered_at) VALUES ('p', '/p', CURRENT_TIMESTAMP)`,
 		`INSERT INTO sessions (id, project_id, num, issue_id, workspace_path, activity_last_at, created_at, updated_at)
@@ -53,7 +49,17 @@ func TestTaskLedgerMigrationIsAdditive(t *testing.T) {
 	check(`SELECT COUNT(*) FROM pr WHERE session_id = 'p-1' AND task_attempt_id IS NULL`, 1)
 	check(`SELECT COUNT(*) FROM task_ledger_tasks`, 0)
 
-	// The migration writes no mapping. The backfill does, and Down keeps it.
+	// An empty ledger rolls back to the exact prior schema and applies again.
+	downTo(t, db, taskLedgerPriorMigration)
+	if after := taskLedgerTestSchema(t, db); after != schemaBefore {
+		t.Fatalf("schema after down:\n%s\nwant\n%s", after, schemaBefore)
+	}
+	check(`SELECT COUNT(*) FROM sessions WHERE id = 'p-1' AND display_name = 'kept' AND revision = 1`, 1)
+	if err := migrate(db); err != nil {
+		t.Fatalf("migrate up again: %v", err)
+	}
+
+	// The migration writes no mapping. The backfill does, and Down then refuses.
 	store, err := Open(dir)
 	if err != nil {
 		t.Fatal(err)
@@ -62,8 +68,32 @@ func TestTaskLedgerMigrationIsAdditive(t *testing.T) {
 	if closeErr := store.Close(); err != nil || closeErr != nil || batch.SessionsBound != 1 || batch.PRsBound != 1 || batch.WorktreesBound != 1 {
 		t.Fatalf("backfill = %+v, %v, %v", batch, err, closeErr)
 	}
-	if err := goose.DownTo(db, "migrations", taskLedgerPriorMigration, goose.WithAllowMissing()); err != nil {
+	gooseMu.Lock()
+	err = goose.DownTo(db, "migrations", taskLedgerPriorMigration)
+	gooseMu.Unlock()
+	if err == nil || !strings.Contains(err.Error(), "task_ledger_must_be_empty") {
+		t.Fatalf("down with mappings = %v, want refusal", err)
+	}
+	mapped := `SELECT COUNT(*) FROM sessions s JOIN task_ledger_attempts a ON a.id = s.task_attempt_id JOIN pr ON pr.task_attempt_id = a.id`
+	check(mapped, 1)
+	check(`SELECT COUNT(*) FROM goose_db_version WHERE version_id = 20261223222638342 AND is_applied = 1`, 1)
+
+	// The next upgrade starts normally, with the mappings in place.
+	reopened, err := Open(dir)
+	if err != nil {
+		t.Fatalf("open after refused down: %v", err)
+	}
+	if err := reopened.Close(); err != nil {
 		t.Fatal(err)
 	}
-	check(`SELECT COUNT(*) FROM sessions s JOIN task_ledger_attempts a ON a.id = s.task_attempt_id JOIN pr ON pr.task_attempt_id = a.id`, 1)
+	check(mapped, 1)
+}
+
+func taskLedgerTestSchema(t *testing.T, db *sql.DB) string {
+	t.Helper()
+	var schema string
+	if err := db.QueryRow(`SELECT group_concat(sql, char(10)) FROM (SELECT sql FROM sqlite_master WHERE sql IS NOT NULL ORDER BY type, name)`).Scan(&schema); err != nil {
+		t.Fatal(err)
+	}
+	return schema
 }
