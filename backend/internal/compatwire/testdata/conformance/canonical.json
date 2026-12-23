@@ -1,0 +1,115 @@
+[
+  {
+    "name": "key order and whitespace",
+    "input": " { \"b\" : 1 , \"a\" : [ true , null ] } ",
+    "canonical": "{\"a\":[true,null],\"b\":1}",
+    "body_digest": "sha256:a424e46767b1c9f0a49bcc82bf3167bfd9a6479554af0dba7a5e4973ffcfa32e"
+  },
+  {
+    "name": "nested keys",
+    "input": "{\"z\":{\"y\":1,\"x\":2},\"a\":{}}",
+    "canonical": "{\"a\":{},\"z\":{\"x\":2,\"y\":1}}",
+    "body_digest": "sha256:7646e03b7e2acf5a823e7e6cc4361b601722784b8cac370d6a8d4cad57d5468c"
+  },
+  {
+    "name": "escapes are minimal",
+    "input": "\"\\u0041\\/\\u000a\\u001f\\\"\\\\<>&\"",
+    "canonical": "\"A/\\n\\u001f\\\"\\\\<>&\"",
+    "body_digest": "sha256:7a6ff997f58eddf055c7c6a753260857920987142297fea4dd365d98d02e1886"
+  },
+  {
+    "name": "surrogate pair becomes one code point",
+    "input": "\"\\ud83d\\ude00\"",
+    "canonical": "\"\ud83d\ude00\"",
+    "body_digest": "sha256:28f4eff51a2a827daa41ad83e70d50a8c131abd6019c236c36352245977b0c7e"
+  },
+  {
+    "name": "keys sort by UTF-8 bytes, not UTF-16 units",
+    "input": "{\"\\ud83d\\ude00\":1,\"\\uffff\":2}",
+    "canonical": "{\"\uffff\":2,\"\ud83d\ude00\":1}",
+    "body_digest": "sha256:e67639b187b1a276b9d9e6e0e23fc60ba51754d21d32d2a0004cfd91634720f7"
+  },
+  {
+    "name": "no unicode normalization",
+    "input": "[\"\\u00e9\",\"e\\u0301\"]",
+    "canonical": "[\"\u00e9\",\"e\u0301\"]",
+    "body_digest": "sha256:95f8bc032c923312e972434d2c267ceb6279900e1d502a606df017a48f3fc740"
+  },
+  {
+    "name": "integer limits",
+    "input": "[9007199254740991,-9007199254740991,0]",
+    "canonical": "[9007199254740991,-9007199254740991,0]",
+    "body_digest": "sha256:8c5ddf999fa9c88d1818cbdda74f2a50d401b3de94e84fc858ef9136406658ad"
+  },
+  {
+    "name": "escaped backslash before u",
+    "input": "\"\\\\ud800\"",
+    "canonical": "\"\\\\ud800\"",
+    "body_digest": "sha256:82796e0b8f4b7aa54499b93c1d6e7b339448246a3afa1f5679c51c866e34b23e"
+  },
+  {
+    "name": "duplicate key",
+    "input": "{\"a\":1,\"a\":1}",
+    "error": true
+  },
+  {
+    "name": "duplicate key by escape",
+    "input": "{\"a\":1,\"\\u0061\":2}",
+    "error": true
+  },
+  {
+    "name": "fraction",
+    "input": "1.5",
+    "error": true
+  },
+  {
+    "name": "exponent",
+    "input": "1e2",
+    "error": true
+  },
+  {
+    "name": "negative zero",
+    "input": "-0",
+    "error": true
+  },
+  {
+    "name": "integer too large",
+    "input": "9007199254740992",
+    "error": true
+  },
+  {
+    "name": "lone high surrogate",
+    "input": "\"\\ud800\"",
+    "error": true
+  },
+  {
+    "name": "lone low surrogate",
+    "input": "\"\\udc00\"",
+    "error": true
+  },
+  {
+    "name": "high surrogate then other escape",
+    "input": "\"\\ud800\\u0041\"",
+    "error": true
+  },
+  {
+    "name": "trailing value",
+    "input": "{} {}",
+    "error": true
+  },
+  {
+    "name": "truncated object",
+    "input": "{\"a\":1",
+    "error": true
+  },
+  {
+    "name": "empty input",
+    "input": "",
+    "error": true
+  },
+  {
+    "name": "depth 33",
+    "input": "[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]",
+    "error": true
+  }
+]

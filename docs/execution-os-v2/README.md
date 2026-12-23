@@ -34,6 +34,7 @@ These are effort ranges, not elapsed dates. Budget roughly one to two weeks per 
 | How does AO update itself and recover? | [Mixed-version contract, runbook, telemetry, fault tests and soak](operations.md) |
 | Which roadmap owns each behavior? | [Open and closed issue reconciliation](roadmap.md) |
 | What can be built independently? | [Issue specifications, symbolic manifest and graph checks](delivery.md) |
+| What do local processes say to each other? | [Hello, envelope, digest, framing and conformance vectors](local-wire-protocol.md), defined but not in use |
 
 ## Owner decision checklist
 
