@@ -1,0 +1,3015 @@
+[
+  {
+    "name": "same version",
+    "local": {
+      "hello_version": 1,
+      "role": "controller",
+      "peer_role": "chat_host",
+      "instance_nonce": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "build_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "protocols": [
+        {
+          "major": 1,
+          "min_minor": 0,
+          "max_minor": 1
+        }
+      ],
+      "capabilities": {
+        "effect.receipt": {
+          "min": 1,
+          "max": 2
+        },
+        "stop.urgent": {
+          "min": 1,
+          "max": 1
+        }
+      },
+      "schemas": {
+        "journal": {
+          "min": 1,
+          "max": 1
+        }
+      },
+      "tested": [
+        {
+          "protocol": {
+            "major": 1,
+            "minor": 0
+          },
+          "capabilities": {
+            "effect.receipt": 1
+          },
+          "schemas": {
+            "journal": 1
+          }
+        },
+        {
+          "protocol": {
+            "major": 1,
+            "minor": 1
+          },
+          "capabilities": {
+            "effect.receipt": 2,
+            "stop.urgent": 1
+          },
+          "schemas": {
+            "journal": 1
+          }
+        }
+      ],
+      "mandatory": [
+        "effect.receipt"
+      ]
+    },
+    "remote": {
+      "hello_version": 1,
+      "role": "chat_host",
+      "peer_role": "controller",
+      "instance_nonce": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "build_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "protocols": [
+        {
+          "major": 1,
+          "min_minor": 0,
+          "max_minor": 1
+        }
+      ],
+      "capabilities": {
+        "effect.receipt": {
+          "min": 1,
+          "max": 2
+        },
+        "stop.urgent": {
+          "min": 1,
+          "max": 1
+        }
+      },
+      "schemas": {
+        "journal": {
+          "min": 1,
+          "max": 1
+        }
+      },
+      "tested": [
+        {
+          "protocol": {
+            "major": 1,
+            "minor": 0
+          },
+          "capabilities": {
+            "effect.receipt": 1
+          },
+          "schemas": {
+            "journal": 1
+          }
+        },
+        {
+          "protocol": {
+            "major": 1,
+            "minor": 1
+          },
+          "capabilities": {
+            "effect.receipt": 2,
+            "stop.urgent": 1
+          },
+          "schemas": {
+            "journal": 1
+          }
+        }
+      ],
+      "mandatory": [
+        "effect.receipt"
+      ]
+    },
+    "authenticated_peer": "chat_host",
+    "selected": {
+      "protocol": {
+        "major": 1,
+        "minor": 1
+      },
+      "capabilities": {
+        "effect.receipt": 2,
+        "stop.urgent": 1
+      },
+      "schemas": {
+        "journal": 1
+      }
+    }
+  },
+  {
+    "name": "new controller, old host",
+    "local": {
+      "hello_version": 1,
+      "role": "controller",
+      "peer_role": "chat_host",
+      "instance_nonce": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "build_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "protocols": [
+        {
+          "major": 1,
+          "min_minor": 0,
+          "max_minor": 1
+        }
+      ],
+      "capabilities": {
+        "effect.receipt": {
+          "min": 1,
+          "max": 2
+        },
+        "stop.urgent": {
+          "min": 1,
+          "max": 1
+        }
+      },
+      "schemas": {
+        "journal": {
+          "min": 1,
+          "max": 1
+        }
+      },
+      "tested": [
+        {
+          "protocol": {
+            "major": 1,
+            "minor": 0
+          },
+          "capabilities": {
+            "effect.receipt": 1
+          },
+          "schemas": {
+            "journal": 1
+          }
+        },
+        {
+          "protocol": {
+            "major": 1,
+            "minor": 1
+          },
+          "capabilities": {
+            "effect.receipt": 2,
+            "stop.urgent": 1
+          },
+          "schemas": {
+            "journal": 1
+          }
+        }
+      ],
+      "mandatory": [
+        "effect.receipt"
+      ]
+    },
+    "remote": {
+      "hello_version": 1,
+      "role": "chat_host",
+      "peer_role": "controller",
+      "instance_nonce": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "build_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "protocols": [
+        {
+          "major": 1,
+          "min_minor": 0,
+          "max_minor": 0
+        }
+      ],
+      "capabilities": {
+        "effect.receipt": {
+          "min": 1,
+          "max": 1
+        }
+      },
+      "schemas": {
+        "journal": {
+          "min": 1,
+          "max": 1
+        }
+      },
+      "tested": [
+        {
+          "protocol": {
+            "major": 1,
+            "minor": 0
+          },
+          "capabilities": {
+            "effect.receipt": 1
+          },
+          "schemas": {
+            "journal": 1
+          }
+        }
+      ],
+      "mandatory": [
+        "effect.receipt"
+      ]
+    },
+    "authenticated_peer": "chat_host",
+    "selected": {
+      "protocol": {
+        "major": 1,
+        "minor": 0
+      },
+      "capabilities": {
+        "effect.receipt": 1
+      },
+      "schemas": {
+        "journal": 1
+      }
+    }
+  },
+  {
+    "name": "old controller, new host",
+    "local": {
+      "hello_version": 1,
+      "role": "controller",
+      "peer_role": "chat_host",
+      "instance_nonce": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "build_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "protocols": [
+        {
+          "major": 1,
+          "min_minor": 0,
+          "max_minor": 0
+        }
+      ],
+      "capabilities": {
+        "effect.receipt": {
+          "min": 1,
+          "max": 1
+        }
+      },
+      "schemas": {
+        "journal": {
+          "min": 1,
+          "max": 1
+        }
+      },
+      "tested": [
+        {
+          "protocol": {
+            "major": 1,
+            "minor": 0
+          },
+          "capabilities": {
+            "effect.receipt": 1
+          },
+          "schemas": {
+            "journal": 1
+          }
+        }
+      ],
+      "mandatory": [
+        "effect.receipt"
+      ]
+    },
+    "remote": {
+      "hello_version": 1,
+      "role": "chat_host",
+      "peer_role": "controller",
+      "instance_nonce": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "build_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "protocols": [
+        {
+          "major": 1,
+          "min_minor": 0,
+          "max_minor": 1
+        }
+      ],
+      "capabilities": {
+        "effect.receipt": {
+          "min": 1,
+          "max": 2
+        },
+        "stop.urgent": {
+          "min": 1,
+          "max": 1
+        }
+      },
+      "schemas": {
+        "journal": {
+          "min": 1,
+          "max": 1
+        }
+      },
+      "tested": [
+        {
+          "protocol": {
+            "major": 1,
+            "minor": 0
+          },
+          "capabilities": {
+            "effect.receipt": 1
+          },
+          "schemas": {
+            "journal": 1
+          }
+        },
+        {
+          "protocol": {
+            "major": 1,
+            "minor": 1
+          },
+          "capabilities": {
+            "effect.receipt": 2,
+            "stop.urgent": 1
+          },
+          "schemas": {
+            "journal": 1
+          }
+        }
+      ],
+      "mandatory": [
+        "effect.receipt"
+      ]
+    },
+    "authenticated_peer": "chat_host",
+    "selected": {
+      "protocol": {
+        "major": 1,
+        "minor": 0
+      },
+      "capabilities": {
+        "effect.receipt": 1
+      },
+      "schemas": {
+        "journal": 1
+      }
+    }
+  },
+  {
+    "name": "newer controller, current host",
+    "local": {
+      "hello_version": 1,
+      "role": "controller",
+      "peer_role": "chat_host",
+      "instance_nonce": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "build_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "protocols": [
+        {
+          "major": 1,
+          "min_minor": 1,
+          "max_minor": 2
+        }
+      ],
+      "capabilities": {
+        "effect.receipt": {
+          "min": 2,
+          "max": 2
+        },
+        "stop.urgent": {
+          "min": 1,
+          "max": 1
+        }
+      },
+      "schemas": {
+        "journal": {
+          "min": 1,
+          "max": 2
+        }
+      },
+      "tested": [
+        {
+          "protocol": {
+            "major": 1,
+            "minor": 1
+          },
+          "capabilities": {
+            "effect.receipt": 2,
+            "stop.urgent": 1
+          },
+          "schemas": {
+            "journal": 1
+          }
+        },
+        {
+          "protocol": {
+            "major": 1,
+            "minor": 2
+          },
+          "capabilities": {
+            "effect.receipt": 2,
+            "stop.urgent": 1
+          },
+          "schemas": {
+            "journal": 2
+          }
+        }
+      ],
+      "mandatory": [
+        "effect.receipt"
+      ]
+    },
+    "remote": {
+      "hello_version": 1,
+      "role": "chat_host",
+      "peer_role": "controller",
+      "instance_nonce": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "build_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "protocols": [
+        {
+          "major": 1,
+          "min_minor": 0,
+          "max_minor": 1
+        }
+      ],
+      "capabilities": {
+        "effect.receipt": {
+          "min": 1,
+          "max": 2
+        },
+        "stop.urgent": {
+          "min": 1,
+          "max": 1
+        }
+      },
+      "schemas": {
+        "journal": {
+          "min": 1,
+          "max": 1
+        }
+      },
+      "tested": [
+        {
+          "protocol": {
+            "major": 1,
+            "minor": 0
+          },
+          "capabilities": {
+            "effect.receipt": 1
+          },
+          "schemas": {
+            "journal": 1
+          }
+        },
+        {
+          "protocol": {
+            "major": 1,
+            "minor": 1
+          },
+          "capabilities": {
+            "effect.receipt": 2,
+            "stop.urgent": 1
+          },
+          "schemas": {
+            "journal": 1
+          }
+        }
+      ],
+      "mandatory": [
+        "effect.receipt"
+      ]
+    },
+    "authenticated_peer": "chat_host",
+    "selected": {
+      "protocol": {
+        "major": 1,
+        "minor": 1
+      },
+      "capabilities": {
+        "effect.receipt": 2,
+        "stop.urgent": 1
+      },
+      "schemas": {
+        "journal": 1
+      }
+    }
+  },
+  {
+    "name": "current controller, newer host",
+    "local": {
+      "hello_version": 1,
+      "role": "controller",
+      "peer_role": "chat_host",
+      "instance_nonce": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "build_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "protocols": [
+        {
+          "major": 1,
+          "min_minor": 0,
+          "max_minor": 1
+        }
+      ],
+      "capabilities": {
+        "effect.receipt": {
+          "min": 1,
+          "max": 2
+        },
+        "stop.urgent": {
+          "min": 1,
+          "max": 1
+        }
+      },
+      "schemas": {
+        "journal": {
+          "min": 1,
+          "max": 1
+        }
+      },
+      "tested": [
+        {
+          "protocol": {
+            "major": 1,
+            "minor": 0
+          },
+          "capabilities": {
+            "effect.receipt": 1
+          },
+          "schemas": {
+            "journal": 1
+          }
+        },
+        {
+          "protocol": {
+            "major": 1,
+            "minor": 1
+          },
+          "capabilities": {
+            "effect.receipt": 2,
+            "stop.urgent": 1
+          },
+          "schemas": {
+            "journal": 1
+          }
+        }
+      ],
+      "mandatory": [
+        "effect.receipt"
+      ]
+    },
+    "remote": {
+      "hello_version": 1,
+      "role": "chat_host",
+      "peer_role": "controller",
+      "instance_nonce": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "build_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "protocols": [
+        {
+          "major": 1,
+          "min_minor": 1,
+          "max_minor": 2
+        }
+      ],
+      "capabilities": {
+        "effect.receipt": {
+          "min": 2,
+          "max": 2
+        },
+        "stop.urgent": {
+          "min": 1,
+          "max": 1
+        }
+      },
+      "schemas": {
+        "journal": {
+          "min": 1,
+          "max": 2
+        }
+      },
+      "tested": [
+        {
+          "protocol": {
+            "major": 1,
+            "minor": 1
+          },
+          "capabilities": {
+            "effect.receipt": 2,
+            "stop.urgent": 1
+          },
+          "schemas": {
+            "journal": 1
+          }
+        },
+        {
+          "protocol": {
+            "major": 1,
+            "minor": 2
+          },
+          "capabilities": {
+            "effect.receipt": 2,
+            "stop.urgent": 1
+          },
+          "schemas": {
+            "journal": 2
+          }
+        }
+      ],
+      "mandatory": [
+        "effect.receipt"
+      ]
+    },
+    "authenticated_peer": "chat_host",
+    "selected": {
+      "protocol": {
+        "major": 1,
+        "minor": 1
+      },
+      "capabilities": {
+        "effect.receipt": 2,
+        "stop.urgent": 1
+      },
+      "schemas": {
+        "journal": 1
+      }
+    }
+  },
+  {
+    "name": "two generations apart",
+    "local": {
+      "hello_version": 1,
+      "role": "controller",
+      "peer_role": "chat_host",
+      "instance_nonce": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "build_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "protocols": [
+        {
+          "major": 1,
+          "min_minor": 1,
+          "max_minor": 2
+        }
+      ],
+      "capabilities": {
+        "effect.receipt": {
+          "min": 2,
+          "max": 2
+        },
+        "stop.urgent": {
+          "min": 1,
+          "max": 1
+        }
+      },
+      "schemas": {
+        "journal": {
+          "min": 1,
+          "max": 2
+        }
+      },
+      "tested": [
+        {
+          "protocol": {
+            "major": 1,
+            "minor": 1
+          },
+          "capabilities": {
+            "effect.receipt": 2,
+            "stop.urgent": 1
+          },
+          "schemas": {
+            "journal": 1
+          }
+        },
+        {
+          "protocol": {
+            "major": 1,
+            "minor": 2
+          },
+          "capabilities": {
+            "effect.receipt": 2,
+            "stop.urgent": 1
+          },
+          "schemas": {
+            "journal": 2
+          }
+        }
+      ],
+      "mandatory": [
+        "effect.receipt"
+      ]
+    },
+    "remote": {
+      "hello_version": 1,
+      "role": "chat_host",
+      "peer_role": "controller",
+      "instance_nonce": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "build_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "protocols": [
+        {
+          "major": 1,
+          "min_minor": 0,
+          "max_minor": 0
+        }
+      ],
+      "capabilities": {
+        "effect.receipt": {
+          "min": 1,
+          "max": 1
+        }
+      },
+      "schemas": {
+        "journal": {
+          "min": 1,
+          "max": 1
+        }
+      },
+      "tested": [
+        {
+          "protocol": {
+            "major": 1,
+            "minor": 0
+          },
+          "capabilities": {
+            "effect.receipt": 1
+          },
+          "schemas": {
+            "journal": 1
+          }
+        }
+      ],
+      "mandatory": [
+        "effect.receipt"
+      ]
+    },
+    "authenticated_peer": "chat_host",
+    "error": "disjoint_range"
+  },
+  {
+    "name": "unknown mandatory feature",
+    "local": {
+      "hello_version": 1,
+      "role": "controller",
+      "peer_role": "chat_host",
+      "instance_nonce": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "build_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "protocols": [
+        {
+          "major": 1,
+          "min_minor": 0,
+          "max_minor": 1
+        }
+      ],
+      "capabilities": {
+        "effect.receipt": {
+          "min": 1,
+          "max": 2
+        },
+        "stop.urgent": {
+          "min": 1,
+          "max": 1
+        }
+      },
+      "schemas": {
+        "journal": {
+          "min": 1,
+          "max": 1
+        }
+      },
+      "tested": [
+        {
+          "protocol": {
+            "major": 1,
+            "minor": 0
+          },
+          "capabilities": {
+            "effect.receipt": 1
+          },
+          "schemas": {
+            "journal": 1
+          }
+        },
+        {
+          "protocol": {
+            "major": 1,
+            "minor": 1
+          },
+          "capabilities": {
+            "effect.receipt": 2,
+            "stop.urgent": 1
+          },
+          "schemas": {
+            "journal": 1
+          }
+        }
+      ],
+      "mandatory": [
+        "effect.receipt"
+      ]
+    },
+    "remote": {
+      "hello_version": 1,
+      "role": "chat_host",
+      "peer_role": "controller",
+      "instance_nonce": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "build_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "protocols": [
+        {
+          "major": 1,
+          "min_minor": 0,
+          "max_minor": 1
+        }
+      ],
+      "capabilities": {
+        "effect.receipt": {
+          "min": 1,
+          "max": 2
+        },
+        "stop.urgent": {
+          "min": 1,
+          "max": 1
+        },
+        "quarantine.v9": {
+          "min": 1,
+          "max": 1
+        }
+      },
+      "schemas": {
+        "journal": {
+          "min": 1,
+          "max": 1
+        }
+      },
+      "tested": [
+        {
+          "protocol": {
+            "major": 1,
+            "minor": 0
+          },
+          "capabilities": {
+            "effect.receipt": 1
+          },
+          "schemas": {
+            "journal": 1
+          }
+        },
+        {
+          "protocol": {
+            "major": 1,
+            "minor": 1
+          },
+          "capabilities": {
+            "effect.receipt": 2,
+            "stop.urgent": 1
+          },
+          "schemas": {
+            "journal": 1
+          }
+        }
+      ],
+      "mandatory": [
+        "effect.receipt",
+        "quarantine.v9"
+      ]
+    },
+    "authenticated_peer": "chat_host",
+    "error": "unknown_mandatory_feature"
+  },
+  {
+    "name": "unknown optional feature",
+    "local": {
+      "hello_version": 1,
+      "role": "controller",
+      "peer_role": "chat_host",
+      "instance_nonce": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "build_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "protocols": [
+        {
+          "major": 1,
+          "min_minor": 0,
+          "max_minor": 1
+        }
+      ],
+      "capabilities": {
+        "effect.receipt": {
+          "min": 1,
+          "max": 2
+        },
+        "stop.urgent": {
+          "min": 1,
+          "max": 1
+        }
+      },
+      "schemas": {
+        "journal": {
+          "min": 1,
+          "max": 1
+        }
+      },
+      "tested": [
+        {
+          "protocol": {
+            "major": 1,
+            "minor": 0
+          },
+          "capabilities": {
+            "effect.receipt": 1
+          },
+          "schemas": {
+            "journal": 1
+          }
+        },
+        {
+          "protocol": {
+            "major": 1,
+            "minor": 1
+          },
+          "capabilities": {
+            "effect.receipt": 2,
+            "stop.urgent": 1
+          },
+          "schemas": {
+            "journal": 1
+          }
+        }
+      ],
+      "mandatory": [
+        "effect.receipt"
+      ]
+    },
+    "remote": {
+      "hello_version": 1,
+      "role": "chat_host",
+      "peer_role": "controller",
+      "instance_nonce": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "build_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "protocols": [
+        {
+          "major": 1,
+          "min_minor": 0,
+          "max_minor": 1
+        }
+      ],
+      "capabilities": {
+        "effect.receipt": {
+          "min": 1,
+          "max": 2
+        },
+        "stop.urgent": {
+          "min": 1,
+          "max": 1
+        },
+        "quarantine.v9": {
+          "min": 1,
+          "max": 1
+        }
+      },
+      "schemas": {
+        "journal": {
+          "min": 1,
+          "max": 1
+        }
+      },
+      "tested": [
+        {
+          "protocol": {
+            "major": 1,
+            "minor": 0
+          },
+          "capabilities": {
+            "effect.receipt": 1
+          },
+          "schemas": {
+            "journal": 1
+          }
+        },
+        {
+          "protocol": {
+            "major": 1,
+            "minor": 1
+          },
+          "capabilities": {
+            "effect.receipt": 2,
+            "stop.urgent": 1
+          },
+          "schemas": {
+            "journal": 1
+          }
+        }
+      ],
+      "mandatory": [
+        "effect.receipt"
+      ]
+    },
+    "authenticated_peer": "chat_host",
+    "selected": {
+      "protocol": {
+        "major": 1,
+        "minor": 1
+      },
+      "capabilities": {
+        "effect.receipt": 2,
+        "stop.urgent": 1
+      },
+      "schemas": {
+        "journal": 1
+      }
+    }
+  },
+  {
+    "name": "unknown optional hello field",
+    "local": {
+      "hello_version": 1,
+      "role": "controller",
+      "peer_role": "chat_host",
+      "instance_nonce": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "build_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "protocols": [
+        {
+          "major": 1,
+          "min_minor": 0,
+          "max_minor": 1
+        }
+      ],
+      "capabilities": {
+        "effect.receipt": {
+          "min": 1,
+          "max": 2
+        },
+        "stop.urgent": {
+          "min": 1,
+          "max": 1
+        }
+      },
+      "schemas": {
+        "journal": {
+          "min": 1,
+          "max": 1
+        }
+      },
+      "tested": [
+        {
+          "protocol": {
+            "major": 1,
+            "minor": 0
+          },
+          "capabilities": {
+            "effect.receipt": 1
+          },
+          "schemas": {
+            "journal": 1
+          }
+        },
+        {
+          "protocol": {
+            "major": 1,
+            "minor": 1
+          },
+          "capabilities": {
+            "effect.receipt": 2,
+            "stop.urgent": 1
+          },
+          "schemas": {
+            "journal": 1
+          }
+        }
+      ],
+      "mandatory": [
+        "effect.receipt"
+      ]
+    },
+    "remote": {
+      "hello_version": 1,
+      "role": "chat_host",
+      "peer_role": "controller",
+      "instance_nonce": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "build_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "protocols": [
+        {
+          "major": 1,
+          "min_minor": 0,
+          "max_minor": 1
+        }
+      ],
+      "capabilities": {
+        "effect.receipt": {
+          "min": 1,
+          "max": 2
+        },
+        "stop.urgent": {
+          "min": 1,
+          "max": 1
+        }
+      },
+      "schemas": {
+        "journal": {
+          "min": 1,
+          "max": 1
+        }
+      },
+      "tested": [
+        {
+          "protocol": {
+            "major": 1,
+            "minor": 0
+          },
+          "capabilities": {
+            "effect.receipt": 1
+          },
+          "schemas": {
+            "journal": 1
+          }
+        },
+        {
+          "protocol": {
+            "major": 1,
+            "minor": 1
+          },
+          "capabilities": {
+            "effect.receipt": 2,
+            "stop.urgent": 1
+          },
+          "schemas": {
+            "journal": 1
+          }
+        }
+      ],
+      "mandatory": [
+        "effect.receipt"
+      ],
+      "added_later": {
+        "x": [
+          1
+        ]
+      }
+    },
+    "authenticated_peer": "chat_host",
+    "selected": {
+      "protocol": {
+        "major": 1,
+        "minor": 1
+      },
+      "capabilities": {
+        "effect.receipt": 2,
+        "stop.urgent": 1
+      },
+      "schemas": {
+        "journal": 1
+      }
+    }
+  },
+  {
+    "name": "local mandatory feature missing from peer",
+    "local": {
+      "hello_version": 1,
+      "role": "controller",
+      "peer_role": "chat_host",
+      "instance_nonce": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "build_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "protocols": [
+        {
+          "major": 1,
+          "min_minor": 0,
+          "max_minor": 1
+        }
+      ],
+      "capabilities": {
+        "effect.receipt": {
+          "min": 1,
+          "max": 2
+        },
+        "stop.urgent": {
+          "min": 1,
+          "max": 1
+        }
+      },
+      "schemas": {
+        "journal": {
+          "min": 1,
+          "max": 1
+        }
+      },
+      "tested": [
+        {
+          "protocol": {
+            "major": 1,
+            "minor": 0
+          },
+          "capabilities": {
+            "effect.receipt": 1
+          },
+          "schemas": {
+            "journal": 1
+          }
+        },
+        {
+          "protocol": {
+            "major": 1,
+            "minor": 1
+          },
+          "capabilities": {
+            "effect.receipt": 2,
+            "stop.urgent": 1
+          },
+          "schemas": {
+            "journal": 1
+          }
+        }
+      ],
+      "mandatory": [
+        "stop.urgent"
+      ]
+    },
+    "remote": {
+      "hello_version": 1,
+      "role": "chat_host",
+      "peer_role": "controller",
+      "instance_nonce": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "build_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "protocols": [
+        {
+          "major": 1,
+          "min_minor": 0,
+          "max_minor": 0
+        }
+      ],
+      "capabilities": {
+        "effect.receipt": {
+          "min": 1,
+          "max": 1
+        }
+      },
+      "schemas": {
+        "journal": {
+          "min": 1,
+          "max": 1
+        }
+      },
+      "tested": [
+        {
+          "protocol": {
+            "major": 1,
+            "minor": 0
+          },
+          "capabilities": {
+            "effect.receipt": 1
+          },
+          "schemas": {
+            "journal": 1
+          }
+        }
+      ],
+      "mandatory": [
+        "effect.receipt"
+      ]
+    },
+    "authenticated_peer": "chat_host",
+    "error": "unknown_mandatory_feature"
+  },
+  {
+    "name": "ranges overlap higher than tests",
+    "local": {
+      "hello_version": 1,
+      "role": "controller",
+      "peer_role": "chat_host",
+      "instance_nonce": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "build_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "protocols": [
+        {
+          "major": 1,
+          "min_minor": 0,
+          "max_minor": 1
+        }
+      ],
+      "capabilities": {
+        "effect.receipt": {
+          "min": 1,
+          "max": 2
+        },
+        "stop.urgent": {
+          "min": 1,
+          "max": 1
+        }
+      },
+      "schemas": {
+        "journal": {
+          "min": 1,
+          "max": 1
+        }
+      },
+      "tested": [
+        {
+          "protocol": {
+            "major": 1,
+            "minor": 0
+          },
+          "capabilities": {
+            "effect.receipt": 1
+          },
+          "schemas": {
+            "journal": 1
+          }
+        },
+        {
+          "protocol": {
+            "major": 1,
+            "minor": 1
+          },
+          "capabilities": {
+            "effect.receipt": 2,
+            "stop.urgent": 1
+          },
+          "schemas": {
+            "journal": 1
+          }
+        }
+      ],
+      "mandatory": [
+        "effect.receipt"
+      ]
+    },
+    "remote": {
+      "hello_version": 1,
+      "role": "chat_host",
+      "peer_role": "controller",
+      "instance_nonce": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "build_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "protocols": [
+        {
+          "major": 1,
+          "min_minor": 0,
+          "max_minor": 1
+        }
+      ],
+      "capabilities": {
+        "effect.receipt": {
+          "min": 1,
+          "max": 2
+        },
+        "stop.urgent": {
+          "min": 1,
+          "max": 1
+        }
+      },
+      "schemas": {
+        "journal": {
+          "min": 1,
+          "max": 1
+        }
+      },
+      "tested": [
+        {
+          "protocol": {
+            "major": 1,
+            "minor": 0
+          },
+          "capabilities": {
+            "effect.receipt": 1
+          },
+          "schemas": {
+            "journal": 1
+          }
+        }
+      ],
+      "mandatory": [
+        "effect.receipt"
+      ]
+    },
+    "authenticated_peer": "chat_host",
+    "selected": {
+      "protocol": {
+        "major": 1,
+        "minor": 0
+      },
+      "capabilities": {
+        "effect.receipt": 1
+      },
+      "schemas": {
+        "journal": 1
+      }
+    }
+  },
+  {
+    "name": "ranges overlap but nothing tested by both",
+    "local": {
+      "hello_version": 1,
+      "role": "controller",
+      "peer_role": "chat_host",
+      "instance_nonce": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "build_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "protocols": [
+        {
+          "major": 1,
+          "min_minor": 0,
+          "max_minor": 1
+        }
+      ],
+      "capabilities": {
+        "effect.receipt": {
+          "min": 1,
+          "max": 2
+        },
+        "stop.urgent": {
+          "min": 1,
+          "max": 1
+        }
+      },
+      "schemas": {
+        "journal": {
+          "min": 1,
+          "max": 1
+        }
+      },
+      "tested": [
+        {
+          "protocol": {
+            "major": 1,
+            "minor": 0
+          },
+          "capabilities": {
+            "effect.receipt": 1
+          },
+          "schemas": {
+            "journal": 1
+          }
+        },
+        {
+          "protocol": {
+            "major": 1,
+            "minor": 1
+          },
+          "capabilities": {
+            "effect.receipt": 2,
+            "stop.urgent": 1
+          },
+          "schemas": {
+            "journal": 1
+          }
+        }
+      ],
+      "mandatory": [
+        "effect.receipt"
+      ]
+    },
+    "remote": {
+      "hello_version": 1,
+      "role": "chat_host",
+      "peer_role": "controller",
+      "instance_nonce": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "build_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "protocols": [
+        {
+          "major": 1,
+          "min_minor": 0,
+          "max_minor": 1
+        }
+      ],
+      "capabilities": {
+        "effect.receipt": {
+          "min": 1,
+          "max": 2
+        },
+        "stop.urgent": {
+          "min": 1,
+          "max": 1
+        }
+      },
+      "schemas": {
+        "journal": {
+          "min": 1,
+          "max": 1
+        }
+      },
+      "tested": [
+        {
+          "protocol": {
+            "major": 1,
+            "minor": 1
+          },
+          "capabilities": {
+            "effect.receipt": 1,
+            "stop.urgent": 1
+          },
+          "schemas": {
+            "journal": 1
+          }
+        }
+      ],
+      "mandatory": [
+        "effect.receipt"
+      ]
+    },
+    "authenticated_peer": "chat_host",
+    "error": "no_mutually_tested_tuple"
+  },
+  {
+    "name": "only shared tuple lacks a mandatory feature",
+    "local": {
+      "hello_version": 1,
+      "role": "controller",
+      "peer_role": "chat_host",
+      "instance_nonce": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "build_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "protocols": [
+        {
+          "major": 1,
+          "min_minor": 0,
+          "max_minor": 1
+        }
+      ],
+      "capabilities": {
+        "effect.receipt": {
+          "min": 1,
+          "max": 2
+        },
+        "stop.urgent": {
+          "min": 1,
+          "max": 1
+        }
+      },
+      "schemas": {
+        "journal": {
+          "min": 1,
+          "max": 1
+        }
+      },
+      "tested": [
+        {
+          "protocol": {
+            "major": 1,
+            "minor": 0
+          },
+          "capabilities": {
+            "effect.receipt": 1
+          },
+          "schemas": {
+            "journal": 1
+          }
+        }
+      ],
+      "mandatory": [
+        "effect.receipt"
+      ]
+    },
+    "remote": {
+      "hello_version": 1,
+      "role": "chat_host",
+      "peer_role": "controller",
+      "instance_nonce": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "build_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "protocols": [
+        {
+          "major": 1,
+          "min_minor": 0,
+          "max_minor": 1
+        }
+      ],
+      "capabilities": {
+        "effect.receipt": {
+          "min": 1,
+          "max": 2
+        },
+        "stop.urgent": {
+          "min": 1,
+          "max": 1
+        }
+      },
+      "schemas": {
+        "journal": {
+          "min": 1,
+          "max": 1
+        }
+      },
+      "tested": [
+        {
+          "protocol": {
+            "major": 1,
+            "minor": 0
+          },
+          "capabilities": {
+            "effect.receipt": 1
+          },
+          "schemas": {
+            "journal": 1
+          }
+        },
+        {
+          "protocol": {
+            "major": 1,
+            "minor": 1
+          },
+          "capabilities": {
+            "effect.receipt": 2,
+            "stop.urgent": 1
+          },
+          "schemas": {
+            "journal": 1
+          }
+        }
+      ],
+      "mandatory": [
+        "stop.urgent"
+      ]
+    },
+    "authenticated_peer": "chat_host",
+    "error": "no_mutually_tested_tuple"
+  },
+  {
+    "name": "different major",
+    "local": {
+      "hello_version": 1,
+      "role": "controller",
+      "peer_role": "chat_host",
+      "instance_nonce": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "build_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "protocols": [
+        {
+          "major": 1,
+          "min_minor": 0,
+          "max_minor": 1
+        }
+      ],
+      "capabilities": {
+        "effect.receipt": {
+          "min": 1,
+          "max": 2
+        },
+        "stop.urgent": {
+          "min": 1,
+          "max": 1
+        }
+      },
+      "schemas": {
+        "journal": {
+          "min": 1,
+          "max": 1
+        }
+      },
+      "tested": [
+        {
+          "protocol": {
+            "major": 1,
+            "minor": 0
+          },
+          "capabilities": {
+            "effect.receipt": 1
+          },
+          "schemas": {
+            "journal": 1
+          }
+        },
+        {
+          "protocol": {
+            "major": 1,
+            "minor": 1
+          },
+          "capabilities": {
+            "effect.receipt": 2,
+            "stop.urgent": 1
+          },
+          "schemas": {
+            "journal": 1
+          }
+        }
+      ],
+      "mandatory": [
+        "effect.receipt"
+      ]
+    },
+    "remote": {
+      "hello_version": 1,
+      "role": "chat_host",
+      "peer_role": "controller",
+      "instance_nonce": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "build_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "protocols": [
+        {
+          "major": 2,
+          "min_minor": 0,
+          "max_minor": 1
+        }
+      ],
+      "capabilities": {
+        "effect.receipt": {
+          "min": 1,
+          "max": 2
+        },
+        "stop.urgent": {
+          "min": 1,
+          "max": 1
+        }
+      },
+      "schemas": {
+        "journal": {
+          "min": 1,
+          "max": 1
+        }
+      },
+      "tested": [
+        {
+          "protocol": {
+            "major": 2,
+            "minor": 0
+          },
+          "capabilities": {
+            "effect.receipt": 1
+          },
+          "schemas": {
+            "journal": 1
+          }
+        },
+        {
+          "protocol": {
+            "major": 2,
+            "minor": 1
+          },
+          "capabilities": {
+            "effect.receipt": 2,
+            "stop.urgent": 1
+          },
+          "schemas": {
+            "journal": 1
+          }
+        }
+      ],
+      "mandatory": [
+        "effect.receipt"
+      ]
+    },
+    "authenticated_peer": "chat_host",
+    "error": "no_common_protocol"
+  },
+  {
+    "name": "disjoint schema",
+    "local": {
+      "hello_version": 1,
+      "role": "controller",
+      "peer_role": "chat_host",
+      "instance_nonce": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "build_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "protocols": [
+        {
+          "major": 1,
+          "min_minor": 0,
+          "max_minor": 1
+        }
+      ],
+      "capabilities": {
+        "effect.receipt": {
+          "min": 1,
+          "max": 2
+        },
+        "stop.urgent": {
+          "min": 1,
+          "max": 1
+        }
+      },
+      "schemas": {
+        "journal": {
+          "min": 1,
+          "max": 1
+        }
+      },
+      "tested": [
+        {
+          "protocol": {
+            "major": 1,
+            "minor": 0
+          },
+          "capabilities": {
+            "effect.receipt": 1
+          },
+          "schemas": {
+            "journal": 1
+          }
+        },
+        {
+          "protocol": {
+            "major": 1,
+            "minor": 1
+          },
+          "capabilities": {
+            "effect.receipt": 2,
+            "stop.urgent": 1
+          },
+          "schemas": {
+            "journal": 1
+          }
+        }
+      ],
+      "mandatory": [
+        "effect.receipt"
+      ]
+    },
+    "remote": {
+      "hello_version": 1,
+      "role": "chat_host",
+      "peer_role": "controller",
+      "instance_nonce": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "build_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "protocols": [
+        {
+          "major": 1,
+          "min_minor": 0,
+          "max_minor": 1
+        }
+      ],
+      "capabilities": {
+        "effect.receipt": {
+          "min": 1,
+          "max": 2
+        },
+        "stop.urgent": {
+          "min": 1,
+          "max": 1
+        }
+      },
+      "schemas": {
+        "journal": {
+          "min": 3,
+          "max": 4
+        }
+      },
+      "tested": [
+        {
+          "protocol": {
+            "major": 1,
+            "minor": 0
+          },
+          "capabilities": {
+            "effect.receipt": 1
+          },
+          "schemas": {
+            "journal": 3
+          }
+        },
+        {
+          "protocol": {
+            "major": 1,
+            "minor": 1
+          },
+          "capabilities": {
+            "effect.receipt": 2,
+            "stop.urgent": 1
+          },
+          "schemas": {
+            "journal": 3
+          }
+        }
+      ],
+      "mandatory": [
+        "effect.receipt"
+      ]
+    },
+    "authenticated_peer": "chat_host",
+    "error": "disjoint_range"
+  },
+  {
+    "name": "wrong role claimed",
+    "local": {
+      "hello_version": 1,
+      "role": "controller",
+      "peer_role": "chat_host",
+      "instance_nonce": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "build_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "protocols": [
+        {
+          "major": 1,
+          "min_minor": 0,
+          "max_minor": 1
+        }
+      ],
+      "capabilities": {
+        "effect.receipt": {
+          "min": 1,
+          "max": 2
+        },
+        "stop.urgent": {
+          "min": 1,
+          "max": 1
+        }
+      },
+      "schemas": {
+        "journal": {
+          "min": 1,
+          "max": 1
+        }
+      },
+      "tested": [
+        {
+          "protocol": {
+            "major": 1,
+            "minor": 0
+          },
+          "capabilities": {
+            "effect.receipt": 1
+          },
+          "schemas": {
+            "journal": 1
+          }
+        },
+        {
+          "protocol": {
+            "major": 1,
+            "minor": 1
+          },
+          "capabilities": {
+            "effect.receipt": 2,
+            "stop.urgent": 1
+          },
+          "schemas": {
+            "journal": 1
+          }
+        }
+      ],
+      "mandatory": [
+        "effect.receipt"
+      ]
+    },
+    "remote": {
+      "hello_version": 1,
+      "role": "pty_host",
+      "peer_role": "controller",
+      "instance_nonce": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "build_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "protocols": [
+        {
+          "major": 1,
+          "min_minor": 0,
+          "max_minor": 1
+        }
+      ],
+      "capabilities": {
+        "effect.receipt": {
+          "min": 1,
+          "max": 2
+        },
+        "stop.urgent": {
+          "min": 1,
+          "max": 1
+        }
+      },
+      "schemas": {
+        "journal": {
+          "min": 1,
+          "max": 1
+        }
+      },
+      "tested": [
+        {
+          "protocol": {
+            "major": 1,
+            "minor": 0
+          },
+          "capabilities": {
+            "effect.receipt": 1
+          },
+          "schemas": {
+            "journal": 1
+          }
+        },
+        {
+          "protocol": {
+            "major": 1,
+            "minor": 1
+          },
+          "capabilities": {
+            "effect.receipt": 2,
+            "stop.urgent": 1
+          },
+          "schemas": {
+            "journal": 1
+          }
+        }
+      ],
+      "mandatory": [
+        "effect.receipt"
+      ]
+    },
+    "authenticated_peer": "chat_host",
+    "error": "wrong_role"
+  },
+  {
+    "name": "claimed role differs from authenticated role",
+    "local": {
+      "hello_version": 1,
+      "role": "controller",
+      "peer_role": "chat_host",
+      "instance_nonce": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "build_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "protocols": [
+        {
+          "major": 1,
+          "min_minor": 0,
+          "max_minor": 1
+        }
+      ],
+      "capabilities": {
+        "effect.receipt": {
+          "min": 1,
+          "max": 2
+        },
+        "stop.urgent": {
+          "min": 1,
+          "max": 1
+        }
+      },
+      "schemas": {
+        "journal": {
+          "min": 1,
+          "max": 1
+        }
+      },
+      "tested": [
+        {
+          "protocol": {
+            "major": 1,
+            "minor": 0
+          },
+          "capabilities": {
+            "effect.receipt": 1
+          },
+          "schemas": {
+            "journal": 1
+          }
+        },
+        {
+          "protocol": {
+            "major": 1,
+            "minor": 1
+          },
+          "capabilities": {
+            "effect.receipt": 2,
+            "stop.urgent": 1
+          },
+          "schemas": {
+            "journal": 1
+          }
+        }
+      ],
+      "mandatory": [
+        "effect.receipt"
+      ]
+    },
+    "remote": {
+      "hello_version": 1,
+      "role": "chat_host",
+      "peer_role": "controller",
+      "instance_nonce": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "build_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "protocols": [
+        {
+          "major": 1,
+          "min_minor": 0,
+          "max_minor": 1
+        }
+      ],
+      "capabilities": {
+        "effect.receipt": {
+          "min": 1,
+          "max": 2
+        },
+        "stop.urgent": {
+          "min": 1,
+          "max": 1
+        }
+      },
+      "schemas": {
+        "journal": {
+          "min": 1,
+          "max": 1
+        }
+      },
+      "tested": [
+        {
+          "protocol": {
+            "major": 1,
+            "minor": 0
+          },
+          "capabilities": {
+            "effect.receipt": 1
+          },
+          "schemas": {
+            "journal": 1
+          }
+        },
+        {
+          "protocol": {
+            "major": 1,
+            "minor": 1
+          },
+          "capabilities": {
+            "effect.receipt": 2,
+            "stop.urgent": 1
+          },
+          "schemas": {
+            "journal": 1
+          }
+        }
+      ],
+      "mandatory": [
+        "effect.receipt"
+      ]
+    },
+    "authenticated_peer": "pty_host",
+    "error": "wrong_role"
+  },
+  {
+    "name": "peer expects a role pair with no channel",
+    "local": {
+      "hello_version": 1,
+      "role": "controller",
+      "peer_role": "chat_host",
+      "instance_nonce": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "build_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "protocols": [
+        {
+          "major": 1,
+          "min_minor": 0,
+          "max_minor": 1
+        }
+      ],
+      "capabilities": {
+        "effect.receipt": {
+          "min": 1,
+          "max": 2
+        },
+        "stop.urgent": {
+          "min": 1,
+          "max": 1
+        }
+      },
+      "schemas": {
+        "journal": {
+          "min": 1,
+          "max": 1
+        }
+      },
+      "tested": [
+        {
+          "protocol": {
+            "major": 1,
+            "minor": 0
+          },
+          "capabilities": {
+            "effect.receipt": 1
+          },
+          "schemas": {
+            "journal": 1
+          }
+        },
+        {
+          "protocol": {
+            "major": 1,
+            "minor": 1
+          },
+          "capabilities": {
+            "effect.receipt": 2,
+            "stop.urgent": 1
+          },
+          "schemas": {
+            "journal": 1
+          }
+        }
+      ],
+      "mandatory": [
+        "effect.receipt"
+      ]
+    },
+    "remote": {
+      "hello_version": 1,
+      "role": "chat_host",
+      "peer_role": "scm_poller",
+      "instance_nonce": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "build_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "protocols": [
+        {
+          "major": 1,
+          "min_minor": 0,
+          "max_minor": 1
+        }
+      ],
+      "capabilities": {
+        "effect.receipt": {
+          "min": 1,
+          "max": 2
+        },
+        "stop.urgent": {
+          "min": 1,
+          "max": 1
+        }
+      },
+      "schemas": {
+        "journal": {
+          "min": 1,
+          "max": 1
+        }
+      },
+      "tested": [
+        {
+          "protocol": {
+            "major": 1,
+            "minor": 0
+          },
+          "capabilities": {
+            "effect.receipt": 1
+          },
+          "schemas": {
+            "journal": 1
+          }
+        },
+        {
+          "protocol": {
+            "major": 1,
+            "minor": 1
+          },
+          "capabilities": {
+            "effect.receipt": 2,
+            "stop.urgent": 1
+          },
+          "schemas": {
+            "journal": 1
+          }
+        }
+      ],
+      "mandatory": [
+        "effect.receipt"
+      ]
+    },
+    "authenticated_peer": "chat_host",
+    "error": "wrong_role"
+  },
+  {
+    "name": "controller meets controller",
+    "local": {
+      "hello_version": 1,
+      "role": "controller",
+      "peer_role": "chat_host",
+      "instance_nonce": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "build_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "protocols": [
+        {
+          "major": 1,
+          "min_minor": 0,
+          "max_minor": 1
+        }
+      ],
+      "capabilities": {
+        "effect.receipt": {
+          "min": 1,
+          "max": 2
+        },
+        "stop.urgent": {
+          "min": 1,
+          "max": 1
+        }
+      },
+      "schemas": {
+        "journal": {
+          "min": 1,
+          "max": 1
+        }
+      },
+      "tested": [
+        {
+          "protocol": {
+            "major": 1,
+            "minor": 0
+          },
+          "capabilities": {
+            "effect.receipt": 1
+          },
+          "schemas": {
+            "journal": 1
+          }
+        },
+        {
+          "protocol": {
+            "major": 1,
+            "minor": 1
+          },
+          "capabilities": {
+            "effect.receipt": 2,
+            "stop.urgent": 1
+          },
+          "schemas": {
+            "journal": 1
+          }
+        }
+      ],
+      "mandatory": [
+        "effect.receipt"
+      ]
+    },
+    "remote": {
+      "hello_version": 1,
+      "role": "controller",
+      "peer_role": "chat_host",
+      "instance_nonce": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "build_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "protocols": [
+        {
+          "major": 1,
+          "min_minor": 0,
+          "max_minor": 1
+        }
+      ],
+      "capabilities": {
+        "effect.receipt": {
+          "min": 1,
+          "max": 2
+        },
+        "stop.urgent": {
+          "min": 1,
+          "max": 1
+        }
+      },
+      "schemas": {
+        "journal": {
+          "min": 1,
+          "max": 1
+        }
+      },
+      "tested": [
+        {
+          "protocol": {
+            "major": 1,
+            "minor": 0
+          },
+          "capabilities": {
+            "effect.receipt": 1
+          },
+          "schemas": {
+            "journal": 1
+          }
+        },
+        {
+          "protocol": {
+            "major": 1,
+            "minor": 1
+          },
+          "capabilities": {
+            "effect.receipt": 2,
+            "stop.urgent": 1
+          },
+          "schemas": {
+            "journal": 1
+          }
+        }
+      ],
+      "mandatory": [
+        "effect.receipt"
+      ]
+    },
+    "authenticated_peer": "controller",
+    "error": "wrong_role"
+  },
+  {
+    "name": "reflected nonce",
+    "local": {
+      "hello_version": 1,
+      "role": "controller",
+      "peer_role": "chat_host",
+      "instance_nonce": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "build_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "protocols": [
+        {
+          "major": 1,
+          "min_minor": 0,
+          "max_minor": 1
+        }
+      ],
+      "capabilities": {
+        "effect.receipt": {
+          "min": 1,
+          "max": 2
+        },
+        "stop.urgent": {
+          "min": 1,
+          "max": 1
+        }
+      },
+      "schemas": {
+        "journal": {
+          "min": 1,
+          "max": 1
+        }
+      },
+      "tested": [
+        {
+          "protocol": {
+            "major": 1,
+            "minor": 0
+          },
+          "capabilities": {
+            "effect.receipt": 1
+          },
+          "schemas": {
+            "journal": 1
+          }
+        },
+        {
+          "protocol": {
+            "major": 1,
+            "minor": 1
+          },
+          "capabilities": {
+            "effect.receipt": 2,
+            "stop.urgent": 1
+          },
+          "schemas": {
+            "journal": 1
+          }
+        }
+      ],
+      "mandatory": [
+        "effect.receipt"
+      ]
+    },
+    "remote": {
+      "hello_version": 1,
+      "role": "chat_host",
+      "peer_role": "controller",
+      "instance_nonce": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "build_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "protocols": [
+        {
+          "major": 1,
+          "min_minor": 0,
+          "max_minor": 1
+        }
+      ],
+      "capabilities": {
+        "effect.receipt": {
+          "min": 1,
+          "max": 2
+        },
+        "stop.urgent": {
+          "min": 1,
+          "max": 1
+        }
+      },
+      "schemas": {
+        "journal": {
+          "min": 1,
+          "max": 1
+        }
+      },
+      "tested": [
+        {
+          "protocol": {
+            "major": 1,
+            "minor": 0
+          },
+          "capabilities": {
+            "effect.receipt": 1
+          },
+          "schemas": {
+            "journal": 1
+          }
+        },
+        {
+          "protocol": {
+            "major": 1,
+            "minor": 1
+          },
+          "capabilities": {
+            "effect.receipt": 2,
+            "stop.urgent": 1
+          },
+          "schemas": {
+            "journal": 1
+          }
+        }
+      ],
+      "mandatory": [
+        "effect.receipt"
+      ]
+    },
+    "authenticated_peer": "chat_host",
+    "error": "reflected_hello"
+  },
+  {
+    "name": "unknown hello version",
+    "local": {
+      "hello_version": 1,
+      "role": "controller",
+      "peer_role": "chat_host",
+      "instance_nonce": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "build_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "protocols": [
+        {
+          "major": 1,
+          "min_minor": 0,
+          "max_minor": 1
+        }
+      ],
+      "capabilities": {
+        "effect.receipt": {
+          "min": 1,
+          "max": 2
+        },
+        "stop.urgent": {
+          "min": 1,
+          "max": 1
+        }
+      },
+      "schemas": {
+        "journal": {
+          "min": 1,
+          "max": 1
+        }
+      },
+      "tested": [
+        {
+          "protocol": {
+            "major": 1,
+            "minor": 0
+          },
+          "capabilities": {
+            "effect.receipt": 1
+          },
+          "schemas": {
+            "journal": 1
+          }
+        },
+        {
+          "protocol": {
+            "major": 1,
+            "minor": 1
+          },
+          "capabilities": {
+            "effect.receipt": 2,
+            "stop.urgent": 1
+          },
+          "schemas": {
+            "journal": 1
+          }
+        }
+      ],
+      "mandatory": [
+        "effect.receipt"
+      ]
+    },
+    "remote": {
+      "hello_version": 2,
+      "role": "chat_host",
+      "peer_role": "controller",
+      "instance_nonce": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "build_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "protocols": [
+        {
+          "major": 1,
+          "min_minor": 0,
+          "max_minor": 1
+        }
+      ],
+      "capabilities": {
+        "effect.receipt": {
+          "min": 1,
+          "max": 2
+        },
+        "stop.urgent": {
+          "min": 1,
+          "max": 1
+        }
+      },
+      "schemas": {
+        "journal": {
+          "min": 1,
+          "max": 1
+        }
+      },
+      "tested": [
+        {
+          "protocol": {
+            "major": 1,
+            "minor": 0
+          },
+          "capabilities": {
+            "effect.receipt": 1
+          },
+          "schemas": {
+            "journal": 1
+          }
+        },
+        {
+          "protocol": {
+            "major": 1,
+            "minor": 1
+          },
+          "capabilities": {
+            "effect.receipt": 2,
+            "stop.urgent": 1
+          },
+          "schemas": {
+            "journal": 1
+          }
+        }
+      ],
+      "mandatory": [
+        "effect.receipt"
+      ]
+    },
+    "authenticated_peer": "chat_host",
+    "error": "no_common_protocol"
+  },
+  {
+    "name": "tested tuple outside range",
+    "local": {
+      "hello_version": 1,
+      "role": "controller",
+      "peer_role": "chat_host",
+      "instance_nonce": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "build_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "protocols": [
+        {
+          "major": 1,
+          "min_minor": 0,
+          "max_minor": 1
+        }
+      ],
+      "capabilities": {
+        "effect.receipt": {
+          "min": 1,
+          "max": 2
+        },
+        "stop.urgent": {
+          "min": 1,
+          "max": 1
+        }
+      },
+      "schemas": {
+        "journal": {
+          "min": 1,
+          "max": 1
+        }
+      },
+      "tested": [
+        {
+          "protocol": {
+            "major": 1,
+            "minor": 0
+          },
+          "capabilities": {
+            "effect.receipt": 1
+          },
+          "schemas": {
+            "journal": 1
+          }
+        },
+        {
+          "protocol": {
+            "major": 1,
+            "minor": 1
+          },
+          "capabilities": {
+            "effect.receipt": 2,
+            "stop.urgent": 1
+          },
+          "schemas": {
+            "journal": 1
+          }
+        }
+      ],
+      "mandatory": [
+        "effect.receipt"
+      ]
+    },
+    "remote": {
+      "hello_version": 1,
+      "role": "chat_host",
+      "peer_role": "controller",
+      "instance_nonce": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "build_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "protocols": [
+        {
+          "major": 1,
+          "min_minor": 0,
+          "max_minor": 1
+        }
+      ],
+      "capabilities": {
+        "effect.receipt": {
+          "min": 1,
+          "max": 2
+        },
+        "stop.urgent": {
+          "min": 1,
+          "max": 1
+        }
+      },
+      "schemas": {
+        "journal": {
+          "min": 1,
+          "max": 1
+        }
+      },
+      "tested": [
+        {
+          "protocol": {
+            "major": 1,
+            "minor": 0
+          },
+          "capabilities": {
+            "effect.receipt": 1
+          },
+          "schemas": {
+            "journal": 1
+          }
+        },
+        {
+          "protocol": {
+            "major": 1,
+            "minor": 1
+          },
+          "capabilities": {
+            "effect.receipt": 2,
+            "stop.urgent": 1
+          },
+          "schemas": {
+            "journal": 1
+          }
+        },
+        {
+          "protocol": {
+            "major": 1,
+            "minor": 1
+          },
+          "capabilities": {
+            "effect.receipt": 3
+          },
+          "schemas": {}
+        }
+      ],
+      "mandatory": [
+        "effect.receipt"
+      ]
+    },
+    "authenticated_peer": "chat_host",
+    "error": "malformed_message"
+  },
+  {
+    "name": "case-variant field name",
+    "local": {
+      "hello_version": 1,
+      "role": "controller",
+      "peer_role": "chat_host",
+      "instance_nonce": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "build_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "protocols": [
+        {
+          "major": 1,
+          "min_minor": 0,
+          "max_minor": 1
+        }
+      ],
+      "capabilities": {
+        "effect.receipt": {
+          "min": 1,
+          "max": 2
+        },
+        "stop.urgent": {
+          "min": 1,
+          "max": 1
+        }
+      },
+      "schemas": {
+        "journal": {
+          "min": 1,
+          "max": 1
+        }
+      },
+      "tested": [
+        {
+          "protocol": {
+            "major": 1,
+            "minor": 0
+          },
+          "capabilities": {
+            "effect.receipt": 1
+          },
+          "schemas": {
+            "journal": 1
+          }
+        },
+        {
+          "protocol": {
+            "major": 1,
+            "minor": 1
+          },
+          "capabilities": {
+            "effect.receipt": 2,
+            "stop.urgent": 1
+          },
+          "schemas": {
+            "journal": 1
+          }
+        }
+      ],
+      "mandatory": [
+        "effect.receipt"
+      ]
+    },
+    "remote": {
+      "hello_version": 1,
+      "role": "chat_host",
+      "peer_role": "controller",
+      "instance_nonce": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "build_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "protocols": [
+        {
+          "major": 1,
+          "min_minor": 0,
+          "max_minor": 1
+        }
+      ],
+      "capabilities": {
+        "effect.receipt": {
+          "min": 1,
+          "max": 2
+        },
+        "stop.urgent": {
+          "min": 1,
+          "max": 1
+        }
+      },
+      "schemas": {
+        "journal": {
+          "min": 1,
+          "max": 1
+        }
+      },
+      "tested": [
+        {
+          "protocol": {
+            "major": 1,
+            "minor": 0
+          },
+          "capabilities": {
+            "effect.receipt": 1
+          },
+          "schemas": {
+            "journal": 1
+          }
+        },
+        {
+          "protocol": {
+            "major": 1,
+            "minor": 1
+          },
+          "capabilities": {
+            "effect.receipt": 2,
+            "stop.urgent": 1
+          },
+          "schemas": {
+            "journal": 1
+          }
+        }
+      ],
+      "mandatory": [
+        "effect.receipt"
+      ],
+      "Role": "controller"
+    },
+    "authenticated_peer": "chat_host",
+    "error": "malformed_message"
+  },
+  {
+    "name": "null field",
+    "local": {
+      "hello_version": 1,
+      "role": "controller",
+      "peer_role": "chat_host",
+      "instance_nonce": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "build_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "protocols": [
+        {
+          "major": 1,
+          "min_minor": 0,
+          "max_minor": 1
+        }
+      ],
+      "capabilities": {
+        "effect.receipt": {
+          "min": 1,
+          "max": 2
+        },
+        "stop.urgent": {
+          "min": 1,
+          "max": 1
+        }
+      },
+      "schemas": {
+        "journal": {
+          "min": 1,
+          "max": 1
+        }
+      },
+      "tested": [
+        {
+          "protocol": {
+            "major": 1,
+            "minor": 0
+          },
+          "capabilities": {
+            "effect.receipt": 1
+          },
+          "schemas": {
+            "journal": 1
+          }
+        },
+        {
+          "protocol": {
+            "major": 1,
+            "minor": 1
+          },
+          "capabilities": {
+            "effect.receipt": 2,
+            "stop.urgent": 1
+          },
+          "schemas": {
+            "journal": 1
+          }
+        }
+      ],
+      "mandatory": [
+        "effect.receipt"
+      ]
+    },
+    "remote": {
+      "hello_version": 1,
+      "role": "chat_host",
+      "peer_role": "controller",
+      "instance_nonce": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "build_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "protocols": [
+        {
+          "major": 1,
+          "min_minor": 0,
+          "max_minor": 1
+        }
+      ],
+      "capabilities": {
+        "effect.receipt": {
+          "min": 1,
+          "max": 2
+        },
+        "stop.urgent": {
+          "min": 1,
+          "max": 1
+        }
+      },
+      "schemas": {
+        "journal": {
+          "min": 1,
+          "max": 1
+        }
+      },
+      "tested": [
+        {
+          "protocol": {
+            "major": 1,
+            "minor": 0
+          },
+          "capabilities": {
+            "effect.receipt": 1
+          },
+          "schemas": {
+            "journal": 1
+          }
+        },
+        {
+          "protocol": {
+            "major": 1,
+            "minor": 1
+          },
+          "capabilities": {
+            "effect.receipt": 2,
+            "stop.urgent": 1
+          },
+          "schemas": {
+            "journal": 1
+          }
+        }
+      ],
+      "mandatory": null
+    },
+    "authenticated_peer": "chat_host",
+    "error": "malformed_message"
+  }
+]
