@@ -253,3 +253,21 @@ func TestClassifyHostMatchesDaemonKeepNames(t *testing.T) {
 		}
 	}
 }
+
+func TestInactiveTurnPendingResultLossRejected(t *testing.T) {
+	before := chatadopt.Continuity{NativeTurnActive: false, PendingResultEventID: "e1"}
+	for name, after := range map[string]chatadopt.Continuity{
+		"no ack":    {},
+		"wrong ack": {AckedResultEventID: "e0"},
+		"stale ack": {AckedResultEventID: ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if err := chatadopt.VerifyContinuity(before, after); !errors.Is(err, chatadopt.ErrContinuity) {
+				t.Fatalf("got %v", err)
+			}
+		})
+	}
+	if err := chatadopt.VerifyContinuity(before, chatadopt.Continuity{PendingResultEventID: "e1"}); err != nil {
+		t.Fatalf("retained result: %v", err)
+	}
+}
