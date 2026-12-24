@@ -202,7 +202,7 @@ func (a *Adopter) Decide(ctx context.Context, req Request) Decision {
 		// A host that advertises nothing predates capabilities. It qualifies only
 		// when it proves exclusive detach; otherwise it drains untouched.
 		legacy := len(h.Capabilities) == 0
-		if !(legacy && a.policy.AllowLegacy && h.ExclusiveDetach) {
+		if !legacy || !a.policy.AllowLegacy || !h.ExclusiveDetach {
 			return out(Drain, reason)
 		}
 	}
