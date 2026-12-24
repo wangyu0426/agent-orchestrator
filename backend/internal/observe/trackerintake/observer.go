@@ -1097,3 +1097,9 @@ func cleanRepoPath(path string, provider domain.TrackerProvider) string {
 	}
 	return owner + "/" + repo
 }
+
+// ProjectTrackerRepo returns the tracker repository scope ordinary intake uses
+// for a project, so read models enumerate exactly the same issue set.
+func ProjectTrackerRepo(project domain.ProjectRecord, cfg domain.TrackerIntakeConfig) (domain.TrackerRepo, bool) {
+	return trackerRepo(project, cfg)
+}

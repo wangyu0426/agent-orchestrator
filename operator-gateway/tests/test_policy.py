@@ -23,6 +23,7 @@ class AllowlistContractTests(unittest.TestCase):
         "/api/v1/sessions/session_1/pr",
         "/api/v1/sessions/session-2/reviews",
         "/api/v1/projects/agent-orchestrator/dependency-graph",
+        "/api/v1/projects/agent-orchestrator/order-book",
         "/api/v1/sessions/session-1",
         "/api/v1/sessions/session-1/pr/12/files",
         "/api/v1/projects/agent-orchestrator",
@@ -165,6 +166,7 @@ class AllowlistContractTests(unittest.TestCase):
     def test_route_patterns_are_full_matches(self):
         for path in (
             "/api/v1/projects/agent-orchestrator/dependency-graph/extra",
+            "/api/v1/projects/agent-orchestrator/order-book/extra",
             "/api/v1/projects/agent-orchestrator/config",
             "/api/v1/sessions/session-1/pr/merge",
         ):

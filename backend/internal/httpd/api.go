@@ -38,6 +38,7 @@ type APIDeps struct {
 	AgentAccounts           controllers.AgentAccountService
 	Projects                projectsvc.Manager
 	DependencyGraphs        controllers.DependencyGraphService
+	OrderBook               controllers.OrderBookService
 	DependencyGraphPlans    controllers.DependencyGraphPlannerService
 	Roadmap                 controllers.RoadmapService
 	ScheduledIntakes        controllers.ScheduledIntakeService
@@ -227,6 +228,7 @@ func newAPIWithLogger(cfg config.Config, deps APIDeps, log *slog.Logger) *API {
 		projects: &controllers.ProjectsController{
 			Mgr:                     deps.Projects,
 			DependencyGraphs:        deps.DependencyGraphs,
+			OrderBook:               deps.OrderBook,
 			DependencyGraphPlans:    deps.DependencyGraphPlans,
 			Roadmap:                 deps.Roadmap,
 			ScheduledIntakes:        deps.ScheduledIntakes,

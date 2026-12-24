@@ -3641,6 +3641,16 @@ func projectOperations() []operation {
 				{http.StatusInternalServerError, envelope.APIError{}},
 			},
 		}, {
+			method: http.MethodGet, path: "/api/v1/projects/{id}/order-book", id: "getProjectOrderBook", tag: "projects",
+			summary:    "Read every open tracker issue as a tree with derived waitingOn, joined with graph, sessions and scheduled intakes",
+			pathParams: []any{controllers.ProjectIDParam{}},
+			resps: []respUnit{
+				{http.StatusOK, domain.OrderBook{}},
+				{http.StatusNotFound, envelope.APIError{}},
+				{http.StatusServiceUnavailable, envelope.APIError{}},
+				{http.StatusInternalServerError, envelope.APIError{}},
+			},
+		}, {
 			method: http.MethodGet, path: "/api/v1/projects/{id}/roadmap", id: "getProjectRoadmap", tag: "projects",
 			summary:    "Read the bounded, versioned roadmap snapshot for one project",
 			pathParams: []any{controllers.ProjectIDParam{}, controllers.RoadmapQuery{}},

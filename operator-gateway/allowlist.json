@@ -20,7 +20,7 @@
   "patterns": [
     {
       "method": "GET",
-      "path": "(?:/api/v1/sessions/[a-zA-Z0-9_-]+/(pr|reviews)|/api/v1/projects/[a-zA-Z0-9_-]+/dependency-graph)"
+      "path": "(?:/api/v1/sessions/[a-zA-Z0-9_-]+/(pr|reviews)|/api/v1/projects/[a-zA-Z0-9_-]+/dependency-graph|/api/v1/projects/[a-zA-Z0-9_-]+/order-book)"
     },
     {
       "method": "GET",
