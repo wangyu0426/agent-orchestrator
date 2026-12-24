@@ -196,6 +196,7 @@ const (
 	ReasonCheckoutDirty    = "checkout is dirty before the host started"
 	ReasonCheckoutUnknown  = "checkout state is unknown"
 	ReasonHostUnknown      = "host state is unknown"
+	ReasonHostAmbiguous    = "host is absent but may have started and exited"
 	ReasonHostGone         = "journaled host is not present"
 	ReasonLaunchID         = "journaled host belongs to a different launch"
 	ReasonHostIdentity     = "host is not the journaled birth"
@@ -254,7 +255,11 @@ type Host struct {
 	Identity string
 	// StartupFailed reports that async startup ended in failure.
 	StartupFailed bool
-	Fingerprint   string
+	// NeverStarted is affirmative proof that no host process was ever started
+	// for this launch (for example a clean spawn ledger). A host that is merely
+	// absent now may have started and exited, so absence alone proves nothing.
+	NeverStarted Tri
+	Fingerprint  string
 }
 
 // Observation is what the host shows now. Fields left unknown hold.
@@ -470,6 +475,9 @@ func checkUnjournaledHost(req Request, done map[Step]map[string]string, h Host) 
 		if h.StartupFailed {
 			return hold(ReasonStartupFailed), false, true
 		}
+		if h.NeverStarted != Yes {
+			return hold(ReasonHostAmbiguous), false, true
+		}
 		return Verdict{}, false, false
 	}
 	if h.StartupFailed {
@@ -510,7 +518,7 @@ func Cleanup(journal []Entry, obs Observation) CleanupVerdict {
 	if git == nil {
 		return keep(ReasonNothingStarted)
 	}
-	if obs.Host.Present != No || obs.Host.StartupFailed {
+	if obs.Host.Present != No || obs.Host.StartupFailed || obs.Host.NeverStarted != Yes {
 		return keep(ReasonHostUnknown)
 	}
 	c := obs.Checkout

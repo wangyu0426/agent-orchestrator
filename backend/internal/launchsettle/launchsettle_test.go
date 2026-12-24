@@ -75,7 +75,7 @@ func TestEntryValidateAndCanonicalDigest(t *testing.T) {
 func TestKillAfterWorktreeCreationResumesSameCheckoutWithoutRepeatingGit(t *testing.T) {
 	v := Decide(req, journal(StepGitPrepared), Observation{
 		Checkout: Checkout{Present: Yes, Path: "/w/s1", Branch: "b", BirthID: "birth1", Head: "c0", Dirty: No},
-		Host:     Host{Present: No},
+		Host:     Host{Present: No, NeverStarted: Yes},
 	})
 	if v.Action != Resume || v.Remaining[0] != StepSetupDone || len(v.Remaining) != len(Order)-1 {
 		t.Fatalf("verdict = %+v", v)
@@ -157,7 +157,7 @@ func TestUnknownHoldsAndFailedStartupHolds(t *testing.T) {
 
 func TestDirtyCheckoutBeforeHostStartHoldsNeverRepairs(t *testing.T) {
 	o := beforeSession()
-	o.Host = Host{Present: No}
+	o.Host = Host{Present: No, NeverStarted: Yes}
 	o.Checkout.Dirty = Yes
 	if v := Decide(req, journal(StepSetupDone), o); v.Action != Hold || v.Reason != ReasonCheckoutDirty {
 		t.Fatalf("verdict = %+v", v)
@@ -216,7 +216,7 @@ func TestFailedRunOutcomeHolds(t *testing.T) {
 func TestCleanupIsConservative(t *testing.T) {
 	obs := Observation{
 		Checkout: Checkout{Present: Yes, Path: "/w/s1", Branch: "b", BirthID: "birth1", Head: "c0", Dirty: No},
-		Host:     Host{Present: No},
+		Host:     Host{Present: No, NeverStarted: Yes},
 	}
 	if c := Cleanup(journal(StepSetupDone), obs); !c.Eligible {
 		t.Fatalf("clean abandoned launch: %+v", c)
@@ -299,7 +299,7 @@ func TestCrashAfterSessionCommitBeforeItsJournalIsRecordedNotReplayed(t *testing
 
 func TestCheckoutBaseCommitIsBoundBeforeHostStart(t *testing.T) {
 	o := goodObs()
-	o.Host = Host{Present: No}
+	o.Host = Host{Present: No, NeverStarted: Yes}
 	o.Checkout.Head = "c1"
 	if v := Decide(req, journal(StepSetupDone), o); v.Action != Freeze || v.Reason != ReasonCheckoutBase {
 		t.Fatalf("verdict = %+v", v)
@@ -317,5 +317,21 @@ func TestCheckoutBaseCommitIsBoundBeforeHostStart(t *testing.T) {
 	co := Observation{Checkout: Checkout{Present: Yes, Path: "/w/s1", Branch: "b", BirthID: "birth1", Head: "c1", Dirty: No}, Host: Host{Present: No}}
 	if c := Cleanup(journal(StepSetupDone), co); c.Eligible {
 		t.Fatal("cleanup eligible on a different base commit")
+	}
+}
+
+func TestExitedUnjournaledHostIsAmbiguousNotRepeated(t *testing.T) {
+	o := beforeSession()
+	o.Host = Host{Present: No} // may have started and exited before its journal write
+	if v := Decide(req, journal(StepSetupDone), o); v.Action != Hold || v.Reason != ReasonHostAmbiguous {
+		t.Fatalf("verdict = %+v", v)
+	}
+	o.Host.NeverStarted = No
+	if v := Decide(req, journal(StepSetupDone), o); v.Action != Hold {
+		t.Fatalf("known-started verdict = %+v", v)
+	}
+	co := Observation{Checkout: Checkout{Present: Yes, Path: "/w/s1", Branch: "b", BirthID: "birth1", Head: "c0", Dirty: No}, Host: Host{Present: No}}
+	if c := Cleanup(journal(StepSetupDone), co); c.Eligible {
+		t.Fatal("cleanup eligible without proof the host never started")
 	}
 }
