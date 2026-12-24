@@ -512,6 +512,26 @@ func TestCompatibility(t *testing.T) {
 			t.Fatal(err)
 		}
 	})
+	t.Run("new reader lower bound above installed writer blocks", func(t *testing.T) {
+		_, err := Seal(p, r.Evidence, r.Inventory, builds(func(d *Artifact) { d.SchemaRead = Range{2, 5} }), 1)
+		if !isCode(err, CodeBlocked) {
+			t.Fatal(err)
+		}
+	})
+	t.Run("old reader lower bound above new writer prohibits rollback", func(t *testing.T) {
+		r2 := r
+		r2.Inventory = inventory()
+		r2.Inventory.Entries[0].SchemaRead = Range{2, 5}
+		r2.Inventory.Entries[0].SchemaWrite = Range{2, 5}
+		p2, _ := NewPlan(r2)
+		set, err := Seal(p2, r2.Evidence, r2.Inventory, builds(nil), 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if set.RollbackAllowed {
+			t.Fatal("old reader cannot read schema 1 written by the new daemon")
+		}
+	})
 	t.Run("additive writes prohibit rollback", func(t *testing.T) {
 		set, err := Seal(p, r.Evidence, r.Inventory, builds(func(d *Artifact) {
 			d.SchemaWrite = Range{1, 6}

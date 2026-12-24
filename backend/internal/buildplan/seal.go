@@ -199,10 +199,10 @@ func compat(set *ReleaseSet, installed map[[2]string]Artifact, platforms []strin
 		if !subset(old.PendingRecords, newDaemon.PendingRecords) {
 			set.Report.add(SeverityBlocker, "pending_unreadable", UnitDaemon, "new daemon cannot read every pending record version of the installed one on %s", p)
 		}
-		if newDaemon.SchemaRead.Max < old.SchemaWrite.Max {
-			set.Report.add(SeverityBlocker, "schema_unreadable", UnitDaemon, "new daemon reads schema up to %d, installed writes %d on %s", newDaemon.SchemaRead.Max, old.SchemaWrite.Max, p)
+		if !rangeContains(newDaemon.SchemaRead, old.SchemaWrite) {
+			set.Report.add(SeverityBlocker, "schema_unreadable", UnitDaemon, "new daemon reads schema %d-%d, installed writes %d-%d on %s", newDaemon.SchemaRead.Min, newDaemon.SchemaRead.Max, old.SchemaWrite.Min, old.SchemaWrite.Max, p)
 		}
-		if old.SchemaRead.Max < newDaemon.SchemaWrite.Max || !subset(newDaemon.PendingRecords, old.PendingRecords) {
+		if !rangeContains(old.SchemaRead, newDaemon.SchemaWrite) || !subset(newDaemon.PendingRecords, old.PendingRecords) {
 			set.RollbackAllowed = false
 			set.Report.add(SeverityWarning, "rollback_prohibited", UnitDaemon, "installed daemon cannot honor records the new daemon writes on %s; rollback needs forward repair", p)
 		}
@@ -210,6 +210,11 @@ func compat(set *ReleaseSet, installed map[[2]string]Artifact, platforms []strin
 			set.Report.add(SeverityWarning, "no_recovery_tools", UnitDaemon, "new daemon lists no recovery tools on %s", p)
 		}
 	}
+}
+
+// rangeContains reports whether every version in inner lies inside outer.
+func rangeContains(outer, inner Range) bool {
+	return outer.Min <= inner.Min && inner.Max <= outer.Max
 }
 
 func short(d string) string {
