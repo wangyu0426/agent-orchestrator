@@ -63,8 +63,11 @@ func TestCampaignMeetsCountWithZeroBreaches(t *testing.T) {
 	if rep.Total != per*len(Boundaries()) {
 		t.Fatalf("total = %d", rep.Total)
 	}
-	if rep.Crashed < rep.Total/3 {
-		t.Fatalf("only %d of %d schedules actually crashed a worker", rep.Crashed, rep.Total)
+	if rep.Unreached != 0 || rep.Crashed != rep.Total {
+		t.Fatalf("%d schedules did not reach their boundary (crashed %d of %d)", rep.Unreached, rep.Crashed, rep.Total)
+	}
+	if rep.SyncFailCases == 0 {
+		t.Fatal("no auxiliary sync-failure cases ran")
 	}
 	if rep.Blocked || len(rep.Failures) > 0 {
 		t.Fatalf("invariant breach: %d failures, first: %+v", len(rep.Failures), rep.Failures[0])
@@ -301,5 +304,68 @@ func TestMinimizeShrinksToTheSmallestBreachingSchedule(t *testing.T) {
 	}
 	if got.Effects != 1 || got.Hit != 1 || got.Contender || got.RecoverTwice {
 		t.Fatalf("not minimal: %+v", got)
+	}
+}
+
+func TestFenceRejectsFutureAndPreLeaseGenerations(t *testing.T) {
+	img := Image{Dir: t.TempDir()}
+	if err := img.Append(Record{Kind: KIntent, Gen: 1, Effect: "e"}, Defects{}, nil); !errors.Is(err, ErrFenced) {
+		t.Fatalf("pre-lease write: %v", err)
+	}
+	g, err := img.Take("a", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := img.Append(Record{Kind: KIntent, Gen: g + 1, Effect: "e"}, Defects{}, nil); !errors.Is(err, ErrFenced) {
+		t.Fatalf("future generation: %v", err)
+	}
+	if err := img.Append(Record{Kind: KIntent, Gen: g, Effect: "e"}, Defects{}, nil); err != nil {
+		t.Fatal(err)
+	}
+	// The checker also catches a future-generation record that got through.
+	if err := img.Append(Record{Kind: KHold, Gen: g + 5, Effect: "e"}, Defects{NoFence: true}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if c := codes(Check(img)); !strings.Contains(c, BDoubleOwner) {
+		t.Fatalf("codes = %s", c)
+	}
+}
+
+func TestOversizedLedgerLineIsAnError(t *testing.T) {
+	img := Image{Dir: t.TempDir()}
+	big := `{"kind":"hold","gen":1,"reason":"` + strings.Repeat("x", 200<<10) + `"}` + "\n"
+	if err := os.WriteFile(img.ledger(), []byte(`{"kind":"lease","gen":1}`+"\n"+big), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := img.Read(); err == nil {
+		t.Fatal("oversized line silently truncated the ledger")
+	}
+	if c := codes(Check(img)); c != BLedgerCorrupt {
+		t.Fatalf("codes = %s", c)
+	}
+	if err := Recover(img, Defects{}, false); err == nil {
+		t.Fatal("recovery proceeded on an unreadable ledger")
+	}
+}
+
+func TestRollbackIsSerializedWithWriters(t *testing.T) {
+	img := Image{Dir: t.TempDir()}
+	if _, err := img.Take("a", nil); err != nil {
+		t.Fatal(err)
+	}
+	unlock, err := lockFile(img.lock())
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- Rollback(img, "A", map[string]bool{KLease: true}) }()
+	select {
+	case <-done:
+		t.Fatal("rollback ran while a writer held the ledger lock")
+	case <-time.After(150 * time.Millisecond):
+	}
+	unlock()
+	if err := <-done; err != nil {
+		t.Fatal(err)
 	}
 }

@@ -32,7 +32,8 @@ type Schedule struct {
 	Opaque bool `json:"opaque,omitempty"`
 	// Deny is "quota" or "credential": the provider refuses every send.
 	Deny string `json:"deny,omitempty"`
-	// SyncFail fails the Hit-th journal sync instead of crashing.
+	// SyncFail fails the Hit-th journal sync instead of crashing. Such
+	// schedules are auxiliary and never count toward a boundary.
 	SyncFail bool `json:"syncFail,omitempty"`
 }
 
@@ -53,7 +54,7 @@ func maxHits(op string, n int) int {
 	case "send", "ack":
 		return n
 	case "sync":
-		return 3 + 3*n + 2
+		return 3 + 2*n // the fewest worker journal appends on any path (denied, barrier held)
 	default:
 		return 1
 	}
@@ -87,15 +88,35 @@ func Schedules(seed uint64, boundary string, n int) []Schedule {
 			RecoverTwice: rng.IntN(4) == 0,
 			Opaque:       rng.IntN(6) == 0,
 		}
+		// A denied send never reaches send or ack, so those boundaries run
+		// without denial and every schedule really crashes where it says.
 		switch rng.IntN(10) {
 		case 0:
 			s.Deny = "quota"
 		case 1:
 			s.Deny = "credential"
 		}
-		s.SyncFail = op == "sync" && rng.IntN(4) == 0
+		if op == "send" || op == "ack" {
+			s.Deny = ""
+		}
 		s.ID = fmt.Sprintf("%s-%d-%03d", boundary, seed, i)
 		out = append(out, s)
+	}
+	return out
+}
+
+// SyncFailSchedules derives auxiliary schedules that fail the Nth journal sync
+// instead of crashing. They are reported separately from boundary counts.
+func SyncFailSchedules(seed uint64, n int) []Schedule {
+	rng := rand.New(rand.NewPCG(seed, 0x53796e63)) //nolint:gosec // deterministic fault schedules, not security
+	out := make([]Schedule, 0, n)
+	for i := 0; i < n; i++ {
+		eff := 1 + rng.IntN(3)
+		out = append(out, Schedule{
+			ID: fmt.Sprintf("syncfail-%d-%03d", seed, i), Seed: seed, Boundary: "sync_before",
+			Effects: eff, Hit: 1 + rng.IntN(maxHits("sync", eff)), SyncFail: true,
+			Contender: rng.IntN(3) == 0,
+		})
 	}
 	return out
 }
@@ -126,13 +147,18 @@ type Failure struct {
 
 // Report is a campaign result.
 type Report struct {
-	Seed      uint64
-	PerBound  map[string]int
-	Crashed   int // schedules whose worker actually died at the boundary
-	Total     int
-	Failures  []Failure
-	Blocked   bool // promotion is blocked
-	BlockedBy []string
+	Seed     uint64
+	PerBound map[string]int
+	Crashed  int // schedules whose worker actually died at the boundary
+	// Unreached counts boundary schedules whose worker finished without
+	// crashing; they are not counted toward PerBound.
+	Unreached int
+	// SyncFailCases counts auxiliary failed-sync schedules.
+	SyncFailCases int
+	Total         int
+	Failures      []Failure
+	Blocked       bool // promotion is blocked
+	BlockedBy     []string
 }
 
 // Meets reports whether every boundary ran at least min schedules.
@@ -155,9 +181,9 @@ func Run(c Config) (Report, error) {
 	}
 	rep := Report{Seed: c.Seed, PerBound: map[string]int{}}
 	type result struct {
-		total, crashed int
-		failures       []Failure
-		err            error
+		total, crashed, unreached int
+		failures                  []Failure
+		err                       error
 	}
 	bounds := Boundaries()
 	results := make([]result, len(bounds))
@@ -176,9 +202,11 @@ func Run(c Config) (Report, error) {
 					r.err = err
 					return
 				}
-				r.total++
 				if crashed {
+					r.total++
 					r.crashed++
+				} else {
+					r.unreached++
 				}
 				if len(breaches) == 0 {
 					continue
@@ -200,7 +228,22 @@ func Run(c Config) (Report, error) {
 		rep.PerBound[bounds[i]] = r.total
 		rep.Total += r.total
 		rep.Crashed += r.crashed
+		rep.Unreached += r.unreached
 		rep.Failures = append(rep.Failures, r.failures...)
+	}
+	for _, s := range SyncFailSchedules(c.Seed, c.PerBoundary/4+1) {
+		breaches, _, err := RunSchedule(c, s)
+		if err != nil {
+			return rep, err
+		}
+		rep.SyncFailCases++
+		if len(breaches) > 0 {
+			f, err := retain(c, s)
+			if err != nil {
+				return rep, err
+			}
+			rep.Failures = append(rep.Failures, f)
+		}
 	}
 	if len(rep.Failures) > 0 {
 		rep.Blocked = true

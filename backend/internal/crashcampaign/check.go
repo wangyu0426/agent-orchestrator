@@ -47,6 +47,8 @@ func Check(img Image) []Breach {
 			}
 		case r.Gen < cur:
 			add(BDoubleOwner, "record %d: %s written by generation %d after generation %d took over", i, r.Kind, r.Gen, cur)
+		case r.Gen > cur:
+			add(BDoubleOwner, "record %d: %s written under generation %d that no lease granted (newest %d)", i, r.Kind, r.Gen, cur)
 		}
 		switch r.Kind {
 		case KIntent:

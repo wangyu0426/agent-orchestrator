@@ -88,6 +88,9 @@ func readLines[T any](path string) ([]T, error) {
 		}
 		out = append(out, v)
 	}
+	if err := sc.Err(); err != nil {
+		return nil, fmt.Errorf("%s: %w", filepath.Base(path), err)
+	}
 	if len(raw) > 0 && raw[len(raw)-1] != '\n' {
 		return nil, fmt.Errorf("%s: torn tail", filepath.Base(path))
 	}
@@ -148,7 +151,9 @@ func (i Image) Append(r Record, d Defects, sync func(phase string) error) error 
 		if err != nil {
 			return err
 		}
-		if r.Gen < g {
+		// Only the active lease holder writes: an older generation is stale,
+		// a newer or pre-lease one was never granted.
+		if g == 0 || r.Gen != g {
 			return ErrFenced
 		}
 	}

@@ -21,6 +21,13 @@ var (
 // ledger, and refuses when the previous release cannot read a record kind that
 // a newer writer already stored.
 func Rollback(img Image, previous string, readable map[string]bool) error {
+	// One lock spans the scan and the pointer swap, so no writer can store an
+	// unreadable kind in between.
+	unlock, err := lockFile(img.lock())
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	recs, err := img.Read()
 	if err != nil {
 		return err
