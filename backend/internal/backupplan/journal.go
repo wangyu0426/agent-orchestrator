@@ -135,7 +135,7 @@ func ReadJournal(data []byte) ([]Record, error) {
 			if torn && i == len(lines)-1 {
 				return out, ErrJournalIncomplete
 			}
-			return out, fmt.Errorf("%w: %v", ErrJournalCorrupt, err)
+			return out, fmt.Errorf("%w: %w", ErrJournalCorrupt, err)
 		}
 		dec, ok := decoders[head.V]
 		if !ok {
@@ -143,7 +143,7 @@ func ReadJournal(data []byte) ([]Record, error) {
 		}
 		r, err := dec(line)
 		if err != nil {
-			return out, fmt.Errorf("%w: %v", ErrJournalCorrupt, err)
+			return out, fmt.Errorf("%w: %w", ErrJournalCorrupt, err)
 		}
 		if r.Seq != len(out)+1 || r.Prev != prev || r.Hash != r.digest() {
 			return out, ErrJournalCorrupt

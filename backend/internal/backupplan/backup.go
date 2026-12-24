@@ -16,7 +16,7 @@ import (
 	"strconv"
 	"strings"
 
-	_ "modernc.org/sqlite"
+	_ "modernc.org/sqlite" // registers the "sqlite" database/sql driver
 )
 
 const (
@@ -120,21 +120,17 @@ func within(parent, child string) bool {
 	return err == nil && rel != "." && filepath.IsLocal(rel)
 }
 
-func dbURI(dir string, readOnly bool) string {
+func dbURI(dir string) string {
 	u := url.URL{Path: filepath.Join(dir, dbName)}
-	q := "?_pragma=busy_timeout(5000)"
-	if readOnly {
-		q = "?mode=ro&_pragma=busy_timeout(5000)"
-	}
-	return "file:" + u.EscapedPath() + q
+	return "file:" + u.EscapedPath() + "?mode=ro&_pragma=busy_timeout(5000)"
 }
 
 func readMark(ctx context.Context, dir string) (Watermark, error) {
-	db, err := sql.Open("sqlite", dbURI(dir, true))
+	db, err := sql.Open("sqlite", dbURI(dir))
 	if err != nil {
 		return Watermark{}, err
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	db.SetMaxOpenConns(1)
 	var w Watermark
 	// COALESCE: an empty change_log or version table is watermark zero.
@@ -148,17 +144,17 @@ func readMark(ctx context.Context, dir string) (Watermark, error) {
 }
 
 func integrity(ctx context.Context, dir string) error {
-	db, err := sql.Open("sqlite", dbURI(dir, true))
+	db, err := sql.Open("sqlite", dbURI(dir))
 	if err != nil {
 		return err
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	db.SetMaxOpenConns(1)
 	rows, err := db.QueryContext(ctx, `PRAGMA integrity_check`)
 	if err != nil {
 		return err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	var msgs []string
 	for rows.Next() {
 		var m string
@@ -183,7 +179,7 @@ func hashFile(path string) (FileRef, error) {
 	if err != nil {
 		return FileRef{}, err
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	h := sha256.New()
 	n, err := io.Copy(h, f)
 	if err != nil {
@@ -198,7 +194,7 @@ func copyFile(ops Ops, src, dst string) error {
 	if err != nil {
 		return err
 	}
-	defer in.Close()
+	defer func() { _ = in.Close() }()
 	if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
 		return err
 	}
@@ -242,7 +238,7 @@ func Backup(ctx context.Context, ops Ops, p Plan) (Manifest, error) {
 		return Manifest{}, err
 	}
 	if _, err := os.Stat(filepath.Join(p.SourceDir, dbName)); err != nil {
-		return Manifest{}, fmt.Errorf("%w: source database: %v", ErrInvalidPlan, err)
+		return Manifest{}, fmt.Errorf("%w: source database: %w", ErrInvalidPlan, err)
 	}
 	if err := os.MkdirAll(p.BackupRoot, 0o700); err != nil {
 		return Manifest{}, err
@@ -273,12 +269,13 @@ func backup(ctx context.Context, ops Ops, p Plan, j *Journal, final string) (Man
 		return Manifest{}, err
 	}
 	snap := filepath.Join(stage, dbName)
-	src, err := sql.Open("sqlite", dbURI(p.SourceDir, true))
+	src, err := sql.Open("sqlite", dbURI(p.SourceDir))
 	if err != nil {
 		return Manifest{}, err
 	}
 	src.SetMaxOpenConns(1)
-	_, err = src.ExecContext(ctx, "VACUUM INTO "+quote(snap))
+	// VACUUM INTO takes a bound parameter, so no path is spliced into SQL.
+	_, err = src.ExecContext(ctx, "VACUUM INTO ?", snap)
 	_ = src.Close()
 	if err != nil {
 		return Manifest{}, fmt.Errorf("snapshot: %w", err)
@@ -344,14 +341,12 @@ func backup(ctx context.Context, ops Ops, p Plan, j *Journal, final string) (Man
 	return m, nil
 }
 
-func quote(s string) string { return "'" + strings.ReplaceAll(s, "'", "''") + "'" }
-
 func fsyncPath(path string) error {
 	f, err := os.Open(path)
 	if err != nil {
 		return err
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	return f.Sync()
 }
 
@@ -395,14 +390,14 @@ func Validate(ctx context.Context, ops Ops, p Plan) (Receipt, error) {
 func validate(ctx context.Context, ops Ops, p Plan, final string, j *Journal) (Receipt, error) {
 	mb, err := os.ReadFile(filepath.Join(final, manifestName))
 	if err != nil {
-		return Receipt{}, fmt.Errorf("%w: manifest: %v", ErrMismatch, err)
+		return Receipt{}, fmt.Errorf("%w: manifest: %w", ErrMismatch, err)
 	}
 	var m Manifest
 	if err := json.Unmarshal(mb, &m); err != nil || m.Format != manifestFormat || m.ID != p.ID {
 		return Receipt{}, fmt.Errorf("%w: manifest", ErrMismatch)
 	}
 	if err := os.Mkdir(p.RestoreDir, 0o700); err != nil {
-		return Receipt{}, fmt.Errorf("%w: restore dir must be new: %v", ErrInvalidPlan, err)
+		return Receipt{}, fmt.Errorf("%w: restore dir must be new: %w", ErrInvalidPlan, err)
 	}
 	if err := copyFile(ops, filepath.Join(final, dbName), filepath.Join(p.RestoreDir, dbName)); err != nil {
 		return Receipt{}, err
@@ -429,7 +424,7 @@ func validate(ctx context.Context, ops Ops, p Plan, final string, j *Journal) (R
 		src := filepath.Join(final, sidecarDir, s.Path)
 		dst := filepath.Join(p.RestoreDir, s.Path)
 		if err := copyFile(ops, src, dst); err != nil {
-			return Receipt{}, fmt.Errorf("%w: missing private sidecar %s: %v", ErrMismatch, s.Path, err)
+			return Receipt{}, fmt.Errorf("%w: missing private sidecar %s: %w", ErrMismatch, s.Path, err)
 		}
 		g, err := hashFile(dst)
 		if err != nil {
@@ -485,7 +480,7 @@ func LoadReceipt(root, id string) (Receipt, error) {
 	final := filepath.Join(root, id)
 	raw, err := os.ReadFile(final + ".journal")
 	if err != nil {
-		return Receipt{}, fmt.Errorf("%w: %v", ErrNoReceipt, err)
+		return Receipt{}, fmt.Errorf("%w: %w", ErrNoReceipt, err)
 	}
 	recs, err := ReadJournal(raw)
 	if err != nil || recs[len(recs)-1].Event != EventReceipt {
@@ -493,11 +488,11 @@ func LoadReceipt(root, id string) (Receipt, error) {
 	}
 	rb, err := os.ReadFile(final + ".receipt.json")
 	if err != nil {
-		return Receipt{}, fmt.Errorf("%w: %v", ErrNoReceipt, err)
+		return Receipt{}, fmt.Errorf("%w: %w", ErrNoReceipt, err)
 	}
 	var rc Receipt
 	if err := json.Unmarshal(rb, &rc); err != nil {
-		return Receipt{}, fmt.Errorf("%w: %v", ErrNoReceipt, err)
+		return Receipt{}, fmt.Errorf("%w: %w", ErrNoReceipt, err)
 	}
 	mb, err := os.ReadFile(filepath.Join(final, manifestName))
 	if err != nil || manifestHash(mb) != rc.ManifestHash || recs[len(recs)-1].Fields["manifestSha256"] != rc.ManifestHash {

@@ -111,7 +111,7 @@ func TestBackupAmidWALWritesRestoresConsistently(t *testing.T) {
 	}
 	// Each transaction writes one fact and one change_log row, so a consistent
 	// snapshot has equal counts.
-	r, err := sql.Open("sqlite", dbURI(f.restore, true))
+	r, err := sql.Open("sqlite", dbURI(f.restore))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -222,7 +222,7 @@ func (f failFile) Write(p []byte) (int, error) { return len(p) / 2, f.err }
 func (o failOps) wrap() Ops {
 	w := o.Ops
 	w.OpenFile = func(name string, flag int, perm os.FileMode) (File, error) {
-		f, err := o.Ops.OpenFile(name, flag, perm)
+		f, err := o.OpenFile(name, flag, perm)
 		if err == nil && o.failWriteOn != "" && strings.Contains(name, o.failWriteOn) {
 			return failFile{File: f, err: syscall.ENOSPC}, nil
 		}
@@ -301,7 +301,7 @@ type journalCut struct {
 func (o *journalCut) wrap() Ops {
 	w := o.Ops
 	w.OpenFile = func(name string, flag int, perm os.FileMode) (File, error) {
-		f, err := o.Ops.OpenFile(name, flag, perm)
+		f, err := o.OpenFile(name, flag, perm)
 		if err == nil && strings.HasSuffix(name, ".journal") && flag&os.O_APPEND != 0 {
 			o.n++
 			if o.n > o.after {
