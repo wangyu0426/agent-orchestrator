@@ -229,14 +229,9 @@ func Reconcile(live []Claim, inv Inventory) Reconciliation {
 	return out
 }
 
-// ReceiptVerifier authenticates a receiver's negative launch receipt: proof
-// from the receiver, not the caller, that the launch for this intent and
-// delivery attempt did not occur. The store accepts, and honors on release, no
-// receipt a verifier has not accepted; with no verifier installed every
-// ambiguous claim stays held.
-type ReceiptVerifier interface {
-	VerifyNoLaunch(intentID string, attempt int64, receiver, receipt string) error
-}
+// The store honors no-launch receipts only through HMACVerifier, installed once
+// with a receiver key. Proof must come from the receiver, not the caller; with
+// no key installed every ambiguous claim stays held.
 
 // HMACVerifier authenticates receipts signed with a key shared with the
 // receiver's adapter. The receiver signs only after durably recording that it

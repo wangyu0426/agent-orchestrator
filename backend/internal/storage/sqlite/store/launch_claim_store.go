@@ -121,14 +121,27 @@ UPDATE launch_claims SET state = 'confirmed', receipt = ?, settled_at = ? WHERE 
 	})
 }
 
-// SetLaunchReceiptVerifier installs the authenticator for receiver no-launch
-// receipts. Without one, receipts are refused and ambiguous claims stay held.
-func (s *Store) SetLaunchReceiptVerifier(v launchclaim.ReceiptVerifier) {
-	if v == nil {
-		s.launchReceiptVerifier.Store(nil)
-		return
+// MinReceiptKeyLen is the shortest receiver key the store accepts.
+const MinReceiptKeyLen = 32
+
+// ErrReceiptKeyConfigured means the receiver key was already installed.
+var ErrReceiptKeyConfigured = errors.New("launch receipt key is already configured")
+
+// ConfigureLaunchReceiptKey installs, once, the key shared with the receiver's
+// adapter. The verification scheme is fixed to HMAC over the intent and
+// delivery attempt: no caller can supply its own verifier, and the key cannot
+// be replaced or cleared for the life of the store. Only the trusted wiring
+// that also builds the receiver adapter should call it. Without it, receipts
+// are refused and ambiguous claims stay held.
+func (s *Store) ConfigureLaunchReceiptKey(key []byte) error {
+	if len(key) < MinReceiptKeyLen {
+		return launchclaim.ErrReceiptUntrusted
 	}
-	s.launchReceiptVerifier.Store(&v)
+	v := &launchclaim.HMACVerifier{Key: append([]byte(nil), key...)}
+	if !s.launchReceiptVerifier.CompareAndSwap(nil, v) {
+		return ErrReceiptKeyConfigured
+	}
+	return nil
 }
 
 func (s *Store) verifyNoLaunch(intentID string, attempt int64, receiver, receipt string) error {
@@ -136,7 +149,7 @@ func (s *Store) verifyNoLaunch(intentID string, attempt int64, receiver, receipt
 	if v == nil {
 		return launchclaim.ErrReceiptUntrusted
 	}
-	return (*v).VerifyNoLaunch(intentID, attempt, receiver, receipt)
+	return v.VerifyNoLaunch(intentID, attempt, receiver, receipt)
 }
 
 // RecordLaunchNoLaunchReceipt persists the receiver's negative receipt for a

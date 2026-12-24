@@ -1,6 +1,7 @@
 package store_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -12,8 +13,11 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/cmdoutbox"
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/launchclaim"
+	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite/store"
 	"github.com/aoagents/agent-orchestrator/backend/internal/workerquota"
 )
+
+var receiverKey = bytes.Repeat([]byte("r"), 32)
 
 type claimFixture struct {
 	*ledgerFixture
@@ -282,11 +286,20 @@ func TestLaunchClaimFailedLaunchRollbackCancelsIntentAndFreesSeed(t *testing.T) 
 	if err := f.st.RecordLaunchNoLaunchReceipt(ctx, f.fence, c1.IntentID, "host", "forged", ledgerEpoch); !errors.Is(err, launchclaim.ErrReceiptUntrusted) {
 		t.Fatalf("receipt accepted with no verifier: %v", err)
 	}
-	f.st.SetLaunchReceiptVerifier(launchclaim.HMACVerifier{Key: []byte("receiver-key")})
+	if err := f.st.ConfigureLaunchReceiptKey([]byte("short")); err == nil {
+		t.Fatal("short receiver key accepted")
+	}
+	if err := f.st.ConfigureLaunchReceiptKey(receiverKey); err != nil {
+		t.Fatal(err)
+	}
+	// The key is install-once: it cannot be swapped for one the caller controls.
+	if err := f.st.ConfigureLaunchReceiptKey(bytes.Repeat([]byte("x"), 32)); !errors.Is(err, store.ErrReceiptKeyConfigured) {
+		t.Fatalf("receiver key replaced: %v", err)
+	}
 	if err := f.st.RecordLaunchNoLaunchReceipt(ctx, f.fence, c1.IntentID, "host", "forged", ledgerEpoch); !errors.Is(err, launchclaim.ErrReceiptUntrusted) {
 		t.Fatalf("forged receipt accepted: %v", err)
 	}
-	if err := f.st.RecordLaunchNoLaunchReceipt(ctx, f.fence, c1.IntentID, "host", launchclaim.SignNoLaunch([]byte("other-key"), c1.IntentID, 1, "host"), ledgerEpoch); !errors.Is(err, launchclaim.ErrReceiptUntrusted) {
+	if err := f.st.RecordLaunchNoLaunchReceipt(ctx, f.fence, c1.IntentID, "host", launchclaim.SignNoLaunch(bytes.Repeat([]byte("o"), 32), c1.IntentID, 1, "host"), ledgerEpoch); !errors.Is(err, launchclaim.ErrReceiptUntrusted) {
 		t.Fatalf("receipt signed by the wrong key accepted: %v", err)
 	}
 	// A row written around the verifier is not honored at release.
@@ -295,7 +308,7 @@ func TestLaunchClaimFailedLaunchRollbackCancelsIntentAndFreesSeed(t *testing.T) 
 		t.Fatalf("manufactured row released the claim: %v", err)
 	}
 	f.exec(`DELETE FROM launch_no_launch_receipts`)
-	if err := f.st.RecordLaunchNoLaunchReceipt(ctx, f.fence, c1.IntentID, "host", launchclaim.SignNoLaunch([]byte("receiver-key"), c1.IntentID, 1, "host"), ledgerEpoch); err != nil {
+	if err := f.st.RecordLaunchNoLaunchReceipt(ctx, f.fence, c1.IntentID, "host", launchclaim.SignNoLaunch(receiverKey, c1.IntentID, 1, "host"), ledgerEpoch); err != nil {
 		t.Fatal(err)
 	}
 	// A later delivery attempt voids the receipt.
@@ -309,10 +322,10 @@ func TestLaunchClaimFailedLaunchRollbackCancelsIntentAndFreesSeed(t *testing.T) 
 		t.Fatalf("stale receipt released the claim: %v", err)
 	}
 	// The attempt-1 receipt cannot be replayed for attempt 2.
-	if err := f.st.RecordLaunchNoLaunchReceipt(ctx, f.fence, c1.IntentID, "host", launchclaim.SignNoLaunch([]byte("receiver-key"), c1.IntentID, 1, "host"), ledgerEpoch); !errors.Is(err, launchclaim.ErrReceiptUntrusted) {
+	if err := f.st.RecordLaunchNoLaunchReceipt(ctx, f.fence, c1.IntentID, "host", launchclaim.SignNoLaunch(receiverKey, c1.IntentID, 1, "host"), ledgerEpoch); !errors.Is(err, launchclaim.ErrReceiptUntrusted) {
 		t.Fatalf("replayed receipt accepted: %v", err)
 	}
-	if err := f.st.RecordLaunchNoLaunchReceipt(ctx, f.fence, c1.IntentID, "host", launchclaim.SignNoLaunch([]byte("receiver-key"), c1.IntentID, 2, "host"), ledgerEpoch); err != nil {
+	if err := f.st.RecordLaunchNoLaunchReceipt(ctx, f.fence, c1.IntentID, "host", launchclaim.SignNoLaunch(receiverKey, c1.IntentID, 2, "host"), ledgerEpoch); err != nil {
 		t.Fatal(err)
 	}
 	if err := f.st.ReleaseLaunchClaim(ctx, f.fence, c1.ID, "launch failed", ledgerEpoch); err != nil {

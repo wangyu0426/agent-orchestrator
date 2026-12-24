@@ -48,8 +48,9 @@ type Store struct {
 	// taskClaimsEnabled gates new task ledger claims. Off unless a caller opts in.
 	taskClaimsEnabled *atomic.Bool
 	// launchReceiptVerifier authenticates receiver no-launch receipts. Nil
-	// until a caller installs one, which holds every ambiguous launch claim.
-	launchReceiptVerifier *atomic.Pointer[launchclaim.ReceiptVerifier]
+	// until trusted wiring configures the receiver key once, which holds every
+	// ambiguous launch claim. It cannot be replaced afterwards.
+	launchReceiptVerifier *atomic.Pointer[launchclaim.HMACVerifier]
 }
 
 // SetStructuredReviewPolicy configures the opt-in structured review-body policy
@@ -221,7 +222,7 @@ func NewStore(writeDB, readDB *sql.DB) *Store {
 		writeMu:               newContextMutex(),
 		dependencyGraphGates:  &dependencyGraphGateRegistry{gates: make(map[string]*sync.RWMutex)},
 		taskClaimsEnabled:     new(atomic.Bool),
-		launchReceiptVerifier: new(atomic.Pointer[launchclaim.ReceiptVerifier]),
+		launchReceiptVerifier: new(atomic.Pointer[launchclaim.HMACVerifier]),
 	}
 }
 
