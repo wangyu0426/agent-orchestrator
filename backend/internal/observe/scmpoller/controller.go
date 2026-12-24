@@ -212,21 +212,25 @@ func (c *Controller) SetMode(ctx context.Context, scope Scope, mode Mode) error 
 }
 
 func (c *Controller) newShadow(scope Scope) *scmjobs.Shadow {
-	return &scmjobs.Shadow{
+	sh := &scmjobs.Shadow{
 		Primary:   c.cfg.Embedded,
 		Candidate: &stamped{exec: c.src, gen: c.src.GenerationID()},
 		Timeout:   c.cfg.ShadowTimeout,
-		Record: func(cmp scmjobs.Comparison) {
-			c.mu.Lock()
-			defer c.mu.Unlock()
-			st := c.scope(scope)
-			if cmp.Match {
-				st.matches++
-			} else {
-				st.mismatches++
-			}
-		},
 	}
+	sh.Record = func(cmp scmjobs.Comparison) {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		st := c.scope(scope)
+		if st.shadow != sh {
+			return // from a shadow run that has since been reverted or replaced
+		}
+		if cmp.Match {
+			st.matches++
+		} else {
+			st.mismatches++
+		}
+	}
+	return sh
 }
 
 // revertScopeLocked sets the scope embedded, invalidates answers still in

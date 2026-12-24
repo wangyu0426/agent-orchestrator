@@ -390,3 +390,24 @@ func TestPollerProviderErrorsAreNotPeerFaults(t *testing.T) {
 		t.Fatalf("a rate limit made the poller unhealthy: %+v", h)
 	}
 }
+
+func TestStaleShadowComparisonIsIgnored(t *testing.T) {
+	rg := newRig(t, nil)
+	rg.start("poller-1")
+	ctx := context.Background()
+	_ = rg.ctl.SetMode(ctx, "github/github.com", ModeShadow)
+	rg.ctl.mu.Lock()
+	old := rg.ctl.scope("github/github.com").shadow
+	rg.ctl.mu.Unlock()
+	_ = rg.ctl.SetMode(ctx, "github/github.com", ModeEmbedded)
+	_ = rg.ctl.SetMode(ctx, "github/github.com", ModeShadow)
+	for i := 0; i < 5; i++ { // late comparisons from the first shadow run
+		old.Record(scmjobs.Comparison{Match: true})
+	}
+	if st := rg.ctl.Status("github/github.com"); st.Matches != 0 {
+		t.Fatalf("stale comparisons counted: %+v", st)
+	}
+	if err := rg.ctl.SetMode(ctx, "github/github.com", ModeIsolated); !errors.Is(err, ErrNoShadowEvidence) {
+		t.Fatalf("isolated on stale evidence: %v", err)
+	}
+}

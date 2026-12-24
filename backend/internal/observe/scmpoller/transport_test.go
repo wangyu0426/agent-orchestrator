@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -274,12 +275,17 @@ func TestSocketAdmitsOneSource(t *testing.T) {
 
 func TestStaleSocketIsReplaced(t *testing.T) {
 	path := sockPath(t)
-	p := startEmbedded(t, path, &fakeReader{}, "g1")
-	p.kill() // listener close removes nothing we rely on; recreate a stale file
-	if _, err := os.Stat(path); err != nil {
-		if f, err := os.Create(path); err == nil {
-			f.Close()
-		}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ln, err := net.Listen("unix", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln.(*net.UnixListener).SetUnlinkOnClose(false) // leave the socket file behind, unanswered
+	_ = ln.Close()
+	if fi, err := os.Lstat(path); err != nil || fi.Mode().Type() != os.ModeSocket {
+		t.Fatalf("setup: %v", err)
 	}
 	startEmbedded(t, path, &fakeReader{}, "g2")
 }
@@ -347,5 +353,21 @@ func TestDeadPollerIsATransportFailure(t *testing.T) {
 	p.kill()
 	if _, err := newClient(p.path, "g1").Execute(context.Background(), fetchJob("g1", repoA, 1)); !errors.Is(err, ErrTransport) {
 		t.Fatalf("want transport failure, got %v", err)
+	}
+}
+
+func TestListenDoesNotRemoveNonSocket(t *testing.T) {
+	path := sockPath(t)
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Listen(path); err == nil {
+		t.Fatal("bound over a regular file")
+	}
+	if b, err := os.ReadFile(path); err != nil || string(b) != "keep" {
+		t.Fatalf("file was removed or changed: %q %v", b, err)
 	}
 }
