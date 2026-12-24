@@ -179,8 +179,20 @@ func (v *Verifier) status(ctx context.Context, in Input, j *journal, jerr error)
 	}
 	c.facts = append(c.facts, "hosts:"+encode(got))
 	// Version evidence: the endpoint, not just liveness.
-	if ep, err := v.c.Probe.Endpoint(ctx); err != nil || !ep.Live || !ep.Ready ||
-		ep.Digest != wantDigest(p.Units[0]) {
+	// The expected digest is the selected release's own executable, which the
+	// controller unit must also be planned to run; unit order is irrelevant.
+	want, derr := fileDigest(filepath.Join(v.release(target), "ao"))
+	ctl, nctl := "", 0
+	for _, u := range p.Units {
+		if u.Kind == switchexec.KindController {
+			ctl, nctl = wantDigest(u), nctl+1
+		}
+	}
+	if derr != nil || nctl != 1 || ctl != want {
+		c.hold(HoldReleaseEvidence, "the controller unit's planned digest does not match the selected release", recoverOperator)
+		want = ""
+	}
+	if ep, err := v.c.Probe.Endpoint(ctx); err != nil || !ep.Live || !ep.Ready || want == "" || ep.Digest != want {
 		c.hold(HoldEndpoint, "endpoint is not live and ready on the expected digest", recoverRollback)
 	}
 	// Store and migration.

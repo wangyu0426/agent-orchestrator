@@ -965,3 +965,48 @@ func TestRollbackRefusedWhenBarrierCannotBePinned(t *testing.T) {
 		t.Fatal("refused rollback changed something")
 	}
 }
+
+func TestEndpointJudgedAgainstControllerNotFirstUnit(t *testing.T) {
+	// Reordered units: the poller comes first and is the only one the endpoint
+	// happens to match. The endpoint reports the poller's digest, not the
+	// selected release's.
+	f := newFx(t)
+	us := f.in.Plan.Units
+	f.in.Plan.Units = []switchexec.Unit{us[1], us[0], us[2]}
+	f.in.Plan.Units[0].ToDigest = sum("poller-bin")
+	f.units.digests["ao-poller.service"] = sum("poller-bin")
+	f.probe.endpoint.Digest = sum("poller-bin")
+	v := f.verifier()
+	st, _ := v.Status(context.Background(), f.in)
+	mustHold(t, st, HoldEndpoint, "")
+	if _, _, err := v.Verify(context.Background(), f.in); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v.Resume(context.Background(), f.in, f.auth(ActionResume, "n")); err == nil || f.bar.clears != 0 {
+		t.Fatalf("resume on mismatched endpoint evidence: %v", err)
+	}
+
+	// Reordered but consistent units: the endpoint on the release digest passes.
+	f = newFx(t)
+	us = f.in.Plan.Units
+	f.in.Plan.Units = []switchexec.Unit{us[2], us[1], us[0]}
+	if st, _ := f.verifier().Status(context.Background(), f.in); !st.Healthy {
+		t.Fatalf("reordered units: %+v", st.Holds)
+	}
+
+	// A controller planned on a digest other than the release's binary holds,
+	// even when the endpoint reports that planned digest.
+	f = newFx(t)
+	f.in.Plan.Units[0].ToDigest = sum("other")
+	f.units.digests["ao-controller.service"] = sum("other")
+	f.probe.endpoint.Digest = sum("other")
+	st, _ = f.verifier().Status(context.Background(), f.in)
+	mustHold(t, st, HoldReleaseEvidence, "")
+	mustHold(t, st, HoldEndpoint, "")
+
+	// No controller unit, or two, cannot be judged.
+	f = newFx(t)
+	f.in.Plan.Units = f.in.Plan.Units[1:]
+	st, _ = f.verifier().Status(context.Background(), f.in)
+	mustHold(t, st, HoldReleaseEvidence, "")
+}
