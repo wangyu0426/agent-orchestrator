@@ -344,12 +344,17 @@ func (v *Verifier) assess(in Input, jerr error, store StoreState, serr error, pe
 		why = append(why, "store integrity is not proven")
 	}
 	d, err := fileDigest(filepath.Join(v.release(p.Selector.FromRelease), "ao"))
-	known := false
+	// The retained release must match exactly one controller unit's planned
+	// previous digest, the same unit status judges the endpoint by.
+	nctl, known := 0, false
 	for _, u := range p.Units {
-		known = known || (err == nil && d == u.FromDigest)
+		if u.Kind == switchexec.KindController {
+			nctl++
+			known = err == nil && d == u.FromDigest
+		}
 	}
-	if !known {
-		why = append(why, "the retained previous release does not match the planned digest")
+	if nctl != 1 || !known {
+		why = append(why, "the retained previous release does not match the planned controller digest")
 	}
 	r, err := v.c.Compat.Reader(p.Selector.FromRelease)
 	if err != nil {

@@ -1010,3 +1010,39 @@ func TestEndpointJudgedAgainstControllerNotFirstUnit(t *testing.T) {
 	st, _ = f.verifier().Status(context.Background(), f.in)
 	mustHold(t, st, HoldReleaseEvidence, "")
 }
+
+func TestRetainedReleaseMustMatchTheControllerUnit(t *testing.T) {
+	// Reordered units where only the poller's FromDigest matches the retained
+	// release: it must not make rollback compatible.
+	f := newFx(t)
+	us := f.in.Plan.Units
+	f.in.Plan.Units = []switchexec.Unit{us[1], us[0], us[2]}
+	f.in.Plan.Units[1].FromDigest = sum("other-controller")
+	f.units.digests["ao-controller.service"] = sum("rogue")
+	v := f.verifier()
+	st, _ := v.Status(context.Background(), f.in)
+	if st.Rollback.Compatible {
+		t.Fatalf("rollback matched a non-controller unit: %+v", st.Rollback)
+	}
+	if _, err := v.Rollback(context.Background(), f.in, f.auth(ActionRollback, "n")); !errors.Is(err, ErrRollbackBlocked) {
+		t.Fatalf("rollback: %v", err)
+	}
+	if f.selected() != "r2" || len(f.units.started) != 0 {
+		t.Fatal("refused rollback changed something")
+	}
+
+	// Reordered units with the controller matching: compatible.
+	f = newFx(t)
+	us = f.in.Plan.Units
+	f.in.Plan.Units = []switchexec.Unit{us[1], us[0], us[2]}
+	if st, _ := f.verifier().Status(context.Background(), f.in); !st.Rollback.Compatible {
+		t.Fatalf("assessment: %+v", st.Rollback)
+	}
+
+	// No controller: not provable.
+	f = newFx(t)
+	f.in.Plan.Units = f.in.Plan.Units[1:]
+	if st, _ := f.verifier().Status(context.Background(), f.in); st.Rollback.Compatible {
+		t.Fatal("no controller must block rollback")
+	}
+}
