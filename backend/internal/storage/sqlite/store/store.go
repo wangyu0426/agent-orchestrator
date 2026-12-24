@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/aoagents/agent-orchestrator/backend/internal/launchclaim"
 	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite/gen"
 	"github.com/aoagents/agent-orchestrator/backend/internal/structuredreview"
 )
@@ -46,6 +47,10 @@ type Store struct {
 	structuredReview structuredreview.Policy
 	// taskClaimsEnabled gates new task ledger claims. Off unless a caller opts in.
 	taskClaimsEnabled *atomic.Bool
+	// launchReceiptVerifier authenticates receiver no-launch receipts. Nil
+	// until trusted wiring configures the receiver key once, which holds every
+	// ambiguous launch claim. It cannot be replaced afterwards.
+	launchReceiptVerifier *atomic.Pointer[launchclaim.HMACVerifier]
 }
 
 // SetStructuredReviewPolicy configures the opt-in structured review-body policy
@@ -208,16 +213,21 @@ func (s *Store) conversationReader(ctx context.Context) *gen.Queries {
 }
 
 // NewStore wraps an opened writer + reader *sql.DB (see Open) as a Store.
-func NewStore(writeDB, readDB *sql.DB) *Store {
-	return &Store{
-		writeDB:              writeDB,
-		readDB:               readDB,
-		qw:                   gen.New(writeDB),
-		qr:                   gen.New(readDB),
-		writeMu:              newContextMutex(),
-		dependencyGraphGates: &dependencyGraphGateRegistry{gates: make(map[string]*sync.RWMutex)},
-		taskClaimsEnabled:    new(atomic.Bool),
+func NewStore(writeDB, readDB *sql.DB, opts ...Option) *Store {
+	s := &Store{
+		writeDB:               writeDB,
+		readDB:                readDB,
+		qw:                    gen.New(writeDB),
+		qr:                    gen.New(readDB),
+		writeMu:               newContextMutex(),
+		dependencyGraphGates:  &dependencyGraphGateRegistry{gates: make(map[string]*sync.RWMutex)},
+		taskClaimsEnabled:     new(atomic.Bool),
+		launchReceiptVerifier: new(atomic.Pointer[launchclaim.HMACVerifier]),
 	}
+	for _, opt := range opts {
+		opt(s)
+	}
+	return s
 }
 
 // Close closes every pool.

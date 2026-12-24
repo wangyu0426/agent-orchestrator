@@ -189,11 +189,34 @@ WHERE id = ? AND state = 'claimed' AND claim_token = ? AND claim_epoch = ?`,
 		} else if n != 1 {
 			return cmdoutbox.ErrNotClaimed
 		}
-		_, err = db.ExecContext(ctx, `
+		if _, err = db.ExecContext(ctx, `
 UPDATE command_intents SET state = 'acknowledged', receipt = ?, acknowledged_at = ?, last_error = ''
-WHERE id = ?`, receipt, time.Now().UTC(), id)
-		return err
+WHERE id = ?`, receipt, time.Now().UTC(), id); err != nil {
+			return err
+		}
+		return advanceIntentWatermark(ctx, db, origin)
 	})
+}
+
+// advanceIntentWatermark moves an origin's applied watermark across intents
+// already settled out of order, for example one cancelled while a predecessor
+// was still unsettled, so they never block the intents behind them.
+func advanceIntentWatermark(ctx context.Context, db gen.DBTX, origin string) error {
+	for {
+		res, err := db.ExecContext(ctx, `
+UPDATE command_intent_watermarks SET applied_seq = applied_seq + 1
+WHERE origin = ? AND EXISTS (
+    SELECT 1 FROM command_intents ci
+    WHERE ci.origin = command_intent_watermarks.origin
+      AND ci.origin_seq = command_intent_watermarks.applied_seq + 1
+      AND ci.state = 'acknowledged')`, origin)
+		if err != nil {
+			return err
+		}
+		if n, err := res.RowsAffected(); err != nil || n == 0 {
+			return err
+		}
+	}
 }
 
 // ReleaseCommandIntent returns a claimed intent to pending after a failed send.

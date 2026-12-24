@@ -161,3 +161,38 @@ func TestCommandIntentMigrationDownRefusesWhileUnsettled(t *testing.T) {
 	}
 	downTo(t, db, prior) // settled: rollback is allowed
 }
+
+func TestLaunchClaimsMigrationShipsClosedAndDownRefusesWhileUncertain(t *testing.T) {
+	const prior = 20261224032808907
+	dir := t.TempDir()
+	db, err := sql.Open("sqlite", databaseURI(dir)+pragmas)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.SetMaxOpenConns(1)
+	t.Cleanup(func() { _ = db.Close() })
+	if err := migrate(db); err != nil {
+		t.Fatal(err)
+	}
+	var open int
+	if err := db.QueryRow(`SELECT open FROM launch_admission_gate WHERE id = 1`).Scan(&open); err != nil || open != 0 {
+		t.Fatalf("gate open = %d, %v; want closed", open, err)
+	}
+	if _, err := db.Exec(`PRAGMA foreign_keys = OFF`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO launch_claims (id, request_key, variant, session_id, attempt_id, intent_id, policy_version, quota_decision, created_at)
+		VALUES ('c', 'k', 'worker', 's', 'a', 'i', 'v', 'admitted', CURRENT_TIMESTAMP)`); err != nil {
+		t.Fatal(err)
+	}
+	gooseMu.Lock()
+	err = goose.DownTo(db, "migrations", prior)
+	gooseMu.Unlock()
+	if err == nil || !strings.Contains(err.Error(), "launch_claims_must_be_settled") {
+		t.Fatalf("down with uncertain claim = %v, want refusal", err)
+	}
+	if _, err := db.Exec(`UPDATE launch_claims SET state='released', release_reason='r', no_launch_receipt='never-sent', settled_at=CURRENT_TIMESTAMP`); err != nil {
+		t.Fatal(err)
+	}
+	downTo(t, db, prior)
+}
