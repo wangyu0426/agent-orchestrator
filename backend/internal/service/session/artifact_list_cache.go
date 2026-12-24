@@ -67,7 +67,9 @@ func (c *listedArtifactCache) get(id domain.SessionID, now time.Time, scan func(
 			}
 		}
 		if len(c.entries) >= listedArtifactMax {
-			clear(c.entries)
+			// Full of fresh entries: keep them (a repeated large list keeps
+			// its hits) and skip admitting this one.
+			return files, nil
 		}
 	}
 	c.entries[id] = listedArtifactEntry{at: now, files: slices.Clone(files)}
