@@ -1,6 +1,7 @@
 package releasedossier
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -232,12 +233,27 @@ func (s Store) Decide(r Record, t Trusted) error {
 			return fmt.Errorf("%w: narrow must drop at least one tuple", ErrScope)
 		}
 	}
-	if err := s.writeDecision(r); err != nil {
-		return err
-	}
 	f, err := s.loadApproved()
 	if err != nil {
 		return err
+	}
+	resume := false
+	if err := s.writeDecision(r); errors.Is(err, ErrExists) {
+		// A previous attempt may have recorded this exact decision and then
+		// failed to apply it. Resume only the identical record.
+		same, serr := s.sameDecision(r)
+		if serr != nil || !same {
+			return ErrExists
+		}
+		resume = true
+	} else if err != nil {
+		return err
+	}
+	if resume && f.Current != nil && f.Current.Dossier == d.Digest {
+		return nil // already applied
+	}
+	if resume && slices.ContainsFunc(f.Previous, func(a Approved) bool { return a.Dossier == d.Digest }) {
+		return ErrExists // applied earlier and since superseded
 	}
 	if f.Current != nil {
 		f.Previous = append(f.Previous, *f.Current)
@@ -296,4 +312,22 @@ func hasDup(s []string) bool {
 		}
 	}
 	return false
+}
+
+func (s Store) sameDecision(r Record) (bool, error) {
+	p, err := s.name("decision", r.DossierID)
+	if err != nil {
+		return false, err
+	}
+	b, err := os.ReadFile(p)
+	if err != nil {
+		return false, err
+	}
+	var got Record
+	if err := json.Unmarshal(b, &got); err != nil {
+		return false, err
+	}
+	want, _ := json.Marshal(r)
+	have, _ := json.Marshal(got)
+	return bytes.Equal(want, have), nil
 }

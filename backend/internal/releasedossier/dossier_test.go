@@ -65,6 +65,7 @@ func fixture(t *testing.T) (Input, Trusted) {
 		Artifacts:     map[string]string{"daemon": "sha-daemon", "host": "sha-host"},
 		RequiredGates: []string{"soak", "crash"},
 		Owners:        []string{"owner"},
+		Exceptions:    map[string]string{"x1": "owner-note-1"},
 	}
 	return in, tr
 }
@@ -117,7 +118,7 @@ func TestBlockers(t *testing.T) {
 		{"missing signature", func(in *Input, _ *Trusted) { in.Artifacts[1].Signature = "" }, "no verified signature"},
 		{"missing artifact", func(in *Input, _ *Trusted) { in.Artifacts = in.Artifacts[:1] }, "missing from the dossier"},
 		{"untrusted artifact", func(_ *Input, tr *Trusted) { delete(tr.Artifacts, "host") }, "not in the trusted set"},
-		{"packet tested other build", func(in *Input, _ *Trusted) { in.Artifacts[0].Digest = "sha-x" }, "tested digest"},
+		{"packet tested other build", func(in *Input, _ *Trusted) { in.Artifacts[0].Digest = "sha-x" }, "artifact set differs"},
 		{"tampered packet", func(in *Input, _ *Trusted) {
 			in.Packet.Verdicts[0].Status = soakqual.Supported
 			in.Packet.Campaign = "x"
@@ -126,7 +127,12 @@ func TestBlockers(t *testing.T) {
 		{"failed gate", func(in *Input, _ *Trusted) { in.Gates[0].Passed = false }, "failed or has no evidence"},
 		{"gate without evidence", func(in *Input, _ *Trusted) { in.Gates[1].Evidence = "" }, "no evidence"},
 		{"missing required gate", func(in *Input, _ *Trusted) { in.Gates = in.Gates[:1] }, "no recorded result"},
-		{"unapproved exception", func(in *Input, _ *Trusted) { in.Exceptions = []Exception{{ID: "x1"}} }, "no human approval"},
+		{"unapproved exception", func(in *Input, _ *Trusted) { in.Exceptions = []Exception{{ID: "x1"}} }, "no trusted human approval"},
+		{"forged exception approval", func(in *Input, _ *Trusted) { in.Exceptions = []Exception{{ID: "x1", ApprovalRef: "forged"}} }, "no trusted human approval"},
+		{"duplicate packet digest hides omitted artifact", func(in *Input, _ *Trusted) {
+			in.Packet.Artifacts = []string{"sha-daemon", "sha-daemon"}
+			in.Packet.Digest = ""
+		}, "artifact set differs"},
 		{"drill missing", func(in *Input, _ *Trusted) { in.Drill = Drill{} }, "drill"},
 		{"drill failed", func(in *Input, _ *Trusted) { in.Drill.Passed = false }, "drill"},
 	}
@@ -177,8 +183,10 @@ func TestAcceptRecordsExactSet(t *testing.T) {
 	if err != nil || cur == nil || cur.Dossier != d.Digest || len(cur.Scope) != 2 {
 		t.Fatalf("%+v %v", cur, err)
 	}
-	if err := s.Decide(rec(d, Accept, d.Scope...), tr); !errors.Is(err, ErrExists) {
-		t.Fatalf("second decision must be refused, got %v", err)
+	other := rec(d, Accept, d.Scope...)
+	other.Attestation = "other"
+	if err := s.Decide(other, tr); !errors.Is(err, ErrExists) {
+		t.Fatalf("a different second decision must be refused, got %v", err)
 	}
 }
 
@@ -351,3 +359,32 @@ func TestBuildRejectsEmpty(t *testing.T) {
 }
 
 func writeFile(p, s string) error { return os.WriteFile(p, []byte(s), 0o600) }
+
+func TestDecideResumesAfterApplyFailure(t *testing.T) {
+	s, d, tr := saved(t, nil)
+	r := rec(d, Accept, d.Scope...)
+	// Break the approved-set path so applying fails after the decision is written.
+	if err := os.Mkdir(s.approvedPath(), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Decide(r, tr); err == nil {
+		t.Fatal("expected apply failure")
+	}
+	if err := os.Remove(s.approvedPath()); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Decide(r, tr); err != nil {
+		t.Fatalf("identical retry must resume: %v", err)
+	}
+	if cur, _ := s.Current(); cur == nil || cur.Dossier != d.Digest {
+		t.Fatalf("%+v", cur)
+	}
+	if err := s.Decide(r, tr); err != nil {
+		t.Fatalf("applied retry is idempotent: %v", err)
+	}
+	other := r
+	other.Attestation = "different"
+	if err := s.Decide(other, tr); !errors.Is(err, ErrExists) {
+		t.Fatalf("a different record must be refused: %v", err)
+	}
+}

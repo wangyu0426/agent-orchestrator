@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/soakqual"
@@ -81,6 +82,10 @@ type Trusted struct {
 	Artifacts map[string]string // unit -> expected digest
 	// RequiredGates must each be present and passed.
 	RequiredGates []string
+	// Exceptions maps exception ID to the approval reference recorded
+	// independently of the candidate. An exception passes only when its
+	// reference matches.
+	Exceptions map[string]string
 	// Owners are the identities allowed to record a decision.
 	Owners []string
 }
@@ -161,18 +166,12 @@ func Reconcile(d Dossier, t Trusted) []string {
 			add("trusted artifact %q is missing from the dossier", u)
 		}
 	}
-	// The packet must have tested exactly the artifacts in the dossier.
-	got := map[string]bool{}
-	for _, a := range d.Artifacts {
-		got[a.Digest] = true
-	}
-	if len(d.Packet.Artifacts) != len(d.Artifacts) {
+	// The packet must have tested exactly the dossier's artifact digests:
+	// unique, equal sets. Duplicates cannot stand in for an omitted artifact.
+	if !slices.Equal(uniqueSorted(d.Packet.Artifacts), uniqueSorted(artifactDigests(d))) ||
+		len(uniqueSorted(d.Packet.Artifacts)) != len(d.Packet.Artifacts) ||
+		len(uniqueSorted(artifactDigests(d))) != len(d.Artifacts) {
 		add("soak packet artifact set differs from the dossier")
-	}
-	for _, p := range d.Packet.Artifacts {
-		if !got[p] {
-			add("soak packet tested digest %q not in the dossier", p)
-		}
 	}
 
 	status := map[string]soakqual.Status{}
@@ -202,8 +201,8 @@ func Reconcile(d Dossier, t Trusted) []string {
 	}
 
 	for _, e := range d.Exceptions {
-		if e.ApprovalRef == "" {
-			add("exception %q has no human approval", e.ID)
+		if e.ApprovalRef == "" || t.Exceptions[e.ID] != e.ApprovalRef {
+			add("exception %q has no trusted human approval", e.ID)
 		}
 	}
 	if !d.Drill.Performed || !d.Drill.Passed || d.Drill.Evidence == "" {
@@ -228,3 +227,8 @@ func digest(d Dossier) string {
 
 // Verify reports whether the dossier still matches its digest.
 func (d Dossier) Verify() bool { return d.Digest != "" && d.Digest == digest(d) }
+
+func uniqueSorted(s []string) []string {
+	out := sorted(s)
+	return slices.Compact(out)
+}
