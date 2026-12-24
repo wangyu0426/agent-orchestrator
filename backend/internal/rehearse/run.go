@@ -80,7 +80,7 @@ func Run(fx Fixture) (Result, error) {
 		w.Swap(Controller, "v2", nil) //nolint:errcheck // replay after swap
 		second := w.Feedback(fx.Active.ID, key)
 		res.FeedbackOnce = res.FeedbackOnce && first && !second && w.FeedbackCount(fx.Active.ID, key) == 1
-		w.Revert(Controller) //nolint:errcheck
+		w.Revert(Controller) //nolint:errcheck // best-effort replay; drift is asserted below
 		if err := w.HumanMerge(fx.Active.Issue, fx.Humans[0]); err != nil {
 			return res, err
 		}
@@ -116,7 +116,7 @@ func Store(dir string, r Result) (string, error) {
 		return "", err
 	}
 	if _, err := f.Write(b); err != nil {
-		f.Close()
+		_ = f.Close()
 		return "", err
 	}
 	return p, f.Close()
