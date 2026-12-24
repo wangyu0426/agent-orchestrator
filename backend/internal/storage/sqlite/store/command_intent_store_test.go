@@ -329,3 +329,27 @@ func TestCommandIntentSyncPolicyIsDurableAcrossCrash(t *testing.T) {
 func nowUTC() time.Time { return time.Now().UTC() }
 
 func itoa(n int64) string { return strconv.FormatInt(n, 10) }
+
+func TestCommandIntentFieldBoundaryTuplesAppendAsDistinctIntents(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	a := intent("a\x00b", "c", "d", "e", "p")
+	b := intent("a", "b", "c", "d\x00e", "p")
+	if a.ID() == b.ID() {
+		t.Fatal("formerly colliding tuples share an ID")
+	}
+	ra, err := s.AppendCommandIntent(ctx, a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rb, err := s.AppendCommandIntent(ctx, b)
+	if err != nil {
+		t.Fatalf("distinct tuple was converged or rejected: %v", err)
+	}
+	if ra.ID == rb.ID || ra.Seq == rb.Seq {
+		t.Fatalf("tuples converged onto one row: %+v %+v", ra, rb)
+	}
+	if rows, _ := s.ListPendingCommandIntents(ctx, 10); len(rows) != 2 {
+		t.Fatalf("pending = %d, want 2", len(rows))
+	}
+}
