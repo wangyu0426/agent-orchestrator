@@ -123,7 +123,7 @@ func (s *Supervisor) Start(release, role, native, scope string) (*Proc, error) {
 	go func() { _ = cmd.Wait(); close(p.done) }()
 	abort := func(err error) (*Proc, error) {
 		_ = syscall.Kill(-p.PID, syscall.SIGKILL)
-		return nil, errors.Join(err, waitGone(func() bool { return !p.Alive() }))
+		return nil, errors.Join(err, waitGone(func() bool { return !p.Alive() && !groupAlive(p.PID) }))
 	}
 	var r ready
 	if err := waitReady(rp, &r); err != nil {
@@ -201,7 +201,7 @@ func killTree(p *Proc, sig syscall.Signal) error {
 	if err := syscall.Kill(-p.PID, sig); err != nil && !errors.Is(err, syscall.ESRCH) {
 		return err
 	}
-	return waitGone(func() bool { return !p.Alive() && !p.ToolAlive() })
+	return waitGone(func() bool { return !p.Alive() && !p.ToolAlive() && !groupAlive(p.PID) })
 }
 
 func waitGone(gone func() bool) error {
@@ -221,4 +221,32 @@ func waitReady(path string, r *ready) error {
 		}
 	}
 	return errors.New("helper never reported ready")
+}
+
+// groupAlive reports whether any non-zombie process still belongs to process
+// group pgid, whether or not the fixture recorded it.
+func groupAlive(pgid int) bool {
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		return true // unknown: do not claim the group is gone
+	}
+	for _, e := range entries {
+		b, err := os.ReadFile("/proc/" + e.Name() + "/stat")
+		if err != nil {
+			continue
+		}
+		i := bytes.LastIndexByte(b, ')')
+		if i < 0 {
+			continue
+		}
+		var state byte
+		var ppid, pg int
+		if _, err := fmt.Sscanf(string(b[i+2:]), "%c %d %d", &state, &ppid, &pg); err != nil {
+			continue
+		}
+		if pg == pgid && state != 'Z' {
+			return true
+		}
+	}
+	return false
 }

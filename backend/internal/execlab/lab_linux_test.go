@@ -260,3 +260,27 @@ func TestUnknownCaseFailsAndCleansUp(t *testing.T) {
 		t.Fatalf("scratch not cleaned: %v", left)
 	}
 }
+
+func TestGroupAliveSeesDescendantsAfterLeaderExit(t *testing.T) {
+	f, err := NewFixture(filepath.Join(t.TempDir(), "lab"), LayoutIsolated)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = f.Close() }()
+	h := f.Sessions[0].Host
+	if !groupAlive(h.PID) {
+		t.Fatal("running group reported dead")
+	}
+	if err := f.Sup.KillProc(h); err != nil { // leader only; tool survives
+		t.Fatal(err)
+	}
+	if !groupAlive(h.PID) {
+		t.Fatal("tool descendant not seen after leader exit")
+	}
+	if err := killTree(h, 9); err != nil {
+		t.Fatal(err)
+	}
+	if groupAlive(h.PID) {
+		t.Fatal("group still alive after killTree")
+	}
+}
