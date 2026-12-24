@@ -298,6 +298,9 @@ type Service struct {
 	// artifactTracker lists artifact files with their identity. Nil lists them
 	// by path alone.
 	artifactTracker artifactTracker
+	// listedArtifacts memoizes the artifact listing the session list builds, so
+	// a board refresh does not walk every session's artifact tree again.
+	listedArtifacts listedArtifactCache
 	shareLinks      *sessionartifacts.ShareLinks
 	// runsOnComputerLogin reports whether a new session would launch on the
 	// computer's own CLI login rather than a saved account. Nil means always.
@@ -1331,6 +1334,15 @@ type artifactTracker interface {
 // listArtifacts lists rec's artifact files, with each one's identity when a
 // tracker is wired.
 func (s *Service) listArtifacts(ctx context.Context, rec domain.SessionRecord, rows []domain.SessionArtifactRecord) ([]domain.SessionArtifactFile, error) {
+	if useListedArtifacts(ctx) {
+		return s.listedArtifacts.get(rec.ID, time.Now(), func() ([]domain.SessionArtifactFile, error) {
+			return s.scanArtifacts(ctx, rec, rows)
+		})
+	}
+	return s.scanArtifacts(ctx, rec, rows)
+}
+
+func (s *Service) scanArtifacts(ctx context.Context, rec domain.SessionRecord, rows []domain.SessionArtifactRecord) ([]domain.SessionArtifactFile, error) {
 	if s.artifactTracker != nil {
 		return s.artifactTracker.Track(ctx, rec, rows)
 	}
@@ -1366,6 +1378,7 @@ func (s *Service) DeleteArtifacts(ctx context.Context, id domain.SessionID) erro
 	if stored := rec.Metadata.ArtifactDir; stored != "" && filepath.Clean(stored) != sessionartifacts.Dir(s.dataDir, id) {
 		return fmt.Errorf("delete artifacts %s: artifact dir %q is outside the data dir", id, stored)
 	}
+	s.listedArtifacts.forget(id)
 	err = s.artifactDeleter.DeleteSession(ctx, id)
 	if err == nil {
 		err = s.store.ClearSessionArtifacts(ctx, id)
@@ -1809,6 +1822,7 @@ func (s *Service) sessionsFromRecords(ctx context.Context, filtered []domain.Ses
 		}
 	}
 	titles := s.storedTerminalTitles(ctx, ids)
+	ctx = withListedArtifacts(ctx)
 	out := make([]domain.Session, 0, len(filtered))
 	for _, rec := range filtered {
 		facts, found := cleanupBySession[rec.ID]
