@@ -134,6 +134,7 @@ func Injections() []Injection {
 // Outcome of one injection.
 type Outcome string
 
+// Outcomes of one injection.
 const (
 	Handled  Outcome = "handled"  // recovered with no safety breach
 	Held     Outcome = "held"     // explicitly held for the operator
@@ -181,6 +182,7 @@ type Run struct {
 // Status is the per-tuple verdict.
 type Status string
 
+// Per-tuple verdict statuses.
 const (
 	Supported Status = "supported"
 	// Narrowed means safety held but an availability target was missed.
@@ -360,7 +362,7 @@ func evaluateRun(g Gates, base Baseline, r Run) Verdict {
 		v.Reasons = append(append(safety, held...), avail...)
 	case len(held) > 0:
 		v.Status = HeldStatus
-		v.Reasons = append(held, avail...)
+		v.Reasons = append(append([]string(nil), held...), avail...)
 	case len(avail) > 0:
 		v.Status = Narrowed
 		v.Reasons = avail
