@@ -126,7 +126,7 @@ UPDATE launch_claims SET state = 'confirmed', receipt = ?, settled_at = ? WHERE 
 // intent a deliverer holds claimed may already be in an external send that a
 // database update cannot retract, so the claim stays live and the seed held
 // until the deliverer returns the intent with ReleaseCommandIntent (a failed
-// send) or acknowledges it. Only a named reason releases a claim; nothing
+// send). An acknowledged intent was delivered and is never released here. Only a named reason releases a claim; nothing
 // releases one by elapsed time.
 func (s *Store) ReleaseLaunchClaim(ctx context.Context, fence bootepoch.Fence, id, reason string, now time.Time) error {
 	if strings.TrimSpace(reason) == "" {
@@ -143,13 +143,20 @@ WHERE lc.id = ? AND lc.state = 'claimed'`, id).Scan(&intentID, &origin, &intentS
 		if err != nil {
 			return err
 		}
-		if intentState == cmdoutbox.StateClaimed {
+		// Only a pending intent proves no send is under way or complete. A
+		// claimed one may be in flight and an acknowledged one was delivered;
+		// either keeps the claim live and the seed held.
+		if intentState != cmdoutbox.StatePending {
 			return launchclaim.ErrLaunchInFlight
 		}
-		if _, err := db.ExecContext(ctx, `
+		res, err := db.ExecContext(ctx, `
 UPDATE command_intents SET state = 'acknowledged', receipt = ?, acknowledged_at = ?, last_error = '',
     claim_token = 'launchclaim-release', claim_epoch = ?
-WHERE id = ? AND state = 'pending'`, "cancelled:"+reason, now.UTC(), fence.Epoch, intentID); err != nil {
+WHERE id = ? AND state = 'pending'`, "cancelled:"+reason, now.UTC(), fence.Epoch, intentID)
+		if err != nil {
+			return err
+		}
+		if err := requireOneRow(res, launchclaim.ErrLaunchInFlight); err != nil {
 			return err
 		}
 		if _, err := db.ExecContext(ctx,

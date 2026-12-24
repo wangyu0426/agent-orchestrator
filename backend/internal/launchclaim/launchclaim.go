@@ -74,9 +74,9 @@ var (
 	ErrConflictingRequest = errors.New("launchclaim: request key already committed with different content")
 	// ErrSessionClaimed means the session seed already holds another live claim.
 	ErrSessionClaimed = errors.New("launchclaim: session already holds a live launch claim")
-	// ErrLaunchInFlight means a deliverer holds the launch intent claimed, so
-	// the send may be under way. The claim stays live until the intent is
-	// returned as a failed send or acknowledged.
+	// ErrLaunchInFlight means the launch intent is not pending: a deliverer
+	// holds it claimed, so the send may be under way, or it was acknowledged
+	// and delivered. The claim stays live and the seed held.
 	ErrLaunchInFlight = errors.New("launchclaim: launch intent is in flight")
 	// ErrNotSettleable means the claim is unknown or already settled.
 	ErrNotSettleable = errors.New("launchclaim: claim is not awaiting settlement")

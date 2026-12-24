@@ -335,3 +335,28 @@ func TestLaunchClaimReconstructionFromInventory(t *testing.T) {
 		t.Fatalf("reconstruction discarded claims: %d", c)
 	}
 }
+
+func TestLaunchClaimReleaseRefusesDeliveredIntent(t *testing.T) {
+	f := newClaimFixture(t, "s1")
+	f.open()
+	ctx := context.Background()
+	c, err := f.commit(f.request("k", "s1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.st.ClaimCommandIntents(ctx, f.fence, "tok", []string{launchclaim.IntentKind}, 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.st.AckCommandIntent(ctx, f.fence, c.IntentID, "tok", "delivered"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.st.ReleaseLaunchClaim(ctx, f.fence, c.ID, "launch failed", ledgerEpoch); !errors.Is(err, launchclaim.ErrLaunchInFlight) {
+		t.Fatalf("release of delivered intent = %v", err)
+	}
+	if _, err := f.commit(f.request("k2", "s1")); !errors.Is(err, launchclaim.ErrSessionClaimed) {
+		t.Fatalf("seed not held after delivery: %v", err)
+	}
+	if got, _, _ := f.st.GetLaunchClaim(ctx, "k"); got.State != launchclaim.StateClaimed {
+		t.Fatalf("claim state = %s", got.State)
+	}
+}
