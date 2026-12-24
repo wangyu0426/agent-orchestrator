@@ -386,6 +386,7 @@ func startSessionWithReviewReceipts(ctx context.Context, cfg config.Config, ghAu
 		Projects: store,
 	})
 	mgr := sessionmanager.New(sessionmanager.Deps{
+		Admission:           store,
 		WorkerQuota:         cfg.WorkerQuota,
 		OrchestratorQuota:   cfg.OrchestratorQuota,
 		Runtime:             runtime,

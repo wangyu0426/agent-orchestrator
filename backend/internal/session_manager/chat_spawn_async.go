@@ -26,7 +26,11 @@ type asyncChatSpawn struct {
 	systemPromptBytes int
 	preparation       *taskPreparation
 	releaseHarness    func()
-	retry             bool
+	// releaseAdmission ends the drain-barrier admission section. The background
+	// start owns it once beginAsyncChatSpawn succeeds, so the launch stays in
+	// the barrier's inventory until provisioning settles. Idempotent.
+	releaseAdmission func()
+	retry            bool
 }
 
 type asyncChatSpawnRun struct {
@@ -93,6 +97,9 @@ func (m *Manager) beginAsyncChatSpawn(ctx context.Context, in asyncChatSpawn) (d
 		defer func() {
 			if in.releaseHarness != nil {
 				in.releaseHarness()
+			}
+			if in.releaseAdmission != nil {
+				in.releaseAdmission()
 			}
 			cancel()
 			m.asyncChatSpawnsMu.Lock()
@@ -426,7 +433,7 @@ func (m *Manager) failAsyncChatSpawn(ctx context.Context, id domain.SessionID, c
 
 // retryFailedChatSpawn reuses the published session and durable turn queue.
 // Queueing the opening brief again would send the user's task twice.
-func (m *Manager) retryFailedChatSpawn(ctx context.Context, rec domain.SessionRecord, releaseHarness func()) (RestoreResult, bool, error) {
+func (m *Manager) retryFailedChatSpawn(ctx context.Context, rec domain.SessionRecord, releaseHarness, releaseAdmission func()) (RestoreResult, bool, error) {
 	if (rec.Kind != domain.KindWorker && rec.Kind != domain.KindOrchestrator) || domain.NormalizeSessionMode(rec.Mode) != domain.SessionModeChat || m.chat == nil {
 		return RestoreResult{}, false, fmt.Errorf("retry start %s: %w", rec.ID, ports.ErrChatUnsupported)
 	}
@@ -541,7 +548,7 @@ func (m *Manager) retryFailedChatSpawn(ctx context.Context, rec domain.SessionRe
 	retried, _, _, err := m.beginAsyncChatSpawn(ctx, asyncChatSpawn{
 		cfg: cfg, project: project, projectKind: projectKind,
 		record: rec, branch: branch, systemPrompt: systemPrompt, systemPromptFile: systemPromptFile,
-		retry: true, releaseHarness: releaseHarness,
+		retry: true, releaseHarness: releaseHarness, releaseAdmission: releaseAdmission,
 	})
 	if err != nil {
 		return RestoreResult{}, false, err

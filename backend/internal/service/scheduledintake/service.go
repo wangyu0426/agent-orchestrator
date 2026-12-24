@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+	"github.com/aoagents/agent-orchestrator/backend/internal/drainbarrier"
 	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/apierr"
 	"github.com/aoagents/agent-orchestrator/backend/internal/observe/trackerintake"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
@@ -48,6 +49,7 @@ type Service struct {
 	clock           func() time.Time
 	assigner        IssueAssigner
 	operatorLogin   string
+	admission       drainbarrier.Guard
 }
 
 // New constructs a scheduled intake service.
@@ -75,6 +77,9 @@ func (s *Service) SetIssueAssigner(assigner IssueAssigner, operatorLogin string)
 	s.assigner = assigner
 	s.operatorLogin = operatorLogin
 }
+
+// SetAdmission holds issue assignment behind the drain barrier.
+func (s *Service) SetAdmission(g drainbarrier.Guard) { s.admission = g }
 
 // Create validates and persists a new one-shot scheduled intake entry.
 func (s *Service) Create(ctx context.Context, projectID domain.ProjectID, req CreateRequest) (domain.TrackerScheduledIntake, error) {

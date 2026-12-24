@@ -174,6 +174,10 @@ func (s *Store) CommitDrainBarrier(ctx context.Context, fence bootepoch.Fence, p
 		return drainbarrier.Barrier{}, err
 	}
 	var out drainbarrier.Barrier
+	// No admission section straddles the commit: earlier ones are inventoried
+	// as in flight, later ones see the barrier.
+	s.admission.mu.Lock()
+	defer s.admission.mu.Unlock()
 	err := s.CommitFenced(ctx, fence, "commit drain barrier", func(db gen.DBTX) error {
 		var active int
 		if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM drain_bridge WHERE id = 1`).Scan(&active); err != nil {
