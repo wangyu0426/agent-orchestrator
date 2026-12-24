@@ -242,3 +242,18 @@ func TestSettleRefusesWhenClaimAlreadySettled(t *testing.T) {
 		t.Fatalf("settlement = %+v", st)
 	}
 }
+
+func TestBeginSettlementRefusesConfirmedClaim(t *testing.T) {
+	f := newClaimFixture(t, "s1")
+	c := f.bareClaim()
+	ctx := context.Background()
+	if err := f.st.ConfirmLaunchClaim(ctx, f.fence, c.ID, "receipt", ledgerEpoch); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.st.BeginLaunchSettlement(ctx, f.fence, c.ID, "orig", ledgerEpoch); !errors.Is(err, launchsettle.ErrNotSettleable) {
+		t.Fatalf("begin err = %v", err)
+	}
+	if _, ok, _ := f.st.GetLaunchSettlement(ctx, c.ID); ok {
+		t.Fatal("settlement opened for a confirmed claim")
+	}
+}

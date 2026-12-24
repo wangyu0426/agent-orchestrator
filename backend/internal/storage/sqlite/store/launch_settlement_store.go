@@ -151,6 +151,15 @@ func (s *Store) BeginLaunchSettlement(ctx context.Context, fence bootepoch.Fence
 		}
 		switch {
 		case !ok:
+			var claim string
+			if err := db.QueryRowContext(ctx, `SELECT state FROM launch_claims WHERE id = ?`, claimID).Scan(&claim); err != nil {
+				return err
+			}
+			if claim != "claimed" {
+				// A confirmed claim has no outcome left to settle, so no
+				// settlement is opened that SettleLaunch could not finish.
+				return launchsettle.ErrNotSettleable
+			}
 			_, err = db.ExecContext(ctx, `
 INSERT INTO launch_settlements (claim_id, state, owner, updated_at) VALUES (?, 'settling', ?, ?)`, claimID, owner, now.UTC())
 			return err
