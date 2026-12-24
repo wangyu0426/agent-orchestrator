@@ -66,6 +66,23 @@ func (s *Store) ListScopes(ctx context.Context) ([]bootepoch.Scope, error) {
 	return out, rows.Err()
 }
 
+// CheckFence implements bootepoch.Store.
+func (s *Store) CheckFence(ctx context.Context, fence bootepoch.Fence) error {
+	if !fence.Valid() {
+		return bootepoch.ErrStaleEpoch
+	}
+	var n int
+	if err := s.readDB.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM boot_epoch_state WHERE id = 1 AND epoch = ? AND incarnation = ?`,
+		fence.Epoch, fence.Incarnation).Scan(&n); err != nil {
+		return fmt.Errorf("check boot epoch: %w", err)
+	}
+	if n != 1 {
+		return bootepoch.ErrStaleEpoch
+	}
+	return nil
+}
+
 // SetScope implements bootepoch.Store, fenced.
 func (s *Store) SetScope(ctx context.Context, fence bootepoch.Fence, name, state, reason string) error {
 	if state != bootepoch.ScopeUnresolved && state != bootepoch.ScopeResolved {

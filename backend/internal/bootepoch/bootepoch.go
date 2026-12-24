@@ -77,6 +77,9 @@ type Store interface {
 	BeginBoot(ctx context.Context, incarnation string, floor int64) (Fence, error)
 	// ListScopes returns every recorded recovery scope.
 	ListScopes(ctx context.Context) ([]Scope, error)
+	// CheckFence returns ErrStaleEpoch unless fence is still the stored epoch
+	// and incarnation.
+	CheckFence(ctx context.Context, fence Fence) error
 	// SetScope records a scope state only while fence is current.
 	SetScope(ctx context.Context, fence Fence, name, state, reason string) error
 }
@@ -118,9 +121,25 @@ func (g *Gate) Load(ctx context.Context) error {
 	return nil
 }
 
-// Admit reports whether action may run on scope. Only a loaded gate under a
-// current fence, with the scope absent or resolved, admits.
-func (g *Gate) Admit(scope string, action Action) error {
+// Admit reports whether action may run on scope. Only a loaded gate whose fence
+// the store still confirms as current, with the scope absent or resolved,
+// admits. The store is consulted on every call, so a superseded process is
+// refused before it acts, not only when it next writes. A failed check holds.
+func (g *Gate) Admit(ctx context.Context, scope string, action Action) error {
+	if err := g.admitLocal(scope, action); err != nil {
+		return err
+	}
+	if err := g.store.CheckFence(ctx, g.fence); err != nil {
+		if errors.Is(err, ErrStaleEpoch) {
+			g.Revoke()
+		}
+		return fmt.Errorf("%s %s: %w", action, scope, err)
+	}
+	// Recheck: a Hold may have landed while the fence read was in flight.
+	return g.admitLocal(scope, action)
+}
+
+func (g *Gate) admitLocal(scope string, action Action) error {
 	g.mu.RLock()
 	defer g.mu.RUnlock()
 	switch {
@@ -159,17 +178,27 @@ func (g *Gate) Recover(ctx context.Context, scope string, fn func(context.Contex
 }
 
 func (g *Gate) set(ctx context.Context, scope, state, reason string) error {
+	next := Scope{Name: scope, State: state, Epoch: g.fence.Epoch, Reason: reason}
+	if state == ScopeUnresolved {
+		// Block locally first, so no Admit can pass between the durable hold and
+		// the in-memory state. If the write fails the scope stays held: unknown
+		// means hold.
+		g.mu.Lock()
+		g.scopes[scope] = next
+		g.mu.Unlock()
+	}
 	if err := g.store.SetScope(ctx, g.fence, scope, state, reason); err != nil {
 		if errors.Is(err, ErrStaleEpoch) {
-			g.mu.Lock()
-			g.fenced = true
-			g.mu.Unlock()
+			g.Revoke()
 		}
 		return err
 	}
-	g.mu.Lock()
-	g.scopes[scope] = Scope{Name: scope, State: state, Epoch: g.fence.Epoch, Reason: reason}
-	g.mu.Unlock()
+	if state == ScopeResolved {
+		// Released only after the durable write, so the window errs toward held.
+		g.mu.Lock()
+		g.scopes[scope] = next
+		g.mu.Unlock()
+	}
 	return nil
 }
 

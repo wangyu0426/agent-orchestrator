@@ -72,7 +72,7 @@ func TestBootEpochPausedOldWriterIsFenced(t *testing.T) {
 	if err := gate.Load(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if err := gate.Admit("p-1", bootepoch.ActionSend); err != nil {
+	if err := gate.Admit(ctx, "p-1", bootepoch.ActionSend); err != nil {
 		t.Fatal(err)
 	}
 	// The old writer pauses; a successor boots; the old writer resumes.
@@ -89,7 +89,7 @@ func TestBootEpochPausedOldWriterIsFenced(t *testing.T) {
 		t.Fatalf("hold = %v", err)
 	}
 	for _, a := range []bootepoch.Action{bootepoch.ActionSend, bootepoch.ActionSpawn, bootepoch.ActionReap} {
-		if err := gate.Admit("p-1", a); !errors.Is(err, bootepoch.ErrStaleEpoch) {
+		if err := gate.Admit(ctx, "p-1", a); !errors.Is(err, bootepoch.ErrStaleEpoch) {
 			t.Fatalf("%s after fencing = %v", a, err)
 		}
 	}
