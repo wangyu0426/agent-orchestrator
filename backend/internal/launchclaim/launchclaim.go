@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -251,9 +252,11 @@ func SignNoLaunch(key []byte, intentID string, attempt int64, receiver string) s
 		_, _ = m.Write(n[:])
 		_, _ = m.Write([]byte(part))
 	}
-	var a [8]byte
-	binary.BigEndian.PutUint64(a[:], uint64(attempt))
-	_, _ = m.Write(a[:])
+	attemptText := strconv.FormatInt(attempt, 10)
+	var n [8]byte
+	binary.BigEndian.PutUint64(n[:], uint64(len(attemptText)))
+	_, _ = m.Write(n[:])
+	_, _ = m.Write([]byte(attemptText))
 	return hex.EncodeToString(m.Sum(nil))
 }
 
