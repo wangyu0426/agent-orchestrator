@@ -1,0 +1,47 @@
+package scmjobs
+
+import "fmt"
+
+// CheckResult validates a result received from an executor the caller does not
+// trust to be correct, such as one across a process boundary. It enforces that
+// the echo matches the job and that only the answer field for the job's
+// operation is populated and well-formed. A provider failure (res.Err set)
+// carries no answer, so nothing else is inspected. It returns the result with
+// stale heads replaced by placeholders, exactly as Embedded does.
+func CheckResult(job Job, res Result) (Result, error) {
+	if res.JobID != job.ID || res.Operation != job.Operation || res.SourceGeneration != job.SourceGeneration {
+		return Result{}, fmt.Errorf("%w: job %q answered as %q/%s/%q", ErrResultMismatch, job.ID, res.JobID, res.Operation, res.SourceGeneration)
+	}
+	if res.Err != nil {
+		return res, nil
+	}
+	if job.Operation != OpFetchPullRequests && len(res.Observations) != 0 {
+		return Result{}, fmt.Errorf("%w: %s carried observations", ErrResultMismatch, job.Operation)
+	}
+	if job.Operation != OpListPRsByRepo && (len(res.PRs) != 0 || res.NextPageToken != "") {
+		return Result{}, fmt.Errorf("%w: %s carried a listing", ErrResultMismatch, job.Operation)
+	}
+	switch job.Operation {
+	case OpFetchPullRequests:
+		obs, err := checkObservations(job, res.Observations)
+		if err != nil {
+			return Result{}, err
+		}
+		res.Observations = obs
+	case OpListPRsByRepo:
+		if len(res.PRs) > effectivePageSize(job) {
+			return Result{}, fmt.Errorf("%w: %d PRs exceed page size %d", ErrResultMismatch, len(res.PRs), effectivePageSize(job))
+		}
+		if res.NextPageToken != "" {
+			// A continuation must make progress: an empty page, or the token
+			// the job already presented, would loop the walk forever.
+			if len(res.PRs) == 0 || res.NextPageToken == job.PageToken {
+				return Result{}, fmt.Errorf("%w: stalled pagination", ErrResultMismatch)
+			}
+			if _, err := decodePageToken(job, res.NextPageToken); err != nil {
+				return Result{}, fmt.Errorf("%w: continuation token: %v", ErrResultMismatch, err)
+			}
+		}
+	}
+	return res, nil
+}

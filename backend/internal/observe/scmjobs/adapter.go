@@ -75,6 +75,7 @@ const maxPages = 1000
 func (a *Adapter) ListPRsByRepo(ctx context.Context, repo ports.SCMRepo, updatedAfter time.Time) ([]ports.SCMPRObservation, error) {
 	var all []ports.SCMPRObservation
 	token := ""
+	seen := map[string]bool{}
 	for page := 0; page < maxPages; page++ {
 		j := a.job(OpListPRsByRepo, repo)
 		j.UpdatedAfter, j.PageToken = updatedAfter, token
@@ -86,6 +87,10 @@ func (a *Adapter) ListPRsByRepo(ctx context.Context, repo ports.SCMRepo, updated
 		if res.NextPageToken == "" {
 			return all, nil
 		}
+		if seen[res.NextPageToken] {
+			return nil, fmt.Errorf("%w: stalled pagination", ErrResultMismatch)
+		}
+		seen[res.NextPageToken] = true
 		token = res.NextPageToken
 	}
 	return nil, fmt.Errorf("%w: listing exceeded %d pages", ErrResultMismatch, maxPages)
