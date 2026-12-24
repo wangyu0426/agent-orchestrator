@@ -75,10 +75,6 @@ func NewPlan(req Request) (*Plan, error) {
 		checkInstalled(&plan.Report, e)
 	}
 
-	allUnits := map[Unit]bool{}
-	for _, d := range defs {
-		allUnits[d.Unit] = true
-	}
 	reasons := map[Unit]map[string]bool{}
 	mark := func(u Unit, why string) {
 		if reasons[u] == nil {

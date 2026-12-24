@@ -258,7 +258,7 @@ type Trusted interface {
 
 // Verify checks a decoded release set against trusted evidence. A set that
 // fails must be discarded; verification changes nothing.
-func Verify(set *ReleaseSet, ev Evidence, inv Inventory, tr Trusted, launcher int) error {
+func Verify(set *ReleaseSet, plan *Plan, ev Evidence, inv Inventory, tr Trusted, launcher int) error {
 	if set == nil || set.Schema != SchemaVersion {
 		return reject(CodeUnsupportedVersion, "release set schema is not %d", SchemaVersion)
 	}
@@ -267,6 +267,9 @@ func Verify(set *ReleaseSet, ev Evidence, inv Inventory, tr Trusted, launcher in
 	}
 	if want, err := set.computeDigest(); err != nil || want != set.Digest {
 		return reject(CodeTampered, "release set digest does not match its content")
+	}
+	if err := checkAgainstPlan(set, plan, inv); err != nil {
+		return err
 	}
 	if set.Evidence != ev {
 		return reject(CodeTampered, "release set evidence differs from trusted evidence")
@@ -291,24 +294,78 @@ func Verify(set *ReleaseSet, ev Evidence, inv Inventory, tr Trusted, launcher in
 			}
 		}
 	}
+	return nil
+}
+
+// checkAgainstPlan binds the set to a plan the caller trusts: the plan must
+// be intact, be the one the set names, and the set must contain exactly the
+// entries it implies, with nothing missing, duplicated or extra.
+func checkAgainstPlan(set *ReleaseSet, plan *Plan, inv Inventory) error {
+	if plan == nil || plan.Schema != SchemaVersion {
+		return reject(CodeUnsupportedVersion, "a trusted plan is required")
+	}
+	if want, err := plan.computeDigest(); err != nil || want != plan.Digest {
+		return reject(CodeTampered, "plan digest does not match its content")
+	}
+	if set.PlanDigest != plan.Digest || set.TargetSHA != plan.TargetSHA {
+		return reject(CodeTampered, "release set is not for the trusted plan")
+	}
+	if plan.Report.Blocked() {
+		return reject(CodeBlocked, "trusted plan has blockers")
+	}
+	if !reflect.DeepEqual(set.Scopes, plan.Scopes) || !reflect.DeepEqual(set.Shims, plan.Shims) {
+		return reject(CodeTampered, "scopes or shims differ from the plan")
+	}
+	installed := map[[2]string]Artifact{}
+	for _, e := range inv.Entries {
+		installed[[2]string{string(e.Unit), e.Platform}] = e
+	}
+	got := map[[2]string]Artifact{}
 	for _, e := range set.Entries {
-		if e.SourceSHA != set.TargetSHA && !reusedInstalled(set, inv, e) {
-			return reject(CodeSubstitutedHead, "%s/%s is from %s, not the selected %s", e.Unit, e.Platform, e.SourceSHA, set.TargetSHA)
+		k := [2]string{string(e.Unit), e.Platform}
+		if _, dup := got[k]; dup {
+			return reject(CodeTampered, "duplicate entry %s/%s", e.Unit, e.Platform)
 		}
+		got[k] = e
+	}
+	for _, u := range plan.Units {
+		for _, p := range plan.Platforms {
+			k := [2]string{string(u.Unit), p}
+			e, have := got[k]
+			delete(got, k)
+			in, wasInstalled := installed[k]
+			switch {
+			case u.Action == ActionRebuild && !have:
+				return reject(CodeTampered, "missing rebuilt entry %s/%s", u.Unit, p)
+			case u.Action == ActionRebuild && e.SourceSHA != plan.TargetSHA:
+				return reject(CodeSubstitutedHead, "%s/%s is from %s, not the selected %s", u.Unit, p, e.SourceSHA, plan.TargetSHA)
+			case u.Action == ActionReuse && have && (!wasInstalled || !reflect.DeepEqual(in, e)):
+				return reject(CodeSubstitutedHead, "%s/%s is not the installed entry the plan reuses", u.Unit, p)
+			case u.Action == ActionReuse && !have && wasInstalled:
+				return reject(CodeTampered, "missing reused entry %s/%s", u.Unit, p)
+			}
+		}
+	}
+	if len(got) > 0 {
+		return reject(CodeTampered, "%d entry(ies) not in the plan", len(got))
+	}
+	seen := map[string]bool{}
+	for _, r := range set.Retained {
+		if !inventoryHas(inv, r) {
+			return reject(CodeTampered, "retained %s/%s is not an installed entry", r.Unit, r.Platform)
+		}
+		if seen[r.Digest] {
+			return reject(CodeTampered, "duplicate retained entry %s", r.Digest)
+		}
+		seen[r.Digest] = true
 	}
 	return nil
 }
 
-// reusedInstalled allows an entry from another revision only when its unit is
-// recorded as reused and the entry is byte-for-byte the installed one. A newer
-// attested build cannot be smuggled in as "reused".
-func reusedInstalled(set *ReleaseSet, inv Inventory, e Artifact) bool {
-	if !containsUnit(set.Reused, e.Unit) {
-		return false
-	}
-	for _, in := range inv.Entries {
-		if in.Unit == e.Unit && in.Platform == e.Platform {
-			return reflect.DeepEqual(in, e)
+func inventoryHas(inv Inventory, a Artifact) bool {
+	for _, e := range inv.Entries {
+		if reflect.DeepEqual(e, a) {
+			return true
 		}
 	}
 	return false

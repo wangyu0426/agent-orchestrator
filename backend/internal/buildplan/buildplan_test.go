@@ -269,7 +269,7 @@ func trustFor(entries ...[]Artifact) fakeTrust {
 }
 
 // sealGateway seals a set where only the gateway is rebuilt.
-func sealGateway(t *testing.T) (*ReleaseSet, Inventory, fakeTrust, []Artifact) {
+func sealGateway(t *testing.T) (*ReleaseSet, *Plan, Inventory, fakeTrust, []Artifact) {
 	t.Helper()
 	r := request(edited(map[string]string{"operator-gateway/gateway.py": "print(2)\n"}))
 	p, err := NewPlan(r)
@@ -281,11 +281,11 @@ func sealGateway(t *testing.T) (*ReleaseSet, Inventory, fakeTrust, []Artifact) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return set, r.Inventory, trustFor(builds, r.Inventory.Entries), builds
+	return set, p, r.Inventory, trustFor(builds, r.Inventory.Entries), builds
 }
 
 func TestSealVerifyRoundTrip(t *testing.T) {
-	set, inv, trust, _ := sealGateway(t)
+	set, plan, inv, trust, _ := sealGateway(t)
 	if len(set.Entries) != 6 || !set.RollbackAllowed || set.Digest == "" {
 		t.Fatalf("set %+v", set)
 	}
@@ -303,7 +303,7 @@ func TestSealVerifyRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := Verify(dec, evidence(targetSHA), inv, trust, 1); err != nil {
+	if err := Verify(dec, plan, evidence(targetSHA), inv, trust, 1); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -341,6 +341,31 @@ func TestVerifyRejections(t *testing.T) {
 			}
 			s.Digest, _ = s.computeDigest()
 		}, CodeSubstitutedHead},
+		"omitted artifact": {func(s *ReleaseSet, _ *Inventory, _ fakeTrust) {
+			s.Entries = s.Entries[1:]
+			s.Digest, _ = s.computeDigest()
+		}, CodeTampered},
+		"duplicated artifact": {func(s *ReleaseSet, _ *Inventory, _ fakeTrust) {
+			s.Entries = append(s.Entries, s.Entries[0])
+			s.Digest, _ = s.computeDigest()
+		}, CodeTampered},
+		"rebuilt unit swapped for old installed artifact": {func(s *ReleaseSet, i *Inventory, _ fakeTrust) {
+			for k := range s.Entries {
+				if s.Entries[k].Unit == UnitGateway {
+					s.Entries[k] = i.Entries[4]
+				}
+			}
+			s.Reused = append(s.Reused, UnitGateway)
+			s.Digest, _ = s.computeDigest()
+		}, CodeSubstitutedHead},
+		"set for another plan": {func(s *ReleaseSet, _ *Inventory, _ fakeTrust) {
+			s.PlanDigest = dg("other")
+			s.Digest, _ = s.computeDigest()
+		}, CodeTampered},
+		"retained not installed": {func(s *ReleaseSet, _ *Inventory, _ fakeTrust) {
+			s.Retained = append(s.Retained, art(UnitHost, oldSHA, "ghost"))
+			s.Digest, _ = s.computeDigest()
+		}, CodeTampered},
 		"missing provenance": {func(s *ReleaseSet, _ *Inventory, _ fakeTrust) {
 			for i := range s.Entries {
 				if s.Entries[i].Unit == UnitGateway {
@@ -353,18 +378,22 @@ func TestVerifyRejections(t *testing.T) {
 			delete(tr, [3]string{"gateway", "linux-x64", targetSHA})
 		}, CodeMissingProvenance},
 		"unsupported launcher": {func(s *ReleaseSet, _ *Inventory, _ fakeTrust) {
-			s.Entries[0].MinLauncher = 9
+			for k := range s.Entries {
+				if s.Entries[k].Unit == UnitGateway {
+					s.Entries[k].MinLauncher = 9
+				}
+			}
 			s.Digest, _ = s.computeDigest()
 		}, CodeUnsupportedVersion},
 		"unsupported schema": {func(s *ReleaseSet, _ *Inventory, _ fakeTrust) { s.Schema = 2 }, CodeUnsupportedVersion},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			set, inv, trust, _ := sealGateway(t)
+			set, plan, inv, trust, _ := sealGateway(t)
 			raw, _ := Encode(set)
 			cp, _ := Decode(raw)
 			tc.mut(cp, &inv, trust)
-			if err := Verify(cp, evidence(targetSHA), inv, trust, 1); !isCode(err, tc.want) {
+			if err := Verify(cp, plan, evidence(targetSHA), inv, trust, 1); !isCode(err, tc.want) {
 				t.Fatalf("got %v, want %s", err, tc.want)
 			}
 		})
@@ -378,8 +407,8 @@ func TestVerifyRejections(t *testing.T) {
 		}
 	})
 	t.Run("evidence for another head", func(t *testing.T) {
-		set, inv, trust, _ := sealGateway(t)
-		if err := Verify(set, evidence(newerSHA), inv, trust, 1); !isCode(err, CodeSubstitutedHead) {
+		set, plan, inv, trust, _ := sealGateway(t)
+		if err := Verify(set, plan, evidence(newerSHA), inv, trust, 1); !isCode(err, CodeSubstitutedHead) {
 			t.Fatal(err)
 		}
 	})
