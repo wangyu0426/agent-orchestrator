@@ -129,3 +129,35 @@ func TestBootEpochMigrationDownRefusesOnceInitialized(t *testing.T) {
 		t.Fatalf("version recorded = %d, %v", n, err)
 	}
 }
+
+func TestCommandIntentMigrationDownRefusesWhileUnsettled(t *testing.T) {
+	const prior = 20261224010000000
+	dir := t.TempDir()
+	db, err := sql.Open("sqlite", databaseURI(dir)+pragmas)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.SetMaxOpenConns(1)
+	t.Cleanup(func() { _ = db.Close() })
+	if err := migrate(db); err != nil {
+		t.Fatal(err)
+	}
+	downTo(t, db, prior)
+	if err := migrate(db); err != nil {
+		t.Fatalf("reapply: %v", err)
+	}
+	digest := strings.Repeat("a", 64)
+	if _, err := db.Exec(`INSERT INTO command_intents (id, origin, origin_seq, effect_kind, target, payload_digest, created_at) VALUES ('i', 'o', 1, 'launch', 't', ?, CURRENT_TIMESTAMP)`, digest); err != nil {
+		t.Fatal(err)
+	}
+	gooseMu.Lock()
+	err = goose.DownTo(db, "migrations", prior)
+	gooseMu.Unlock()
+	if err == nil || !strings.Contains(err.Error(), "command_intents_must_be_settled") {
+		t.Fatalf("down with unsettled intent = %v, want refusal", err)
+	}
+	if _, err := db.Exec(`UPDATE command_intents SET state='acknowledged', claim_token='t', receipt='r', acknowledged_at=CURRENT_TIMESTAMP`); err != nil {
+		t.Fatal(err)
+	}
+	downTo(t, db, prior) // settled: rollback is allowed
+}

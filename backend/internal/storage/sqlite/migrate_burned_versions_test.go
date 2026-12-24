@@ -307,6 +307,7 @@ var shippedMigrations = map[int64]string{
 	20261216041436898: "20261216041436898_review_evidence_capture_state.sql",
 	20261223222638342: "20261223222638342_task_ledger.sql",
 	20261224010000000: "20261224010000000_boot_epoch.sql",
+	20261224022644946: "20261224022644946_command_intent_outbox.sql",
 }
 
 // burnedVersion reports version numbers that must never be (re)used: they

@@ -307,6 +307,32 @@ type CodexEfficiencyWatermark struct {
 	StateJson string
 }
 
+type CommandIntent struct {
+	Seq            int64
+	ID             string
+	Origin         string
+	OriginSeq      int64
+	EffectKind     string
+	Target         string
+	Revision       string
+	PayloadRef     string
+	PayloadDigest  string
+	State          string
+	ClaimToken     string
+	ClaimEpoch     int64
+	Attempts       int64
+	Receipt        string
+	LastError      string
+	CreatedAt      time.Time
+	ClaimedAt      sql.NullTime
+	AcknowledgedAt sql.NullTime
+}
+
+type CommandIntentWatermark struct {
+	Origin     string
+	AppliedSeq int64
+}
+
 type Conversation struct {
 	ID                         string
 	Scope                      domain.ConversationScope
