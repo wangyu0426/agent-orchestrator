@@ -1,6 +1,11 @@
 package scmjobs
 
-import "fmt"
+import (
+	"fmt"
+	"reflect"
+
+	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
+)
 
 // CheckResult validates a result received from an executor the caller does not
 // trust to be correct, such as one across a process boundary. It enforces that
@@ -13,13 +18,12 @@ func CheckResult(job Job, res Result) (Result, error) {
 		return Result{}, fmt.Errorf("%w: job %q answered as %q/%s/%q", ErrResultMismatch, job.ID, res.JobID, res.Operation, res.SourceGeneration)
 	}
 	if res.Err != nil {
-		return res, nil //nolint:nilerr // res.Err is a provider outcome carried in the envelope, not a rejection
+		// A provider failure carries no answer: whatever the peer attached is
+		// untrusted and dropped.
+		return Result{JobID: res.JobID, Operation: res.Operation, SourceGeneration: res.SourceGeneration, Err: res.Err}, nil //nolint:nilerr // res.Err is a provider outcome carried in the envelope, not a rejection
 	}
-	if job.Operation != OpFetchPullRequests && len(res.Observations) != 0 {
-		return Result{}, fmt.Errorf("%w: %s carried observations", ErrResultMismatch, job.Operation)
-	}
-	if job.Operation != OpListPRsByRepo && (len(res.PRs) != 0 || res.NextPageToken != "") {
-		return Result{}, fmt.Errorf("%w: %s carried a listing", ErrResultMismatch, job.Operation)
+	if foreign := foreignAnswer(job.Operation, res); foreign != "" {
+		return Result{}, fmt.Errorf("%w: %s carried %s", ErrResultMismatch, job.Operation, foreign)
 	}
 	switch job.Operation {
 	case OpFetchPullRequests:
@@ -44,4 +48,22 @@ func CheckResult(job Job, res Result) (Result, error) {
 		}
 	}
 	return res, nil
+}
+
+// foreignAnswer names an answer field set on res that does not belong to op.
+func foreignAnswer(op Operation, res Result) string {
+	guard := op == OpRepoPRListGuard || op == OpCommitChecksGuard
+	switch {
+	case !guard && res.Guard != (ports.SCMGuardResult{}):
+		return "a guard answer"
+	case op != OpFetchReviewThreads && !reflect.ValueOf(res.Review).IsZero():
+		return "a review answer"
+	case op != OpFetchFailedCheckLogTail && res.LogTail != "":
+		return "a log tail"
+	case op != OpFetchPullRequests && len(res.Observations) != 0:
+		return "observations"
+	case op != OpListPRsByRepo && (len(res.PRs) != 0 || res.NextPageToken != ""):
+		return "a listing"
+	}
+	return ""
 }
