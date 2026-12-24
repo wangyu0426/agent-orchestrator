@@ -195,6 +195,7 @@ const (
 	ReasonCheckoutUnknown  = "checkout state is unknown"
 	ReasonHostUnknown      = "host state is unknown"
 	ReasonHostGone         = "journaled host is not present"
+	ReasonLaunchID         = "journaled host belongs to a different launch"
 	ReasonHostIdentity     = "host is not the journaled birth"
 	ReasonStartupFailed    = "async startup failed"
 	ReasonFingerprint      = "provider or model configuration changed"
@@ -408,6 +409,9 @@ func checkCheckout(git map[string]string, done map[Step]map[string]string, c Che
 // checkHost verifies a journaled host start against the live host.
 func checkHost(req Request, done map[Step]map[string]string, h Host) (Verdict, bool) {
 	hs := done[StepHostStarted]
+	if hs[FactLaunchID] != req.LaunchID {
+		return freeze(ReasonLaunchID), true
+	}
 	if hs[FactFingerprint] != req.Fingerprint {
 		return hold(ReasonFingerprint), true
 	}

@@ -269,3 +269,11 @@ func TestJournaledSessionCommitContradictedByAbsentSession(t *testing.T) {
 		t.Fatalf("verdict = %+v", v)
 	}
 }
+
+func TestJournaledHostOfAnotherLaunchFreezes(t *testing.T) {
+	r := req
+	r.LaunchID = "L2"
+	if v := Decide(r, journal(StepRunOutcome), goodObs()); v.Action != Freeze || v.Reason != ReasonLaunchID {
+		t.Fatalf("verdict = %+v", v)
+	}
+}
