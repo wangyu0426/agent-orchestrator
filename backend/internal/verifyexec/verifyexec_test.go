@@ -87,6 +87,7 @@ func (p *fakeProbe) Telemetry(context.Context) ([]execevents.Readiness, []execev
 func (p *fakeProbe) Pending(context.Context) ([]PendingCommand, error) { return p.pending, p.err() }
 
 type fakeBarriers struct {
+	pins   int
 	mu     sync.Mutex
 	b      drainbarrier.Barrier
 	clears int
@@ -98,9 +99,21 @@ func (f *fakeBarriers) Barrier(string) (drainbarrier.Barrier, error) {
 	defer f.mu.Unlock()
 	return f.b, nil
 }
+func (f *fakeBarriers) Pin(_ context.Context, id string, epoch int64) (func(), error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.b.PlanID != id || f.b.Epoch != epoch || f.b.State != drainbarrier.StateQuiescent {
+		return nil, drainbarrier.ErrNotQuiescent
+	}
+	f.pins++
+	return func() { f.mu.Lock(); f.pins--; f.mu.Unlock() }, nil
+}
 func (f *fakeBarriers) CompareAndClear(_ context.Context, id string, epoch int64) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.pins > 0 {
+		return drainbarrier.ErrHeld
+	}
 	if f.fail != nil {
 		return f.fail
 	}
@@ -910,5 +923,45 @@ func TestRollbackRequiresQuiescentBarrier(t *testing.T) {
 		if _, err := v.Resume(context.Background(), f.in, f.auth(ActionResume, "r")); err == nil || f.bar.clears != 0 {
 			t.Fatalf("%s: resume must be refused", name)
 		}
+	}
+}
+
+func TestBarrierCannotBeClearedDuringRollback(t *testing.T) {
+	f := newFx(t)
+	f.units.digests["ao-controller.service"] = sum("rogue")
+	var raced []error
+	f.hook = func(p string) error {
+		// Another actor tries to release admission at every point of the window
+		// between the barrier check and the unit stops.
+		if p == "before:rollback_begin" || p == "after:rollback_begin" || p == "stopped" {
+			raced = append(raced, f.bar.CompareAndClear(context.Background(), "drain-1", 7))
+		}
+		return nil
+	}
+	if _, err := f.verifier().Rollback(context.Background(), f.in, f.auth(ActionRollback, "n")); err != nil {
+		t.Fatal(err)
+	}
+	if len(raced) != 3 {
+		t.Fatalf("race points hit: %d", len(raced))
+	}
+	for _, err := range raced {
+		if !errors.Is(err, drainbarrier.ErrHeld) {
+			t.Fatalf("concurrent clear must be refused while rollback runs: %v", err)
+		}
+	}
+	if f.bar.clears != 0 || f.bar.b.State != drainbarrier.StateQuiescent || f.bar.pins != 0 {
+		t.Fatalf("barrier %+v clears=%d pins=%d", f.bar.b, f.bar.clears, f.bar.pins)
+	}
+}
+
+func TestRollbackRefusedWhenBarrierCannotBePinned(t *testing.T) {
+	f := newFx(t)
+	f.units.digests["ao-controller.service"] = sum("rogue")
+	f.bar.b.State = drainbarrier.StateCleared
+	if _, err := f.verifier().Rollback(context.Background(), f.in, f.auth(ActionRollback, "n")); !errors.Is(err, ErrRollbackBlocked) {
+		t.Fatalf("rollback: %v", err)
+	}
+	if f.selected() != "r2" || len(f.units.started) != 0 {
+		t.Fatal("refused rollback changed something")
 	}
 }

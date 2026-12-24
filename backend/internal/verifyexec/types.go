@@ -112,6 +112,11 @@ type Probe interface {
 // Barriers reads and compare-and-clears the plan's drain barrier.
 type Barriers interface {
 	Barrier(planID string) (drainbarrier.Barrier, error)
+	// Pin holds the barrier at epoch against any clear or cancel, by any actor,
+	// until the returned release is called. It fails unless the barrier is still
+	// this plan's quiescent one. A real implementation is a store transaction or
+	// lease; a process crash must drop it (the barrier then simply stays held).
+	Pin(ctx context.Context, planID string, epoch int64) (release func(), err error)
 	// CompareAndClear clears the barrier only if it is still the one named by
 	// planID at epoch and was verified quiescent. Clearing twice converges.
 	CompareAndClear(ctx context.Context, planID string, epoch int64) error

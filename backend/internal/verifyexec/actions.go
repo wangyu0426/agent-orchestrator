@@ -42,6 +42,13 @@ func (v *Verifier) Rollback(ctx context.Context, in Input, a Authorization) (Sta
 	if j.usedNonce(string(ActionRollback), a.Nonce) {
 		return Status{}, ErrNonceUsed
 	}
+	// Pin the barrier before judging it, so no other actor can release admission
+	// between this check and the unit stops. It is held until rollback ends.
+	unpin, err := v.c.Barriers.Pin(ctx, p.Barrier.PlanID, p.Barrier.Epoch)
+	if err != nil {
+		return Status{}, fmt.Errorf("%w: barrier cannot be pinned: %w", ErrRollbackBlocked, err)
+	}
+	defer unpin()
 	st := v.status(ctx, in, j, nil)
 	if st.Phase != phaseSwitched {
 		return st, fmt.Errorf("%w: phase is %s", ErrRollbackUsed, st.Phase)
