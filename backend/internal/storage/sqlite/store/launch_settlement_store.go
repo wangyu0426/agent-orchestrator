@@ -47,12 +47,13 @@ func readSettlement(ctx context.Context, db gen.DBTX, claimID string) (LaunchSet
 	return s, err == nil, err
 }
 
-// RecordLaunchStep journals one launch boundary against its claim. A step needs
-// its predecessor, a retry with identical facts converges, and different facts
+// RecordLaunchStep journals one launch boundary against its claim for the
+// settlement owner, who must hold an open settlement (BeginLaunchSettlement); a
+// competing owner cannot advance the journal. A step needs its predecessor, a retry with identical facts converges, and different facts
 // for a journaled step are refused. A frozen or settled launch accepts nothing.
 // Journaling never starts, repairs or removes anything.
-func (s *Store) RecordLaunchStep(ctx context.Context, fence bootepoch.Fence, claimID string, e launchsettle.Entry, now time.Time) error {
-	if strings.TrimSpace(claimID) == "" {
+func (s *Store) RecordLaunchStep(ctx context.Context, fence bootepoch.Fence, claimID, owner string, e launchsettle.Entry, now time.Time) error {
+	if strings.TrimSpace(claimID) == "" || strings.TrimSpace(owner) == "" {
 		return launchsettle.ErrInvalidEntry
 	}
 	if err := e.Validate(); err != nil {
@@ -66,13 +67,20 @@ func (s *Store) RecordLaunchStep(ctx context.Context, fence bootepoch.Fence, cla
 		if err := requireLiveClaim(ctx, db, claimID); err != nil {
 			return err
 		}
-		if st, ok, err := readSettlement(ctx, db, claimID); err != nil {
+		st, ok, err := readSettlement(ctx, db, claimID)
+		if err != nil {
 			return err
-		} else if ok && st.State != LaunchSettling {
+		}
+		switch {
+		case !ok:
+			return launchsettle.ErrNotSettleable
+		case st.State != LaunchSettling:
 			return launchsettle.ErrSettlementClosed
+		case st.Owner != owner:
+			return launchsettle.ErrCompetingRestore
 		}
 		var have string
-		err := db.QueryRowContext(ctx, `SELECT facts_digest FROM launch_journal WHERE claim_id = ? AND step = ?`,
+		err = db.QueryRowContext(ctx, `SELECT facts_digest FROM launch_journal WHERE claim_id = ? AND step = ?`,
 			claimID, string(e.Step)).Scan(&have)
 		switch {
 		case err == nil:
@@ -226,9 +234,13 @@ func (s *Store) SettleLaunch(ctx context.Context, fence bootepoch.Fence, claimID
 		if m[launchsettle.FactOutcome] != "ok" {
 			return launchsettle.ErrNotSettleable
 		}
-		if _, err := db.ExecContext(ctx, `
+		res, err := db.ExecContext(ctx, `
 UPDATE launch_claims SET state = 'confirmed', receipt = ?, settled_at = ? WHERE id = ? AND state = 'claimed'`,
-			"journal:"+outcome, now.UTC(), claimID); err != nil {
+			"journal:"+outcome, now.UTC(), claimID)
+		if err != nil {
+			return err
+		}
+		if err := requireOneRow(res, launchsettle.ErrNotSettleable); err != nil {
 			return err
 		}
 		_, err = db.ExecContext(ctx, `

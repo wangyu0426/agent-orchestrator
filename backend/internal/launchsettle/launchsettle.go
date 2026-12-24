@@ -205,6 +205,7 @@ const (
 	ReasonAllBoundaries    = "all boundaries journaled"
 	ReasonNothingStarted   = "no boundary journaled"
 	ReasonSessionNotCommit = "session commit is unknown"
+	ReasonSessionAbsent    = "journaled session commit is absent"
 )
 
 // Verdict is the outcome of Decide.
@@ -324,8 +325,11 @@ func Decide(req Request, journal []Entry, obs Observation) Verdict {
 		if sess[FactSessionID] != req.SessionID {
 			return freeze(ReasonSessionMismatch)
 		}
-		if obs.SessionCommitted == Unknown {
+		switch obs.SessionCommitted {
+		case Unknown:
 			return hold(ReasonSessionNotCommit)
+		case No:
+			return freeze(ReasonSessionAbsent)
 		}
 	}
 	if out, ok := done[StepRunOutcome]; ok && out[FactOutcome] != "ok" {

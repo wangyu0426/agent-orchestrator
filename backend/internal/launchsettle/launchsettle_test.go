@@ -257,3 +257,15 @@ func TestClassifyLegacy(t *testing.T) {
 		}
 	}
 }
+
+func TestJournaledSessionCommitContradictedByAbsentSession(t *testing.T) {
+	o := goodObs()
+	o.SessionCommitted = No
+	if v := Decide(req, journal(StepSessionCommitted), o); v.Action != Freeze || v.Reason != ReasonSessionAbsent {
+		t.Fatalf("verdict = %+v", v)
+	}
+	o.SessionCommitted = Unknown
+	if v := Decide(req, journal(StepRunOutcome), o); v.Action != Hold {
+		t.Fatalf("verdict = %+v", v)
+	}
+}

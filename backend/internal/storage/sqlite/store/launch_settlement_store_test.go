@@ -24,7 +24,7 @@ func settleEntry(s launchsettle.Step) launchsettle.Entry {
 	return launchsettle.Entry{Step: s, Facts: facts}
 }
 
-func (f *claimFixture) liveClaim() launchclaim.Claim {
+func (f *claimFixture) bareClaim() launchclaim.Claim {
 	f.t.Helper()
 	f.open()
 	c, err := f.commit(f.request("k", "s1"))
@@ -34,8 +34,18 @@ func (f *claimFixture) liveClaim() launchclaim.Claim {
 	return c
 }
 
+// liveClaim commits a claim whose settlement is held by owner "orig".
+func (f *claimFixture) liveClaim() launchclaim.Claim {
+	f.t.Helper()
+	c := f.bareClaim()
+	if err := f.st.BeginLaunchSettlement(context.Background(), f.fence, c.ID, "orig", ledgerEpoch); err != nil {
+		f.t.Fatal(err)
+	}
+	return c
+}
+
 func (f *claimFixture) record(id string, s launchsettle.Step) error {
-	return f.st.RecordLaunchStep(context.Background(), f.fence, id, settleEntry(s), ledgerEpoch)
+	return f.st.RecordLaunchStep(context.Background(), f.fence, id, "orig", settleEntry(s), ledgerEpoch)
 }
 
 func TestLaunchJournalIsOrderedIdempotentAndConflictChecked(t *testing.T) {
@@ -54,7 +64,7 @@ func TestLaunchJournalIsOrderedIdempotentAndConflictChecked(t *testing.T) {
 	}
 	other := settleEntry(launchsettle.StepGitPrepared)
 	other.Facts[launchsettle.FactCheckoutID] = "birth2"
-	if err := f.st.RecordLaunchStep(context.Background(), f.fence, c.ID, other, ledgerEpoch); !errors.Is(err, launchsettle.ErrStepConflict) {
+	if err := f.st.RecordLaunchStep(context.Background(), f.fence, c.ID, "orig", other, ledgerEpoch); !errors.Is(err, launchsettle.ErrStepConflict) {
 		t.Fatalf("conflict err = %v", err)
 	}
 	j, err := f.st.LaunchJournal(context.Background(), c.ID)
@@ -74,7 +84,7 @@ func TestLaunchJournalIsOrderedIdempotentAndConflictChecked(t *testing.T) {
 
 func TestCompetingExplicitRestoreHasOneWinner(t *testing.T) {
 	f := newClaimFixture(t, "s1")
-	c := f.liveClaim()
+	c := f.bareClaim()
 	var wg sync.WaitGroup
 	errs := make([]error, 6)
 	for i := range errs {
@@ -192,5 +202,43 @@ func TestFreezeSurvivesAfterSettledIsRefused(t *testing.T) {
 	}
 	if err := f.st.FreezeLaunch(ctx, f.fence, c.ID, "", ledgerEpoch); !errors.Is(err, launchsettle.ErrInvalidEntry) {
 		t.Fatalf("empty reason err = %v", err)
+	}
+}
+
+func TestOnlySettlementOwnerAdvancesJournal(t *testing.T) {
+	f := newClaimFixture(t, "s1")
+	c := f.bareClaim()
+	ctx := context.Background()
+	if err := f.st.RecordLaunchStep(ctx, f.fence, c.ID, "orig", settleEntry(launchsettle.StepGitPrepared), ledgerEpoch); !errors.Is(err, launchsettle.ErrNotSettleable) {
+		t.Fatalf("no settlement err = %v", err)
+	}
+	if err := f.st.BeginLaunchSettlement(ctx, f.fence, c.ID, "orig", ledgerEpoch); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.st.RecordLaunchStep(ctx, f.fence, c.ID, "intruder", settleEntry(launchsettle.StepGitPrepared), ledgerEpoch); !errors.Is(err, launchsettle.ErrCompetingRestore) {
+		t.Fatalf("intruder err = %v", err)
+	}
+	if j, _ := f.st.LaunchJournal(ctx, c.ID); len(j) != 0 {
+		t.Fatalf("intruder journaled %d steps", len(j))
+	}
+}
+
+func TestSettleRefusesWhenClaimAlreadySettled(t *testing.T) {
+	f := newClaimFixture(t, "s1")
+	c := f.liveClaim()
+	ctx := context.Background()
+	for _, s := range launchsettle.Order {
+		if err := f.record(c.ID, s); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := f.st.ConfirmLaunchClaim(ctx, f.fence, c.ID, "other-receipt", ledgerEpoch); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.st.SettleLaunch(ctx, f.fence, c.ID, "orig", ledgerEpoch); !errors.Is(err, launchsettle.ErrNotSettleable) {
+		t.Fatalf("settle err = %v", err)
+	}
+	if st, _, _ := f.st.GetLaunchSettlement(ctx, c.ID); st.State != "settling" {
+		t.Fatalf("settlement = %+v", st)
 	}
 }
