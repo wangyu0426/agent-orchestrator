@@ -426,6 +426,22 @@ func TestRecoverFlagsReleasedBarrierButLeavesIt(t *testing.T) {
 	if err != nil || rep.Consistent || rep.AdmissionHeld {
 		t.Fatalf("%+v %v", rep, err)
 	}
+	j, err := openJournal(e.journalPath(f.plan.ID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	last := j.recs[len(j.recs)-1]
+	if last.Event != EvRecovered || last.Fields["admission"] != "released" {
+		t.Fatalf("recovery record %+v", last)
+	}
+}
+
+func TestRecoverEmptyJournalFromCrashBeforeBegun(t *testing.T) {
+	f, e := crashAt(t, "before:begun")
+	if _, err := e.Recover(context.Background(), f.plan); !errors.Is(err, ErrMismatch) {
+		t.Fatalf("empty journal: %v", err)
+	}
+	f.untouched()
 }
 
 func TestPostActivationFailureIsTerminalAndHeld(t *testing.T) {

@@ -414,6 +414,9 @@ func (e *Executor) Recover(ctx context.Context, p Plan) (Report, error) {
 	if err != nil {
 		return Report{}, err
 	}
+	if len(j.recs) == 0 {
+		return Report{}, fmt.Errorf("%w: journal has no records; the plan never began", ErrMismatch)
+	}
 	begun, ok := j.first(EvBegun)
 	if !ok || begun.Fields["plan"] != p.Digest() {
 		return Report{}, fmt.Errorf("%w: journal is not for this plan", ErrMismatch)
@@ -457,11 +460,19 @@ func (e *Executor) Recover(ctx context.Context, p Plan) (Report, error) {
 		rep.Findings = append(rep.Findings, "barrier is no longer held")
 	}
 	rep.Consistent = len(rep.Findings) == 0
-	fields := map[string]string{"selected": sel, "consistent": strconv.FormatBool(rep.Consistent), "admission": "held"}
+	fields := map[string]string{"selected": sel, "consistent": strconv.FormatBool(rep.Consistent),
+		"admission": admissionState(rep.AdmissionHeld)}
 	if err := j.append(EvRecovered, fields); err != nil {
 		return rep, err
 	}
 	return rep, nil
+}
+
+func admissionState(held bool) string {
+	if held {
+		return "held"
+	}
+	return "released"
 }
 
 func encodeHosts(m map[string]string) string {
