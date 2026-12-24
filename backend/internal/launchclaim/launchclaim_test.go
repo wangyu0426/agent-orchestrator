@@ -67,3 +67,22 @@ func TestReconcileSeparatesOrphansFromUnclaimed(t *testing.T) {
 		t.Fatalf("unclaimed = %v", rec.Unclaimed)
 	}
 }
+
+func TestHMACVerifierBindsIntentAttemptAndReceiver(t *testing.T) {
+	v := HMACVerifier{Key: []byte("k")}
+	r := SignNoLaunch([]byte("k"), "i", 2, "host")
+	if err := v.VerifyNoLaunch("i", 2, "host", r); err != nil {
+		t.Fatal(err)
+	}
+	for name, err := range map[string]error{
+		"other intent":   v.VerifyNoLaunch("j", 2, "host", r),
+		"other attempt":  v.VerifyNoLaunch("i", 3, "host", r),
+		"other receiver": v.VerifyNoLaunch("i", 2, "x", r),
+		"empty receipt":  v.VerifyNoLaunch("i", 2, "host", ""),
+		"no key":         HMACVerifier{}.VerifyNoLaunch("i", 2, "host", r),
+	} {
+		if !errors.Is(err, ErrReceiptUntrusted) {
+			t.Errorf("%s accepted: %v", name, err)
+		}
+	}
+}

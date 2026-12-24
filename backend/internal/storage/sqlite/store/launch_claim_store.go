@@ -121,11 +121,30 @@ UPDATE launch_claims SET state = 'confirmed', receipt = ?, settled_at = ? WHERE 
 	})
 }
 
+// SetLaunchReceiptVerifier installs the authenticator for receiver no-launch
+// receipts. Without one, receipts are refused and ambiguous claims stay held.
+func (s *Store) SetLaunchReceiptVerifier(v launchclaim.ReceiptVerifier) {
+	if v == nil {
+		s.launchReceiptVerifier.Store(nil)
+		return
+	}
+	s.launchReceiptVerifier.Store(&v)
+}
+
+func (s *Store) verifyNoLaunch(intentID string, attempt int64, receiver, receipt string) error {
+	v := s.launchReceiptVerifier.Load()
+	if v == nil {
+		return launchclaim.ErrReceiptUntrusted
+	}
+	return (*v).VerifyNoLaunch(intentID, attempt, receiver, receipt)
+}
+
 // RecordLaunchNoLaunchReceipt persists the receiver's negative receipt for a
 // launch intent: its durable statement that nothing launched. It is accepted
 // only for a pending intent that was handed out before, and it covers exactly
-// the attempts made so far, so a later attempt voids it. The receiver's own
-// adapter calls this; ReleaseLaunchClaim never takes evidence from its caller.
+// the attempts made so far, so a later attempt voids it. The receipt must
+// authenticate against the installed verifier for this intent and attempt, and
+// is verified again at release, so a row written any other way is never honored.
 func (s *Store) RecordLaunchNoLaunchReceipt(ctx context.Context, fence bootepoch.Fence, intentID, receiver, receipt string, now time.Time) error {
 	if strings.TrimSpace(receiver) == "" || strings.TrimSpace(receipt) == "" {
 		return cmdoutbox.ErrReceiptRequired
@@ -143,6 +162,9 @@ func (s *Store) RecordLaunchNoLaunchReceipt(ctx context.Context, fence bootepoch
 		}
 		if state != cmdoutbox.StatePending || attempts < 1 {
 			return launchclaim.ErrLaunchInFlight
+		}
+		if err := s.verifyNoLaunch(intentID, attempts, receiver, receipt); err != nil {
+			return err
 		}
 		_, err = db.ExecContext(ctx, `
 INSERT INTO launch_no_launch_receipts (intent_id, receiver, receipt, covers_attempts, recorded_at)
@@ -193,6 +215,9 @@ WHERE lc.id = ? AND lc.state = 'claimed'`, id).Scan(&intentID, &origin, &intentS
 			}
 			if err != nil {
 				return err
+			}
+			if err := s.verifyNoLaunch(intentID, attempts, receiver, receipt); err != nil {
+				return fmt.Errorf("%w: %w", launchclaim.ErrLaunchAmbiguous, err)
 			}
 			evidence = receiver + ":" + receipt
 		}

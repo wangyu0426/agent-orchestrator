@@ -274,11 +274,28 @@ func TestLaunchClaimFailedLaunchRollbackCancelsIntentAndFreesSeed(t *testing.T) 
 	if _, err := f.commit(f.request("k1y", "s1")); !errors.Is(err, launchclaim.ErrSessionClaimed) {
 		t.Fatalf("seed not held while ambiguous: %v", err)
 	}
-	// A receipt must come from the receiver's own path, be recorded, and cover every attempt.
+	// A receipt must authenticate. With no verifier, or with a forged value,
+	// nothing is stored and the seed stays held.
 	if err := f.st.RecordLaunchNoLaunchReceipt(ctx, f.fence, c1.IntentID, "", "x", ledgerEpoch); !errors.Is(err, cmdoutbox.ErrReceiptRequired) {
 		t.Fatalf("empty receiver accepted: %v", err)
 	}
-	if err := f.st.RecordLaunchNoLaunchReceipt(ctx, f.fence, c1.IntentID, "host", "no-launch-7", ledgerEpoch); err != nil {
+	if err := f.st.RecordLaunchNoLaunchReceipt(ctx, f.fence, c1.IntentID, "host", "forged", ledgerEpoch); !errors.Is(err, launchclaim.ErrReceiptUntrusted) {
+		t.Fatalf("receipt accepted with no verifier: %v", err)
+	}
+	f.st.SetLaunchReceiptVerifier(launchclaim.HMACVerifier{Key: []byte("receiver-key")})
+	if err := f.st.RecordLaunchNoLaunchReceipt(ctx, f.fence, c1.IntentID, "host", "forged", ledgerEpoch); !errors.Is(err, launchclaim.ErrReceiptUntrusted) {
+		t.Fatalf("forged receipt accepted: %v", err)
+	}
+	if err := f.st.RecordLaunchNoLaunchReceipt(ctx, f.fence, c1.IntentID, "host", launchclaim.SignNoLaunch([]byte("other-key"), c1.IntentID, 1, "host"), ledgerEpoch); !errors.Is(err, launchclaim.ErrReceiptUntrusted) {
+		t.Fatalf("receipt signed by the wrong key accepted: %v", err)
+	}
+	// A row written around the verifier is not honored at release.
+	f.exec(`INSERT INTO launch_no_launch_receipts (intent_id, receiver, receipt, covers_attempts, recorded_at) VALUES (?, 'host', 'forged', 1, CURRENT_TIMESTAMP)`, c1.IntentID)
+	if err := f.st.ReleaseLaunchClaim(ctx, f.fence, c1.ID, "launch failed", ledgerEpoch); !errors.Is(err, launchclaim.ErrLaunchAmbiguous) {
+		t.Fatalf("manufactured row released the claim: %v", err)
+	}
+	f.exec(`DELETE FROM launch_no_launch_receipts`)
+	if err := f.st.RecordLaunchNoLaunchReceipt(ctx, f.fence, c1.IntentID, "host", launchclaim.SignNoLaunch([]byte("receiver-key"), c1.IntentID, 1, "host"), ledgerEpoch); err != nil {
 		t.Fatal(err)
 	}
 	// A later delivery attempt voids the receipt.
@@ -291,7 +308,11 @@ func TestLaunchClaimFailedLaunchRollbackCancelsIntentAndFreesSeed(t *testing.T) 
 	if err := f.st.ReleaseLaunchClaim(ctx, f.fence, c1.ID, "launch failed", ledgerEpoch); !errors.Is(err, launchclaim.ErrLaunchAmbiguous) {
 		t.Fatalf("stale receipt released the claim: %v", err)
 	}
-	if err := f.st.RecordLaunchNoLaunchReceipt(ctx, f.fence, c1.IntentID, "host", "no-launch-8", ledgerEpoch); err != nil {
+	// The attempt-1 receipt cannot be replayed for attempt 2.
+	if err := f.st.RecordLaunchNoLaunchReceipt(ctx, f.fence, c1.IntentID, "host", launchclaim.SignNoLaunch([]byte("receiver-key"), c1.IntentID, 1, "host"), ledgerEpoch); !errors.Is(err, launchclaim.ErrReceiptUntrusted) {
+		t.Fatalf("replayed receipt accepted: %v", err)
+	}
+	if err := f.st.RecordLaunchNoLaunchReceipt(ctx, f.fence, c1.IntentID, "host", launchclaim.SignNoLaunch([]byte("receiver-key"), c1.IntentID, 2, "host"), ledgerEpoch); err != nil {
 		t.Fatal(err)
 	}
 	if err := f.st.ReleaseLaunchClaim(ctx, f.fence, c1.ID, "launch failed", ledgerEpoch); err != nil {

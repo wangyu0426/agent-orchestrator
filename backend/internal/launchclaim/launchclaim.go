@@ -11,6 +11,7 @@
 package launchclaim
 
 import (
+	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
@@ -84,6 +85,9 @@ var (
 	ErrLaunchAmbiguous = errors.New("launchclaim: launch outcome is ambiguous without receiver evidence")
 	// NeverSent is the no-launch evidence for an intent no deliverer ever held.
 	NeverSent = "never-sent"
+	// ErrReceiptUntrusted means a no-launch receipt failed authentication, or
+	// no verifier is installed. Nothing is held as proven; the claim stays live.
+	ErrReceiptUntrusted = errors.New("launchclaim: no-launch receipt is not authenticated")
 	// ErrNotSettleable means the claim is unknown or already settled.
 	ErrNotSettleable = errors.New("launchclaim: claim is not awaiting settlement")
 )
@@ -222,4 +226,45 @@ func Reconcile(live []Claim, inv Inventory) Reconciliation {
 	}
 	sort.Strings(out.Unclaimed)
 	return out
+}
+
+// ReceiptVerifier authenticates a receiver's negative launch receipt: proof
+// from the receiver, not the caller, that the launch for this intent and
+// delivery attempt did not occur. The store accepts, and honors on release, no
+// receipt a verifier has not accepted; with no verifier installed every
+// ambiguous claim stays held.
+type ReceiptVerifier interface {
+	VerifyNoLaunch(intentID string, attempt int64, receiver, receipt string) error
+}
+
+// HMACVerifier authenticates receipts signed with a key shared with the
+// receiver's adapter. The receiver signs only after durably recording that it
+// did not launch, so a receipt cannot be produced by a store caller.
+type HMACVerifier struct{ Key []byte }
+
+// SignNoLaunch returns the receipt a receiver issues for an intent and attempt.
+func SignNoLaunch(key []byte, intentID string, attempt int64, receiver string) string {
+	m := hmac.New(sha256.New, key)
+	for _, part := range []string{"no-launch", intentID, receiver} {
+		var n [8]byte
+		binary.BigEndian.PutUint64(n[:], uint64(len(part)))
+		_, _ = m.Write(n[:])
+		_, _ = m.Write([]byte(part))
+	}
+	var a [8]byte
+	binary.BigEndian.PutUint64(a[:], uint64(attempt))
+	_, _ = m.Write(a[:])
+	return hex.EncodeToString(m.Sum(nil))
+}
+
+// VerifyNoLaunch implements ReceiptVerifier.
+func (v HMACVerifier) VerifyNoLaunch(intentID string, attempt int64, receiver, receipt string) error {
+	if len(v.Key) == 0 || receiver == "" {
+		return ErrReceiptUntrusted
+	}
+	want := SignNoLaunch(v.Key, intentID, attempt, receiver)
+	if !hmac.Equal([]byte(want), []byte(receipt)) {
+		return ErrReceiptUntrusted
+	}
+	return nil
 }
