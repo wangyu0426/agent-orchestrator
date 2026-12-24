@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/aoagents/agent-orchestrator/backend/internal/cifailure"
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/apierr"
 	"github.com/aoagents/agent-orchestrator/backend/pkg/contract"
@@ -93,6 +94,17 @@ func (s *Service) ListPRSummaries(ctx context.Context, id domain.SessionID) ([]P
 		}
 		summary := summarizePR(group.primary, checks, reviews, threads, comments, threadsExact)
 		summary.Threads = summarizeThreads(threads, comments)
+		if lister, ok := s.store.(ciIncidentLister); ok {
+			var incidents []cifailure.Incident
+			for _, pr := range group.aliases {
+				list, err := lister.ListCIIncidents(ctx, pr.URL)
+				if err != nil {
+					return nil, err
+				}
+				incidents = append(incidents, list...)
+			}
+			attachCITriage(&summary, group.primary.HeadSHA, incidents)
+		}
 		if s.prReviewDiagnostics != nil {
 			if diag, ok, err := s.prReviewDiagnostics.PRReviewDiagnostics(ctx, group.primary.URL); err != nil {
 				return nil, err
@@ -381,6 +393,38 @@ func checkStatusRank(status domain.PRCheckStatus) int {
 		return 1
 	default:
 		return 2
+	}
+}
+
+// ciIncidentLister is the optional store read behind the CI triage status.
+type ciIncidentLister interface {
+	ListCIIncidents(ctx context.Context, prURL string) ([]cifailure.Incident, error)
+}
+
+// attachCITriage annotates each failing check with its infrastructure verdict.
+// Only incidents for the current head and a still-failing check are shown, so
+// a rerun that passes (or a new head) clears the block by normal reconciliation.
+func attachCITriage(summary *PRSummary, head string, incidents []cifailure.Incident) {
+	byCheck := map[string]cifailure.Incident{}
+	for _, inc := range incidents {
+		if head != "" && !strings.EqualFold(inc.HeadSHA, head) {
+			continue
+		}
+		if inc.State == cifailure.StateRetrying || inc.State == cifailure.StateBlocked || inc.State == cifailure.StateSuperseded {
+			byCheck[inc.CheckName] = inc
+		}
+	}
+	for i := range summary.CI.FailingChecks {
+		ch := &summary.CI.FailingChecks[i]
+		inc, ok := byCheck[ch.Name]
+		if !ok {
+			continue
+		}
+		url := inc.RunURL
+		if url == "" {
+			url = ch.URL
+		}
+		ch.Triage = &contract.PullRequestCheckTriage{State: string(inc.State), Reason: inc.Reason, Attempts: inc.Attempts, RunURL: url}
 	}
 }
 

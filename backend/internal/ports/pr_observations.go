@@ -48,6 +48,9 @@ type PRCheckObservation struct {
 	Status     domain.PRCheckStatus
 	URL        string
 	LogTail    string
+	// TriageState mirrors SCMCheckObservation.TriageState; a non-empty value
+	// keeps the check out of the worker's CI-failure nudge.
+	TriageState string
 }
 
 // PRCommentObservation is one review comment observed on the PR.

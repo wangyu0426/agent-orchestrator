@@ -9,6 +9,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -17,6 +18,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/aoagents/agent-orchestrator/backend/internal/cifailure"
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 )
@@ -1157,4 +1159,77 @@ func latestCommitOID(pr map[string]any) string {
 		}
 	}
 	return ""
+}
+
+// FetchCheckEvidence reads the Actions job (status, conclusion, steps) and its
+// check-run annotations so the CI triage policy can tell what ran. A check with
+// no Actions job id (a commit status, say) carries no evidence.
+func (p *Provider) FetchCheckEvidence(ctx context.Context, repo ports.SCMRepo, check ports.SCMCheckObservation) (cifailure.Evidence, error) {
+	jobID, err := strconv.ParseInt(check.ProviderID, 10, 64)
+	if err != nil || jobID <= 0 {
+		return cifailure.Evidence{}, fmt.Errorf("github scm: check %q has no Actions job id: %w", check.Name, ports.ErrSCMUnsupported)
+	}
+	id := strconv.FormatInt(jobID, 10)
+	resp, err := p.client.doREST(ctx, http.MethodGet, repoPath(repo.Owner, repo.Name, "actions", "jobs", id), nil, nil)
+	if errors.Is(err, ErrAuthFailed) {
+		return cifailure.Evidence{}, fmt.Errorf("%w: %w", ports.ErrSCMForbidden, err)
+	}
+	if err != nil {
+		return cifailure.Evidence{}, err
+	}
+	ev, err := decodeJobEvidence(resp.Body)
+	if err != nil {
+		return cifailure.Evidence{}, err
+	}
+	// Annotations carry the runner's own reason (shutdown signal, lost
+	// communication, concurrency cancellation). A failed read is not fatal:
+	// steps alone can still classify.
+	if ann, err := p.client.doREST(ctx, http.MethodGet, repoPath(repo.Owner, repo.Name, "check-runs", id, "annotations"), nil, nil); err == nil {
+		var list []struct {
+			Message string `json:"message"`
+			Title   string `json:"title"`
+		}
+		if json.Unmarshal(ann.Body, &list) == nil {
+			for _, a := range list {
+				ev.Annotations = append(ev.Annotations, strings.TrimSpace(a.Title+" "+a.Message))
+			}
+		}
+	}
+	return ev, nil
+}
+
+func decodeJobEvidence(body []byte) (cifailure.Evidence, error) {
+	var job struct {
+		Status     string `json:"status"`
+		Conclusion string `json:"conclusion"`
+		Steps      []struct {
+			Name       string  `json:"name"`
+			Status     string  `json:"status"`
+			Conclusion string  `json:"conclusion"`
+			StartedAt  *string `json:"started_at"`
+		} `json:"steps"`
+	}
+	if err := json.Unmarshal(body, &job); err != nil {
+		return cifailure.Evidence{}, fmt.Errorf("github scm: decode job: %w", err)
+	}
+	ev := cifailure.Evidence{Fetched: true, JobStatus: job.Status, JobConclusion: job.Conclusion}
+	for _, s := range job.Steps {
+		ev.Steps = append(ev.Steps, cifailure.Step{Name: s.Name, Status: s.Status, Conclusion: s.Conclusion, Started: s.StartedAt != nil && *s.StartedAt != ""})
+	}
+	return ev, nil
+}
+
+// RerunCheck asks Actions to rerun one job and the jobs that depend on it. It
+// never creates a commit. A 403 maps to ports.ErrSCMForbidden so the caller can
+// surface a needs-human state instead of retrying.
+func (p *Provider) RerunCheck(ctx context.Context, repo ports.SCMRepo, check ports.SCMCheckObservation) error {
+	jobID, err := strconv.ParseInt(check.ProviderID, 10, 64)
+	if err != nil || jobID <= 0 {
+		return fmt.Errorf("github scm: check %q has no Actions job id: %w", check.Name, ports.ErrSCMUnsupported)
+	}
+	_, err = p.client.doREST(ctx, http.MethodPost, repoPath(repo.Owner, repo.Name, "actions", "jobs", strconv.FormatInt(jobID, 10), "rerun"), nil, struct{}{})
+	if errors.Is(err, ErrAuthFailed) {
+		return fmt.Errorf("%w: %w", ports.ErrSCMForbidden, err)
+	}
+	return err
 }

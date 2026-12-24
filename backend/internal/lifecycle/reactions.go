@@ -824,6 +824,8 @@ func scmToPRObservation(o ports.SCMObservation) ports.PRObservation {
 			Status:     status,
 			URL:        ch.URL,
 			LogTail:    logTail,
+
+			TriageState: ch.TriageState,
 		})
 	}
 	return pr
@@ -1020,7 +1022,9 @@ func hasUnresolvedComments(comments []ports.PRCommentObservation) bool {
 func failedPRChecks(checks []ports.PRCheckObservation) []ports.PRCheckObservation {
 	failed := make([]ports.PRCheckObservation, 0, len(checks))
 	for _, ch := range checks {
-		if ch.Status == domain.PRCheckFailed {
+		// Infrastructure-triaged failures (retrying, blocked, superseded) are
+		// not the worker's to fix; actionable and unknown ones still are.
+		if ch.Status == domain.PRCheckFailed && ch.TriageState == "" {
 			failed = append(failed, ch)
 		}
 	}

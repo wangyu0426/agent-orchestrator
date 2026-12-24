@@ -293,6 +293,12 @@ type SCMCheckObservation struct {
 	LogTail string
 	// ProviderID is an opaque provider id used for follow-up provider calls.
 	ProviderID string
+	// TriageState is set by the observer when the failure is infrastructure
+	// rather than code (see CheckTriage* in scm_ci_triage.go). Empty means the
+	// failure is for the worker.
+	TriageState string
+	// TriageReason explains TriageState for the dashboard.
+	TriageReason string
 }
 
 // SCMReviewObservation carries normalized review-decision and review-thread facts.
