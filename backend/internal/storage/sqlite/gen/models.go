@@ -233,6 +233,22 @@ type AwakeState struct {
 	Document string
 }
 
+type BootEpochState struct {
+	ID           int64
+	Epoch        int64
+	Incarnation  string
+	FenceVersion int64
+	BootedAt     time.Time
+}
+
+type BootRecoveryScope struct {
+	Scope     string
+	State     string
+	Epoch     int64
+	Reason    string
+	UpdatedAt time.Time
+}
+
 type ChangeLog struct {
 	Seq       int64
 	ProjectID *domain.ProjectID
