@@ -3,6 +3,7 @@
 package execlab
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -77,7 +78,7 @@ func (f *Fixture) snapshot(r *redactor) Inventory {
 	}
 	f.Sup.mu.Unlock()
 	sort.Slice(all, func(i, j int) bool { return all[i].Seq < all[j].Seq })
-	inv := Inventory{}
+	inv := make(Inventory, 0, len(all))
 	for _, p := range all {
 		inv = append(inv, Entry{Role: p.Role, Scope: p.Scope, Release: p.Release, Native: p.Native,
 			Birth: r.birth(p), Alive: p.Alive(), ToolAlive: p.ToolAlive()})
@@ -180,7 +181,7 @@ func Preserve(dir string, r Report) (string, error) {
 	}
 	path := filepath.Join(dir, d+".json")
 	if old, err := os.ReadFile(path); err == nil {
-		if string(old) != string(b) {
+		if !bytes.Equal(old, b) {
 			return "", fmt.Errorf("digest collision at %s", path)
 		}
 		return d, nil

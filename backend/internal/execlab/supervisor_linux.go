@@ -9,13 +9,13 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"sort"
 	"sync"
 	"syscall"
 	"time"
 
+	"github.com/aoagents/agent-orchestrator/backend/internal/process"
 	"github.com/aoagents/agent-orchestrator/backend/internal/processidentity"
 )
 
@@ -84,13 +84,13 @@ func (s *Supervisor) addRelease(name string) (Release, error) {
 	if err != nil {
 		return Release{}, err
 	}
-	defer in.Close()
-	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o700)
+	defer func() { _ = in.Close() }()
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o700) //nolint:gosec // Release copy must be executable.
 	if err != nil {
 		return Release{}, err
 	}
 	if _, err := io.Copy(out, in); err != nil {
-		out.Close()
+		_ = out.Close()
 		return Release{}, err
 	}
 	if err := out.Close(); err != nil {
@@ -113,7 +113,7 @@ func (s *Supervisor) Start(release, role, native, scope string) (*Proc, error) {
 	if !ok {
 		return nil, fmt.Errorf("unknown release %q", release)
 	}
-	cmd := exec.Command(rel.Binary)
+	cmd := process.Command(rel.Binary) //nolint:gosec // Binary is a fixture-owned copy under the scratch dir.
 	cmd.Env = append(os.Environ(), envRole+"="+role, envNative+"="+native, envRelease+"="+release, envReady+"="+rp)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := cmd.Start(); err != nil {
@@ -187,7 +187,7 @@ func (s *Supervisor) killAll() error {
 		all = append(all, ps...)
 	}
 	s.mu.Unlock()
-	var errs []error
+	errs := make([]error, 0, len(all))
 	for _, p := range all {
 		errs = append(errs, killTree(p, syscall.SIGKILL))
 	}

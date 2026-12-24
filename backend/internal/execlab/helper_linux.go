@@ -5,10 +5,11 @@ package execlab
 import (
 	"encoding/json"
 	"os"
-	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"syscall"
+
+	"github.com/aoagents/agent-orchestrator/backend/internal/process"
 )
 
 const (
@@ -37,7 +38,7 @@ func MaybeRunHelper() bool {
 	}
 	r := ready{Role: role, Release: os.Getenv(envRelease), Native: os.Getenv(envNative), PID: os.Getpid()}
 	if role == "provider" {
-		tool := exec.Command(os.Args[0])
+		tool := process.Command(os.Args[0]) //nolint:gosec // Re-executes this helper binary.
 		tool.Env = append(os.Environ(), envRole+"=tool", envReady+"=")
 		if err := tool.Start(); err != nil {
 			os.Exit(2)
