@@ -23402,6 +23402,8 @@ components:
           type: array
         reason:
           type: string
+        releaseEligible:
+          type: boolean
         state:
           enum:
           - READY
@@ -23413,6 +23415,7 @@ components:
       required:
       - state
       - blockers
+      - releaseEligible
       type: object
     DomainOrderBookSource:
       properties:

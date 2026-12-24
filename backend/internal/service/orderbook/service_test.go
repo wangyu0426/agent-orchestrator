@@ -122,15 +122,15 @@ func TestCompletenessOrphanAndSharedNode(t *testing.T) {
 }
 
 func TestUnknownBucketAndReady(t *testing.T) {
-	g := freshGraph([]domain.TrackerDependencyGraphIssue{{Number: 2, ResolverState: domain.TrackerDependencyGraphReady}})
-	b, err := build(t, &fakeStore{}, g, fakeTracker{issues: []domain.Issue{issue(1), issue(2), issue(3, "alice")}})
+	g := freshGraph([]domain.TrackerDependencyGraphIssue{{Number: 2, ResolverState: domain.TrackerDependencyGraphReady, ReleaseEligible: true}, {Number: 4, ResolverState: domain.TrackerDependencyGraphReady}})
+	b, err := build(t, &fakeStore{}, g, fakeTracker{issues: []domain.Issue{issue(1), issue(2), issue(3, "alice"), issue(4)}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if k := node(t, b, 2).WaitingOn.Kind; k != domain.OrderBookWaitingReady {
 		t.Fatalf("2 = %s", k)
 	}
-	if len(b.UnknownIDs) != 2 || b.Counts[domain.OrderBookWaitingUnknown] != 2 {
+	if len(b.UnknownIDs) != 3 || b.Counts[domain.OrderBookWaitingUnknown] != 3 { // 1, 3, and 4 (READY but not release-eligible) {
 		t.Fatalf("unknown = %v", b.UnknownIDs)
 	}
 }
@@ -260,5 +260,26 @@ func TestSourceMarking(t *testing.T) {
 func TestTrackerFailureErrors(t *testing.T) {
 	if _, err := build(t, &fakeStore{}, freshGraph(nil), fakeTracker{err: errors.New("rate limited")}); err == nil {
 		t.Fatal("tracker list failure must error")
+	}
+}
+
+func TestParentAndBlockedByShareEndpoints(t *testing.T) {
+	g := freshGraph([]domain.TrackerDependencyGraphIssue{{Number: 1}, {Number: 2}},
+		domain.TrackerDependencyGraphEdge{FromIssue: 1, ToIssue: 2, Kind: domain.TrackerDependencyGraphParentEdge},
+		domain.TrackerDependencyGraphEdge{FromIssue: 2, ToIssue: 1, Kind: domain.TrackerDependencyGraphBlockedByEdge},
+		domain.TrackerDependencyGraphEdge{FromIssue: 1, ToIssue: 2, Kind: domain.TrackerDependencyGraphBlockedByEdge})
+	b, err := build(t, &fakeStore{}, g, fakeTracker{issues: []domain.Issue{issue(1), issue(2)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	n1, n2 := node(t, b, 1), node(t, b, 2)
+	if n2.ParentID == nil || n2.ParentID.Native != "o/r#1" || len(n1.ChildIDs) != 1 {
+		t.Fatalf("parent edge lost: %+v", n2.ParentID)
+	}
+	if len(n1.BlockedBy) != 1 || n1.BlockedBy[0].Native != "o/r#2" || len(n2.BlockedBy) != 1 {
+		t.Fatalf("blocked_by lost: %+v %+v", n1.BlockedBy, n2.BlockedBy)
+	}
+	if n1.WaitingOn.Kind != domain.OrderBookWaitingBlocked || len(n1.WaitingOn.Unmet) != 1 {
+		t.Fatalf("unmet lost: %+v", n1.WaitingOn)
 	}
 }

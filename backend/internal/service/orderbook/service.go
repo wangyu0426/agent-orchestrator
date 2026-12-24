@@ -150,15 +150,18 @@ func (s *Service) applyGraph(ctx context.Context, book *domain.OrderBook, projec
 	for _, gi := range view.Issues {
 		inGraph[gi.Number] = true
 		if key, ok := byNumber[gi.Number]; ok {
-			nodes[key].Resolver = &domain.OrderBookResolver{State: gi.ResolverState, Reason: gi.Reason, Blockers: nonNil(gi.Blockers)}
+			nodes[key].Resolver = &domain.OrderBookResolver{State: gi.ResolverState, Reason: gi.Reason, Blockers: nonNil(gi.Blockers), ReleaseEligible: gi.ReleaseEligible}
 		}
 	}
-	type edge struct{ from, to int }
+	type edge struct {
+		from, to int
+		kind     domain.TrackerDependencyGraphEdgeKind
+	}
 	parents := map[int][]int{}
 	blocked := map[int][]int{}
 	seen := map[edge]bool{}
 	for _, e := range view.Edges {
-		k := edge{e.FromIssue, e.ToIssue}
+		k := edge{e.FromIssue, e.ToIssue, e.Kind}
 		if seen[k] {
 			continue
 		}
@@ -325,7 +328,7 @@ func derive(n *domain.OrderBookNode, f *sessionFact, intake domain.TrackerSchedu
 		}
 		return w
 	}
-	if n.Resolver != nil && n.Resolver.State == domain.TrackerDependencyGraphReady && len(n.Assignees) == 0 {
+	if n.Resolver != nil && n.Resolver.State == domain.TrackerDependencyGraphReady && n.Resolver.ReleaseEligible && len(n.Assignees) == 0 {
 		return domain.OrderBookWaitingOn{Kind: domain.OrderBookWaitingReady}
 	}
 	return domain.OrderBookWaitingOn{Kind: domain.OrderBookWaitingUnknown}

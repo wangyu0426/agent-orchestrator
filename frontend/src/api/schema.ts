@@ -7962,6 +7962,7 @@ export interface components {
         DomainOrderBookResolver: {
             blockers: string[];
             reason?: string;
+            releaseEligible: boolean;
             /** @enum {string} */
             state: "READY" | "BLOCKED" | "RUNNING" | "DONE" | "ERROR";
         };

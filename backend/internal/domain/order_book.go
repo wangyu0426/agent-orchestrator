@@ -59,6 +59,9 @@ type OrderBookResolver struct {
 	State    TrackerDependencyGraphState `json:"state" enum:"READY,BLOCKED,RUNNING,DONE,ERROR"`
 	Reason   string                      `json:"reason,omitempty"`
 	Blockers []string                    `json:"blockers"`
+	// ReleaseEligible is the resolver's release-scope and ownership verdict;
+	// READY alone only means no incomplete prerequisites.
+	ReleaseEligible bool `json:"releaseEligible"`
 }
 
 // OrderBookPR is the review-pipeline fact set for a node's open pull request.
