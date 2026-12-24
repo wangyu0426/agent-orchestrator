@@ -478,3 +478,37 @@ func TestShadowCapsOutstandingCandidateRuns(t *testing.T) {
 		t.Fatal("outstanding count did not drain after the candidate returned")
 	}
 }
+
+func TestCheckResultAnswerShape(t *testing.T) {
+	job := Job{ID: "j", Operation: OpRepoPRListGuard, SourceGeneration: "g", Repo: repoA}
+	echo := Result{JobID: "j", Operation: OpRepoPRListGuard, SourceGeneration: "g"}
+
+	// A provider failure drops every answer field the peer attached.
+	failed := echo
+	failed.Err = errors.New("boom")
+	failed.Guard = ports.SCMGuardResult{ETag: "x"}
+	failed.Review = ports.SCMReviewObservation{Decision: "approved"}
+	failed.LogTail = "tail"
+	failed.PRs = []ports.SCMPRObservation{{Number: 1}}
+	got, err := CheckResult(job, failed)
+	if err != nil || got.Err == nil || got.Guard != (ports.SCMGuardResult{}) || got.LogTail != "" || got.PRs != nil || got.Review.Decision != "" {
+		t.Fatalf("answers survived a provider error: %v %+v", err, got)
+	}
+
+	for name, mut := range map[string]func(*Result){
+		"review":  func(r *Result) { r.Review = ports.SCMReviewObservation{Decision: "approved"} },
+		"logtail": func(r *Result) { r.LogTail = "x" },
+		"listing": func(r *Result) { r.PRs = []ports.SCMPRObservation{{Number: 1}} },
+	} {
+		r := echo
+		mut(&r)
+		if _, err := CheckResult(job, r); !errors.Is(err, ErrResultMismatch) {
+			t.Fatalf("%s on a guard result accepted: %v", name, err)
+		}
+	}
+	logJob := Job{ID: "j", Operation: OpFetchFailedCheckLogTail, SourceGeneration: "g", Repo: repoA, Check: ports.SCMCheckObservation{Name: "ci"}}
+	r := Result{JobID: "j", Operation: OpFetchFailedCheckLogTail, SourceGeneration: "g", Guard: ports.SCMGuardResult{ETag: "x"}}
+	if _, err := CheckResult(logJob, r); !errors.Is(err, ErrResultMismatch) {
+		t.Fatalf("guard on a log result accepted: %v", err)
+	}
+}
