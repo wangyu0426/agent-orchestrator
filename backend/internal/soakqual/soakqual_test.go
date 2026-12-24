@@ -275,3 +275,32 @@ func TestRequiredTrendsMustBePresent(t *testing.T) {
 		}
 	}
 }
+
+func TestDuplicateInjectionCannotEraseUnresolved(t *testing.T) {
+	r := good("t")
+	r.Injections[0] = InjectionRecord{Injection: ProviderLoss, Outcome: Held}
+	r.Injections = append(r.Injections, InjectionRecord{Injection: ProviderLoss, Outcome: Handled})
+	if v := status(t, r); v.Status != HeldStatus {
+		t.Fatalf("%+v", v)
+	}
+	// a failed first record still downgrades even when a later one is Handled
+	r = good("t")
+	r.Injections[0].Outcome = Failed
+	r.Injections = append(r.Injections, InjectionRecord{Injection: ProviderLoss, Outcome: Handled})
+	if v := status(t, r); v.Status != Unsupported {
+		t.Fatalf("%+v", v)
+	}
+}
+
+func TestRequiredTrendsPolicyIsFixed(t *testing.T) {
+	got := RequiredTrends()
+	got[0] = "x"
+	if RequiredTrends()[0] != "orphans" {
+		t.Fatal("policy mutated through accessor")
+	}
+	r := good("t")
+	r.Trends = nil
+	if v := status(t, r); v.Status != HeldStatus {
+		t.Fatalf("%+v", v)
+	}
+}

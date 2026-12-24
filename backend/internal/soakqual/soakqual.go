@@ -77,9 +77,13 @@ func (s Safety) counters() []int {
 		s.UnsafeDowngradeAccepted}
 }
 
-// RequiredTrends are the resource series every advertised tuple must supply:
-// no growing orphan population and no unbounded queue at steady load.
-var RequiredTrends = []string{"orphans", "queue_depth"}
+// requiredTrends are the resource series every advertised tuple must supply:
+// no growing orphan population and no unbounded queue at steady load. Private
+// so a caller cannot relax the policy.
+var requiredTrends = []string{"orphans", "queue_depth"}
+
+// RequiredTrends returns a copy of the required series names.
+func RequiredTrends() []string { return append([]string(nil), requiredTrends...) }
 
 // Pending reconciles every pending item at the end of a run.
 type Pending struct {
@@ -366,6 +370,10 @@ func evaluateRun(g Gates, base Baseline, r Run) Verdict {
 	}
 	byInj := map[Injection]InjectionRecord{}
 	for _, in := range r.Injections {
+		if _, dup := byInj[in.Injection]; dup {
+			held = append(held, fmt.Sprintf("injection %s recorded more than once", in.Injection))
+			continue
+		}
 		byInj[in.Injection] = in
 	}
 	for _, need := range Injections() {
@@ -383,7 +391,7 @@ func evaluateRun(g Gates, base Baseline, r Run) Verdict {
 	for _, t := range r.Trends {
 		have[t.Name] = true
 	}
-	for _, need := range RequiredTrends {
+	for _, need := range requiredTrends {
 		if !have[need] {
 			held = append(held, fmt.Sprintf("required trend %s missing", need))
 		}
