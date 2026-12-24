@@ -65,7 +65,7 @@ func (s *Store) inflightInventory(source drainbarrier.Source) DrainInventoryFunc
 		a := s.admission
 		a.imu.Lock()
 		defer a.imu.Unlock()
-		var out []drainbarrier.Item
+		out := make([]drainbarrier.Item, 0, len(a.inflight))
 		for id, sec := range a.inflight {
 			if sec.source == source {
 				out = append(out, drainbarrier.Item{
@@ -118,7 +118,7 @@ func (s *Store) RegisterProductionDrainSources() error {
 			if err != nil {
 				return nil, err
 			}
-			var out []drainbarrier.Item
+			out := make([]drainbarrier.Item, 0, len(runs))
 			for _, run := range runs {
 				if run.Status != domain.AutomationRunSpawning {
 					continue
@@ -136,7 +136,7 @@ func (s *Store) RegisterProductionDrainSources() error {
 			if err != nil {
 				return nil, err
 			}
-			var out []drainbarrier.Item
+			out := make([]drainbarrier.Item, 0, len(active))
 			for _, t := range active {
 				scope := ""
 				if rec, found, err := s.GetSession(ctx, t.SessionID); err == nil && found && rec.ProjectID != "" {

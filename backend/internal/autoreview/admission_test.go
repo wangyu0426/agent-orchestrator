@@ -12,7 +12,6 @@ import (
 type holdGuard struct {
 	scope  string
 	source drainbarrier.Source
-	open   int
 }
 
 func (g *holdGuard) Admit(_ context.Context, scope string, source drainbarrier.Source) (func(), error) {

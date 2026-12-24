@@ -13,14 +13,14 @@ import (
 // provide equivalent acknowledgement, so admit reserves its one write before
 // any bytes are sent.
 func (m *Manager) DeliverReviewFeedback(ctx context.Context, run domain.ReviewRun, message string, admit func(context.Context, bool) error) (string, error) {
-	if releaseAdmission, err := m.admitSession(ctx, run.SessionID, drainbarrier.SourceReview); err != nil {
+	releaseAdmission, err := m.admitSession(ctx, run.SessionID, drainbarrier.SourceReview)
+	if err != nil {
 		if isAdmissionHeld(err) {
 			return "delivery_deferred", nil
 		}
 		return "", err
-	} else {
-		defer releaseAdmission()
 	}
+	defer releaseAdmission()
 	rec, found, err := m.store.GetSession(ctx, run.SessionID)
 	if err != nil {
 		return "", err
