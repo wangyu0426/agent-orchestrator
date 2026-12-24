@@ -836,3 +836,55 @@ func TestNewRejectsBadConfigAndPlans(t *testing.T) {
 		t.Fatal("foreign root accepted")
 	}
 }
+
+func TestRollbackRefusedWhenStoreIntegrityUnproven(t *testing.T) {
+	f := newFx(t)
+	f.probe.store.Integrity = false
+	f.units.digests["ao-controller.service"] = sum("rogue")
+	v := f.verifier()
+	st, _ := v.Status(context.Background(), f.in)
+	if st.Rollback.Compatible {
+		t.Fatal("unproven store must make rollback incompatible")
+	}
+	if _, err := v.Rollback(context.Background(), f.in, f.auth(ActionRollback, "n")); !errors.Is(err, ErrRollbackBlocked) {
+		t.Fatalf("rollback: %v", err)
+	}
+	if f.selected() != "r2" || len(f.units.started) != 0 {
+		t.Fatal("refused rollback changed something")
+	}
+}
+
+func TestRolledBackResumeKeepsTargetThroughCrashRetry(t *testing.T) {
+	f := newFx(t)
+	f.units.digests["ao-gateway.service"] = sum("rogue")
+	v := f.verifier()
+	if _, err := v.Rollback(context.Background(), f.in, f.auth(ActionRollback, "rb")); err != nil {
+		t.Fatal(err)
+	}
+	f.probe.endpoint.Digest = sum("old")
+	if _, _, err := v.Verify(context.Background(), f.in); err != nil {
+		t.Fatal(err)
+	}
+	f.hook = func(p string) error {
+		if p == "before:resumed" {
+			return errors.New("crash")
+		}
+		return nil
+	}
+	if _, err := v.Resume(context.Background(), f.in, f.auth(ActionResume, "rs")); !errors.Is(err, ErrCrashed) {
+		t.Fatalf("want crash: %v", err)
+	}
+	f.hook = nil
+	st, _ := f.verifier().Status(context.Background(), f.in)
+	if !st.Healthy || st.Target != "r1" || st.Phase != phaseResuming {
+		t.Fatalf("status mid-resume after rollback: %+v", st)
+	}
+	res, err := f.verifier().Resume(context.Background(), f.in, f.auth(ActionResume, "rs"))
+	if err != nil || f.bar.clears != 1 || res.Already {
+		t.Fatalf("retry: %v %+v clears=%d", err, res, f.bar.clears)
+	}
+	st, _ = f.verifier().Status(context.Background(), f.in)
+	if !st.Healthy || st.Phase != phaseResumed || st.Target != "r1" || st.AdmissionHeld {
+		t.Fatalf("status after resume: %+v", st)
+	}
+}

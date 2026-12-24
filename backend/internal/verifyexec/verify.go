@@ -132,13 +132,18 @@ func (v *Verifier) status(ctx context.Context, in Input, j *journal, jerr error)
 		c.hold(HoldPlanUnreadable, jerr.Error(), recoverOperator)
 		j = &journal{}
 	}
+	if j.has(evRollbackDone) {
+		// The target survives a later resume: it is judged against the release
+		// the rollback restored.
+		st.Target = p.Selector.FromRelease
+	}
 	switch {
 	case j.has(evResumed):
 		st.Phase = phaseResumed
 	case j.has(evResumeBegin):
 		st.Phase = phaseResuming
 	case j.has(evRollbackDone):
-		st.Phase, st.Target = phaseRolledBack, p.Selector.FromRelease
+		st.Phase = phaseRolledBack
 	case j.has(evRollbackBeg):
 		st.Phase = phaseRollingBack
 		c.hold(HoldRollbackPartial, "a rollback began and has no completion record", recoverOperator)
@@ -318,6 +323,8 @@ func (v *Verifier) assess(in Input, jerr error, store StoreState, serr error, pe
 	}
 	if serr != nil || perr != nil {
 		why = append(why, "store or pending commands cannot be read")
+	} else if !store.Integrity {
+		why = append(why, "store integrity is not proven")
 	}
 	d, err := fileDigest(filepath.Join(v.release(p.Selector.FromRelease), "ao"))
 	known := false
