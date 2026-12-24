@@ -44,6 +44,8 @@ type Store struct {
 	// searchErr is why the index could not be opened, when it could not.
 	searchErr        error
 	structuredReview structuredreview.Policy
+	// taskClaimsEnabled gates new task ledger claims. Off unless a caller opts in.
+	taskClaimsEnabled *atomic.Bool
 }
 
 // SetStructuredReviewPolicy configures the opt-in structured review-body policy
@@ -214,6 +216,7 @@ func NewStore(writeDB, readDB *sql.DB) *Store {
 		qr:                   gen.New(readDB),
 		writeMu:              newContextMutex(),
 		dependencyGraphGates: &dependencyGraphGateRegistry{gates: make(map[string]*sync.RWMutex)},
+		taskClaimsEnabled:    new(atomic.Bool),
 	}
 }
 

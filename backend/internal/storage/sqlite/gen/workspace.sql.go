@@ -31,7 +31,7 @@ func (q *Queries) DeleteWorkspaceReposByProject(ctx context.Context, projectID d
 }
 
 const getSessionWorktree = `-- name: GetSessionWorktree :one
-SELECT session_id, repo_name, branch, base_sha, worktree_path, preserved_ref, state, base_ref, creation_sha
+SELECT session_id, repo_name, branch, base_sha, worktree_path, preserved_ref, state, base_ref, creation_sha, task_attempt_id
 FROM session_worktrees
 WHERE session_id = ? AND repo_name = ?
 `
@@ -54,12 +54,13 @@ func (q *Queries) GetSessionWorktree(ctx context.Context, arg GetSessionWorktree
 		&i.State,
 		&i.BaseRef,
 		&i.CreationSha,
+		&i.TaskAttemptID,
 	)
 	return i, err
 }
 
 const listSessionWorktrees = `-- name: ListSessionWorktrees :many
-SELECT session_id, repo_name, branch, base_sha, worktree_path, preserved_ref, state, base_ref, creation_sha
+SELECT session_id, repo_name, branch, base_sha, worktree_path, preserved_ref, state, base_ref, creation_sha, task_attempt_id
 FROM session_worktrees
 WHERE session_id = ?
 ORDER BY CASE WHEN repo_name = '__root__' THEN 0 ELSE 1 END, repo_name
@@ -84,6 +85,7 @@ func (q *Queries) ListSessionWorktrees(ctx context.Context, sessionID domain.Ses
 			&i.State,
 			&i.BaseRef,
 			&i.CreationSha,
+			&i.TaskAttemptID,
 		); err != nil {
 			return nil, err
 		}

@@ -644,6 +644,7 @@ type PR struct {
 	AuthorAvatarURL          string
 	ReviewPartial            bool
 	HeadRepo                 string
+	TaskAttemptID            sql.NullString
 }
 
 type PRCheck struct {
@@ -1241,6 +1242,7 @@ type Session struct {
 	ControllerReleasedGeneration     string
 	RuntimeTreeReleasedLaunchID      string
 	PublicationBlocked               string
+	TaskAttemptID                    sql.NullString
 }
 
 type SessionAgentAccount struct {
@@ -1387,15 +1389,16 @@ type SessionTerminalTurn struct {
 }
 
 type SessionWorktree struct {
-	SessionID    domain.SessionID
-	RepoName     string
-	Branch       string
-	BaseSha      string
-	WorktreePath string
-	PreservedRef string
-	State        string
-	BaseRef      string
-	CreationSha  string
+	SessionID     domain.SessionID
+	RepoName      string
+	Branch        string
+	BaseSha       string
+	WorktreePath  string
+	PreservedRef  string
+	State         string
+	BaseRef       string
+	CreationSha   string
+	TaskAttemptID sql.NullString
 }
 
 type ShellTerminal struct {
@@ -1427,6 +1430,42 @@ type StrictReviewPilotEvent struct {
 	Reason    string
 	Actor     string
 	CreatedAt time.Time
+}
+
+type TaskLedgerAttempt struct {
+	ID                   string
+	TaskID               string
+	Ordinal              int64
+	PredecessorAttemptID sql.NullString
+	SessionID            string
+	Reason               string
+	Evidence             string
+	CreatedAt            time.Time
+}
+
+type TaskLedgerClaim struct {
+	AttemptID       string
+	ResourceKind    string
+	ResourceKey     string
+	ClaimedAt       time.Time
+	ReleasedAt      sql.NullTime
+	ReleaseEvidence string
+}
+
+type TaskLedgerQuarantine struct {
+	SessionID  string
+	Reason     string
+	Detail     string
+	ObservedAt time.Time
+}
+
+type TaskLedgerTask struct {
+	ID          string
+	ProjectID   string
+	OriginKind  string
+	OriginKey   string
+	Incarnation int64
+	CreatedAt   time.Time
 }
 
 type TelemetryEvent struct {
