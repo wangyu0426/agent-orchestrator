@@ -33,9 +33,16 @@ func journal(upTo Step) []Entry {
 	return out
 }
 
+// beforeSession is goodObs for a launch that has not committed its session yet.
+func beforeSession() Observation {
+	o := goodObs()
+	o.SessionCommitted = No
+	return o
+}
+
 func goodObs() Observation {
 	return Observation{
-		Checkout:         Checkout{Present: Yes, Path: "/w/s1", Branch: "b", BirthID: "birth1", Dirty: No},
+		Checkout:         Checkout{Present: Yes, Path: "/w/s1", Branch: "b", BirthID: "birth1", Head: "c0", Dirty: No},
 		Host:             Host{Present: Yes, LaunchID: "L1", Identity: "h1", Fingerprint: "fp"},
 		GrantKnown:       true,
 		GrantDigest:      "g1",
@@ -67,7 +74,7 @@ func TestEntryValidateAndCanonicalDigest(t *testing.T) {
 
 func TestKillAfterWorktreeCreationResumesSameCheckoutWithoutRepeatingGit(t *testing.T) {
 	v := Decide(req, journal(StepGitPrepared), Observation{
-		Checkout: Checkout{Present: Yes, Path: "/w/s1", Branch: "b", BirthID: "birth1", Dirty: No},
+		Checkout: Checkout{Present: Yes, Path: "/w/s1", Branch: "b", BirthID: "birth1", Head: "c0", Dirty: No},
 		Host:     Host{Present: No},
 	})
 	if v.Action != Resume || v.Remaining[0] != StepSetupDone || len(v.Remaining) != len(Order)-1 {
@@ -76,21 +83,21 @@ func TestKillAfterWorktreeCreationResumesSameCheckoutWithoutRepeatingGit(t *test
 }
 
 func TestKillAfterProviderStartBeforeCommitResumesWithoutDuplicatePromptOrSetup(t *testing.T) {
-	v := Decide(req, journal(StepPromptDelivered), goodObs())
+	v := Decide(req, journal(StepPromptDelivered), beforeSession())
 	want := []Step{StepGrantProven, StepSessionCommitted, StepReservation, StepRunOutcome}
 	if v.Action != Resume || !reflect.DeepEqual(v.Remaining, want) {
 		t.Fatalf("verdict = %+v", v)
 	}
 	// Host started but the prompt was never journaled: only the prompt remains
 	// pending, setup is not repeated.
-	v = Decide(req, journal(StepHostStarted), goodObs())
+	v = Decide(req, journal(StepHostStarted), beforeSession())
 	if v.Remaining[0] != StepPromptDelivered {
 		t.Fatalf("verdict = %+v", v)
 	}
 }
 
 func TestCrashBetweenHostStartAndItsJournalIsRecordedNotRestarted(t *testing.T) {
-	obs := goodObs()
+	obs := beforeSession()
 	v := Decide(req, journal(StepSetupDone), obs)
 	if v.Action != Resume || !reflect.DeepEqual(v.Record, []Step{StepHostStarted}) || v.Remaining[0] != StepPromptDelivered {
 		t.Fatalf("verdict = %+v", v)
@@ -149,14 +156,14 @@ func TestUnknownHoldsAndFailedStartupHolds(t *testing.T) {
 }
 
 func TestDirtyCheckoutBeforeHostStartHoldsNeverRepairs(t *testing.T) {
-	o := goodObs()
+	o := beforeSession()
 	o.Host = Host{Present: No}
 	o.Checkout.Dirty = Yes
 	if v := Decide(req, journal(StepSetupDone), o); v.Action != Hold || v.Reason != ReasonCheckoutDirty {
 		t.Fatalf("verdict = %+v", v)
 	}
 	// After the host started, edits are expected.
-	o = goodObs()
+	o = beforeSession()
 	o.Checkout.Dirty = Yes
 	if v := Decide(req, journal(StepPromptDelivered), o); v.Action != Resume {
 		t.Fatalf("verdict = %+v", v)
@@ -208,7 +215,7 @@ func TestFailedRunOutcomeHolds(t *testing.T) {
 
 func TestCleanupIsConservative(t *testing.T) {
 	obs := Observation{
-		Checkout: Checkout{Present: Yes, Path: "/w/s1", Branch: "b", BirthID: "birth1", Dirty: No},
+		Checkout: Checkout{Present: Yes, Path: "/w/s1", Branch: "b", BirthID: "birth1", Head: "c0", Dirty: No},
 		Host:     Host{Present: No},
 	}
 	if c := Cleanup(journal(StepSetupDone), obs); !c.Eligible {
@@ -275,5 +282,40 @@ func TestJournaledHostOfAnotherLaunchFreezes(t *testing.T) {
 	r.LaunchID = "L2"
 	if v := Decide(r, journal(StepRunOutcome), goodObs()); v.Action != Freeze || v.Reason != ReasonLaunchID {
 		t.Fatalf("verdict = %+v", v)
+	}
+}
+
+func TestCrashAfterSessionCommitBeforeItsJournalIsRecordedNotReplayed(t *testing.T) {
+	v := Decide(req, journal(StepGrantProven), goodObs())
+	want := []Step{StepReservation, StepRunOutcome}
+	if v.Action != Resume || !reflect.DeepEqual(v.Record, []Step{StepSessionCommitted}) || !reflect.DeepEqual(v.Remaining, want) {
+		t.Fatalf("verdict = %+v", v)
+	}
+	// The journal has not reached the session boundary: hold, never replay.
+	if v := Decide(req, journal(StepPromptDelivered), goodObs()); v.Action != Hold || v.Reason != ReasonSessionAhead {
+		t.Fatalf("ahead verdict = %+v", v)
+	}
+}
+
+func TestCheckoutBaseCommitIsBoundBeforeHostStart(t *testing.T) {
+	o := goodObs()
+	o.Host = Host{Present: No}
+	o.Checkout.Head = "c1"
+	if v := Decide(req, journal(StepSetupDone), o); v.Action != Freeze || v.Reason != ReasonCheckoutBase {
+		t.Fatalf("verdict = %+v", v)
+	}
+	o.Checkout.Head = ""
+	if v := Decide(req, journal(StepSetupDone), o); v.Action != Hold {
+		t.Fatalf("unknown head verdict = %+v", v)
+	}
+	// After the host started the head legitimately moves.
+	o = beforeSession()
+	o.Checkout.Head = "c1"
+	if v := Decide(req, journal(StepPromptDelivered), o); v.Action != Resume {
+		t.Fatalf("moved head verdict = %+v", v)
+	}
+	co := Observation{Checkout: Checkout{Present: Yes, Path: "/w/s1", Branch: "b", BirthID: "birth1", Head: "c1", Dirty: No}, Host: Host{Present: No}}
+	if c := Cleanup(journal(StepSetupDone), co); c.Eligible {
+		t.Fatal("cleanup eligible on a different base commit")
 	}
 }

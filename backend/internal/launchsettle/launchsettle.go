@@ -191,6 +191,8 @@ const (
 	ReasonCheckoutMissing  = "journaled checkout is not present"
 	ReasonCheckoutBirth    = "checkout is not the journaled birth"
 	ReasonCheckoutBranch   = "checkout branch differs from the journal"
+	ReasonCheckoutBase     = "checkout is not at the journaled base commit"
+	ReasonSessionAhead     = "session is committed but the journal has not reached it"
 	ReasonCheckoutDirty    = "checkout is dirty before the host started"
 	ReasonCheckoutUnknown  = "checkout state is unknown"
 	ReasonHostUnknown      = "host state is unknown"
@@ -239,7 +241,9 @@ type Checkout struct {
 	Path    string
 	Branch  string
 	BirthID string
-	Dirty   Tri
+	// Head is the checked-out commit; '' when it could not be read.
+	Head  string
+	Dirty Tri
 }
 
 // Host is the observed provider host.
@@ -303,7 +307,7 @@ func Decide(req Request, journal []Entry, obs Observation) Verdict {
 		return v
 	}
 	if git, ok := done[StepGitPrepared]; ok {
-		if v, ok := checkCheckout(git, done, obs.Checkout); ok {
+		if v, ok := checkCheckout(git, done, obs.Checkout, obs.Host); ok {
 			return v
 		}
 	}
@@ -324,6 +328,15 @@ func Decide(req Request, journal []Entry, obs Observation) Verdict {
 		case obs.GrantDigest != grant[FactGrantDigest]:
 			return freeze(ReasonGrantMismatch)
 		}
+	}
+	if _, ok := done[StepSessionCommitted]; !ok && obs.SessionCommitted == Yes {
+		// The session row committed but the crash came before its journal write.
+		// Record it rather than replay the boundary; hold if the journal has not
+		// even reached it.
+		if _, granted := done[StepGrantProven]; !granted {
+			return hold(ReasonSessionAhead)
+		}
+		record = append(record, StepSessionCommitted)
 	}
 	if sess, ok := done[StepSessionCommitted]; ok {
 		if sess[FactSessionID] != req.SessionID {
@@ -382,7 +395,7 @@ func checkPROwner(req Request, obs Observation) (Verdict, bool) {
 
 // checkCheckout requires the journaled birth. A dirty checkout is held, never
 // repaired; once a host has started the checkout is expected to change.
-func checkCheckout(git map[string]string, done map[Step]map[string]string, c Checkout) (Verdict, bool) {
+func checkCheckout(git map[string]string, done map[Step]map[string]string, c Checkout, h Host) (Verdict, bool) {
 	switch c.Present {
 	case Unknown:
 		return hold(ReasonCheckoutUnknown), true
@@ -395,7 +408,13 @@ func checkCheckout(git map[string]string, done map[Step]map[string]string, c Che
 	if c.Branch != git[FactBranch] {
 		return freeze(ReasonCheckoutBranch), true
 	}
-	if _, started := done[StepHostStarted]; !started {
+	if _, started := done[StepHostStarted]; !started && h.Present != Yes {
+		switch {
+		case c.Head == "":
+			return hold(ReasonCheckoutUnknown), true
+		case c.Head != git[FactBaseCommit]:
+			return freeze(ReasonCheckoutBase), true
+		}
 		switch c.Dirty {
 		case Unknown:
 			return hold(ReasonCheckoutUnknown), true
@@ -500,6 +519,9 @@ func Cleanup(journal []Entry, obs Observation) CleanupVerdict {
 	}
 	if c.Path != git[FactWorkspace] || c.BirthID != git[FactCheckoutID] || c.Branch != git[FactBranch] {
 		return keep(ReasonCheckoutBirth)
+	}
+	if c.Head == "" || c.Head != git[FactBaseCommit] {
+		return keep(ReasonCheckoutBase)
 	}
 	if obs.PROwner != "" {
 		return keep(ReasonSecondPROwner)
