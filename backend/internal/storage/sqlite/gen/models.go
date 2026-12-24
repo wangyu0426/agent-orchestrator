@@ -543,6 +543,32 @@ type DeletedSessionAccountUsage struct {
 	EstimatedCostNanos int64
 }
 
+type LaunchAdmissionGate struct {
+	ID        int64
+	Open      int64
+	UpdatedAt time.Time
+}
+
+type LaunchClaim struct {
+	ID                 string
+	RequestKey         string
+	Variant            string
+	SessionID          string
+	AttemptID          string
+	IntentID           string
+	PolicyVersion      string
+	QuotaDecision      string
+	QuotaEvidence      string
+	EvidenceObservedAt sql.NullTime
+	EvidenceValidUntil sql.NullTime
+	CapacityMode       string
+	State              string
+	Receipt            string
+	ReleaseReason      string
+	CreatedAt          time.Time
+	SettledAt          sql.NullTime
+}
+
 type ManagedHarnessRelease struct {
 	Harness   string
 	Release   string
