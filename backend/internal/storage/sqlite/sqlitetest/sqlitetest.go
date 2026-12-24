@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite"
+	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite/store"
 )
 
 var databaseTemplate struct {
@@ -22,7 +23,7 @@ var databaseTemplate struct {
 // test binary. dataDir may contain unrelated fixture files, but it must not
 // already contain ao.db. Tests that exercise migration behavior should continue
 // to call sqlite.Open directly with an empty directory.
-func Open(dataDir string) (*sqlite.Store, error) {
+func Open(dataDir string, opts ...store.Option) (*sqlite.Store, error) {
 	template, err := templateDatabase()
 	if err != nil {
 		return nil, fmt.Errorf("build migrated template: %w", err)
@@ -38,11 +39,11 @@ func Open(dataDir string) (*sqlite.Store, error) {
 	// Fast path: skip all Goose migration/repair/reconciliation — the cloned
 	// database was fully migrated by buildTemplateDatabase and its schema
 	// version is verified by OpenPreMigrated before opening the pools.
-	store, err := sqlite.OpenPreMigrated(dataDir)
+	st, err := sqlite.OpenPreMigrated(dataDir, opts...)
 	if err != nil {
 		return nil, fmt.Errorf("open cloned store: %w", err)
 	}
-	return store, nil
+	return st, nil
 }
 
 // MustOpen returns an isolated store and registers its cleanup with t.
@@ -52,19 +53,19 @@ func MustOpen(t testing.TB) *sqlite.Store {
 }
 
 // MustOpenAt is MustOpen for callers that also use dataDir for other fixtures.
-func MustOpenAt(t testing.TB, dataDir string) *sqlite.Store {
+func MustOpenAt(t testing.TB, dataDir string, opts ...store.Option) *sqlite.Store {
 	t.Helper()
 
-	store, err := Open(dataDir)
+	st, err := Open(dataDir, opts...)
 	if err != nil {
 		t.Fatalf("open cloned SQLite test store: %v", err)
 	}
 	t.Cleanup(func() {
-		if err := store.Close(); err != nil {
+		if err := st.Close(); err != nil {
 			t.Errorf("close cloned SQLite test store: %v", err)
 		}
 	})
-	return store
+	return st
 }
 
 func templateDatabase() ([]byte, error) {
@@ -81,11 +82,11 @@ func buildTemplateDatabase() ([]byte, error) {
 	}
 	defer func() { _ = os.RemoveAll(dataDir) }()
 
-	store, err := sqlite.Open(dataDir)
+	st, err := sqlite.Open(dataDir)
 	if err != nil {
 		return nil, fmt.Errorf("migrate template: %w", err)
 	}
-	if err := store.Close(); err != nil {
+	if err := st.Close(); err != nil {
 		return nil, fmt.Errorf("close template: %w", err)
 	}
 

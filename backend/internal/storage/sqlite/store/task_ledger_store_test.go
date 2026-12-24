@@ -39,10 +39,10 @@ type ledgerSession struct {
 	hibernated, preparation, endUnrecorded      bool
 }
 
-func newLedgerFixture(t *testing.T) *ledgerFixture {
+func newLedgerFixture(t *testing.T, opts ...store.Option) *ledgerFixture {
 	t.Helper()
 	dir := t.TempDir()
-	f := &ledgerFixture{t: t, dir: dir, st: sqlitetest.MustOpenAt(t, dir)}
+	f := &ledgerFixture{t: t, dir: dir, st: sqlitetest.MustOpenAt(t, dir, opts...)}
 	db, err := sql.Open("sqlite", "file:"+filepath.Join(dir, "ao.db")+"?_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)")
 	if err != nil {
 		t.Fatal(err)

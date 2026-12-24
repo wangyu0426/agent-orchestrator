@@ -213,8 +213,8 @@ func (s *Store) conversationReader(ctx context.Context) *gen.Queries {
 }
 
 // NewStore wraps an opened writer + reader *sql.DB (see Open) as a Store.
-func NewStore(writeDB, readDB *sql.DB) *Store {
-	return &Store{
+func NewStore(writeDB, readDB *sql.DB, opts ...Option) *Store {
+	s := &Store{
 		writeDB:               writeDB,
 		readDB:                readDB,
 		qw:                    gen.New(writeDB),
@@ -224,6 +224,10 @@ func NewStore(writeDB, readDB *sql.DB) *Store {
 		taskClaimsEnabled:     new(atomic.Bool),
 		launchReceiptVerifier: new(atomic.Pointer[launchclaim.HMACVerifier]),
 	}
+	for _, opt := range opts {
+		opt(s)
+	}
+	return s
 }
 
 // Close closes every pool.

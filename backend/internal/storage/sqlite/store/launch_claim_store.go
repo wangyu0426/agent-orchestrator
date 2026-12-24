@@ -124,24 +124,22 @@ UPDATE launch_claims SET state = 'confirmed', receipt = ?, settled_at = ? WHERE 
 // MinReceiptKeyLen is the shortest receiver key the store accepts.
 const MinReceiptKeyLen = 32
 
-// ErrReceiptKeyConfigured means the receiver key was already installed.
-var ErrReceiptKeyConfigured = errors.New("launch receipt key is already configured")
+// Option configures a Store at construction.
+type Option func(*Store)
 
-// ConfigureLaunchReceiptKey installs, once, the key shared with the receiver's
-// adapter. The verification scheme is fixed to HMAC over the intent and
-// delivery attempt: no caller can supply its own verifier, and the key cannot
-// be replaced or cleared for the life of the store. Only the trusted wiring
-// that also builds the receiver adapter should call it. Without it, receipts
-// are refused and ambiguous claims stay held.
-func (s *Store) ConfigureLaunchReceiptKey(key []byte) error {
-	if len(key) < MinReceiptKeyLen {
-		return launchclaim.ErrReceiptUntrusted
+// WithLaunchReceiptKey binds the key shared with the receiver's adapter at
+// construction. The store has no method to install, replace or clear it
+// afterwards, so a caller holding an opened Store cannot choose the key. Only
+// the trusted wiring that opens the store and builds the receiver adapter
+// passes it. A key shorter than MinReceiptKeyLen is ignored, which leaves
+// receipts refused and every ambiguous claim held. Without the option the
+// store refuses all receipts.
+func WithLaunchReceiptKey(key []byte) Option {
+	return func(s *Store) {
+		if len(key) >= MinReceiptKeyLen {
+			s.launchReceiptVerifier.Store(&launchclaim.HMACVerifier{Key: append([]byte(nil), key...)})
+		}
 	}
-	v := &launchclaim.HMACVerifier{Key: append([]byte(nil), key...)}
-	if !s.launchReceiptVerifier.CompareAndSwap(nil, v) {
-		return ErrReceiptKeyConfigured
-	}
-	return nil
 }
 
 func (s *Store) verifyNoLaunch(intentID string, attempt int64, receiver, receipt string) error {

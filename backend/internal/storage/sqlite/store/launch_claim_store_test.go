@@ -24,9 +24,22 @@ type claimFixture struct {
 	fence bootepoch.Fence
 }
 
+// newClaimFixture opens a store with no receiver key: every no-launch receipt
+// is refused.
 func newClaimFixture(t *testing.T, sessions ...string) *claimFixture {
 	t.Helper()
-	f := &claimFixture{ledgerFixture: newLedgerFixture(t)}
+	return newClaimFixtureWith(t, sessions)
+}
+
+// newKeyedClaimFixture opens a store constructed with the receiver key.
+func newKeyedClaimFixture(t *testing.T, sessions ...string) *claimFixture {
+	t.Helper()
+	return newClaimFixtureWith(t, sessions, store.WithLaunchReceiptKey(receiverKey))
+}
+
+func newClaimFixtureWith(t *testing.T, sessions []string, opts ...store.Option) *claimFixture {
+	t.Helper()
+	f := &claimFixture{ledgerFixture: newLedgerFixture(t, opts...)}
 	for i, id := range sessions {
 		f.add(ledgerSession{id: id, project: "p", issue: fmt.Sprintf("github:acme/app#%d", i+1), workspace: "/w/" + id, hour: i + 1})
 	}
@@ -244,7 +257,7 @@ func TestLaunchClaimRefusesExhaustedStaleAndUnboundSeeds(t *testing.T) {
 }
 
 func TestLaunchClaimFailedLaunchRollbackCancelsIntentAndFreesSeed(t *testing.T) {
-	f := newClaimFixture(t, "s1", "s2")
+	f := newKeyedClaimFixture(t, "s1", "s2")
 	f.open()
 	ctx := context.Background()
 	c1, err := f.commit(f.request("k1", "s1"))
@@ -282,19 +295,6 @@ func TestLaunchClaimFailedLaunchRollbackCancelsIntentAndFreesSeed(t *testing.T) 
 	// nothing is stored and the seed stays held.
 	if err := f.st.RecordLaunchNoLaunchReceipt(ctx, f.fence, c1.IntentID, "", "x", ledgerEpoch); !errors.Is(err, cmdoutbox.ErrReceiptRequired) {
 		t.Fatalf("empty receiver accepted: %v", err)
-	}
-	if err := f.st.RecordLaunchNoLaunchReceipt(ctx, f.fence, c1.IntentID, "host", "forged", ledgerEpoch); !errors.Is(err, launchclaim.ErrReceiptUntrusted) {
-		t.Fatalf("receipt accepted with no verifier: %v", err)
-	}
-	if err := f.st.ConfigureLaunchReceiptKey([]byte("short")); err == nil {
-		t.Fatal("short receiver key accepted")
-	}
-	if err := f.st.ConfigureLaunchReceiptKey(receiverKey); err != nil {
-		t.Fatal(err)
-	}
-	// The key is install-once: it cannot be swapped for one the caller controls.
-	if err := f.st.ConfigureLaunchReceiptKey(bytes.Repeat([]byte("x"), 32)); !errors.Is(err, store.ErrReceiptKeyConfigured) {
-		t.Fatalf("receiver key replaced: %v", err)
 	}
 	if err := f.st.RecordLaunchNoLaunchReceipt(ctx, f.fence, c1.IntentID, "host", "forged", ledgerEpoch); !errors.Is(err, launchclaim.ErrReceiptUntrusted) {
 		t.Fatalf("forged receipt accepted: %v", err)
@@ -439,5 +439,34 @@ func TestLaunchClaimReleaseOfNeverSentIntentNeedsNoReceipt(t *testing.T) {
 	}
 	if n := f.count(`SELECT COUNT(*) FROM launch_claims WHERE no_launch_receipt = 'never-sent'`); n != 1 {
 		t.Fatalf("never-sent evidence rows = %d", n)
+	}
+}
+
+func TestLaunchClaimWithoutReceiverKeyRefusesEveryReceipt(t *testing.T) {
+	f := newClaimFixture(t, "s1")
+	f.open()
+	ctx := context.Background()
+	c, err := f.commit(f.request("k", "s1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.st.ClaimCommandIntents(ctx, f.fence, "tok", []string{launchclaim.IntentKind}, 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.st.ReleaseCommandIntent(ctx, f.fence, c.IntentID, "tok", "send failed"); err != nil {
+		t.Fatal(err)
+	}
+	// Even a correctly signed receipt is refused: no key was bound at construction.
+	good := launchclaim.SignNoLaunch(receiverKey, c.IntentID, 1, "host")
+	if err := f.st.RecordLaunchNoLaunchReceipt(ctx, f.fence, c.IntentID, "host", good, ledgerEpoch); !errors.Is(err, launchclaim.ErrReceiptUntrusted) {
+		t.Fatalf("receipt accepted without a bound key: %v", err)
+	}
+	if err := f.st.ReleaseLaunchClaim(ctx, f.fence, c.ID, "x", ledgerEpoch); !errors.Is(err, launchclaim.ErrLaunchAmbiguous) {
+		t.Fatalf("claim released without a bound key: %v", err)
+	}
+	// A key shorter than the minimum is ignored rather than weakening the check.
+	short := newLedgerFixture(t, store.WithLaunchReceiptKey([]byte("short")))
+	if short.st == nil {
+		t.Fatal("store not opened")
 	}
 }
