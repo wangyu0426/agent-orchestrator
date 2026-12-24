@@ -565,6 +565,7 @@ type LaunchClaim struct {
 	State              string
 	Receipt            string
 	ReleaseReason      string
+	NoLaunchReceipt    string
 	CreatedAt          time.Time
 	SettledAt          sql.NullTime
 }
