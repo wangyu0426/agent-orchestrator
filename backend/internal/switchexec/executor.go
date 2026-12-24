@@ -453,26 +453,27 @@ func (e *Executor) Recover(ctx context.Context, p Plan) (Report, error) {
 	if !rep.HostsPreserved {
 		rep.Findings = append(rep.Findings, "host birth IDs differ from the journal")
 	}
-	if b, err := e.c.Evidence.Barrier(p.Barrier.PlanID); err != nil || b.State.Active() {
-		rep.AdmissionHeld = true
-	} else {
-		rep.AdmissionHeld = false
+	admission := "held"
+	switch b, err := e.c.Evidence.Barrier(p.Barrier.PlanID); {
+	case err != nil:
+		admission = "unknown"
+		rep.Findings = append(rep.Findings, "barrier state unknown")
+	case b.PlanID != p.Barrier.PlanID || b.Epoch != p.Barrier.Epoch || b.Scope != p.Scope:
+		admission = "unknown"
+		rep.Findings = append(rep.Findings, "barrier does not match the plan's identity, epoch or scope")
+	case !b.State.Active():
+		admission = "released"
 		rep.Findings = append(rep.Findings, "barrier is no longer held")
 	}
+	// Only a barrier verified as this plan's and still active is reported held.
+	rep.AdmissionHeld = admission == "held"
 	rep.Consistent = len(rep.Findings) == 0
 	fields := map[string]string{"selected": sel, "consistent": strconv.FormatBool(rep.Consistent),
-		"admission": admissionState(rep.AdmissionHeld)}
+		"admission": admission}
 	if err := j.append(EvRecovered, fields); err != nil {
 		return rep, err
 	}
 	return rep, nil
-}
-
-func admissionState(held bool) string {
-	if held {
-		return "held"
-	}
-	return "released"
 }
 
 func encodeHosts(m map[string]string) string {

@@ -523,3 +523,25 @@ func TestTraversalPlanIDRejectedAtBothEntryPoints(t *testing.T) {
 	}
 	f.untouched()
 }
+
+func TestRecoverBarrierMustMatchPlan(t *testing.T) {
+	for name, mut := range map[string]func(b *drainbarrier.Barrier){
+		"epoch": func(b *drainbarrier.Barrier) { b.Epoch++ },
+		"scope": func(b *drainbarrier.Barrier) { b.Scope = "project:other" },
+		"plan":  func(b *drainbarrier.Barrier) { b.PlanID = "drain-other" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			f, e := crashAt(t, "after:staged")
+			f.ev.b.State = drainbarrier.StateDraining // active, but not the bound one
+			mut(&f.ev.b)
+			rep, err := e.Recover(context.Background(), f.plan)
+			if err != nil || rep.Consistent || rep.AdmissionHeld {
+				t.Fatalf("%+v %v", rep, err)
+			}
+			j, _ := openJournal(e.journalPath(f.plan.ID))
+			if last := j.recs[len(j.recs)-1]; last.Fields["admission"] != "unknown" {
+				t.Fatalf("recorded %+v", last)
+			}
+		})
+	}
+}
