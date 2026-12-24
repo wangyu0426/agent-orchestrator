@@ -82,8 +82,8 @@ func (c *Client) Execute(ctx context.Context, job scmjobs.Job) (scmjobs.Result, 
 	if job.SourceGeneration != c.Generation {
 		return scmjobs.Result{}, fmt.Errorf("%w: %q", scmjobs.ErrUnknownSource, job.SourceGeneration)
 	}
-	if rl := c.activeCooldown(); rl != nil {
-		return scmjobs.Result{JobID: job.ID, Operation: job.Operation, SourceGeneration: job.SourceGeneration, Err: rl}, nil
+	if res, ok := c.cooldownResult(job); ok {
+		return res, nil
 	}
 	maxQ := c.MaxQueued
 	if maxQ <= 0 {
@@ -104,6 +104,10 @@ func (c *Client) Execute(ctx context.Context, job scmjobs.Job) (scmjobs.Result, 
 	if c.revoked.Load() {
 		return scmjobs.Result{}, ErrRevoked // revoked while queued: never dial the old poller
 	}
+	// A request ahead of this one may have started a cooldown while it waited.
+	if res, ok := c.cooldownResult(job); ok {
+		return res, nil
+	}
 	res, err := c.roundTrip(ctx, job)
 	if err != nil {
 		return scmjobs.Result{}, err
@@ -117,6 +121,14 @@ func (c *Client) Execute(ctx context.Context, job scmjobs.Job) (scmjobs.Result, 
 	}
 	c.noteRateLimit(res.Err)
 	return res, nil
+}
+
+func (c *Client) cooldownResult(job scmjobs.Job) (scmjobs.Result, bool) {
+	rl := c.activeCooldown()
+	if rl == nil {
+		return scmjobs.Result{}, false
+	}
+	return scmjobs.Result{JobID: job.ID, Operation: job.Operation, SourceGeneration: job.SourceGeneration, Err: rl}, true
 }
 
 func (c *Client) roundTrip(ctx context.Context, job scmjobs.Job) (scmjobs.Result, error) {

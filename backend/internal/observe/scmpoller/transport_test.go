@@ -399,3 +399,35 @@ func TestRevokeWhileQueuedNeverDials(t *testing.T) {
 		t.Fatalf("revoked client sent a queued job to the old poller: %d reads", r.count())
 	}
 }
+
+func TestQueuedJobHonoursCooldownStartedMeanwhile(t *testing.T) {
+	r := &fakeReader{gate: make(chan struct{}), err: &rlErr{after: time.Minute}}
+	p := startEmbedded(t, sockPath(t), r, "g1")
+	c := newClient(p.path, "g1")
+	c.MaxInFlight, c.MaxQueued = 1, 4
+	first := make(chan error, 1)
+	go func() { _, err := c.Execute(context.Background(), fetchJob("g1", repoA, 1)); first <- err }()
+	deadline := time.Now().Add(3 * time.Second)
+	for c.queued.Load() < 1 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	type out struct {
+		res scmjobs.Result
+		err error
+	}
+	second := make(chan out, 1)
+	go func() { res, err := c.Execute(context.Background(), fetchJob("g1", repoA, 2)); second <- out{res, err} }()
+	for c.queued.Load() < 2 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	close(r.gate) // the first job now returns a rate limit
+	<-first
+	o := <-second
+	var rl rateLimitHints
+	if o.err != nil || !errors.As(o.res.Err, &rl) {
+		t.Fatalf("queued job: %v %v", o.err, o.res.Err)
+	}
+	if r.count() != 1 {
+		t.Fatalf("queued job reached the provider during cooldown: %d reads", r.count())
+	}
+}
