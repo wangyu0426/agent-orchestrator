@@ -40,6 +40,7 @@ from issue #89; the rest were added for issue #282.
 | `GET` | `/api/v1/sessions` | baseline; optional query, see below |
 | `GET` | `/api/v1/sessions/{id}/pr`, `/api/v1/sessions/{id}/reviews` | baseline |
 | `GET` | `/api/v1/projects/{id}/dependency-graph` | baseline |
+| `GET` | `/api/v1/projects/{id}/order-book` | every open tracker issue with derived `waitingOn` |
 | `GET` | `/api/v1/sessions/{id}` | single session |
 | `GET` | `/api/v1/sessions/{id}/pr/{n}/files` | PR changed-file list |
 | `GET` | `/api/v1/sessions/{id}/pr/{n}/file?path=...` | one PR file diff; `path` required, see below |

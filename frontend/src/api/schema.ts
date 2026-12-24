@@ -2267,6 +2267,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/projects/{id}/order-book": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Read every open tracker issue as a tree with derived waitingOn, joined with graph, sessions and scheduled intakes */
+        get: operations["getProjectOrderBook"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/projects/{id}/permissions": {
         parameters: {
             query?: never;
@@ -7905,6 +7922,75 @@ export interface components {
             provenance: string;
             version: number;
         };
+        DomainOrderBook: {
+            complete: boolean;
+            counts: {
+                [key: string]: number;
+            } | null;
+            /** Format: date-time */
+            fetchedAt: string;
+            nodes: components["schemas"]["DomainOrderBookNode"][];
+            projectId: string;
+            rootIds: components["schemas"]["DomainTrackerID"][];
+            sources: components["schemas"]["DomainOrderBookSources"];
+            unknownIds: components["schemas"]["DomainTrackerID"][];
+        };
+        DomainOrderBookNode: {
+            assignees: string[];
+            blockedBy: components["schemas"]["DomainTrackerID"][];
+            childIds: components["schemas"]["DomainTrackerID"][];
+            id: components["schemas"]["DomainTrackerID"];
+            labels: string[];
+            orphan: boolean;
+            otherParentIds: components["schemas"]["DomainTrackerID"][];
+            parentId: null | components["schemas"]["DomainTrackerID"];
+            resolver?: components["schemas"]["DomainOrderBookResolver"];
+            state: string;
+            title: string;
+            url: string;
+            waitingOn: components["schemas"]["DomainOrderBookWaitingOn"];
+        };
+        DomainOrderBookPR: {
+            ci: string;
+            draft: boolean;
+            headSha?: string;
+            review: string;
+            /** @enum {string} */
+            substate: "draft" | "ci_pending" | "ci_failing" | "changes_requested" | "awaiting_review" | "ready_to_merge";
+            url: string;
+        };
+        DomainOrderBookResolver: {
+            blockers: string[];
+            reason?: string;
+            releaseEligible: boolean;
+            /** @enum {string} */
+            state: "READY" | "BLOCKED" | "RUNNING" | "DONE" | "ERROR";
+        };
+        DomainOrderBookSource: {
+            /** Format: date-time */
+            observedAt?: null | string;
+            reason?: string;
+            /** @enum {string} */
+            status: "ok" | "stale" | "unavailable" | "failed";
+        };
+        DomainOrderBookSources: {
+            graph: components["schemas"]["DomainOrderBookSource"];
+            intakes: components["schemas"]["DomainOrderBookSource"];
+            sessions: components["schemas"]["DomainOrderBookSource"];
+            tracker: components["schemas"]["DomainOrderBookSource"];
+        };
+        DomainOrderBookWaitingOn: {
+            detail?: string;
+            /** @enum {string} */
+            kind: "running" | "waiting_input" | "pr_review" | "scheduled" | "blocked" | "ready" | "unknown";
+            /** Format: date-time */
+            notBefore?: null | string;
+            pr?: components["schemas"]["DomainOrderBookPR"];
+            reason?: string;
+            scheduleId?: string;
+            sessionId?: string;
+            unmet?: components["schemas"]["DomainTrackerID"][];
+        };
         DomainReviewerConfig: {
             agentConfig?: components["schemas"]["AgentConfig"];
             harness: string;
@@ -7984,6 +8070,11 @@ export interface components {
             hash?: string;
             nodes: number;
             root: number;
+        };
+        DomainTrackerID: {
+            host?: string;
+            native: string;
+            provider: string;
         };
         EditConversationMessageRequest: {
             clientMessageId?: string;
@@ -19604,6 +19695,56 @@ export interface operations {
             };
             /** @description Not Implemented */
             501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+        };
+    };
+    getProjectOrderBook: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Project identifier (registry key). */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DomainOrderBook"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
                 headers: {
                     [name: string]: unknown;
                 };

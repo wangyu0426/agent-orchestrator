@@ -5935,6 +5935,46 @@ paths:
         never written)
       tags:
       - projects
+  /api/v1/projects/{id}/order-book:
+    get:
+      operationId: getProjectOrderBook
+      parameters:
+      - description: Project identifier (registry key).
+        in: path
+        name: id
+        required: true
+        schema:
+          description: Project identifier (registry key).
+          type: string
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DomainOrderBook'
+          description: OK
+        "404":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Found
+        "500":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Internal Server Error
+        "503":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Service Unavailable
+      summary: Read every open tracker issue as a tree with derived waitingOn, joined
+        with graph, sessions and scheduled intakes
+      tags:
+      - projects
   /api/v1/projects/{id}/permissions:
     delete:
       operationId: forgetProjectPermissions
@@ -23233,6 +23273,219 @@ components:
       - chainDepth
       - carried
       type: object
+    DomainOrderBook:
+      properties:
+        complete:
+          type: boolean
+        counts:
+          additionalProperties:
+            type: integer
+          type:
+          - object
+          - "null"
+        fetchedAt:
+          format: date-time
+          type: string
+        nodes:
+          items:
+            $ref: '#/components/schemas/DomainOrderBookNode'
+          type: array
+        projectId:
+          type: string
+        rootIds:
+          items:
+            $ref: '#/components/schemas/DomainTrackerID'
+          type: array
+        sources:
+          $ref: '#/components/schemas/DomainOrderBookSources'
+        unknownIds:
+          items:
+            $ref: '#/components/schemas/DomainTrackerID'
+          type: array
+      required:
+      - projectId
+      - fetchedAt
+      - sources
+      - complete
+      - nodes
+      - rootIds
+      - counts
+      - unknownIds
+      type: object
+    DomainOrderBookNode:
+      properties:
+        assignees:
+          items:
+            type: string
+          type: array
+        blockedBy:
+          items:
+            $ref: '#/components/schemas/DomainTrackerID'
+          type: array
+        childIds:
+          items:
+            $ref: '#/components/schemas/DomainTrackerID'
+          type: array
+        id:
+          $ref: '#/components/schemas/DomainTrackerID'
+        labels:
+          items:
+            type: string
+          type: array
+        orphan:
+          type: boolean
+        otherParentIds:
+          items:
+            $ref: '#/components/schemas/DomainTrackerID'
+          type: array
+        parentId:
+          anyOf:
+          - type: "null"
+          - $ref: '#/components/schemas/DomainTrackerID'
+        resolver:
+          $ref: '#/components/schemas/DomainOrderBookResolver'
+        state:
+          type: string
+        title:
+          type: string
+        url:
+          type: string
+        waitingOn:
+          $ref: '#/components/schemas/DomainOrderBookWaitingOn'
+      required:
+      - id
+      - url
+      - title
+      - state
+      - labels
+      - assignees
+      - parentId
+      - otherParentIds
+      - childIds
+      - blockedBy
+      - orphan
+      - waitingOn
+      type: object
+    DomainOrderBookPR:
+      properties:
+        ci:
+          type: string
+        draft:
+          type: boolean
+        headSha:
+          type: string
+        review:
+          type: string
+        substate:
+          enum:
+          - draft
+          - ci_pending
+          - ci_failing
+          - changes_requested
+          - awaiting_review
+          - ready_to_merge
+          type: string
+        url:
+          type: string
+      required:
+      - url
+      - draft
+      - ci
+      - review
+      - substate
+      type: object
+    DomainOrderBookResolver:
+      properties:
+        blockers:
+          items:
+            type: string
+          type: array
+        reason:
+          type: string
+        releaseEligible:
+          type: boolean
+        state:
+          enum:
+          - READY
+          - BLOCKED
+          - RUNNING
+          - DONE
+          - ERROR
+          type: string
+      required:
+      - state
+      - blockers
+      - releaseEligible
+      type: object
+    DomainOrderBookSource:
+      properties:
+        observedAt:
+          format: date-time
+          type:
+          - "null"
+          - string
+        reason:
+          type: string
+        status:
+          enum:
+          - ok
+          - stale
+          - unavailable
+          - failed
+          type: string
+      required:
+      - status
+      type: object
+    DomainOrderBookSources:
+      properties:
+        graph:
+          $ref: '#/components/schemas/DomainOrderBookSource'
+        intakes:
+          $ref: '#/components/schemas/DomainOrderBookSource'
+        sessions:
+          $ref: '#/components/schemas/DomainOrderBookSource'
+        tracker:
+          $ref: '#/components/schemas/DomainOrderBookSource'
+      required:
+      - tracker
+      - graph
+      - sessions
+      - intakes
+      type: object
+    DomainOrderBookWaitingOn:
+      properties:
+        detail:
+          type: string
+        kind:
+          enum:
+          - running
+          - waiting_input
+          - pr_review
+          - scheduled
+          - blocked
+          - ready
+          - unknown
+          type: string
+        notBefore:
+          format: date-time
+          type:
+          - "null"
+          - string
+        pr:
+          $ref: '#/components/schemas/DomainOrderBookPR'
+        reason:
+          type: string
+        scheduleId:
+          type: string
+        sessionId:
+          type: string
+        unmet:
+          items:
+            $ref: '#/components/schemas/DomainTrackerID'
+          type: array
+      required:
+      - kind
+      type: object
     DomainReviewerConfig:
       properties:
         agentConfig:
@@ -23441,6 +23694,18 @@ components:
       - root
       - nodes
       - edges
+      type: object
+    DomainTrackerID:
+      properties:
+        host:
+          type: string
+        native:
+          type: string
+        provider:
+          type: string
+      required:
+      - provider
+      - native
       type: object
     EditConversationMessageRequest:
       properties:

@@ -83,6 +83,7 @@ import (
 	importsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/importer"
 	linkpreviewsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/linkpreview"
 	notificationsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/notification"
+	orderbooksvc "github.com/aoagents/agent-orchestrator/backend/internal/service/orderbook"
 	"github.com/aoagents/agent-orchestrator/backend/internal/service/panes"
 	prsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/pr"
 	projectsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/project"
@@ -1451,6 +1452,7 @@ func Run(buildVersion string) (retErr error) {
 		Awake:                   awakeSvc,
 		Projects:                projectSvc,
 		DependencyGraphs:        dependencyGraphSvc,
+		OrderBook:               orderbooksvc.New(store, dependencyGraphSvc, tracker, cfg.ProjectDefaults),
 		DependencyGraphPlans:    dependencyGraphPlanner,
 		Roadmap:                 roadmapSvc,
 		ScheduledIntakes:        scheduledIntakes,

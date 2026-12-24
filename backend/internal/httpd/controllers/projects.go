@@ -29,6 +29,7 @@ import (
 type ProjectsController struct {
 	Mgr                     projectsvc.Manager
 	DependencyGraphs        DependencyGraphService
+	OrderBook               OrderBookService
 	DependencyGraphPlans    DependencyGraphPlannerService
 	Roadmap                 RoadmapService
 	ScheduledIntakes        ScheduledIntakeService
@@ -49,6 +50,7 @@ func (c *ProjectsController) Register(r chi.Router) {
 	r.Post("/projects/clone/cleanup", c.cleanupPreparedClone)
 	r.Post("/projects/initialize", c.initialize)
 	r.Get("/projects/{id}/dependency-graph", c.dependencyGraph)
+	r.Get("/projects/{id}/order-book", c.orderBook)
 	r.Post("/projects/{id}/dependency-graph/preview", c.previewDependencyGraph)
 	r.Post("/projects/{id}/dependency-graph/apply", c.applyDependencyGraph)
 	r.Post("/projects/{id}/dependency-graph/manifest-approval/preview", c.previewManifestApproval)
