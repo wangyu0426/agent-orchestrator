@@ -56,7 +56,7 @@ func (s Shadow) compare(ctx context.Context, job Job, primary Result) {
 	defer cancel()
 
 	c := Comparison{JobID: job.ID, Operation: job.Operation, PrimaryDigest: digestResult(primary)}
-	cand, err := safeExecute(cctx, s.Candidate, job)
+	cand, err := runBounded(cctx, s.Candidate, job)
 	switch {
 	case err != nil:
 		c.CandidateErr = err.Error()
@@ -66,6 +66,28 @@ func (s Shadow) compare(ctx context.Context, job Job, primary Result) {
 	}
 	if s.Record != nil {
 		s.Record(c)
+	}
+}
+
+// runBounded runs the candidate on its own goroutine and returns when it
+// finishes or ctx ends, whichever is first, so a candidate that ignores its
+// context cannot hold up the caller. An abandoned candidate keeps running
+// until it returns; its result is dropped.
+func runBounded(ctx context.Context, e Executor, job Job) (Result, error) {
+	type outcome struct {
+		res Result
+		err error
+	}
+	done := make(chan outcome, 1)
+	go func() {
+		res, err := safeExecute(ctx, e, job)
+		done <- outcome{res, err}
+	}()
+	select {
+	case o := <-done:
+		return o.res, o.err
+	case <-ctx.Done():
+		return Result{}, fmt.Errorf("candidate timed out: %w", ctx.Err())
 	}
 }
 

@@ -420,3 +420,29 @@ func TestGitLabJobsReachTheProviderUnchanged(t *testing.T) {
 		t.Fatalf("provider saw %+v", r.repos)
 	}
 }
+
+type blocked struct{ release chan struct{} }
+
+func (b blocked) Execute(context.Context, Job) (Result, error) {
+	<-b.release // ignores its context
+	return Result{}, nil
+}
+
+func TestShadowTimeoutBoundsACandidateThatIgnoresItsContext(t *testing.T) {
+	b := blocked{release: make(chan struct{})}
+	defer close(b.release)
+	var got []Comparison
+	s := Shadow{Primary: newExec(t, &fakeReader{}), Candidate: b, Timeout: 20 * time.Millisecond,
+		Record: func(c Comparison) { got = append(got, c) }}
+	start := time.Now()
+	res, err := s.Execute(context.Background(), job(OpRepoPRListGuard))
+	if err != nil || res.Guard.ETag != "e1" {
+		t.Fatalf("primary answer changed: %v %+v", err, res)
+	}
+	if time.Since(start) > 2*time.Second {
+		t.Fatal("shadow waited for a blocked candidate")
+	}
+	if len(got) != 1 || got[0].Match || !strings.Contains(got[0].CandidateErr, "timed out") {
+		t.Fatalf("timeout not recorded: %+v", got)
+	}
+}
