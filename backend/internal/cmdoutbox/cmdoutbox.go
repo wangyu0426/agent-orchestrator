@@ -9,6 +9,7 @@ package cmdoutbox
 
 import (
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"strings"
@@ -70,8 +71,11 @@ func (i Intent) ID() string {
 func IntentID(origin, kind, target, revision string) string {
 	h := sha256.New()
 	for _, part := range []string{origin, kind, target, revision} {
+		// Length-prefixed, so no field content can shift a boundary.
+		var n [8]byte
+		binary.BigEndian.PutUint64(n[:], uint64(len(part)))
+		_, _ = h.Write(n[:])
 		_, _ = h.Write([]byte(part))
-		_, _ = h.Write([]byte{0})
 	}
 	return hex.EncodeToString(h.Sum(nil))
 }
