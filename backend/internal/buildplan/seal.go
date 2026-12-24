@@ -244,16 +244,11 @@ func subset(a, b []int) bool {
 	return true
 }
 
-// Attestation is what a trusted source recorded for one build.
-type Attestation struct {
-	Digest     string
-	Provenance string
-}
-
-// Trusted is the independent record of CI-attested builds. It must not be
-// derived from the candidate or from any worker-writable location.
+// Trusted is the independent record of CI-attested builds. It returns the
+// complete manifest the CI recorded, including compatibility metadata. It must
+// not be derived from the candidate or from any worker-writable location.
 type Trusted interface {
-	Attest(unit Unit, platform, sourceSHA string) (Attestation, bool)
+	Attest(unit Unit, platform, sourceSHA string) (Artifact, bool)
 }
 
 // Verify checks a decoded release set against trusted evidence. A set that
@@ -289,10 +284,32 @@ func Verify(set *ReleaseSet, plan *Plan, ev Evidence, inv Inventory, tr Trusted,
 			if !ok || a.Provenance == "" || e.Provenance == "" {
 				return reject(CodeMissingProvenance, "%s/%s has no trusted attestation", e.Unit, e.Platform)
 			}
-			if a.Digest != e.Digest || a.Provenance != e.Provenance {
+			// The whole manifest is compared, so compatibility metadata cannot
+			// be edited independently of the attested build.
+			if !reflect.DeepEqual(a, e) {
 				return reject(CodeTampered, "%s/%s differs from its attestation", e.Unit, e.Platform)
 			}
 		}
+	}
+	// Re-derive everything else (reused and retained entries, host selectors,
+	// rollback flag, report and compatibility findings) from trusted inputs
+	// and require an exact match.
+	var builds []Artifact
+	rebuilt := map[Unit]bool{}
+	for _, u := range plan.Units {
+		rebuilt[u.Unit] = u.Action == ActionRebuild
+	}
+	for _, e := range set.Entries {
+		if rebuilt[e.Unit] {
+			builds = append(builds, e)
+		}
+	}
+	want, err := Seal(plan, ev, inv, builds, launcher)
+	if err != nil {
+		return err
+	}
+	if !reflect.DeepEqual(want, set) {
+		return reject(CodeTampered, "release set differs from the one derived from the trusted plan and inventory")
 	}
 	return nil
 }

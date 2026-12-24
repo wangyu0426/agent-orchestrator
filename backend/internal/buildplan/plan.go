@@ -67,11 +67,9 @@ func NewPlan(req Request) (*Plan, error) {
 	}
 
 	plan := &Plan{Schema: SchemaVersion, TargetSHA: req.TargetSHA, Platforms: sortedCopy(req.Platforms)}
-	installed := map[Unit]Artifact{}
+	installed := map[Unit][]Artifact{}
 	for _, e := range req.Inventory.Entries {
-		if prev, dup := installed[e.Unit]; !dup || e.Platform < prev.Platform {
-			installed[e.Unit] = e
-		}
+		installed[e.Unit] = append(installed[e.Unit], e)
 		checkInstalled(&plan.Report, e)
 	}
 
@@ -87,19 +85,31 @@ func NewPlan(req Request) (*Plan, error) {
 	// Units are compared against the source of their own installed digest.
 	bySHA := map[string][]Unit{}
 	for _, d := range defs {
-		inst, ok := installed[d.Unit]
+		insts, ok := installed[d.Unit]
 		if !ok {
 			mark(d.Unit, "not installed")
 			plan.Report.add(SeverityWarning, "not_installed", d.Unit, "no installed entry; the unit is built fresh")
 			continue
 		}
-		baseSHAs[d.Unit] = inst.SourceSHA
-		if !shaPattern.MatchString(inst.SourceSHA) {
-			mark(d.Unit, "installed source unknown")
-			plan.Report.add(SeverityBlocker, "unknown_installed_source", d.Unit, "installed entry has no valid source sha")
-			continue
+		// Every platform's installed source is compared, not just one.
+		distinct := map[string]bool{}
+		for _, inst := range insts {
+			if baseSHAs[d.Unit] == "" || inst.SourceSHA < baseSHAs[d.Unit] {
+				baseSHAs[d.Unit] = inst.SourceSHA
+			}
+			if !shaPattern.MatchString(inst.SourceSHA) {
+				mark(d.Unit, "installed source unknown")
+				plan.Report.add(SeverityBlocker, "unknown_installed_source", d.Unit, "installed %s entry has no valid source sha", inst.Platform)
+				continue
+			}
+			if !distinct[inst.SourceSHA] {
+				distinct[inst.SourceSHA] = true
+				bySHA[inst.SourceSHA] = append(bySHA[inst.SourceSHA], d.Unit)
+			}
 		}
-		bySHA[inst.SourceSHA] = append(bySHA[inst.SourceSHA], d.Unit)
+		if len(distinct) > 1 {
+			plan.Report.add(SeverityWarning, "mixed_source_revisions", d.Unit, "installed platforms come from %d different revisions; each was compared", len(distinct))
+		}
 	}
 	shas := make([]string, 0, len(bySHA))
 	for s := range bySHA {

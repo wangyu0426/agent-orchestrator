@@ -251,9 +251,9 @@ func TestInventoryGapsBlock(t *testing.T) {
 	}
 }
 
-type fakeTrust map[[3]string]Attestation
+type fakeTrust map[[3]string]Artifact
 
-func (f fakeTrust) Attest(u Unit, platform, sha string) (Attestation, bool) {
+func (f fakeTrust) Attest(u Unit, platform, sha string) (Artifact, bool) {
 	a, ok := f[[3]string{string(u), platform, sha}]
 	return a, ok
 }
@@ -262,7 +262,7 @@ func trustFor(entries ...[]Artifact) fakeTrust {
 	t := fakeTrust{}
 	for _, g := range entries {
 		for _, e := range g {
-			t[[3]string{string(e.Unit), e.Platform, e.SourceSHA}] = Attestation{Digest: e.Digest, Provenance: e.Provenance}
+			t[[3]string{string(e.Unit), e.Platform, e.SourceSHA}] = e
 		}
 	}
 	return t
@@ -327,7 +327,7 @@ func TestVerifyRejections(t *testing.T) {
 			for i := range s.Entries {
 				if s.Entries[i].Unit == UnitGateway {
 					s.Entries[i].SourceSHA = newerSHA
-					tr[[3]string{"gateway", "linux-x64", newerSHA}] = Attestation{Digest: s.Entries[i].Digest, Provenance: s.Entries[i].Provenance}
+					tr[[3]string{"gateway", "linux-x64", newerSHA}] = s.Entries[i]
 				}
 			}
 			s.Digest, _ = s.computeDigest()
@@ -336,7 +336,7 @@ func TestVerifyRejections(t *testing.T) {
 			for i := range s.Entries {
 				if s.Entries[i].Unit == UnitPoller {
 					s.Entries[i] = art(UnitPoller, newerSHA, "newer-poller")
-					tr[[3]string{"poller", "linux-x64", newerSHA}] = Attestation{Digest: s.Entries[i].Digest, Provenance: s.Entries[i].Provenance}
+					tr[[3]string{"poller", "linux-x64", newerSHA}] = s.Entries[i]
 				}
 			}
 			s.Digest, _ = s.computeDigest()
@@ -364,6 +364,23 @@ func TestVerifyRejections(t *testing.T) {
 		}, CodeTampered},
 		"retained not installed": {func(s *ReleaseSet, _ *Inventory, _ fakeTrust) {
 			s.Retained = append(s.Retained, art(UnitHost, oldSHA, "ghost"))
+			s.Digest, _ = s.computeDigest()
+		}, CodeTampered},
+		"live host dropped from retained": {func(s *ReleaseSet, _ *Inventory, _ fakeTrust) {
+			s.Retained = nil
+			s.Digest, _ = s.computeDigest()
+		}, CodeTampered},
+		"compat metadata edited": {func(s *ReleaseSet, _ *Inventory, _ fakeTrust) {
+			for k := range s.Entries {
+				if s.Entries[k].Unit == UnitGateway {
+					s.Entries[k].HostProtocols = []string{"chat/9"}
+				}
+			}
+			s.Digest, _ = s.computeDigest()
+		}, CodeTampered},
+		"selector or rollback flag edited": {func(s *ReleaseSet, _ *Inventory, _ fakeTrust) {
+			s.HostSelectors[0].NewSessions = dg("elsewhere")
+			s.RollbackAllowed = !s.RollbackAllowed
 			s.Digest, _ = s.computeDigest()
 		}, CodeTampered},
 		"missing provenance": {func(s *ReleaseSet, _ *Inventory, _ fakeTrust) {
@@ -593,6 +610,33 @@ func TestUnitAbsentFromInstalledSourceIsRebuilt(t *testing.T) {
 		t.Fatal(err)
 	}
 	if got := rebuilt(p); !reflect.DeepEqual(got, []Unit{UnitPoller}) {
+		t.Fatalf("got %v", got)
+	}
+}
+
+func TestEveryPlatformSourceIsCompared(t *testing.T) {
+	r := request(edited(map[string]string{"backend/internal/observe/scmjobs/s.go": "package scmjobs\n\nvar X = 1\n"}))
+	// Poller on a second platform was installed from an older revision whose
+	// scmjobs differs; the lexicographically first platform matches base.
+	oldPoller := art(UnitPoller, oldSHA, "old-poller-2")
+	oldPoller.Platform = "darwin-arm64"
+	r.Inventory.Entries = append(r.Inventory.Entries, oldPoller)
+	r.Platforms = []string{"linux-x64", "darwin-arm64"}
+	r.Source = MapSource{baseSHA: baseFiles(), oldSHA: edited(map[string]string{"backend/internal/observe/scmjobs/s.go": "package scmjobs\n\nvar X = 1\n"}), targetSHA: edited(map[string]string{"backend/internal/observe/scmjobs/s.go": "package scmjobs\n\nvar X = 1\n", "operator-gateway/gateway.py": "2"})}
+	p, err := NewPlan(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var codes []string
+	for _, f := range p.Report.Findings {
+		codes = append(codes, f.Code)
+	}
+	if !strings.Contains(strings.Join(codes, " "), "mixed_source_revisions") {
+		t.Fatalf("codes %v", codes)
+	}
+	// Against the base revision the poller changed, so it must be rebuilt even
+	// though the other platform's installed source already matches the target.
+	if got := rebuilt(p); !reflect.DeepEqual(got, []Unit{UnitGateway, UnitPoller}) {
 		t.Fatalf("got %v", got)
 	}
 }
