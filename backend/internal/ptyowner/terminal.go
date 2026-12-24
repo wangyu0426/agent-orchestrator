@@ -144,10 +144,17 @@ func (t *Terminal) Send(ctx context.Context, a Attachment, id, text string) erro
 func (t *Terminal) sendEnter(ctx context.Context, a Attachment, id string) error {
 	n, err := t.w.WriteFrame(ctx, a.Generation, enter)
 	if err != nil || n != len(enter) {
-		t.pending = &pending{id: id, state: deliveryText}
 		if err == nil {
 			err = ErrPartialWrite
 		}
+		state := deliveryText
+		if n == 0 && !errors.Is(err, ErrLostAttach) {
+			// Nothing was accepted, so the Enter alone may be retried.
+		} else {
+			// The carriage return may already have reached the PTY.
+			state = deliveryAmbiguous
+		}
+		t.pending = &pending{id: id, state: state}
 		return fmt.Errorf("%w: %w", ErrEnterPending, err)
 	}
 	t.pending = nil

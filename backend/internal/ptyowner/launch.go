@@ -141,7 +141,7 @@ func (l Launch) Matches(ref Ref) bool {
 		return false
 	}
 	if ref.Legacy {
-		return true
+		return l.Legacy
 	}
 	return ref.LaunchID == l.LaunchID
 }

@@ -151,6 +151,12 @@ func TestLegacyHandlesRecognizedButNeverOwned(t *testing.T) {
 	if err != nil || ref.Legacy || ref.LaunchID != "L1" || !launch(BackendTmux).Matches(ref) {
 		t.Fatalf("bound handle: %+v %v", ref, err)
 	}
+	if launch(BackendTmux).Matches(Ref{SessionID: "s1", Legacy: true}) {
+		t.Fatal("bare legacy ref matched a launch-bound record")
+	}
+	if !(Launch{SessionID: "s1", Backend: BackendTmux, Legacy: true}).Matches(Ref{SessionID: "s1", Legacy: true}) {
+		t.Fatal("legacy ref should match legacy record")
+	}
 	if launch(BackendTmux).Matches(Ref{SessionID: "s1", LaunchID: "L0"}) {
 		t.Fatal("old launch matched")
 	}
@@ -358,5 +364,20 @@ func TestStickyActivityNotRefreshedByReconnectOrReplay(t *testing.T) {
 	tm.Output(b, false, t0.Add(time.Minute))
 	if got := tm.LastActivity(); !got.Equal(t0.Add(time.Minute)) {
 		t.Fatalf("live output ignored: %v", got)
+	}
+}
+
+func TestLostAttachDuringEnterIsAmbiguous(t *testing.T) {
+	w := &writer{script: []func([]byte) (int, error){nil, func([]byte) (int, error) { return 0, ErrLostAttach }}}
+	tm := newTerm(BackendNative, w)
+	a := tm.Attach(nil)
+	if err := tm.Send(context.Background(), a, "m1", "hi"); !errors.Is(err, ErrEnterPending) {
+		t.Fatalf("got %v", err)
+	}
+	if err := tm.FinishEnter(context.Background(), a, "m1"); !errors.Is(err, ErrUnresolved) {
+		t.Fatalf("enter retried after lost attach: %v", err)
+	}
+	if len(w.frames) != 2 {
+		t.Fatalf("frames %q", w.frames)
 	}
 }
