@@ -1,0 +1,345 @@
+package buildplan
+
+import (
+	"bytes"
+	"encoding/json"
+	"reflect"
+	"sort"
+)
+
+// Seal pins the release set for plan from trusted builds of the rebuilt units.
+// builds must cover each rebuilt unit on each platform exactly once, at the
+// plan's target SHA. Unaffected units keep their installed entries. Sealing is
+// refused while the plan has a blocker. launcher is the launcher generation the
+// set will run under. Sealing writes nothing and selects nothing.
+func Seal(plan *Plan, ev Evidence, inv Inventory, builds []Artifact, launcher int) (*ReleaseSet, error) {
+	if plan == nil || plan.Schema != SchemaVersion {
+		return nil, reject(CodeUnsupportedVersion, "plan schema is not %d", SchemaVersion)
+	}
+	if want, err := plan.computeDigest(); err != nil || want != plan.Digest {
+		return nil, reject(CodeTampered, "plan digest does not match its content")
+	}
+	if err := checkEvidence(plan.TargetSHA, ev); err != nil {
+		return nil, err
+	}
+	if plan.Report.Blocked() {
+		return nil, reject(CodeBlocked, "plan has blockers")
+	}
+
+	need := map[[2]string]bool{}
+	reuse := map[Unit]bool{}
+	for _, u := range plan.Units {
+		if u.Action == ActionRebuild {
+			for _, p := range plan.Platforms {
+				need[[2]string{string(u.Unit), p}] = true
+			}
+		} else {
+			reuse[u.Unit] = true
+		}
+	}
+	set := &ReleaseSet{
+		Schema: SchemaVersion, TargetSHA: plan.TargetSHA, PlanDigest: plan.Digest, Evidence: ev,
+		Scopes: plan.Scopes, Shims: plan.Shims, Report: Report{Findings: append([]Finding(nil), plan.Report.Findings...)},
+	}
+	for _, b := range builds {
+		key := [2]string{string(b.Unit), b.Platform}
+		if !need[key] {
+			return nil, reject(CodeBadBuild, "unexpected or duplicate build %s/%s", b.Unit, b.Platform)
+		}
+		delete(need, key)
+		if err := checkBuild(b, plan.TargetSHA, launcher); err != nil {
+			return nil, err
+		}
+		set.Entries = append(set.Entries, b)
+	}
+	if len(need) > 0 {
+		return nil, reject(CodeBadBuild, "missing %d required build(s)", len(need))
+	}
+
+	installed := map[[2]string]Artifact{}
+	for _, e := range inv.Entries {
+		installed[[2]string{string(e.Unit), e.Platform}] = e
+	}
+	retained := map[string]Artifact{}
+	for _, e := range inv.Entries {
+		if !reuse[e.Unit] && contains(plan.Platforms, e.Platform) {
+			retained[e.Digest] = e // replaced predecessor
+		}
+	}
+	set.Reused = sortedUnits(reuse)
+	for _, u := range set.Reused {
+		for _, p := range plan.Platforms {
+			e, ok := installed[[2]string{string(u), p}]
+			if !ok {
+				if u == UnitGateway || u == UnitPoller {
+					continue // not packaged for every platform
+				}
+				set.Report.add(SeverityBlocker, "reuse_missing", u, "unaffected unit has no installed entry for %s", p)
+				continue
+			}
+			set.Entries = append(set.Entries, e)
+		}
+	}
+	for _, e := range inv.Entries {
+		if e.Unit == UnitHost && contains(inv.LiveHostDigests, e.Digest) {
+			retained[e.Digest] = e
+		}
+	}
+	for _, d := range inv.LiveHostDigests {
+		if _, ok := retained[d]; !ok && !hasDigest(set.Entries, d) {
+			set.Report.add(SeverityBlocker, "live_host_unretained", UnitHost, "live host %s has no inventory entry to retain", d)
+		}
+	}
+	for _, r := range retained {
+		set.Retained = append(set.Retained, r)
+	}
+
+	set.Reused = sortedUnits(reuse)
+	set.HostSelectors = hostSelectors(set, inv)
+	set.RollbackAllowed = true
+	compat(set, installed, plan.Platforms)
+
+	sort.Slice(set.Entries, func(i, j int) bool { return entryLess(set.Entries[i], set.Entries[j]) })
+	sort.Slice(set.Retained, func(i, j int) bool { return entryLess(set.Retained[i], set.Retained[j]) })
+	if set.Report.Blocked() {
+		return nil, reject(CodeBlocked, "compatibility check found blockers")
+	}
+	var err error
+	if set.Digest, err = set.computeDigest(); err != nil {
+		return nil, reject(CodeSource, "digest release set: %v", err)
+	}
+	return set, nil
+}
+
+func entryLess(a, b Artifact) bool {
+	if a.Unit != b.Unit {
+		return a.Unit < b.Unit
+	}
+	if a.Platform != b.Platform {
+		return a.Platform < b.Platform
+	}
+	return a.Digest < b.Digest
+}
+
+func hasDigest(es []Artifact, d string) bool {
+	for _, e := range es {
+		if e.Digest == d {
+			return true
+		}
+	}
+	return false
+}
+
+func checkBuild(b Artifact, target string, launcher int) error {
+	switch {
+	case b.SourceSHA != target:
+		return reject(CodeSubstitutedHead, "%s/%s built from %s, target is %s", b.Unit, b.Platform, b.SourceSHA, target)
+	case !digestPattern.MatchString(b.Digest) || b.BuildID == "":
+		return reject(CodeBadBuild, "%s/%s lacks a build id or valid digest", b.Unit, b.Platform)
+	case b.CI == "" || b.Provenance == "":
+		return reject(CodeMissingProvenance, "%s/%s lacks CI or provenance reference", b.Unit, b.Platform)
+	case b.MinLauncher > launcher:
+		return reject(CodeUnsupportedVersion, "%s/%s needs launcher %d, have %d", b.Unit, b.Platform, b.MinLauncher, launcher)
+	}
+	return nil
+}
+
+// hostSelectors proposes the host build for new sessions. It is data only.
+func hostSelectors(set *ReleaseSet, inv Inventory) []HostSelector {
+	var out []HostSelector
+	for _, e := range set.Entries {
+		if e.Unit != UnitHost {
+			continue
+		}
+		sel := HostSelector{Platform: e.Platform, NewSessions: e.Digest, Retained: []string{}}
+		for _, r := range set.Retained {
+			if r.Unit == UnitHost && r.Platform == e.Platform && r.Digest != e.Digest {
+				sel.Retained = append(sel.Retained, r.Digest)
+			}
+		}
+		sort.Strings(sel.Retained)
+		out = append(out, sel)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Platform < out[j].Platform })
+	return out
+}
+
+// compat checks the new set against what is installed and what is live.
+func compat(set *ReleaseSet, installed map[[2]string]Artifact, platforms []string) {
+	for _, p := range platforms {
+		var newDaemon *Artifact
+		for i := range set.Entries {
+			if set.Entries[i].Unit == UnitDaemon && set.Entries[i].Platform == p {
+				newDaemon = &set.Entries[i]
+			}
+		}
+		if newDaemon == nil {
+			continue
+		}
+		hosts := []Artifact{}
+		for _, e := range set.Entries {
+			if e.Unit == UnitHost && e.Platform == p {
+				hosts = append(hosts, e)
+			}
+		}
+		for _, r := range set.Retained {
+			if r.Unit == UnitHost && r.Platform == p {
+				hosts = append(hosts, r)
+			}
+		}
+		for _, h := range hosts {
+			if !intersects(newDaemon.HostProtocols, h.HostProtocols) {
+				set.Report.add(SeverityBlocker, "no_common_host_protocol", UnitHost, "daemon and host %s share no protocol on %s", short(h.Digest), p)
+			}
+		}
+		old, ok := installed[[2]string{string(UnitDaemon), p}]
+		if !ok || old.Digest == newDaemon.Digest {
+			continue
+		}
+		if !subset(old.PendingRecords, newDaemon.PendingRecords) {
+			set.Report.add(SeverityBlocker, "pending_unreadable", UnitDaemon, "new daemon cannot read every pending record version of the installed one on %s", p)
+		}
+		if newDaemon.SchemaRead.Max < old.SchemaWrite.Max {
+			set.Report.add(SeverityBlocker, "schema_unreadable", UnitDaemon, "new daemon reads schema up to %d, installed writes %d on %s", newDaemon.SchemaRead.Max, old.SchemaWrite.Max, p)
+		}
+		if old.SchemaRead.Max < newDaemon.SchemaWrite.Max || !subset(newDaemon.PendingRecords, old.PendingRecords) {
+			set.RollbackAllowed = false
+			set.Report.add(SeverityWarning, "rollback_prohibited", UnitDaemon, "installed daemon cannot honor records the new daemon writes on %s; rollback needs forward repair", p)
+		}
+		if len(newDaemon.RecoveryTools) == 0 {
+			set.Report.add(SeverityWarning, "no_recovery_tools", UnitDaemon, "new daemon lists no recovery tools on %s", p)
+		}
+	}
+}
+
+func short(d string) string {
+	if len(d) > 15 {
+		return d[:15]
+	}
+	return d
+}
+
+func intersects(a, b []string) bool {
+	for _, x := range a {
+		if contains(b, x) {
+			return true
+		}
+	}
+	return false
+}
+
+func subset(a, b []int) bool {
+	for _, x := range a {
+		found := false
+		for _, y := range b {
+			if x == y {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	return true
+}
+
+// Attestation is what a trusted source recorded for one build.
+type Attestation struct {
+	Digest     string
+	Provenance string
+}
+
+// Trusted is the independent record of CI-attested builds. It must not be
+// derived from the candidate or from any worker-writable location.
+type Trusted interface {
+	Attest(unit Unit, platform, sourceSHA string) (Attestation, bool)
+}
+
+// Verify checks a decoded release set against trusted evidence. A set that
+// fails must be discarded; verification changes nothing.
+func Verify(set *ReleaseSet, ev Evidence, inv Inventory, tr Trusted, launcher int) error {
+	if set == nil || set.Schema != SchemaVersion {
+		return reject(CodeUnsupportedVersion, "release set schema is not %d", SchemaVersion)
+	}
+	if err := checkEvidence(set.TargetSHA, ev); err != nil {
+		return err
+	}
+	if want, err := set.computeDigest(); err != nil || want != set.Digest {
+		return reject(CodeTampered, "release set digest does not match its content")
+	}
+	if set.Evidence != ev {
+		return reject(CodeTampered, "release set evidence differs from trusted evidence")
+	}
+	if set.Report.Blocked() {
+		return reject(CodeBlocked, "release set carries blockers")
+	}
+	for _, group := range [][]Artifact{set.Entries, set.Retained} {
+		for _, e := range group {
+			if !shaPattern.MatchString(e.SourceSHA) {
+				return reject(CodeMissingProvenance, "%s/%s has no source sha", e.Unit, e.Platform)
+			}
+			if e.MinLauncher > launcher {
+				return reject(CodeUnsupportedVersion, "%s/%s needs launcher %d, have %d", e.Unit, e.Platform, e.MinLauncher, launcher)
+			}
+			a, ok := tr.Attest(e.Unit, e.Platform, e.SourceSHA)
+			if !ok || a.Provenance == "" || e.Provenance == "" {
+				return reject(CodeMissingProvenance, "%s/%s has no trusted attestation", e.Unit, e.Platform)
+			}
+			if a.Digest != e.Digest || a.Provenance != e.Provenance {
+				return reject(CodeTampered, "%s/%s differs from its attestation", e.Unit, e.Platform)
+			}
+		}
+	}
+	for _, e := range set.Entries {
+		if e.SourceSHA != set.TargetSHA && !reusedInstalled(set, inv, e) {
+			return reject(CodeSubstitutedHead, "%s/%s is from %s, not the selected %s", e.Unit, e.Platform, e.SourceSHA, set.TargetSHA)
+		}
+	}
+	return nil
+}
+
+// reusedInstalled allows an entry from another revision only when its unit is
+// recorded as reused and the entry is byte-for-byte the installed one. A newer
+// attested build cannot be smuggled in as "reused".
+func reusedInstalled(set *ReleaseSet, inv Inventory, e Artifact) bool {
+	if !containsUnit(set.Reused, e.Unit) {
+		return false
+	}
+	for _, in := range inv.Entries {
+		if in.Unit == e.Unit && in.Platform == e.Platform {
+			return reflect.DeepEqual(in, e)
+		}
+	}
+	return false
+}
+
+// Encode returns the canonical JSON of the set.
+func Encode(set *ReleaseSet) ([]byte, error) {
+	raw, err := json.Marshal(set)
+	if err != nil {
+		return nil, err
+	}
+	return raw, nil
+}
+
+// Decode reads a release set strictly: unknown fields and a schema other than
+// SchemaVersion are rejected.
+func Decode(data []byte) (*ReleaseSet, error) {
+	var probe struct {
+		Schema int `json:"schema"`
+	}
+	if err := json.Unmarshal(data, &probe); err != nil {
+		return nil, reject(CodeTampered, "not a release set: %v", err)
+	}
+	if probe.Schema != SchemaVersion {
+		return nil, reject(CodeUnsupportedVersion, "release set schema %d is not supported", probe.Schema)
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	var set ReleaseSet
+	if err := dec.Decode(&set); err != nil {
+		return nil, reject(CodeTampered, "malformed release set: %v", err)
+	}
+	return &set, nil
+}
