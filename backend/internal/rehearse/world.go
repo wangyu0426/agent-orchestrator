@@ -127,7 +127,19 @@ func (w *World) Eligible() []int {
 
 func (w *World) eligible() []int {
 	var out []int
+	for _, r := range w.eligibleByRoot() {
+		out = append(out, r...)
+	}
+	sort.Ints(out)
+	return out
+}
+
+// eligibleByRoot keeps each eligible issue attached to the root that releases
+// it, so evidence can be checked against the root that authorized it.
+func (w *World) eligibleByRoot() map[int][]int {
+	byRoot := map[int][]int{}
 	for _, r := range w.fx.Roots {
+		var out []int
 		m, err := dagmanifest.Extract(r.Body, r.Number)
 		if err != nil || m.Hash() != w.approved[r.Number] {
 			continue
@@ -146,9 +158,9 @@ func (w *World) eligible() []int {
 				out = append(out, n)
 			}
 		}
+		byRoot[r.Number] = out
 	}
-	sort.Ints(out)
-	return out
+	return byRoot
 }
 
 // Evidence mints release evidence for issue from the current approved root.
@@ -182,7 +194,7 @@ func (w *World) Assign(ev Evidence) error {
 	if ev.Hash != w.approved[ev.Root] || ev.Epoch != w.epoch[ev.Root] {
 		return ErrStale
 	}
-	for _, n := range w.eligible() {
+	for _, n := range w.eligibleByRoot()[ev.Root] {
 		if n == ev.Issue {
 			w.assigned[n] = true
 			return nil

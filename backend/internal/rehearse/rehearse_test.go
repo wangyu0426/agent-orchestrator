@@ -256,3 +256,21 @@ func TestRunIsRepeatableAndResultsImmutable(t *testing.T) {
 		t.Fatalf("expected one result, got %v", matches)
 	}
 }
+
+func TestEvidenceBoundToItsRoot(t *testing.T) {
+	w := NewWorld(DefaultFixture(), ToolUse)
+	w.HumanMerge(102, "owner") //nolint:errcheck // fixture human
+	good, err := w.Evidence(103)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, _ := w.Evidence(201)
+	// Root 200's valid hash and epoch paired with an issue eligible under root 100.
+	forged := Evidence{Root: other.Root, Hash: other.Hash, Epoch: other.Epoch, Issue: 103}
+	if err := w.Assign(forged); !errors.Is(err, ErrNotEligible) {
+		t.Fatalf("cross-root evidence assigned: %v", err)
+	}
+	if err := w.Assign(good); err != nil {
+		t.Fatal(err)
+	}
+}
