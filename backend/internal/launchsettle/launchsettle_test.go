@@ -1,11 +1,9 @@
-package launchsettle_test
+package launchsettle
 
 import (
 	"errors"
 	"reflect"
 	"testing"
-
-	. "github.com/aoagents/agent-orchestrator/backend/internal/launchsettle"
 )
 
 var req = Request{Variant: VariantWorker, SessionID: "s1", LaunchID: "L1", Fingerprint: "fp"}
