@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"sync/atomic"
 	"time"
 )
 
@@ -34,11 +35,18 @@ type Shadow struct {
 	Record func(Comparison)
 	// Timeout bounds the candidate run; zero means 30 seconds.
 	Timeout time.Duration
+	// MaxOutstanding caps candidate runs that are still executing, including
+	// ones whose caller already gave up on a timeout. At the cap a new job is
+	// not run on the candidate and is recorded as skipped; zero means 4. Use a
+	// Shadow by pointer: the count is shared state.
+	MaxOutstanding int
+
+	outstanding atomic.Int64
 }
 
 // Execute returns the primary's answer and records a comparison with the
 // candidate's.
-func (s Shadow) Execute(ctx context.Context, job Job) (Result, error) {
+func (s *Shadow) Execute(ctx context.Context, job Job) (Result, error) {
 	res, err := s.Primary.Execute(ctx, job)
 	if err != nil || s.Candidate == nil {
 		return res, err
@@ -47,16 +55,28 @@ func (s Shadow) Execute(ctx context.Context, job Job) (Result, error) {
 	return res, nil
 }
 
-func (s Shadow) compare(ctx context.Context, job Job, primary Result) {
+func (s *Shadow) compare(ctx context.Context, job Job, primary Result) {
 	timeout := s.Timeout
 	if timeout <= 0 {
 		timeout = 30 * time.Second
 	}
+	limit := s.MaxOutstanding
+	if limit <= 0 {
+		limit = 4
+	}
+	c := Comparison{JobID: job.ID, Operation: job.Operation, PrimaryDigest: digestResult(primary)}
+	if s.outstanding.Add(1) > int64(limit) {
+		s.outstanding.Add(-1)
+		c.CandidateErr = fmt.Sprintf("candidate skipped: %d runs still outstanding", limit)
+		if s.Record != nil {
+			s.Record(c)
+		}
+		return
+	}
 	cctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	c := Comparison{JobID: job.ID, Operation: job.Operation, PrimaryDigest: digestResult(primary)}
-	cand, err := runBounded(cctx, s.Candidate, job)
+	cand, err := s.runBounded(cctx, job)
 	switch {
 	case err != nil:
 		c.CandidateErr = err.Error()
@@ -72,15 +92,16 @@ func (s Shadow) compare(ctx context.Context, job Job, primary Result) {
 // runBounded runs the candidate on its own goroutine and returns when it
 // finishes or ctx ends, whichever is first, so a candidate that ignores its
 // context cannot hold up the caller. An abandoned candidate keeps running
-// until it returns; its result is dropped.
-func runBounded(ctx context.Context, e Executor, job Job) (Result, error) {
+// until it returns and counts against MaxOutstanding; its result is dropped.
+func (s *Shadow) runBounded(ctx context.Context, job Job) (Result, error) {
 	type outcome struct {
 		res Result
 		err error
 	}
 	done := make(chan outcome, 1)
 	go func() {
-		res, err := safeExecute(ctx, e, job)
+		defer s.outstanding.Add(-1)
+		res, err := safeExecute(ctx, s.Candidate, job)
 		done <- outcome{res, err}
 	}()
 	select {

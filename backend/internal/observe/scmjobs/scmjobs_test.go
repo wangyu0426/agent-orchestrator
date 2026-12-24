@@ -356,7 +356,7 @@ func TestShadowNeverChangesThePrimaryAnswer(t *testing.T) {
 		"no answer": {nil, false, false},
 	} {
 		got = nil
-		s := Shadow{Primary: primary, Candidate: tc.cand, Record: func(c Comparison) { got = append(got, c) }}
+		s := &Shadow{Primary: primary, Candidate: tc.cand, Record: func(c Comparison) { got = append(got, c) }}
 		res, err := s.Execute(context.Background(), job(OpListPRsByRepo))
 		if err != nil || len(res.PRs) != 2 {
 			t.Fatalf("%s: primary answer changed: %v %d", name, err, len(res.PRs))
@@ -388,11 +388,11 @@ func TestShadowIgnoresReadTimestampsButNotFacts(t *testing.T) {
 	}
 	var c Comparison
 	rec := func(x Comparison) { c = x }
-	Shadow{Primary: mk(time.Unix(1, 0), "h"), Candidate: mk(time.Unix(2, 0), "h"), Record: rec}.Execute(context.Background(), j)
+	(&Shadow{Primary: mk(time.Unix(1, 0), "h"), Candidate: mk(time.Unix(2, 0), "h"), Record: rec}).Execute(context.Background(), j)
 	if !c.Match {
 		t.Fatal("observation timestamp counted as a difference")
 	}
-	Shadow{Primary: mk(time.Unix(1, 0), "h"), Candidate: mk(time.Unix(1, 0), "h2"), Record: rec}.Execute(context.Background(), j)
+	(&Shadow{Primary: mk(time.Unix(1, 0), "h"), Candidate: mk(time.Unix(1, 0), "h2"), Record: rec}).Execute(context.Background(), j)
 	if c.Match {
 		t.Fatal("head difference not detected")
 	}
@@ -432,7 +432,7 @@ func TestShadowTimeoutBoundsACandidateThatIgnoresItsContext(t *testing.T) {
 	b := blocked{release: make(chan struct{})}
 	defer close(b.release)
 	var got []Comparison
-	s := Shadow{Primary: newExec(t, &fakeReader{}), Candidate: b, Timeout: 20 * time.Millisecond,
+	s := &Shadow{Primary: newExec(t, &fakeReader{}), Candidate: b, Timeout: 20 * time.Millisecond,
 		Record: func(c Comparison) { got = append(got, c) }}
 	start := time.Now()
 	res, err := s.Execute(context.Background(), job(OpRepoPRListGuard))
@@ -444,5 +444,37 @@ func TestShadowTimeoutBoundsACandidateThatIgnoresItsContext(t *testing.T) {
 	}
 	if len(got) != 1 || got[0].Match || !strings.Contains(got[0].CandidateErr, "timed out") {
 		t.Fatalf("timeout not recorded: %+v", got)
+	}
+}
+
+func TestShadowCapsOutstandingCandidateRuns(t *testing.T) {
+	b := blocked{release: make(chan struct{})}
+	var got []Comparison
+	s := &Shadow{Primary: newExec(t, &fakeReader{}), Candidate: b, Timeout: 10 * time.Millisecond, MaxOutstanding: 2,
+		Record: func(c Comparison) { got = append(got, c) }}
+	for i := 0; i < 5; i++ {
+		if _, err := s.Execute(context.Background(), job(OpRepoPRListGuard)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := s.outstanding.Load(); n != 2 {
+		t.Fatalf("outstanding candidate runs = %d, want capped at 2", n)
+	}
+	if len(got) != 5 {
+		t.Fatalf("every call must record a comparison, got %d", len(got))
+	}
+	for i, c := range got {
+		skipped := strings.Contains(c.CandidateErr, "skipped")
+		if c.Match || (i < 2) == skipped {
+			t.Fatalf("call %d: %+v", i, c)
+		}
+	}
+	close(b.release)
+	deadline := time.Now().Add(2 * time.Second)
+	for s.outstanding.Load() != 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if s.outstanding.Load() != 0 {
+		t.Fatal("outstanding count did not drain after the candidate returned")
 	}
 }
