@@ -191,7 +191,7 @@ func TestLaunchClaimsMigrationShipsClosedAndDownRefusesWhileUncertain(t *testing
 	if err == nil || !strings.Contains(err.Error(), "launch_claims_must_be_settled") {
 		t.Fatalf("down with uncertain claim = %v, want refusal", err)
 	}
-	if _, err := db.Exec(`UPDATE launch_claims SET state='released', release_reason='r', settled_at=CURRENT_TIMESTAMP`); err != nil {
+	if _, err := db.Exec(`UPDATE launch_claims SET state='released', release_reason='r', no_launch_receipt='never-sent', settled_at=CURRENT_TIMESTAMP`); err != nil {
 		t.Fatal(err)
 	}
 	downTo(t, db, prior)

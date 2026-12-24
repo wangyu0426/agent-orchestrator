@@ -32,12 +32,15 @@ CREATE TABLE launch_claims (
     state                TEXT NOT NULL DEFAULT 'claimed' CHECK (state IN ('claimed', 'confirmed', 'released')),
     receipt              TEXT NOT NULL DEFAULT '',
     release_reason       TEXT NOT NULL DEFAULT '',
+    -- Evidence that no launch occurred: the receiver's negative receipt, or
+    -- 'never-sent' when the intent was never handed to a deliverer.
+    no_launch_receipt    TEXT NOT NULL DEFAULT '',
     created_at           TIMESTAMP NOT NULL,
     settled_at           TIMESTAMP,
     CHECK (
         (state = 'claimed' AND settled_at IS NULL)
         OR (state = 'confirmed' AND receipt <> '' AND settled_at IS NOT NULL)
-        OR (state = 'released' AND release_reason <> '' AND settled_at IS NOT NULL)
+        OR (state = 'released' AND release_reason <> '' AND no_launch_receipt <> '' AND settled_at IS NOT NULL)
     )
 );
 

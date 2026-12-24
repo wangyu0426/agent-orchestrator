@@ -121,33 +121,41 @@ UPDATE launch_claims SET state = 'confirmed', receipt = ?, settled_at = ? WHERE 
 	})
 }
 
-// ReleaseLaunchClaim rolls back a claim whose launch failed or was cancelled,
-// and cancels its still-pending launch intent in the same transaction. An
-// intent a deliverer holds claimed may already be in an external send that a
-// database update cannot retract, so the claim stays live and the seed held
-// until the deliverer returns the intent with ReleaseCommandIntent (a failed
-// send). An acknowledged intent was delivered and is never released here. Only a named reason releases a claim; nothing
-// releases one by elapsed time.
-func (s *Store) ReleaseLaunchClaim(ctx context.Context, fence bootepoch.Fence, id, reason string, now time.Time) error {
+// ReleaseLaunchClaim rolls back a claim whose launch did not happen, and
+// cancels its still-pending launch intent in the same transaction. A database
+// state cannot retract an external send, so the claim and the seed stay held
+// unless there is evidence no launch occurred: either the intent was never
+// handed to a deliverer (attempts is zero, proven here), or the caller supplies
+// noLaunchReceipt, the receiver's persisted negative receipt or cancellation
+// acknowledgement. A claimed intent may be mid-send and an acknowledged one was
+// delivered; both are refused. A returned send (pending after attempts) without
+// a receipt stays ambiguous. Nothing releases a claim by elapsed time.
+func (s *Store) ReleaseLaunchClaim(ctx context.Context, fence bootepoch.Fence, id, reason, noLaunchReceipt string, now time.Time) error {
 	if strings.TrimSpace(reason) == "" {
 		return launchclaim.ErrInvalidRequest
 	}
 	return s.CommitFenced(ctx, fence, "release launch claim", func(db gen.DBTX) error {
 		var intentID, origin, intentState string
+		var attempts int64
 		err := db.QueryRowContext(ctx, `
-SELECT lc.intent_id, ci.origin, ci.state FROM launch_claims lc JOIN command_intents ci ON ci.id = lc.intent_id
-WHERE lc.id = ? AND lc.state = 'claimed'`, id).Scan(&intentID, &origin, &intentState)
+SELECT lc.intent_id, ci.origin, ci.state, ci.attempts FROM launch_claims lc JOIN command_intents ci ON ci.id = lc.intent_id
+WHERE lc.id = ? AND lc.state = 'claimed'`, id).Scan(&intentID, &origin, &intentState, &attempts)
 		if errors.Is(err, sql.ErrNoRows) {
 			return launchclaim.ErrNotSettleable
 		}
 		if err != nil {
 			return err
 		}
-		// Only a pending intent proves no send is under way or complete. A
-		// claimed one may be in flight and an acknowledged one was delivered;
-		// either keeps the claim live and the seed held.
 		if intentState != cmdoutbox.StatePending {
 			return launchclaim.ErrLaunchInFlight
+		}
+		evidence := strings.TrimSpace(noLaunchReceipt)
+		switch {
+		case evidence != "":
+		case attempts == 0:
+			evidence = launchclaim.NeverSent
+		default:
+			return launchclaim.ErrLaunchAmbiguous
 		}
 		res, err := db.ExecContext(ctx, `
 UPDATE command_intents SET state = 'acknowledged', receipt = ?, acknowledged_at = ?, last_error = '',
@@ -167,7 +175,8 @@ WHERE id = ? AND state = 'pending'`, "cancelled:"+reason, now.UTC(), fence.Epoch
 			return err
 		}
 		_, err = db.ExecContext(ctx, `
-UPDATE launch_claims SET state = 'released', release_reason = ?, settled_at = ? WHERE id = ?`, reason, now.UTC(), id)
+UPDATE launch_claims SET state = 'released', release_reason = ?, no_launch_receipt = ?, settled_at = ? WHERE id = ?`,
+			reason, evidence, now.UTC(), id)
 		return err
 	})
 }

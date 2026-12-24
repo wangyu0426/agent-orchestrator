@@ -78,6 +78,12 @@ var (
 	// holds it claimed, so the send may be under way, or it was acknowledged
 	// and delivered. The claim stays live and the seed held.
 	ErrLaunchInFlight = errors.New("launchclaim: launch intent is in flight")
+	// ErrLaunchAmbiguous means the intent was handed to a deliverer, so a
+	// timeout or lost response may have left the launch applied. The claim
+	// stays live until receiver-side evidence proves no launch occurred.
+	ErrLaunchAmbiguous = errors.New("launchclaim: launch outcome is ambiguous without receiver evidence")
+	// NeverSent is the no-launch evidence for an intent no deliverer ever held.
+	NeverSent = "never-sent"
 	// ErrNotSettleable means the claim is unknown or already settled.
 	ErrNotSettleable = errors.New("launchclaim: claim is not awaiting settlement")
 )
