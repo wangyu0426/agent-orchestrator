@@ -709,7 +709,10 @@ func Run(buildVersion string) (retErr error) {
 		ghAuth.workerBroker.SetLocalCommitResolver(func(recCtx context.Context, id domain.SessionID, repository, branch string) (string, error) {
 			return githubBrokerSessionLocalCommit(recCtx, store, ghAuth.workerBroker.GitHubHost(), id, repository, branch)
 		})
-		ghAuth.workerBroker.ReconcileSessions(ctx)
+		ghAuth.workerBroker.SetAdoptionResolver(func(checkCtx context.Context, id domain.SessionID) (githubbroker.AdoptionFacts, error) {
+			return githubBrokerAdoptionFacts(checkCtx, store, ghAuth.workerBroker.GitHubHost(), id)
+		})
+		ghAuth.workerBroker.AdoptGrants(ctx)
 	}
 	tracker := newMultiTrackerWithAuth(ghAuth, cfg.GitLab, log)
 	codexPlugin := codexagent.New()

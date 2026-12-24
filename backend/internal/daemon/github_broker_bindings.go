@@ -233,3 +233,76 @@ func githubBrokerSessionLocalCommit(ctx context.Context, store *sqlite.Store, ho
 	}
 	return strings.TrimSpace(string(out)), nil
 }
+
+// githubBrokerAdoptionFacts reads the durable facts a replacement daemon uses
+// to revalidate a persisted broker grant: session authority and liveness, the
+// registered project, the repositories that project binds exactly once, and the
+// session's registered worktree branches. Read errors are returned so the
+// broker holds the grant instead of guessing.
+func githubBrokerAdoptionFacts(ctx context.Context, store *sqlite.Store, host string, id domain.SessionID) (githubbroker.AdoptionFacts, error) {
+	var facts githubbroker.AdoptionFacts
+	if store == nil {
+		return facts, fmt.Errorf("durable store unavailable")
+	}
+	rec, found, err := store.GetSession(ctx, id)
+	if err != nil {
+		return facts, fmt.Errorf("read durable session binding: %w", err)
+	}
+	if !found {
+		return facts, nil
+	}
+	facts.Found = true
+	facts.Authority = rec.Kind == domain.KindWorker || rec.Kind == domain.KindOrchestrator
+	facts.Active = !rec.IsTerminated && rec.Activity.State != domain.ActivityExited
+	facts.ProjectID = rec.ProjectID
+	if rec.ProjectID == "" {
+		return facts, nil
+	}
+	project, found, err := store.GetProject(ctx, string(rec.ProjectID))
+	if err != nil {
+		return facts, fmt.Errorf("read durable project binding: %w", err)
+	}
+	if !found || project.ID != string(rec.ProjectID) || !project.ArchivedAt.IsZero() {
+		return facts, nil
+	}
+	facts.ProjectActive = true
+	counts := map[string]int{}
+	add := func(origin string) error {
+		full, isGitHub, parseErr := githubbroker.ParseOwnerRepoFromOriginURL(origin, host)
+		if parseErr != nil {
+			return parseErr
+		}
+		if isGitHub {
+			counts[strings.ToLower(full)]++
+			facts.Repos = append(facts.Repos, full)
+		}
+		return nil
+	}
+	if err := add(project.RepoOriginURL); err != nil {
+		return facts, err
+	}
+	if project.Kind == domain.ProjectKindWorkspace {
+		repos, listErr := store.ListWorkspaceRepos(ctx, project.ID)
+		if listErr != nil {
+			return facts, fmt.Errorf("read durable workspace repository bindings: %w", listErr)
+		}
+		for _, repo := range repos {
+			if err := add(repo.RepoOriginURL); err != nil {
+				return facts, err
+			}
+		}
+	}
+	// A repository bound more than once is ambiguous and not honored.
+	unique := facts.Repos[:0]
+	for _, full := range facts.Repos {
+		if counts[strings.ToLower(full)] == 1 {
+			unique = append(unique, full)
+		}
+	}
+	facts.Repos = unique
+	facts.Branches, err = githubBrokerSessionBranches(ctx, store, host, id)
+	if err != nil {
+		return facts, fmt.Errorf("read durable session branches: %w", err)
+	}
+	return facts, nil
+}
