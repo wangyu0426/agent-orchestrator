@@ -1143,7 +1143,12 @@ func (m *Manager) Spawn(ctx context.Context, cfg ports.SpawnConfig) (result doma
 	if err != nil {
 		return domain.SessionRecord{}, 0, 0, fmt.Errorf("spawn: %w", err)
 	}
-	defer releaseAdmission()
+	// An asynchronous Chat start hands the section to its background worker.
+	defer func() {
+		if releaseAdmission != nil {
+			releaseAdmission()
+		}
+	}()
 	project, err := m.loadProject(ctx, cfg.ProjectID)
 	if err != nil {
 		return domain.SessionRecord{}, 0, 0, fmt.Errorf("spawn: %w", err)
@@ -1591,9 +1596,11 @@ func (m *Manager) Spawn(ctx context.Context, cfg ports.SpawnConfig) (result doma
 			systemPromptBytes: systemPromptBytes,
 			preparation:       prep,
 			releaseHarness:    releaseHarness,
+			releaseAdmission:  releaseAdmission,
 		})
 		if err == nil {
 			releaseHarness = nil // background start now owns the installer guard
+			releaseAdmission = nil
 			if cfg.ClientRequestID != "" {
 				if commitErr := m.store.CommitClientRequestSession(ctx, started.ID); commitErr != nil {
 					return domain.SessionRecord{}, 0, 0, wrapSpawnStage(started.ID, ErrSpawnCommit, commitErr)
@@ -4147,7 +4154,12 @@ func (m *Manager) resumeAgentWithMode(ctx context.Context, id domain.SessionID, 
 	if err != nil {
 		return RestoreResult{}, fmt.Errorf("resume agent %s: %w", id, err)
 	}
-	defer releaseAdmission()
+	// A failed Chat start retried in the background keeps the section.
+	defer func() {
+		if releaseAdmission != nil {
+			releaseAdmission()
+		}
+	}()
 	if err := m.beginAgentResume(ctx, id); err != nil {
 		return RestoreResult{}, fmt.Errorf("resume agent %s: %w", id, err)
 	}
@@ -4198,9 +4210,10 @@ func (m *Manager) resumeAgentWithMode(ctx context.Context, id domain.SessionID, 
 		return RestoreResult{}, fmt.Errorf("resume agent %s: %w", id, ErrResumeInProgress)
 	}
 	if rec.ProvisionState == domain.SessionProvisionFailed {
-		result, handedOff, err := m.retryFailedChatSpawn(ctx, rec, releaseHarness)
+		result, handedOff, err := m.retryFailedChatSpawn(ctx, rec, releaseHarness, releaseAdmission)
 		if handedOff {
 			releaseHarness = nil
+			releaseAdmission = nil
 			resumeHandedOff = true
 		}
 		return result, err

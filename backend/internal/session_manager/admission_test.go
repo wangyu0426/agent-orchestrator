@@ -66,3 +66,45 @@ func TestSourceFromContextAttributesSharedEntryPoints(t *testing.T) {
 		t.Fatalf("scopes = %q", g.scopes)
 	}
 }
+
+// An asynchronous Chat start answers the caller while setup continues. The
+// admission stays registered until the background work settles, for the first
+// start and for a retry of a failed one.
+func TestAsyncChatAdmissionOutlivesTheCallUntilBackgroundSettles(t *testing.T) {
+	launcher := &recordingLauncher{}
+	m, st, _ := newChatManager(launcher)
+	m.dataDir = t.TempDir()
+	deferred := deferredBackground(m)
+	ws := m.workspace.(*fakeWorkspace)
+	ws.createErr = errors.New("temporary git failure")
+	guard := &recordingGuard{}
+	m.admission = guard
+
+	rec, _, _, err := m.Spawn(context.Background(), asyncChatSpawnConfig("do the thing"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if guard.released != 0 || len(*deferred) != 1 {
+		t.Fatalf("spawn released=%d with background pending=%d; the launch left the inventory early", guard.released, len(*deferred))
+	}
+	(*deferred)[0]()
+	if guard.released != 1 {
+		t.Fatalf("released=%d after background settled, want 1", guard.released)
+	}
+	if st.sessions[rec.ID].ProvisionState != domain.SessionProvisionFailed {
+		t.Fatalf("provision state = %q, want failed", st.sessions[rec.ID].ProvisionState)
+	}
+
+	ws.createErr = nil
+	*deferred = nil
+	if _, err := m.ResumeAgentWithMode(context.Background(), rec.ID); err != nil {
+		t.Fatal(err)
+	}
+	if len(guard.sources) != 2 || guard.released != 1 || len(*deferred) != 1 {
+		t.Fatalf("retry admissions=%d released=%d pending=%d; the retry left the inventory early", len(guard.sources), guard.released, len(*deferred))
+	}
+	(*deferred)[0]()
+	if guard.released != 2 {
+		t.Fatalf("released=%d after retry settled, want 2", guard.released)
+	}
+}
