@@ -41,10 +41,15 @@ type writer struct {
 	frames [][]byte
 	script []func(p []byte) (int, error)
 	gens   []uint64
+	// hostEpoch models the host's guarded write: stale fences are refused.
+	hostEpoch int64
 }
 
-func (w *writer) WriteFrame(_ context.Context, gen uint64, p []byte) (int, error) {
-	w.gens = append(w.gens, gen)
+func (w *writer) WriteFrame(_ context.Context, g Guard, p []byte) (int, error) {
+	if w.hostEpoch != 0 && g.Fence.Epoch < w.hostEpoch {
+		return 0, bootepoch.ErrStaleEpoch
+	}
+	w.gens = append(w.gens, g.Generation)
 	i := len(w.gens) - 1
 	if i < len(w.script) && w.script[i] != nil {
 		n, err := w.script[i](p)
@@ -169,7 +174,7 @@ func TestLegacyHandlesRecognizedButNeverOwned(t *testing.T) {
 	if old.Validate() != nil || Verify(old, exact) != Unknown || old.Handle() != "s1" {
 		t.Fatal("legacy record mishandled")
 	}
-	if _, err := Transfer(old, fence2, &TransferProof{}, exact); !errors.Is(err, ErrTransferUnproven) {
+	if _, err := Transfer(context.Background(), old, fence2, auth{}, exact); !errors.Is(err, ErrTransferUnproven) {
 		t.Fatalf("legacy transfer: %v", err)
 	}
 	if launch(BackendTmux).Handle() != "s1@L1" {
@@ -177,29 +182,73 @@ func TestLegacyHandlesRecognizedButNeverOwned(t *testing.T) {
 	}
 }
 
-func TestTransferNeedsProof(t *testing.T) {
+type auth struct{ err error }
+
+func (a auth) AuthorizeTransfer(context.Context, string, bootepoch.Fence, bootepoch.Fence) error {
+	return a.err
+}
+
+type fenceStore struct {
+	bootepoch.Store
+	current bootepoch.Fence
+}
+
+func (s fenceStore) CheckFence(_ context.Context, f bootepoch.Fence) error {
+	if f != s.current {
+		return bootepoch.ErrStaleEpoch
+	}
+	return nil
+}
+
+func TestTransferNeedsIndependentAuthority(t *testing.T) {
+	ctx := context.Background()
 	l := launch(BackendNative)
-	proof := &TransferProof{LaunchID: "L1", From: fence1}
-	got, err := Transfer(l, fence2, proof, exact)
+	got, err := Transfer(ctx, l, fence2, auth{}, exact)
 	if err != nil || got.Fence != fence2 {
-		t.Fatalf("proved transfer: %+v %v", got, err)
+		t.Fatalf("authorized transfer: %+v %v", got, err)
+	}
+	live := CurrentFenceAuthority{Store: fenceStore{current: fence2}}
+	if got, err := Transfer(ctx, l, fence2, live, exact); err != nil || got.Fence != fence2 {
+		t.Fatalf("live-fence transfer: %v", err)
+	}
+	// A caller-chosen higher fence that is not the live boot is refused.
+	if _, err := Transfer(ctx, l, bootepoch.Fence{Epoch: 9, Incarnation: "x"}, live, exact); !errors.Is(err, ErrTransferUnproven) {
+		t.Fatalf("arbitrary fence: %v", err)
 	}
 	for name, c := range map[string]struct {
-		p     *TransferProof
+		a     TransferAuthority
 		to    bootepoch.Fence
 		probe Prober
 	}{
-		"no proof":        {nil, fence2, exact},
-		"other launch":    {&TransferProof{LaunchID: "L0", From: fence1}, fence2, exact},
-		"old fence":       {&TransferProof{LaunchID: "L1", From: fence2}, fence2, exact},
-		"not newer":       {proof, fence1, exact},
-		"host only":       {proof, fence2, prober(processidentity.Exact, processidentity.Missing)},
-		"foreign process": {proof, fence2, prober(processidentity.PIDReused, processidentity.Exact)},
+		"no authority":    {nil, fence2, exact},
+		"denied":          {auth{err: errors.New("no")}, fence2, exact},
+		"no store":        {CurrentFenceAuthority{}, fence2, exact},
+		"not newer":       {auth{}, fence1, exact},
+		"host only":       {auth{}, fence2, prober(processidentity.Exact, processidentity.Missing)},
+		"foreign process": {auth{}, fence2, prober(processidentity.PIDReused, processidentity.Exact)},
 	} {
-		out, err := Transfer(l, c.to, c.p, c.probe)
+		out, err := Transfer(ctx, l, c.to, c.a, c.probe)
 		if !errors.Is(err, ErrTransferUnproven) || out.Fence != fence1 {
 			t.Errorf("%s: err=%v fence=%v", name, err, out.Fence)
 		}
+	}
+}
+
+// raceGate advances the host epoch right after admitting, as a newer controller
+// would between the preflight check and the write.
+type raceGate struct{ w *writer }
+
+func (g raceGate) Admit(context.Context, string, bootepoch.Action) error {
+	g.w.hostEpoch = fence2.Epoch
+	return nil
+}
+
+func TestFencedAfterAdmitCannotType(t *testing.T) {
+	w := &writer{}
+	tm := NewTerminal(launch(BackendNative), raceGate{w}, exact, w)
+	err := tm.Send(context.Background(), tm.Attach(nil), "m1", "hi")
+	if !errors.Is(err, bootepoch.ErrStaleEpoch) || len(w.frames) != 0 {
+		t.Fatalf("fenced controller typed: %v frames=%q", err, w.frames)
 	}
 }
 

@@ -30,10 +30,19 @@ var (
 // enter is the separate submit frame.
 var enter = []byte{'\r'}
 
-// FrameWriter writes one frame to the terminal under an attachment generation.
-// A short count with an error means exactly that many bytes were accepted.
+// Guard names the authority a frame is written under.
+type Guard struct {
+	Generation uint64
+	Fence      bootepoch.Fence
+}
+
+// FrameWriter writes one frame to the terminal. The write must be guarded: the
+// implementation compares g.Fence with the host's current controller epoch
+// atomically with the write and returns bootepoch.ErrStaleEpoch with n == 0 if
+// a newer controller has taken over, so a controller fenced after Admit cannot
+// type. A short count with an error means exactly that many bytes were accepted.
 type FrameWriter interface {
-	WriteFrame(ctx context.Context, generation uint64, p []byte) (int, error)
+	WriteFrame(ctx context.Context, g Guard, p []byte) (int, error)
 }
 
 // Attachment is a read-only view: a generation plus replayed output. Holding
@@ -126,7 +135,7 @@ func (t *Terminal) Send(ctx context.Context, a Attachment, id, text string) erro
 		return err
 	}
 	if text != "" {
-		n, err := t.w.WriteFrame(ctx, a.Generation, []byte(text))
+		n, err := t.w.WriteFrame(ctx, Guard{Generation: a.Generation, Fence: t.launch.Fence}, []byte(text))
 		if err != nil || n != len(text) {
 			if err == nil {
 				err = ErrPartialWrite
@@ -142,7 +151,7 @@ func (t *Terminal) Send(ctx context.Context, a Attachment, id, text string) erro
 }
 
 func (t *Terminal) sendEnter(ctx context.Context, a Attachment, id string) error {
-	n, err := t.w.WriteFrame(ctx, a.Generation, enter)
+	n, err := t.w.WriteFrame(ctx, Guard{Generation: a.Generation, Fence: t.launch.Fence}, enter)
 	if err != nil || n != len(enter) {
 		if err == nil {
 			err = ErrPartialWrite

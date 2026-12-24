@@ -72,31 +72,44 @@ func RequireOwned(ctx context.Context, gate Admitter, probe Prober, l Launch, ac
 	return nil
 }
 
-// TransferProof is the evidence that a live terminal may move to a new
-// controller fence.
-type TransferProof struct {
-	LaunchID string
-	// From is the fence the launch is currently bound to.
-	From bootepoch.Fence
+// TransferAuthority is independent evidence that the controller owning fence
+// "to" may take over launchID from fence "from". It is supplied by the
+// controller side, never built from the launch record being moved.
+type TransferAuthority interface {
+	AuthorizeTransfer(ctx context.Context, launchID string, from, to bootepoch.Fence) error
 }
 
-// Transfer rebinds a live launch to a new controller fence. It requires proof
-// naming this launch and its current fence, a newer fence, and a live Owned
-// verification; anything else is refused and the original binding is kept, so
-// the previous launch path stays available.
-func Transfer(l Launch, to bootepoch.Fence, proof *TransferProof, probe Prober) (Launch, error) {
+// CurrentFenceAuthority authorizes a transfer only to the fence the durable
+// store still confirms as the live controller boot, so a caller cannot pick an
+// arbitrary higher fence.
+type CurrentFenceAuthority struct{ Store bootepoch.Store }
+
+// AuthorizeTransfer implements TransferAuthority.
+func (a CurrentFenceAuthority) AuthorizeTransfer(ctx context.Context, _ string, _, to bootepoch.Fence) error {
+	if a.Store == nil {
+		return errors.New("no fence store")
+	}
+	return a.Store.CheckFence(ctx, to)
+}
+
+// Transfer rebinds a live launch to a new controller fence. It requires
+// authority independent of l, a newer fence, and a live Owned verification;
+// anything else is refused and the original binding is kept, so the previous
+// launch path stays available.
+func Transfer(ctx context.Context, l Launch, to bootepoch.Fence, auth TransferAuthority, probe Prober) (Launch, error) {
 	switch {
-	case proof == nil:
-		return l, fmt.Errorf("%w: no proof", ErrTransferUnproven)
+	case auth == nil:
+		return l, fmt.Errorf("%w: no authority", ErrTransferUnproven)
 	case l.Legacy:
 		return l, fmt.Errorf("%w: legacy record", ErrTransferUnproven)
-	case proof.LaunchID != l.LaunchID || proof.From != l.Fence:
-		return l, fmt.Errorf("%w: proof names another launch or fence", ErrTransferUnproven)
 	case !to.Valid() || to.Epoch <= l.Fence.Epoch:
 		return l, fmt.Errorf("%w: target fence is not newer", ErrTransferUnproven)
 	}
 	if st := Verify(l, probe); st != Owned {
 		return l, fmt.Errorf("%w: ownership is %s", ErrTransferUnproven, st)
+	}
+	if err := auth.AuthorizeTransfer(ctx, l.LaunchID, l.Fence, to); err != nil {
+		return l, fmt.Errorf("%w: %w", ErrTransferUnproven, err)
 	}
 	l.Fence = to
 	return l, nil
