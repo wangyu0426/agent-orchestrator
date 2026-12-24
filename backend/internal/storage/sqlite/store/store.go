@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"github.com/aoagents/agent-orchestrator/backend/internal/drainbarrier"
 	"runtime"
 	"strings"
 	"sync"
@@ -26,12 +27,14 @@ import (
 // CDC is captured by DB triggers (migration 0001), NOT by this layer: the store
 // never writes change_log, it only reads it for the CDC poller.
 type Store struct {
-	writeDB               *sql.DB
-	readDB                *sql.DB
-	qw                    *gen.Queries // bound to the single writer connection
-	qr                    *gen.Queries // bound to the reader pool
-	writeMu               *contextMutex
-	dependencyGraphGates  *dependencyGraphGateRegistry
+	writeDB              *sql.DB
+	readDB               *sql.DB
+	qw                   *gen.Queries // bound to the single writer connection
+	qr                   *gen.Queries // bound to the reader pool
+	writeMu              *contextMutex
+	dependencyGraphGates *dependencyGraphGateRegistry
+	// drainSources holds each admission source's live inventory provider.
+	drainSources          *drainSourceRegistry
 	usageTelemetryAllowed func() bool
 	// The session search index lives in its own file, search.db
 	// (storage/sqlite/search_db.go), and is optional: nothing outside search
@@ -221,6 +224,7 @@ func NewStore(writeDB, readDB *sql.DB, opts ...Option) *Store {
 		qr:                    gen.New(readDB),
 		writeMu:               newContextMutex(),
 		dependencyGraphGates:  &dependencyGraphGateRegistry{gates: make(map[string]*sync.RWMutex)},
+		drainSources:          &drainSourceRegistry{fns: make(map[drainbarrier.Source]DrainInventoryFunc)},
 		taskClaimsEnabled:     new(atomic.Bool),
 		launchReceiptVerifier: new(atomic.Pointer[launchclaim.HMACVerifier]),
 	}

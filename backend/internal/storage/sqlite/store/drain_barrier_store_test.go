@@ -9,15 +9,30 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/drainbarrier"
 	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite"
 	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite/gen"
+	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite/store"
 )
 
 func (f *claimFixture) plan(id, scope string) drainbarrier.Plan {
 	return drainbarrier.Plan{PlanID: id, Scope: scope, OwnerRequest: "owner-" + id, Reason: "test"}
 }
 
+func registerAllSources(t *testing.T, st interface {
+	RegisterDrainSource(drainbarrier.Source, store.DrainInventoryFunc) error
+}, inv store.DrainInventoryFunc) {
+	t.Helper()
+	for _, src := range drainbarrier.Sources {
+		if err := st.RegisterDrainSource(src, inv); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func noInventory(context.Context) ([]drainbarrier.Item, error) { return nil, nil }
+
 func (f *claimFixture) activate() {
 	f.t.Helper()
-	if err := f.st.ActivateDrainBridge(context.Background(), f.fence, drainbarrier.Sources, ledgerEpoch); err != nil {
+	registerAllSources(f.t, f.st, noInventory)
+	if err := f.st.ActivateDrainBridge(context.Background(), f.fence, ledgerEpoch); err != nil {
 		f.t.Fatal(err)
 	}
 }
@@ -31,20 +46,92 @@ func (f *claimFixture) ackAll(plan string) {
 	}
 }
 
-func TestActivationRefusesUngatedSources(t *testing.T) {
+func TestActivationNeedsEverySourceRegisteredWithInventory(t *testing.T) {
+	ctx := context.Background()
 	f := newClaimFixture(t)
-	err := f.st.ActivateDrainBridge(context.Background(), f.fence, drainbarrier.Sources[1:], ledgerEpoch)
+	for _, src := range drainbarrier.Sources[1:] {
+		if err := f.st.RegisterDrainSource(src, noInventory); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := f.st.RegisterDrainSource(drainbarrier.SourceReview, nil); !errors.Is(err, drainbarrier.ErrInvalid) {
+		t.Fatalf("nil inventory err = %v", err)
+	}
+	err := f.st.ActivateDrainBridge(ctx, f.fence, ledgerEpoch)
 	if !errors.Is(err, drainbarrier.ErrSourcesUngated) {
-		t.Fatalf("partial declaration err = %v", err)
+		t.Fatalf("partial registration err = %v", err)
 	}
 	if n := f.count(`SELECT COUNT(*) FROM drain_bridge`); n != 0 {
 		t.Fatalf("refused activation wrote %d rows", n)
 	}
 }
 
+func TestUnregisteredSourcesHoldBarrierOperations(t *testing.T) {
+	ctx := context.Background()
+	f := newClaimFixture(t)
+	f.activate()
+	if _, err := f.st.CommitDrainBarrier(ctx, f.fence, f.plan("p", drainbarrier.ScopeAll), ledgerEpoch); err != nil {
+		t.Fatal(err)
+	}
+	// A restarted daemon has not re-registered its sources yet.
+	st2, err := sqlite.Open(f.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st2.Close() }()
+	fence2, err := st2.BeginBoot(ctx, "inc2", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st2.AckDrainBarrier(ctx, fence2, "p", drainbarrier.SourceReview, ledgerEpoch); !errors.Is(err, drainbarrier.ErrSourcesUngated) {
+		t.Fatalf("ack err = %v", err)
+	}
+	if _, err := st2.VerifyDrainQuiescent(ctx, fence2, "p", nil, ledgerEpoch); !errors.Is(err, drainbarrier.ErrSourcesUngated) {
+		t.Fatalf("verify err = %v", err)
+	}
+	if _, _, err := st2.DrainStatus(ctx, "p", nil); !errors.Is(err, drainbarrier.ErrSourcesUngated) {
+		t.Fatalf("status err = %v", err)
+	}
+}
+
+func TestSourceInventoryBlocksQuiescenceAndErrorHolds(t *testing.T) {
+	ctx := context.Background()
+	f := newClaimFixture(t)
+	f.activate()
+	if _, err := f.st.CommitDrainBarrier(ctx, f.fence, f.plan("p", drainbarrier.ProjectScope("p")), ledgerEpoch); err != nil {
+		t.Fatal(err)
+	}
+	f.ackAll("p")
+	busy := true
+	if err := f.st.RegisterDrainSource(drainbarrier.SourceAutomation, func(context.Context) ([]drainbarrier.Item, error) {
+		if !busy {
+			return nil, nil
+		}
+		return []drainbarrier.Item{{Kind: "automation_run", ID: "q1", Scope: drainbarrier.ProjectScope("p"), State: drainbarrier.ItemInflight}}, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	v, err := f.st.VerifyDrainQuiescent(ctx, f.fence, "p", nil, ledgerEpoch)
+	if err != nil || v.Quiescent || len(v.Blockers) != 1 || v.Blockers[0].ID != "q1" {
+		t.Fatalf("busy source verdict = %+v, %v", v, err)
+	}
+	busy = false
+	if v, err = f.st.VerifyDrainQuiescent(ctx, f.fence, "p", nil, ledgerEpoch); err != nil || !v.Quiescent {
+		t.Fatalf("settled verdict = %+v, %v", v, err)
+	}
+	boom := errors.New("provider down")
+	if err := f.st.RegisterDrainSource(drainbarrier.SourceQuotaWake, func(context.Context) ([]drainbarrier.Item, error) { return nil, boom }); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.st.VerifyDrainQuiescent(ctx, f.fence, "p", nil, ledgerEpoch); !errors.Is(err, boom) {
+		t.Fatalf("provider error err = %v", err)
+	}
+}
+
 func TestDrainBridgeShipsInactive(t *testing.T) {
 	f := newClaimFixture(t, "s1")
 	f.open()
+	registerAllSources(t, f.st, noInventory)
 	if _, err := f.st.CommitDrainBarrier(context.Background(), f.fence, f.plan("p", drainbarrier.ScopeAll), ledgerEpoch); !errors.Is(err, drainbarrier.ErrBridgeInactive) {
 		t.Fatalf("inactive bridge err = %v", err)
 	}
@@ -254,6 +341,7 @@ func TestBarrierSurvivesRestart(t *testing.T) {
 	if _, err := st2.CommitLaunchClaim(ctx, fence2, f.request("k", "s1"), ledgerEpoch); !errors.Is(err, drainbarrier.ErrHeld) {
 		t.Fatalf("admission after restart err = %v", err)
 	}
+	registerAllSources(t, st2, noInventory)
 	b, _, err := st2.DrainStatus(ctx, "p", nil)
 	if err != nil || b.State != drainbarrier.StateDraining || b.Epoch != 1 {
 		t.Fatalf("barrier after restart = %+v, %v", b, err)

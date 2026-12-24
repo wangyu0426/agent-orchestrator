@@ -5,12 +5,72 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/bootepoch"
 	"github.com/aoagents/agent-orchestrator/backend/internal/drainbarrier"
 	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite/gen"
 )
+
+// DrainInventoryFunc reports one admission source's in-flight work. It is read
+// live every time quiescence is evaluated.
+type DrainInventoryFunc func(context.Context) ([]drainbarrier.Item, error)
+
+type drainSourceRegistry struct {
+	mu  sync.RWMutex
+	fns map[drainbarrier.Source]DrainInventoryFunc
+}
+
+// RegisterDrainSource declares that an admission source checks the barrier
+// before it admits (through AdmitUnderBarrier or CommitLaunchClaim) and
+// reports its in-flight work through inventory. A source cannot acknowledge a
+// barrier, and the bridge cannot be activated or verified, without one. The
+// registry is in memory: a restarted daemon must register again before any
+// barrier operation proceeds, so unwired sources hold rather than pass.
+func (s *Store) RegisterDrainSource(source drainbarrier.Source, inventory DrainInventoryFunc) error {
+	if !source.Valid() || inventory == nil {
+		return fmt.Errorf("%w: source %q needs an inventory provider", drainbarrier.ErrInvalid, source)
+	}
+	s.drainSources.mu.Lock()
+	defer s.drainSources.mu.Unlock()
+	s.drainSources.fns[source] = inventory
+	return nil
+}
+
+// requireDrainSources fails unless every admission source is registered.
+func (s *Store) requireDrainSources() error {
+	s.drainSources.mu.RLock()
+	defer s.drainSources.mu.RUnlock()
+	declared := make([]drainbarrier.Source, 0, len(s.drainSources.fns))
+	for src := range s.drainSources.fns {
+		declared = append(declared, src)
+	}
+	return drainbarrier.CheckGated(declared)
+}
+
+// sourceInventory collects every registered source's in-flight work. A
+// provider error holds: quiescence is never decided on partial inventory.
+func (s *Store) sourceInventory(ctx context.Context) ([]drainbarrier.Item, error) {
+	if err := s.requireDrainSources(); err != nil {
+		return nil, err
+	}
+	s.drainSources.mu.RLock()
+	fns := make([]DrainInventoryFunc, 0, len(s.drainSources.fns))
+	for _, src := range drainbarrier.Sources {
+		fns = append(fns, s.drainSources.fns[src])
+	}
+	s.drainSources.mu.RUnlock()
+	var out []drainbarrier.Item
+	for _, fn := range fns {
+		items, err := fn(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("read source inventory: %w", err)
+		}
+		out = append(out, items...)
+	}
+	return out, nil
+}
 
 // requireAdmissionOpen refuses a new admission in scope while any barrier holds
 // it. It runs inside the admitting transaction, so a barrier commit and an
@@ -60,12 +120,12 @@ func (s *Store) AdmitUnderBarrier(ctx context.Context, fence bootepoch.Fence, sc
 
 // ActivateDrainBridge activates the barrier bridge. It is an explicit act at a
 // known-safe point and is idempotent. Until it runs no admission consults a
-// barrier and no barrier can be committed. The caller must declare every
-// admission source as gated (checking the barrier before it admits and
-// reporting its in-flight work); an incomplete declaration refuses activation,
-// so a source that is not wired can never be left admitting behind a barrier.
-func (s *Store) ActivateDrainBridge(ctx context.Context, fence bootepoch.Fence, gated []drainbarrier.Source, now time.Time) error {
-	if err := drainbarrier.CheckGated(gated); err != nil {
+// barrier and no barrier can be committed. Every admission source must already
+// be registered with its inventory provider (RegisterDrainSource); otherwise
+// activation is refused, so an unwired source is never left admitting behind a
+// barrier.
+func (s *Store) ActivateDrainBridge(ctx context.Context, fence bootepoch.Fence, now time.Time) error {
+	if err := s.requireDrainSources(); err != nil {
 		return err
 	}
 	return s.CommitFenced(ctx, fence, "activate drain bridge", func(db gen.DBTX) error {
@@ -110,6 +170,9 @@ func (s *Store) CommitDrainBarrier(ctx context.Context, fence bootepoch.Fence, p
 	if err := p.Validate(); err != nil {
 		return drainbarrier.Barrier{}, err
 	}
+	if err := s.requireDrainSources(); err != nil {
+		return drainbarrier.Barrier{}, err
+	}
 	var out drainbarrier.Barrier
 	err := s.CommitFenced(ctx, fence, "commit drain barrier", func(db gen.DBTX) error {
 		var active int
@@ -150,6 +213,9 @@ VALUES (?, ?, ?, 'draining', ?, ?, ?, ?)`,
 func (s *Store) AckDrainBarrier(ctx context.Context, fence bootepoch.Fence, planID string, source drainbarrier.Source, now time.Time) error {
 	if !source.Valid() {
 		return fmt.Errorf("%w: source %q", drainbarrier.ErrInvalid, source)
+	}
+	if err := s.requireDrainSources(); err != nil {
+		return err
 	}
 	return s.CommitFenced(ctx, fence, "ack drain barrier", func(db gen.DBTX) error {
 		b, _, ok, err := readBarrier(ctx, db, planID)
@@ -218,15 +284,27 @@ func (s *Store) DrainStatus(ctx context.Context, planID string, extra []drainbar
 	if err != nil {
 		return b, drainbarrier.Verdict{}, err
 	}
-	return b, drainbarrier.Check(b, append(items, extra...)), nil
+	src, err := s.sourceInventory(ctx)
+	if err != nil {
+		return b, drainbarrier.Verdict{}, err
+	}
+	return b, drainbarrier.Check(b, append(append(items, src...), extra...)), nil
 }
 
 // VerifyDrainQuiescent re-reads the inventory in the same transaction and moves
 // a draining barrier to quiescent only when the check passes. It returns the
 // verdict either way. Verifying never opens admission.
 func (s *Store) VerifyDrainQuiescent(ctx context.Context, fence bootepoch.Fence, planID string, extra []drainbarrier.Item, now time.Time) (drainbarrier.Verdict, error) {
+	// Source inventory is read first, then the barrier and stored claims are
+	// re-read in the transaction. A source already acknowledged under the
+	// barrier cannot admit new work in between.
+	src, err := s.sourceInventory(ctx)
+	if err != nil {
+		return drainbarrier.Verdict{}, err
+	}
+	extra = append(append([]drainbarrier.Item(nil), extra...), src...)
 	var v drainbarrier.Verdict
-	err := s.CommitFenced(ctx, fence, "verify drain quiescence", func(db gen.DBTX) error {
+	err = s.CommitFenced(ctx, fence, "verify drain quiescence", func(db gen.DBTX) error {
 		b, _, ok, err := readBarrier(ctx, db, planID)
 		switch {
 		case err != nil:
