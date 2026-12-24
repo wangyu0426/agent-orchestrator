@@ -888,3 +888,27 @@ func TestRolledBackResumeKeepsTargetThroughCrashRetry(t *testing.T) {
 		t.Fatalf("status after resume: %+v", st)
 	}
 }
+
+func TestRollbackRequiresQuiescentBarrier(t *testing.T) {
+	for name, mut := range map[string]func(*drainbarrier.Barrier){
+		"draining":    func(b *drainbarrier.Barrier) { b.State = drainbarrier.StateDraining },
+		"unknown":     func(b *drainbarrier.Barrier) { b.State = "mystery" },
+		"missing ack": func(b *drainbarrier.Barrier) { b.Acks = b.Acks[1:] },
+	} {
+		f := newFx(t)
+		mut(&f.bar.b)
+		f.units.digests["ao-controller.service"] = sum("rogue")
+		v := f.verifier()
+		st, _ := v.Status(context.Background(), f.in)
+		mustHold(t, st, HoldBarrier, "")
+		if _, err := v.Rollback(context.Background(), f.in, f.auth(ActionRollback, "n")); !errors.Is(err, ErrRollbackBlocked) {
+			t.Fatalf("%s: rollback: %v", name, err)
+		}
+		if f.selected() != "r2" || len(f.units.started) != 0 {
+			t.Fatalf("%s: refused rollback changed something", name)
+		}
+		if _, err := v.Resume(context.Background(), f.in, f.auth(ActionResume, "r")); err == nil || f.bar.clears != 0 {
+			t.Fatalf("%s: resume must be refused", name)
+		}
+	}
+}

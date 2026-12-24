@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/aoagents/agent-orchestrator/backend/internal/drainbarrier"
 	"github.com/aoagents/agent-orchestrator/backend/internal/execevents"
 	"github.com/aoagents/agent-orchestrator/backend/internal/switchexec"
 )
@@ -310,6 +311,10 @@ func (v *Verifier) barrierHolds(c *collector, in Input, j *journal) {
 		c.hold(HoldBarrier, "barrier does not match the plan's identity, epoch or scope", recoverOperator)
 	case !b.State.Active() && !j.has(evResumeBegin) && !j.has(evResumed):
 		c.hold(HoldBarrierReleased, "the barrier was released without this verifier's resume", recoverOperator)
+	case b.State.Active() && (b.State != drainbarrier.StateQuiescent || len(drainbarrier.Check(b, nil).Missing) != 0):
+		// Draining and every unknown state hold: only a verified quiescent barrier
+		// with every admission source acknowledged proves nothing can admit.
+		c.hold(HoldBarrier, "barrier is not verified quiescent with every source acknowledged", recoverOperator)
 	}
 }
 
