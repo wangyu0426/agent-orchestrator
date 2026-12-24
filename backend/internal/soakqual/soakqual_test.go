@@ -2,6 +2,7 @@ package soakqual
 
 import (
 	"errors"
+	"math"
 	"testing"
 	"time"
 )
@@ -223,5 +224,54 @@ func TestWeakerGatesRejectedStricterAccepted(t *testing.T) {
 	in.Gates.OutageP95 = 10 * time.Second
 	if _, err := Evaluate(in); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestUnresolvedHoldPreventsSupport(t *testing.T) {
+	r := good("t")
+	r.Holds = []Hold{{Scope: "unit-a", Reason: "unknown merge"}}
+	if v := status(t, r); v.Status != HeldStatus || len(v.Holds) != 1 {
+		t.Fatalf("%+v", v)
+	}
+}
+
+func TestSafetyCountersCannotCancel(t *testing.T) {
+	r := good("t")
+	r.Safety.DoubleWriters, r.Safety.Unauthorized = 1, -1
+	if _, err := Evaluate(input(r)); !errors.Is(err, ErrInvalid) {
+		t.Fatal(err)
+	}
+}
+
+func TestImpossibleEvidenceRejected(t *testing.T) {
+	for name, mut := range map[string]func(*Run){
+		"neg outage":  func(r *Run) { r.Outages = []time.Duration{-time.Second} },
+		"neg adopt":   func(r *Run) { r.Adoptions = []time.Duration{-1} },
+		"neg latency": func(r *Run) { r.Latencies = []time.Duration{-1} },
+		"neg cycles":  func(r *Run) { r.Cycles = -1 },
+		"neg pending": func(r *Run) { r.Pending = Pending{Expected: -1, Accounted: -1} },
+		"nan":         func(r *Run) { r.Trends[0].Samples[3] = math.NaN() },
+		"inf":         func(r *Run) { r.Trends[0].Samples[3] = math.Inf(1) },
+	} {
+		r := good("t")
+		mut(&r)
+		if _, err := Evaluate(input(r)); !errors.Is(err, ErrInvalid) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}
+
+func TestRequiredTrendsMustBePresent(t *testing.T) {
+	for name, trends := range map[string][]Trend{
+		"none":    nil,
+		"orphans": {{Name: "orphans", Samples: flat(12, 0)}},
+		"queue":   {{Name: "queue_depth", Samples: flat(12, 0)}},
+		"empty":   {{Name: "orphans"}, {Name: "queue_depth", Samples: flat(12, 0)}},
+	} {
+		r := good("t")
+		r.Trends = trends
+		if v := status(t, r); v.Status != HeldStatus {
+			t.Errorf("%s: %+v", name, v)
+		}
 	}
 }

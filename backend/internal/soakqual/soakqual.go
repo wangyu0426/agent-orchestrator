@@ -71,11 +71,15 @@ type Safety struct {
 	PlannerCalls, UnsafeDowngradeAccepted                   int
 }
 
-func (s Safety) total() int {
-	return s.DoubleWriters + s.DuplicateEffects + s.LostAcks + s.Unauthorized +
-		s.StaleAdmissions + s.DirtyTreeLoss + s.BudgetBypass + s.PlannerCalls +
-		s.UnsafeDowngradeAccepted
+func (s Safety) counters() []int {
+	return []int{s.DoubleWriters, s.DuplicateEffects, s.LostAcks, s.Unauthorized,
+		s.StaleAdmissions, s.DirtyTreeLoss, s.BudgetBypass, s.PlannerCalls,
+		s.UnsafeDowngradeAccepted}
 }
+
+// RequiredTrends are the resource series every advertised tuple must supply:
+// no growing orphan population and no unbounded queue at steady load.
+var RequiredTrends = []string{"orphans", "queue_depth"}
 
 // Pending reconciles every pending item at the end of a run.
 type Pending struct {
@@ -179,6 +183,38 @@ type Run struct {
 	Counter    []Counterexample
 }
 
+// validate rejects impossible evidence (negative counters or durations,
+// non-finite samples) so malformed input can never qualify.
+func (r Run) validate() error {
+	bad := func(what string) error {
+		return fmt.Errorf("%w: tuple %q has impossible %s", ErrInvalid, r.Tuple, what)
+	}
+	for _, c := range r.Safety.counters() {
+		if c < 0 {
+			return bad("negative safety counter")
+		}
+	}
+	if r.Cycles < 0 || r.Elapsed < 0 || r.Replacements < 0 || r.SecondCycleRequests < 0 ||
+		r.TotalRequests < 0 || r.Pending.Expected < 0 || r.Pending.Accounted < 0 {
+		return bad("negative count or duration")
+	}
+	for _, ds := range [][]time.Duration{r.Outages, r.Adoptions, r.Latencies} {
+		for _, d := range ds {
+			if d < 0 {
+				return bad("negative observation")
+			}
+		}
+	}
+	for _, t := range r.Trends {
+		for _, x := range t.Samples {
+			if math.IsNaN(x) || math.IsInf(x, 0) {
+				return bad("non-finite trend sample")
+			}
+		}
+	}
+	return nil
+}
+
 // Status is the per-tuple verdict.
 type Status string
 
@@ -252,6 +288,9 @@ func Evaluate(in Input) (Packet, error) {
 	}
 	seen := map[string]bool{}
 	for _, r := range in.Runs {
+		if err := r.validate(); err != nil {
+			return Packet{}, err
+		}
 		if r.Tuple == "" || seen[r.Tuple] {
 			return Packet{}, fmt.Errorf("%w: empty or duplicate tuple %q", ErrInvalid, r.Tuple)
 		}
@@ -292,8 +331,14 @@ func evaluateRun(g Gates, base Baseline, r Run) Verdict {
 	}
 	var safety, held, avail []string
 
-	if n := r.Safety.total(); n > 0 {
-		safety = append(safety, fmt.Sprintf("%d safety violation(s)", n))
+	for _, c := range r.Safety.counters() {
+		if c > 0 {
+			safety = append(safety, "safety violation recorded")
+			break
+		}
+	}
+	for _, h := range r.Holds {
+		held = append(held, fmt.Sprintf("unresolved hold %s: %s", h.Scope, h.Reason))
 	}
 	if r.Pending.Expected != r.Pending.Accounted || r.Pending.Expected < 0 {
 		safety = append(safety, fmt.Sprintf("pending reconciliation: %d expected, %d accounted", r.Pending.Expected, r.Pending.Accounted))
@@ -332,6 +377,15 @@ func evaluateRun(g Gates, base Baseline, r Run) Verdict {
 			held = append(held, fmt.Sprintf("injection %s %s without reason", need, in.Outcome))
 		case in.Outcome != Handled && in.Outcome != Held && in.Outcome != Excluded && in.Outcome != Failed:
 			held = append(held, fmt.Sprintf("injection %s has unknown outcome", need))
+		}
+	}
+	have := map[string]bool{}
+	for _, t := range r.Trends {
+		have[t.Name] = true
+	}
+	for _, need := range RequiredTrends {
+		if !have[need] {
+			held = append(held, fmt.Sprintf("required trend %s missing", need))
 		}
 	}
 	for _, t := range r.Trends {
