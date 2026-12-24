@@ -137,7 +137,9 @@ func (c *Client) roundTrip(ctx context.Context, job scmjobs.Job) (scmjobs.Result
 		timeout = 60 * time.Second
 	}
 	var d net.Dialer
-	conn, err := d.DialContext(ctx, "unix", c.Path)
+	dialCtx, cancelDial := context.WithTimeout(ctx, timeout)
+	conn, err := d.DialContext(dialCtx, "unix", c.Path)
+	cancelDial()
 	if err != nil {
 		return scmjobs.Result{}, fmt.Errorf("%w: %w", ErrTransport, err)
 	}

@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -429,5 +430,42 @@ func TestQueuedJobHonoursCooldownStartedMeanwhile(t *testing.T) {
 	}
 	if r.count() != 1 {
 		t.Fatalf("queued job reached the provider during cooldown: %d reads", r.count())
+	}
+}
+
+func TestListenRefusesSharedParentDirectory(t *testing.T) {
+	path := sockPath(t)
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o770); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Listen(path); err == nil {
+		t.Fatal("bound a socket under a group-writable directory")
+	}
+}
+
+func TestConcurrentListenAdmitsOneSource(t *testing.T) {
+	path := sockPath(t)
+	var wg sync.WaitGroup
+	var won, lost atomic.Int32
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ln, err := Listen(path)
+			if err != nil {
+				lost.Add(1)
+				return
+			}
+			won.Add(1)
+			t.Cleanup(func() { _ = ln.Close() })
+		}()
+	}
+	wg.Wait()
+	if won.Load() != 1 || lost.Load() != 7 {
+		t.Fatalf("won %d lost %d", won.Load(), lost.Load())
 	}
 }

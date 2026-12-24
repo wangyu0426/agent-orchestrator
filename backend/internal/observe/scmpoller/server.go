@@ -21,9 +21,18 @@ var ErrSourceInUse = errors.New("scmpoller: another source is already serving th
 // and the socket is 0600. A socket file that nobody answers is stale and is
 // replaced; one that answers is a live source and is never displaced.
 func Listen(path string) (net.Listener, error) {
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
+	if err := checkPrivateDir(dir); err != nil {
+		return nil, err
+	}
+	unlock, err := lockSocketDir(path)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	if c, err := net.DialTimeout("unix", path, time.Second); err == nil {
 		_ = c.Close()
 		return nil, fmt.Errorf("%w: %s", ErrSourceInUse, path)
