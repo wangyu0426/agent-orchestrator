@@ -193,3 +193,24 @@ func (g *gatedStore) SetScope(ctx context.Context, f bootepoch.Fence, n, s, r st
 	<-g.release
 	return g.memStore.SetScope(ctx, f, n, s, r)
 }
+
+func TestConcurrentHoldAndResolveKeepLocalStateInCommitOrder(t *testing.T) {
+	for i := range 200 {
+		g, m := newGate(t)
+		if err := g.Load(ctx0); err != nil {
+			t.Fatal(err)
+		}
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() { defer wg.Done(); _ = g.Hold(ctx0, "s", "r") }()
+		go func() { defer wg.Done(); _ = g.Resolve(ctx0, "s") }()
+		wg.Wait()
+		m.mu.Lock()
+		durable := m.scopes["s"].State
+		m.mu.Unlock()
+		err := g.Admit(ctx0, "s", bootepoch.ActionSend)
+		if (durable == bootepoch.ScopeResolved) != (err == nil) {
+			t.Fatalf("iteration %d: durable %q but admit = %v", i, durable, err)
+		}
+	}
+}

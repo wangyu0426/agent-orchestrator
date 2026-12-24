@@ -91,10 +91,13 @@ type Gate struct {
 	store Store
 	fence Fence
 
-	mu     sync.RWMutex
-	loaded bool
-	fenced bool
-	scopes map[string]Scope
+	// transition serializes scope changes across the durable write and the local
+	// update, so local state follows durable commit order. Admit never takes it.
+	transition sync.Mutex
+	mu         sync.RWMutex
+	loaded     bool
+	fenced     bool
+	scopes     map[string]Scope
 }
 
 // NewGate returns a closed gate for fence.
@@ -178,6 +181,8 @@ func (g *Gate) Recover(ctx context.Context, scope string, fn func(context.Contex
 }
 
 func (g *Gate) set(ctx context.Context, scope, state, reason string) error {
+	g.transition.Lock()
+	defer g.transition.Unlock()
 	next := Scope{Name: scope, State: state, Epoch: g.fence.Epoch, Reason: reason}
 	if state == ScopeUnresolved {
 		// Block locally first, so no Admit can pass between the durable hold and
