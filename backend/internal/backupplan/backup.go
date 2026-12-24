@@ -83,36 +83,67 @@ type Receipt struct {
 	LaterWrites int64 `json:"laterWrites"`
 }
 
-func (p Plan) validate() error {
+// canonical resolves the deepest existing prefix of path through symlinks and
+// appends the not-yet-existing remainder, so aliases (".." segments, symlinked
+// parents) compare equal to the directory they name.
+func canonical(path string) (string, error) {
+	path = filepath.Clean(path)
+	rest := ""
+	for cur := path; ; {
+		if r, err := filepath.EvalSymlinks(cur); err == nil {
+			return filepath.Join(r, rest), nil
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return "", err
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return path, nil
+		}
+		rest = filepath.Join(filepath.Base(cur), rest)
+		cur = parent
+	}
+}
+
+// validate checks the plan and returns it with directories and retained
+// paths canonicalised; all later I/O uses the returned plan.
+func (p Plan) validate() (Plan, error) {
 	if !idPattern.MatchString(p.ID) || strings.HasPrefix(p.ID, ".") {
-		return fmt.Errorf("%w: id", ErrInvalidPlan)
+		return p, fmt.Errorf("%w: id", ErrInvalidPlan)
 	}
 	for _, d := range []string{p.SourceDir, p.BackupRoot, p.RestoreDir} {
 		if !filepath.IsAbs(d) {
-			return fmt.Errorf("%w: paths must be absolute", ErrInvalidPlan)
+			return p, fmt.Errorf("%w: paths must be absolute", ErrInvalidPlan)
 		}
 	}
-	for _, a := range []string{p.SourceDir, p.BackupRoot, p.RestoreDir} {
-		for _, b := range []string{p.SourceDir, p.BackupRoot, p.RestoreDir} {
-			if a != b && within(a, b) {
-				return fmt.Errorf("%w: %s overlaps %s", ErrInvalidPlan, a, b)
+	dirs := []*string{&p.SourceDir, &p.BackupRoot, &p.RestoreDir}
+	for _, d := range dirs {
+		c, err := canonical(*d)
+		if err != nil {
+			return p, fmt.Errorf("%w: %w", ErrInvalidPlan, err)
+		}
+		*d = c
+	}
+	for i, a := range dirs {
+		for _, b := range dirs[i+1:] {
+			if *a == *b || within(*a, *b) || within(*b, *a) {
+				return p, fmt.Errorf("%w: %s and %s overlap", ErrInvalidPlan, *a, *b)
 			}
 		}
 	}
-	if p.BackupRoot == p.SourceDir || p.RestoreDir == p.SourceDir || p.RestoreDir == p.BackupRoot {
-		return fmt.Errorf("%w: directories must be distinct", ErrInvalidPlan)
-	}
 	for _, s := range p.Sidecars {
 		if s == "" || filepath.IsAbs(s) || !filepath.IsLocal(s) || s == dbName {
-			return fmt.Errorf("%w: sidecar %q", ErrInvalidPlan, s)
+			return p, fmt.Errorf("%w: sidecar %q", ErrInvalidPlan, s)
 		}
 	}
-	for _, r := range p.Retain {
+	retain := make([]string, len(p.Retain))
+	for i, r := range p.Retain {
 		if !filepath.IsAbs(r) {
-			return fmt.Errorf("%w: retained %q", ErrInvalidPlan, r)
+			return p, fmt.Errorf("%w: retained %q", ErrInvalidPlan, r)
 		}
+		retain[i] = filepath.Clean(r)
 	}
-	return nil
+	p.Retain = retain
+	return p, nil
 }
 
 func within(parent, child string) bool {
@@ -234,7 +265,8 @@ func writeFile(ops Ops, path string, data []byte) error {
 // when complete. On any failure the staging directory is left for
 // DiscardStaging and nothing is committed.
 func Backup(ctx context.Context, ops Ops, p Plan) (Manifest, error) {
-	if err := p.validate(); err != nil {
+	p, err := p.validate()
+	if err != nil {
 		return Manifest{}, err
 	}
 	if _, err := os.Stat(filepath.Join(p.SourceDir, dbName)); err != nil {
@@ -364,7 +396,8 @@ func manifestHash(b []byte) string {
 // written only when every comparison matches; on any mismatch the journal
 // records failure and no receipt exists.
 func Validate(ctx context.Context, ops Ops, p Plan) (Receipt, error) {
-	if err := p.validate(); err != nil {
+	p, err := p.validate()
+	if err != nil {
 		return Receipt{}, err
 	}
 	final := filepath.Join(p.BackupRoot, p.ID)

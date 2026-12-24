@@ -518,3 +518,34 @@ func TestReceiptFieldEditRejected(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestAliasedDirectoriesRejected(t *testing.T) {
+	f := newFixture(t)
+	link := filepath.Join(filepath.Dir(f.src), "srclink")
+	if err := os.Symlink(f.src, link); err != nil {
+		t.Fatal(err)
+	}
+	for name, mut := range map[string]func(*Plan){
+		"dotdot alias of source":   func(p *Plan) { p.BackupRoot = filepath.Join(p.SourceDir, "child", "..") },
+		"symlink alias of source":  func(p *Plan) { p.BackupRoot = link },
+		"under symlinked source":   func(p *Plan) { p.BackupRoot = filepath.Join(link, "bk") },
+		"restore aliases backup":   func(p *Plan) { p.RestoreDir = filepath.Join(p.BackupRoot, "x", "..") },
+		"restore under symlink":    func(p *Plan) { p.RestoreDir = filepath.Join(link, "restore") },
+		"source inside backuproot": func(p *Plan) { p.BackupRoot = filepath.Dir(p.SourceDir) },
+	} {
+		p := f.plan
+		mut(&p)
+		if _, err := Backup(context.Background(), OSOps(), p); !errors.Is(err, ErrInvalidPlan) {
+			t.Errorf("%s: got %v", name, err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(f.src, "child")); err == nil {
+		t.Fatal("source tree was written")
+	}
+	ents, _ := os.ReadDir(f.src)
+	for _, e := range ents {
+		if strings.Contains(e.Name(), "journal") || strings.HasPrefix(e.Name(), stagingPrefix) {
+			t.Fatalf("source polluted: %s", e.Name())
+		}
+	}
+}
