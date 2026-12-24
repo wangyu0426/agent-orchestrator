@@ -483,3 +483,27 @@ func TestNewRejectsBadConfig(t *testing.T) {
 		t.Fatal("relative root accepted")
 	}
 }
+
+func TestTraversalPlanIDRejectedAtBothEntryPoints(t *testing.T) {
+	f := newFx(t)
+	e := f.active()
+	// A journal outside the executor journal directory that a traversal ID would reach.
+	outside := filepath.Join(f.root, "executor", "evil.journal")
+	if err := os.WriteFile(outside, []byte("sentinel\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"../evil", "../../executor/evil", "a/b", "", ".."} {
+		p := f.plan
+		p.ID = id
+		if _, err := e.Execute(context.Background(), p, Approve(f.priv, "owner", p)); !errors.Is(err, ErrInvalidPlan) {
+			t.Fatalf("execute %q: %v", id, err)
+		}
+		if _, err := e.Recover(context.Background(), p); !errors.Is(err, ErrInvalidPlan) {
+			t.Fatalf("recover %q: %v", id, err)
+		}
+	}
+	if b, _ := os.ReadFile(outside); string(b) != "sentinel\n" {
+		t.Fatalf("outside journal modified: %q", b)
+	}
+	f.untouched()
+}

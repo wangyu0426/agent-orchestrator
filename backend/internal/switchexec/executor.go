@@ -188,6 +188,9 @@ func (e *Executor) Execute(ctx context.Context, p Plan, a Approval) (Result, err
 		return Result{}, err
 	}
 	defer unlock()
+	if !idPattern.MatchString(p.ID) {
+		return Result{}, fmt.Errorf("%w: id", ErrInvalidPlan)
+	}
 	if _, err := os.Lstat(e.journalPath(p.ID)); err == nil {
 		return Result{}, ErrPlanUsed
 	}
@@ -396,6 +399,12 @@ type Report struct {
 // birth IDs are preserved. It starts, stops and swaps nothing, never resumes,
 // and leaves admission held. An inconsistent state is reported, not fixed.
 func (e *Executor) Recover(ctx context.Context, p Plan) (Report, error) {
+	if err := p.Validate(); err != nil {
+		return Report{}, err
+	}
+	if p.Root != e.c.Root || p.Executor != e.c.Identity {
+		return Report{}, fmt.Errorf("%w: plan is for another executor or root", ErrInvalidPlan)
+	}
 	unlock, err := acquire(filepath.Join(e.dir(), "lock"))
 	if err != nil {
 		return Report{}, err
