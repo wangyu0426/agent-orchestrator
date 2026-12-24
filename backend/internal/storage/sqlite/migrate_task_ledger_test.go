@@ -163,7 +163,7 @@ func TestCommandIntentMigrationDownRefusesWhileUnsettled(t *testing.T) {
 }
 
 func TestLaunchClaimsMigrationShipsClosedAndDownRefusesWhileUncertain(t *testing.T) {
-	const prior = 20261224022644946
+	const prior = 20261224032808907
 	dir := t.TempDir()
 	db, err := sql.Open("sqlite", databaseURI(dir)+pragmas)
 	if err != nil {
