@@ -13,6 +13,7 @@ import (
 // no generic request or proxy operation, and none that mutates the provider.
 type Operation string
 
+// The fixed read operations.
 const (
 	OpRepoPRListGuard         Operation = "repo_pr_list_guard"
 	OpListPRsByRepo           Operation = "list_prs_by_repo"

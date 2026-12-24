@@ -75,9 +75,9 @@ func (e *Embedded) Execute(ctx context.Context, job Job) (Result, error) {
 	case OpFetchFailedCheckLogTail:
 		res.LogTail, err = e.reader.FetchFailedCheckLogTail(ctx, job.Repo, job.Check)
 	}
-	if err != nil {
-		return Result{JobID: res.JobID, Operation: res.Operation, SourceGeneration: res.SourceGeneration, Err: err}, nil
-	}
+	// A provider failure is an outcome in the envelope, not a rejection; no
+	// answer field is trusted when Err is set.
+	res.Err = err
 	return res, nil
 }
 
@@ -89,10 +89,10 @@ func (e *Embedded) list(ctx context.Context, job Job, res Result) (Result, error
 	if err != nil {
 		return Result{}, err
 	}
-	prs, err := e.reader.ListPRsByRepo(ctx, job.Repo, job.UpdatedAfter)
-	if err != nil {
-		res.Err = err
-		return res, nil
+	prs, listErr := e.reader.ListPRsByRepo(ctx, job.Repo, job.UpdatedAfter)
+	res.Err = listErr
+	if res.Err != nil {
+		prs = nil
 	}
 	if offset > len(prs) {
 		offset = len(prs)

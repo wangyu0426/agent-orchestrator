@@ -52,6 +52,7 @@ func (a *Adapter) ParseRepository(remote string) (ports.SCMRepo, bool) {
 	return a.reader.ParseRepository(remote)
 }
 
+// RepoPRListGuard runs the read as one job.
 func (a *Adapter) RepoPRListGuard(ctx context.Context, repo ports.SCMRepo, etag string) (ports.SCMGuardResult, error) {
 	j := a.job(OpRepoPRListGuard, repo)
 	j.ETag = etag
@@ -59,6 +60,7 @@ func (a *Adapter) RepoPRListGuard(ctx context.Context, repo ports.SCMRepo, etag 
 	return res.Guard, err
 }
 
+// CommitChecksGuard runs the read as one job.
 func (a *Adapter) CommitChecksGuard(ctx context.Context, repo ports.SCMRepo, headSHA, etag string) (ports.SCMGuardResult, error) {
 	j := a.job(OpCommitChecksGuard, repo)
 	j.HeadSHA, j.ETag = headSHA, etag
@@ -69,6 +71,7 @@ func (a *Adapter) CommitChecksGuard(ctx context.Context, repo ports.SCMRepo, hea
 // maxPages bounds a listing walk so a misbehaving executor cannot loop it.
 const maxPages = 1000
 
+// ListPRsByRepo runs the read as one job.
 func (a *Adapter) ListPRsByRepo(ctx context.Context, repo ports.SCMRepo, updatedAfter time.Time) ([]ports.SCMPRObservation, error) {
 	var all []ports.SCMPRObservation
 	token := ""
@@ -109,6 +112,7 @@ func (a *Adapter) FetchPullRequests(ctx context.Context, refs []ports.SCMPRRef) 
 	return out, nil
 }
 
+// FetchFailedCheckLogTail runs the read as one job.
 func (a *Adapter) FetchFailedCheckLogTail(ctx context.Context, repo ports.SCMRepo, check ports.SCMCheckObservation) (string, error) {
 	j := a.job(OpFetchFailedCheckLogTail, repo)
 	j.Check = check
@@ -116,6 +120,7 @@ func (a *Adapter) FetchFailedCheckLogTail(ctx context.Context, repo ports.SCMRep
 	return res.LogTail, err
 }
 
+// FetchReviewThreads runs the read as one job.
 func (a *Adapter) FetchReviewThreads(ctx context.Context, ref ports.SCMPRRef) (ports.SCMReviewObservation, error) {
 	j := a.job(OpFetchReviewThreads, ref.Repo)
 	j.PRs = []ports.SCMPRRef{ref}

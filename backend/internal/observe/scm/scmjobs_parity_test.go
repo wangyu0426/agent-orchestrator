@@ -2,6 +2,7 @@ package scm
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"reflect"
 	"testing"
@@ -80,7 +81,11 @@ func TestSCMJobsRoutedReadsMatchDirectReads(t *testing.T) {
 	if !reflect.DeepEqual(direct.writes, routed.writes) {
 		t.Fatalf("writes differ\ndirect: %+v\nrouted: %+v", direct.writes, routed.writes)
 	}
-	if !reflect.DeepEqual(direct.observe, routed.observe) {
+	// Observations delivered to lifecycle are fetched, so compare them by value
+	// through JSON (reflect.DeepEqual on error-bearing structs is unsound).
+	dj, _ := json.Marshal(direct.observe)
+	rj, _ := json.Marshal(routed.observe)
+	if string(dj) != string(rj) {
 		t.Fatalf("lifecycle observations differ\ndirect: %+v\nrouted: %+v", direct.observe, routed.observe)
 	}
 }

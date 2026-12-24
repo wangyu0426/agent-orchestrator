@@ -36,6 +36,8 @@ type Shadow struct {
 	Timeout time.Duration
 }
 
+// Execute returns the primary's answer and records a comparison with the
+// candidate's.
 func (s Shadow) Execute(ctx context.Context, job Job) (Result, error) {
 	res, err := s.Primary.Execute(ctx, job)
 	if err != nil || s.Candidate == nil {
