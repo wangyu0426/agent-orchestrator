@@ -11,6 +11,7 @@ import (
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/bootepoch"
 	"github.com/aoagents/agent-orchestrator/backend/internal/cmdoutbox"
+	"github.com/aoagents/agent-orchestrator/backend/internal/drainbarrier"
 	"github.com/aoagents/agent-orchestrator/backend/internal/launchclaim"
 	"github.com/aoagents/agent-orchestrator/backend/internal/launchsettle"
 	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite/gen"
@@ -52,6 +53,17 @@ func (s *Store) CommitLaunchClaim(ctx context.Context, fence bootepoch.Fence, re
 		}
 		if open != 1 {
 			return launchclaim.ErrAdmissionsDisabled
+		}
+		var project string
+		if err := db.QueryRowContext(ctx, `SELECT COALESCE((SELECT project_id FROM sessions WHERE id = ?), '')`, req.SessionID).Scan(&project); err != nil {
+			return err
+		}
+		scope := ""
+		if project != "" {
+			scope = drainbarrier.ProjectScope(project)
+		}
+		if err := requireAdmissionOpen(ctx, db, scope); err != nil {
+			return err
 		}
 		admission, err := launchclaim.Evaluate(req, now)
 		if err != nil {
