@@ -101,6 +101,9 @@ func (c *Client) Execute(ctx context.Context, job scmjobs.Job) (scmjobs.Result, 
 		return scmjobs.Result{}, ctx.Err()
 	}
 
+	if c.revoked.Load() {
+		return scmjobs.Result{}, ErrRevoked // revoked while queued: never dial the old poller
+	}
 	res, err := c.roundTrip(ctx, job)
 	if err != nil {
 		return scmjobs.Result{}, err

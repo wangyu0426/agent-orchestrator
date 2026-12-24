@@ -154,12 +154,13 @@ func rawFrame(c net.Conn, body string) {
 
 func TestMalformedAndStaleResultsRejected(t *testing.T) {
 	cases := map[string]func(net.Conn){
-		"garbage":       func(c net.Conn) { rawFrame(c, "not json") },
-		"unknown field": func(c net.Conn) { rawFrame(c, `{"result":{"JobID":"j"},"extra":1}`) },
-		"trailing":      func(c net.Conn) { rawFrame(c, `{"reject":"x"} {}`) },
-		"empty":         func(c net.Conn) { rawFrame(c, `{}`) },
-		"oversize":      func(c net.Conn) { _, _ = c.Write([]byte{0xff, 0xff, 0xff, 0xff}) },
-		"truncated":     func(c net.Conn) { _, _ = c.Write([]byte{0, 0, 1, 0, '{'}) },
+		"garbage":        func(c net.Conn) { rawFrame(c, "not json") },
+		"unknown field":  func(c net.Conn) { rawFrame(c, `{"result":{"JobID":"j"},"extra":1}`) },
+		"trailing":       func(c net.Conn) { rawFrame(c, `{"reject":"x"} {}`) },
+		"trailing brace": func(c net.Conn) { rawFrame(c, `{"reject":"x"}}`) },
+		"empty":          func(c net.Conn) { rawFrame(c, `{}`) },
+		"oversize":       func(c net.Conn) { _, _ = c.Write([]byte{0xff, 0xff, 0xff, 0xff}) },
+		"truncated":      func(c net.Conn) { _, _ = c.Write([]byte{0, 0, 1, 0, '{'}) },
 		"wrong job": func(c net.Conn) {
 			rawFrame(c, `{"result":{"JobID":"other","Operation":"fetch_pull_requests","SourceGeneration":"g1"}}`)
 		},
@@ -369,5 +370,32 @@ func TestListenDoesNotRemoveNonSocket(t *testing.T) {
 	}
 	if b, err := os.ReadFile(path); err != nil || string(b) != "keep" {
 		t.Fatalf("file was removed or changed: %q %v", b, err)
+	}
+}
+
+func TestRevokeWhileQueuedNeverDials(t *testing.T) {
+	r := &fakeReader{gate: make(chan struct{})}
+	p := startEmbedded(t, sockPath(t), r, "g1")
+	c := newClient(p.path, "g1")
+	c.MaxInFlight, c.MaxQueued = 1, 4
+	first := make(chan error, 1)
+	go func() { _, err := c.Execute(context.Background(), fetchJob("g1", repoA, 1)); first <- err }()
+	deadline := time.Now().Add(3 * time.Second)
+	for c.queued.Load() < 1 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	second := make(chan error, 1)
+	go func() { _, err := c.Execute(context.Background(), fetchJob("g1", repoA, 2)); second <- err }()
+	for c.queued.Load() < 2 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	c.Revoke()
+	close(r.gate)
+	if err := <-second; !errors.Is(err, ErrRevoked) {
+		t.Fatalf("queued job: %v", err)
+	}
+	<-first
+	if r.count() != 1 {
+		t.Fatalf("revoked client sent a queued job to the old poller: %d reads", r.count())
 	}
 }
