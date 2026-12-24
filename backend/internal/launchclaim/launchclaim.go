@@ -6,6 +6,27 @@
 // allocates capacity: with no capacity policy configured the claim records
 // admission as unbounded rather than occupying a fabricated slot.
 //
+// # Trust boundary
+//
+// The package guards against misuse and stale state, not against deliberate
+// tampering by a caller in the same process. Owner decision on PR #318: the
+// receiver key, and so the authenticity of a no-launch receipt, is a design
+// seam owned by the daemon-side consumer that opens the store and builds the
+// receiver adapter. It is not a defense against in-process forgery.
+//
+// The release path guarantees that a claim is never released while its intent
+// is claimed (a send may be under way) or acknowledged (delivered); that an
+// intent handed to a deliverer before stays held as ambiguous until a stored
+// receipt, verified against the intent and the exact delivery attempt, covers
+// every attempt made; that a later attempt voids an earlier receipt; that only
+// one pending intent is cancelled in the same transaction as the release; and
+// that with no receiver key bound every ambiguous claim stays held.
+//
+// It does not guarantee authenticity against a caller that deliberately
+// supplies the receiver key, or forges a receipt, in-process. Hardening beyond
+// this, such as a receiver in a separate process holding a key the daemon
+// cannot read, is out of scope here.
+//
 // The claim ships unwired and behind a closed admission gate: no daemon path
 // commits a claim until a caller opts in and the gate is opened.
 package launchclaim
