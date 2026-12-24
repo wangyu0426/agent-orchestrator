@@ -55,6 +55,7 @@ func TestUnsafeSpawnIsPrevented(t *testing.T) {
 		{"cross-root ambiguity", func(e *Evidence) { e.Roots = []int{1, 2} }, confirmed, committed, ReasonCrossRootAmbiguity},
 		{"missing commit", func(e *Evidence) { e.Base[0].MergeCommit = "" }, confirmed, committed, ReasonMissingCommit},
 		{"base commit changed", func(e *Evidence) { e.Base[0].MergeCommit = "zzz" }, confirmed, committed, ReasonMissingCommit},
+		{"bound base omitted", func(e *Evidence) { e.Base = nil }, confirmed, committed, ReasonMissingCommit},
 		{"closed unmerged PR", func(e *Evidence) { e.Base[0].Merge = MergeClosedUnmerged }, confirmed, committed, ReasonUnmergedPR},
 		{"unknown merge", func(e *Evidence) { e.Base[0].Merge = MergeUnknown }, confirmed, committed, ReasonUnknownMerge},
 		{"open prerequisite", func(e *Evidence) { e.Base[0].Merge = MergeOpen }, confirmed, committed, ReasonUnknownMerge},

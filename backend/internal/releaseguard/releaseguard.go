@@ -215,6 +215,15 @@ func CheckLaunch(b Binding, e Evidence, a Assignment, s ScheduleState) Verdict {
 			return hold(ReasonMissingCommit, "prerequisite #%d base commit differs from release", base.Issue)
 		}
 	}
+	present := make(map[int]bool, len(e.Base))
+	for _, base := range e.Base {
+		present[base.Issue] = true
+	}
+	for issue := range b.BaseCommits {
+		if !present[issue] {
+			return hold(ReasonMissingCommit, "bound prerequisite #%d is absent from current evidence", issue)
+		}
+	}
 	if a.Conflict {
 		return hold(ReasonAssignmentConflict, "another assignee owns the issue")
 	}
