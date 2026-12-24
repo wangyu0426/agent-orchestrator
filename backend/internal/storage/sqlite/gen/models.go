@@ -570,6 +570,14 @@ type LaunchClaim struct {
 	SettledAt          sql.NullTime
 }
 
+type LaunchNoLaunchReceipt struct {
+	IntentID       string
+	Receiver       string
+	Receipt        string
+	CoversAttempts int64
+	RecordedAt     time.Time
+}
+
 type ManagedHarnessRelease struct {
 	Harness   string
 	Release   string

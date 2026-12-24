@@ -51,6 +51,19 @@ CREATE UNIQUE INDEX idx_launch_claims_live_session
 
 CREATE INDEX idx_launch_claims_uncertain ON launch_claims (created_at) WHERE state = 'claimed';
 
+-- Receiver-side negative receipts: the receiver's durable statement that a
+-- delivered launch intent did not launch. It is recorded on its own path, by
+-- the receiver's adapter, and covers exactly the delivery attempts made so far;
+-- a later attempt voids it. Releasing an ambiguous claim reads this table and
+-- takes no evidence from the releasing caller.
+CREATE TABLE launch_no_launch_receipts (
+    intent_id       TEXT PRIMARY KEY REFERENCES command_intents (id),
+    receiver        TEXT NOT NULL CHECK (receiver <> ''),
+    receipt         TEXT NOT NULL CHECK (receipt <> ''),
+    covers_attempts INTEGER NOT NULL CHECK (covers_attempts >= 1),
+    recorded_at     TIMESTAMP NOT NULL
+);
+
 -- The new-admission switch. It ships closed. Closing it stops new claims only;
 -- existing claims, including uncertain ones, are never touched by it.
 CREATE TABLE launch_admission_gate (
@@ -73,6 +86,7 @@ INSERT INTO launch_claims_down_guard (uncertain)
 SELECT COUNT(*) FROM launch_claims WHERE state = 'claimed';
 DROP TABLE launch_claims_down_guard;
 
+DROP TABLE launch_no_launch_receipts;
 DROP TABLE launch_admission_gate;
 DROP INDEX IF EXISTS idx_launch_claims_uncertain;
 DROP INDEX IF EXISTS idx_launch_claims_live_session;

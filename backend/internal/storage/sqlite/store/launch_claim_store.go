@@ -121,16 +121,49 @@ UPDATE launch_claims SET state = 'confirmed', receipt = ?, settled_at = ? WHERE 
 	})
 }
 
+// RecordLaunchNoLaunchReceipt persists the receiver's negative receipt for a
+// launch intent: its durable statement that nothing launched. It is accepted
+// only for a pending intent that was handed out before, and it covers exactly
+// the attempts made so far, so a later attempt voids it. The receiver's own
+// adapter calls this; ReleaseLaunchClaim never takes evidence from its caller.
+func (s *Store) RecordLaunchNoLaunchReceipt(ctx context.Context, fence bootepoch.Fence, intentID, receiver, receipt string, now time.Time) error {
+	if strings.TrimSpace(receiver) == "" || strings.TrimSpace(receipt) == "" {
+		return cmdoutbox.ErrReceiptRequired
+	}
+	return s.CommitFenced(ctx, fence, "record launch no-launch receipt", func(db gen.DBTX) error {
+		var state string
+		var attempts int64
+		err := db.QueryRowContext(ctx, `SELECT state, attempts FROM command_intents WHERE id = ? AND effect_kind = ?`,
+			intentID, launchclaim.IntentKind).Scan(&state, &attempts)
+		if errors.Is(err, sql.ErrNoRows) {
+			return launchclaim.ErrNotSettleable
+		}
+		if err != nil {
+			return err
+		}
+		if state != cmdoutbox.StatePending || attempts < 1 {
+			return launchclaim.ErrLaunchInFlight
+		}
+		_, err = db.ExecContext(ctx, `
+INSERT INTO launch_no_launch_receipts (intent_id, receiver, receipt, covers_attempts, recorded_at)
+VALUES (?, ?, ?, ?, ?)
+ON CONFLICT (intent_id) DO UPDATE SET receiver = excluded.receiver, receipt = excluded.receipt,
+    covers_attempts = excluded.covers_attempts, recorded_at = excluded.recorded_at`,
+			intentID, receiver, receipt, attempts, now.UTC())
+		return err
+	})
+}
+
 // ReleaseLaunchClaim rolls back a claim whose launch did not happen, and
 // cancels its still-pending launch intent in the same transaction. A database
 // state cannot retract an external send, so the claim and the seed stay held
-// unless there is evidence no launch occurred: either the intent was never
-// handed to a deliverer (attempts is zero, proven here), or the caller supplies
-// noLaunchReceipt, the receiver's persisted negative receipt or cancellation
-// acknowledgement. A claimed intent may be mid-send and an acknowledged one was
-// delivered; both are refused. A returned send (pending after attempts) without
-// a receipt stays ambiguous. Nothing releases a claim by elapsed time.
-func (s *Store) ReleaseLaunchClaim(ctx context.Context, fence bootepoch.Fence, id, reason, noLaunchReceipt string, now time.Time) error {
+// unless the store itself holds evidence that no launch occurred: the intent
+// was never handed to a deliverer (attempts is zero), or a persisted
+// receiver-side negative receipt covers every attempt made. A claimed intent
+// may be mid-send and an acknowledged one was delivered; both are refused. A
+// returned send without a covering receipt stays ambiguous. Nothing releases a
+// claim by elapsed time or on the caller's say-so.
+func (s *Store) ReleaseLaunchClaim(ctx context.Context, fence bootepoch.Fence, id, reason string, now time.Time) error {
 	if strings.TrimSpace(reason) == "" {
 		return launchclaim.ErrInvalidRequest
 	}
@@ -149,13 +182,19 @@ WHERE lc.id = ? AND lc.state = 'claimed'`, id).Scan(&intentID, &origin, &intentS
 		if intentState != cmdoutbox.StatePending {
 			return launchclaim.ErrLaunchInFlight
 		}
-		evidence := strings.TrimSpace(noLaunchReceipt)
-		switch {
-		case evidence != "":
-		case attempts == 0:
-			evidence = launchclaim.NeverSent
-		default:
-			return launchclaim.ErrLaunchAmbiguous
+		evidence := launchclaim.NeverSent
+		if attempts > 0 {
+			var receiver, receipt string
+			err := db.QueryRowContext(ctx,
+				`SELECT receiver, receipt FROM launch_no_launch_receipts WHERE intent_id = ? AND covers_attempts = ?`,
+				intentID, attempts).Scan(&receiver, &receipt)
+			if errors.Is(err, sql.ErrNoRows) {
+				return launchclaim.ErrLaunchAmbiguous
+			}
+			if err != nil {
+				return err
+			}
+			evidence = receiver + ":" + receipt
 		}
 		res, err := db.ExecContext(ctx, `
 UPDATE command_intents SET state = 'acknowledged', receipt = ?, acknowledged_at = ?, last_error = '',

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/bootepoch"
+	"github.com/aoagents/agent-orchestrator/backend/internal/cmdoutbox"
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/launchclaim"
 	"github.com/aoagents/agent-orchestrator/backend/internal/workerquota"
@@ -256,7 +257,7 @@ func TestLaunchClaimFailedLaunchRollbackCancelsIntentAndFreesSeed(t *testing.T) 
 		t.Fatalf("claim = %+v, %v", rows, err)
 	}
 	// While the send may be in flight the claim and the seed stay held.
-	if err := f.st.ReleaseLaunchClaim(ctx, f.fence, c1.ID, "launch failed", "", ledgerEpoch); !errors.Is(err, launchclaim.ErrLaunchInFlight) {
+	if err := f.st.ReleaseLaunchClaim(ctx, f.fence, c1.ID, "launch failed", ledgerEpoch); !errors.Is(err, launchclaim.ErrLaunchInFlight) {
 		t.Fatalf("release of in-flight intent = %v", err)
 	}
 	if _, err := f.commit(f.request("k1x", "s1")); !errors.Is(err, launchclaim.ErrSessionClaimed) {
@@ -267,16 +268,36 @@ func TestLaunchClaimFailedLaunchRollbackCancelsIntentAndFreesSeed(t *testing.T) 
 		t.Fatal(err)
 	}
 	// A returned send is ambiguous: the receiver may have launched. Held.
-	if err := f.st.ReleaseLaunchClaim(ctx, f.fence, c1.ID, "launch failed", "", ledgerEpoch); !errors.Is(err, launchclaim.ErrLaunchAmbiguous) {
+	if err := f.st.ReleaseLaunchClaim(ctx, f.fence, c1.ID, "launch failed", ledgerEpoch); !errors.Is(err, launchclaim.ErrLaunchAmbiguous) {
 		t.Fatalf("release of returned send without receipt = %v", err)
 	}
 	if _, err := f.commit(f.request("k1y", "s1")); !errors.Is(err, launchclaim.ErrSessionClaimed) {
 		t.Fatalf("seed not held while ambiguous: %v", err)
 	}
-	if err := f.st.ReleaseLaunchClaim(ctx, f.fence, c1.ID, "launch failed", "receiver:no-launch:7", ledgerEpoch); err != nil {
+	// A receipt must come from the receiver's own path, be recorded, and cover every attempt.
+	if err := f.st.RecordLaunchNoLaunchReceipt(ctx, f.fence, c1.IntentID, "", "x", ledgerEpoch); !errors.Is(err, cmdoutbox.ErrReceiptRequired) {
+		t.Fatalf("empty receiver accepted: %v", err)
+	}
+	if err := f.st.RecordLaunchNoLaunchReceipt(ctx, f.fence, c1.IntentID, "host", "no-launch-7", ledgerEpoch); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.st.ReleaseLaunchClaim(ctx, f.fence, c1.ID, "again", "r", ledgerEpoch); !errors.Is(err, launchclaim.ErrNotSettleable) {
+	// A later delivery attempt voids the receipt.
+	if rows, err := f.st.ClaimCommandIntents(ctx, f.fence, "tok3", []string{launchclaim.IntentKind}, 1); err != nil || len(rows) != 1 {
+		t.Fatalf("reclaim = %+v, %v", rows, err)
+	}
+	if err := f.st.ReleaseCommandIntent(ctx, f.fence, c1.IntentID, "tok3", "send failed again"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.st.ReleaseLaunchClaim(ctx, f.fence, c1.ID, "launch failed", ledgerEpoch); !errors.Is(err, launchclaim.ErrLaunchAmbiguous) {
+		t.Fatalf("stale receipt released the claim: %v", err)
+	}
+	if err := f.st.RecordLaunchNoLaunchReceipt(ctx, f.fence, c1.IntentID, "host", "no-launch-8", ledgerEpoch); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.st.ReleaseLaunchClaim(ctx, f.fence, c1.ID, "launch failed", ledgerEpoch); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.st.ReleaseLaunchClaim(ctx, f.fence, c1.ID, "again", ledgerEpoch); !errors.Is(err, launchclaim.ErrNotSettleable) {
 		t.Fatalf("double release = %v", err)
 	}
 	// The cancelled intent cannot be claimed or acked, and the next is not blocked.
@@ -313,7 +334,7 @@ func TestLaunchClaimConfirmNeedsReceiptAndSettlesOnce(t *testing.T) {
 	if err := f.st.ConfirmLaunchClaim(ctx, f.fence, c.ID, "r2", ledgerEpoch); !errors.Is(err, launchclaim.ErrNotSettleable) {
 		t.Fatalf("second confirm = %v", err)
 	}
-	if err := f.st.ReleaseLaunchClaim(ctx, f.fence, c.ID, "x", "r", ledgerEpoch); !errors.Is(err, launchclaim.ErrNotSettleable) {
+	if err := f.st.ReleaseLaunchClaim(ctx, f.fence, c.ID, "x", ledgerEpoch); !errors.Is(err, launchclaim.ErrNotSettleable) {
 		t.Fatalf("release of confirmed = %v", err)
 	}
 }
@@ -357,7 +378,7 @@ func TestLaunchClaimReleaseRefusesDeliveredIntent(t *testing.T) {
 	if err := f.st.AckCommandIntent(ctx, f.fence, c.IntentID, "tok", "delivered"); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.st.ReleaseLaunchClaim(ctx, f.fence, c.ID, "launch failed", "receiver:no-launch", ledgerEpoch); !errors.Is(err, launchclaim.ErrLaunchInFlight) {
+	if err := f.st.ReleaseLaunchClaim(ctx, f.fence, c.ID, "launch failed", ledgerEpoch); !errors.Is(err, launchclaim.ErrLaunchInFlight) {
 		t.Fatalf("release of delivered intent = %v", err)
 	}
 	if _, err := f.commit(f.request("k2", "s1")); !errors.Is(err, launchclaim.ErrSessionClaimed) {
@@ -376,7 +397,7 @@ func TestLaunchClaimReleaseOfNeverSentIntentNeedsNoReceipt(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := f.st.ReleaseLaunchClaim(ctx, f.fence, c.ID, "cancelled before delivery", "", ledgerEpoch); err != nil {
+	if err := f.st.ReleaseLaunchClaim(ctx, f.fence, c.ID, "cancelled before delivery", ledgerEpoch); err != nil {
 		t.Fatal(err)
 	}
 	if got, _, _ := f.st.GetLaunchClaim(ctx, "k"); got.State != launchclaim.StateReleased {
