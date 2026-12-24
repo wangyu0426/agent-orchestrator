@@ -90,7 +90,7 @@ func (s Store) Load() (*Certified, error) {
 		return nil, fmt.Errorf("%w: %v", ErrCorrupt, err)
 	}
 	var c Certified
-	if err := json.Unmarshal(b, &c); err != nil || c.Matrix.Digest == "" || digest(c.Matrix) != c.Matrix.Digest {
+	if err := json.Unmarshal(b, &c); err != nil || c.Matrix.Digest == "" || !wellFormed(c.Matrix) {
 		return nil, fmt.Errorf("%w: digest does not match", ErrCorrupt)
 	}
 	if !Evaluate(c.Matrix, c.Records).Clean() {
@@ -103,7 +103,7 @@ func (s Store) Load() (*Certified, error) {
 // matrix digest from a trusted source independent of the candidate. On any
 // failure the previous certified matrix is left untouched.
 func (s Store) Certify(candidate Matrix, recs []Record, pinned string) error {
-	if pinned == "" || candidate.Digest != pinned || digest(candidate) != pinned {
+	if pinned == "" || candidate.Digest != pinned || !wellFormed(candidate) {
 		return ErrMismatchedCandidate
 	}
 	if rep := Evaluate(candidate, recs); !rep.Clean() {

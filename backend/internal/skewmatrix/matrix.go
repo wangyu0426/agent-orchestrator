@@ -28,6 +28,14 @@ type Reader struct {
 	PlanFormatMax int
 }
 
+// Emits is the highest versions a release writes into state. It is distinct
+// from Reader: a release may read more than it writes. Zero means unknown.
+type Emits struct {
+	Schema     int
+	Effect     int
+	PlanFormat int
+}
+
 // Release is one real artifact: its digest, platform and generation.
 type Release struct {
 	Name       string
@@ -38,6 +46,7 @@ type Release struct {
 	// cohort. Without it, anything beyond N-1 is unsupported.
 	Legacy bool
 	Reader Reader
+	Emits  Emits
 }
 
 // Scenario names one accepted behavior that must have a recorded outcome.
@@ -57,12 +66,16 @@ const (
 	ScenarioBackfill       Scenario = "interrupted_backfill"
 )
 
-// Scenarios is every scenario each pair is checked under, in a stable order.
-var Scenarios = []Scenario{
+// scenarios is every scenario each pair is checked under, in a stable order.
+// It is private so a caller cannot shrink the required set.
+var scenarios = []Scenario{
 	ScenarioHostProtocol, ScenarioClientAPI, ScenarioCLI, ScenarioStream,
 	ScenarioMobile, ScenarioGatewayDenied, ScenarioDesktopUpdate,
 	ScenarioPendingRecords, ScenarioBackupRestore, ScenarioBackfill,
 }
+
+// Scenarios returns a copy of the canonical acceptance list.
+func Scenarios() []Scenario { return append([]Scenario(nil), scenarios...) }
 
 func isData(s Scenario) bool {
 	return s == ScenarioPendingRecords || s == ScenarioBackupRestore || s == ScenarioBackfill
@@ -110,13 +123,16 @@ func CanReadDowngrade(writer, reader Release) (bool, string) {
 	if reader.Reader.SchemaMax <= 0 || reader.Reader.EffectMax <= 0 || reader.Reader.PlanFormatMax <= 0 {
 		return false, "reader capability unknown"
 	}
-	if reader.Reader.SchemaMax < writer.Reader.SchemaMax {
+	if writer.Emits.Schema <= 0 || writer.Emits.Effect <= 0 || writer.Emits.PlanFormat <= 0 {
+		return false, "writer emitted versions unknown"
+	}
+	if reader.Reader.SchemaMax < writer.Emits.Schema {
 		why = append(why, "schema newer than reader")
 	}
-	if reader.Reader.EffectMax < writer.Reader.EffectMax {
+	if reader.Reader.EffectMax < writer.Emits.Effect {
 		why = append(why, "pending effect newer than reader")
 	}
-	if reader.Reader.PlanFormatMax < writer.Reader.PlanFormatMax {
+	if reader.Reader.PlanFormatMax < writer.Emits.PlanFormat {
 		why = append(why, "plan format newer than reader")
 	}
 	if len(why) > 0 {
@@ -200,7 +216,7 @@ func Build(releases []Release, claimed []string) (Matrix, error) {
 				if a.Digest == b.Digest {
 					continue
 				}
-				for _, s := range Scenarios {
+				for _, s := range scenarios {
 					res, why := Expect(s, a, b)
 					m.Cells = append(m.Cells, Cell{Scenario: s, Platform: p, Actor: a.Digest, Peer: b.Digest, Expected: res, Reason: why})
 				}
@@ -213,12 +229,32 @@ func Build(releases []Release, claimed []string) (Matrix, error) {
 
 func digest(m Matrix) string {
 	h := sha256.New()
+	for _, p := range m.Platforms {
+		fmt.Fprintf(h, "P|%s\n", p)
+	}
 	for _, r := range m.Releases {
-		fmt.Fprintf(h, "R|%s|%s|%s|%d|%t|%d|%d|%d\n", r.Name, r.Digest, r.Platform, r.Generation, r.Legacy,
-			r.Reader.SchemaMax, r.Reader.EffectMax, r.Reader.PlanFormatMax)
+		fmt.Fprintf(h, "R|%s|%s|%s|%d|%t|%d|%d|%d|%d|%d|%d\n", r.Name, r.Digest, r.Platform, r.Generation, r.Legacy,
+			r.Reader.SchemaMax, r.Reader.EffectMax, r.Reader.PlanFormatMax,
+			r.Emits.Schema, r.Emits.Effect, r.Emits.PlanFormat)
 	}
 	for _, c := range m.Cells {
 		fmt.Fprintf(h, "C|%s|%s\n", c.ID(), c.Expected)
 	}
 	return hex.EncodeToString(h.Sum(nil))
+}
+
+// wellFormed reports whether m is exactly what Build derives from its own
+// releases and platforms, so no field (platforms, cells, scenarios) can be
+// edited without detection.
+func wellFormed(m Matrix) bool {
+	want, err := Build(m.Releases, m.Platforms)
+	if err != nil || want.Digest != m.Digest || len(want.Cells) != len(m.Cells) {
+		return false
+	}
+	for i := range want.Cells {
+		if want.Cells[i] != m.Cells[i] {
+			return false
+		}
+	}
+	return true
 }

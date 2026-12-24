@@ -9,7 +9,8 @@ import (
 
 func rel(name string, gen int, legacy bool, schema, eff, plan int) Release {
 	return Release{Name: name, Digest: "sha256:" + name, Platform: "linux-amd64", Generation: gen, Legacy: legacy,
-		Reader: Reader{SchemaMax: schema, EffectMax: eff, PlanFormatMax: plan}}
+		Reader: Reader{SchemaMax: schema, EffectMax: eff, PlanFormatMax: plan},
+		Emits:  Emits{Schema: schema, Effect: eff, PlanFormat: plan}}
 }
 
 func releases() []Release {
@@ -46,7 +47,7 @@ func build(t *testing.T) Matrix {
 
 func TestAdjacentBothDirectionsAndN2Rejected(t *testing.T) {
 	m := build(t)
-	for _, s := range Scenarios {
+	for _, s := range Scenarios() {
 		if isData(s) {
 			continue
 		}
@@ -137,7 +138,7 @@ func TestEveryClaimedPlatformHasCells(t *testing.T) {
 	for _, c := range m.Cells {
 		per[c.Platform]++
 	}
-	if per["linux-amd64"] != 2*len(Scenarios) || per["darwin-arm64"] != 2*len(Scenarios) {
+	if per["linux-amd64"] != 2*len(Scenarios()) || per["darwin-arm64"] != 2*len(Scenarios()) {
 		t.Fatalf("cells per platform: %v", per)
 	}
 }
@@ -237,5 +238,64 @@ func TestLoadRejectsTamperedFile(t *testing.T) {
 	}
 	if _, err := s.Load(); !errors.Is(err, ErrCorrupt) {
 		t.Fatalf("garbage: %v", err)
+	}
+}
+
+func TestWriterEmitsNotReadMaxDecidesDowngrade(t *testing.T) {
+	// Newer release reads high but still writes what N-1 can honor.
+	w := rel("n", 3, false, 30, 2, 2)
+	w.Emits = Emits{Schema: 20, Effect: 1, PlanFormat: 1}
+	r := rel("n1", 2, false, 20, 1, 1)
+	if ok, why := CanReadDowngrade(w, r); !ok {
+		t.Fatalf("emitting old versions must pass: %s", why)
+	}
+	// Writer that emits above its own read max is still caught.
+	w.Emits.Schema = 40
+	if ok, _ := CanReadDowngrade(w, r); ok {
+		t.Fatal("emitting newer schema must be refused")
+	}
+	w.Emits = Emits{}
+	if ok, why := CanReadDowngrade(w, r); ok || !strings.Contains(why, "unknown") {
+		t.Fatalf("unknown emitted versions must refuse: %v %s", ok, why)
+	}
+}
+
+func TestScenarioListCannotBeShrunk(t *testing.T) {
+	s := Scenarios()
+	s[0] = "x"
+	if Scenarios()[0] == "x" {
+		t.Fatal("Scenarios must return a copy")
+	}
+}
+
+func TestStrippedMatrixRejected(t *testing.T) {
+	st := Store{Dir: t.TempDir()}
+	m := build(t)
+	stripped := m
+	stripped.Cells = nil
+	stripped.Digest = digest(stripped)
+	if err := st.Certify(stripped, nil, stripped.Digest); !errors.Is(err, ErrMismatchedCandidate) {
+		t.Fatalf("stripped cells: %v", err)
+	}
+}
+
+func TestPlatformEditChangesDigestAndLoadRejects(t *testing.T) {
+	m := build(t)
+	edited := m
+	edited.Platforms = append([]string{"darwin-arm64"}, m.Platforms...)
+	if digest(edited) == m.Digest {
+		t.Fatal("platforms must be in the digest")
+	}
+	st := Store{Dir: t.TempDir()}
+	if err := st.Certify(m, recordAll(m), m.Digest); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := os.ReadFile(st.path())
+	b = []byte(strings.Replace(string(b), `"Platforms":["linux-amd64"]`, `"Platforms":["linux-amd64","darwin-arm64"]`, 1))
+	if err := os.WriteFile(st.path(), b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Load(); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("platform edit: %v", err)
 	}
 }
