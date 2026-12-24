@@ -87,7 +87,7 @@ func (s Store) Load() (*Certified, error) {
 		return nil, nil
 	}
 	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrCorrupt, err)
+		return nil, fmt.Errorf("%w: %w", ErrCorrupt, err)
 	}
 	var c Certified
 	if err := json.Unmarshal(b, &c); err != nil || c.Matrix.Digest == "" || !wellFormed(c.Matrix) {
@@ -121,13 +121,13 @@ func (s Store) Certify(candidate Matrix, recs []Record, pinned string) error {
 	if err != nil {
 		return err
 	}
-	defer os.Remove(tmp.Name())
+	defer func() { _ = os.Remove(tmp.Name()) }()
 	if _, err := tmp.Write(b); err != nil {
-		tmp.Close()
+		_ = tmp.Close()
 		return err
 	}
 	if err := tmp.Sync(); err != nil {
-		tmp.Close()
+		_ = tmp.Close()
 		return err
 	}
 	if err := tmp.Close(); err != nil {

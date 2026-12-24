@@ -230,15 +230,15 @@ func Build(releases []Release, claimed []string) (Matrix, error) {
 func digest(m Matrix) string {
 	h := sha256.New()
 	for _, p := range m.Platforms {
-		fmt.Fprintf(h, "P|%s\n", p)
+		_, _ = fmt.Fprintf(h, "P|%s\n", p)
 	}
 	for _, r := range m.Releases {
-		fmt.Fprintf(h, "R|%s|%s|%s|%d|%t|%d|%d|%d|%d|%d|%d\n", r.Name, r.Digest, r.Platform, r.Generation, r.Legacy,
+		_, _ = fmt.Fprintf(h, "R|%s|%s|%s|%d|%t|%d|%d|%d|%d|%d|%d\n", r.Name, r.Digest, r.Platform, r.Generation, r.Legacy,
 			r.Reader.SchemaMax, r.Reader.EffectMax, r.Reader.PlanFormatMax,
 			r.Emits.Schema, r.Emits.Effect, r.Emits.PlanFormat)
 	}
 	for _, c := range m.Cells {
-		fmt.Fprintf(h, "C|%s|%s\n", c.ID(), c.Expected)
+		_, _ = fmt.Fprintf(h, "C|%s|%s\n", c.ID(), c.Expected)
 	}
 	return hex.EncodeToString(h.Sum(nil))
 }
