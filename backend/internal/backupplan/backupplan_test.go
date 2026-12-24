@@ -395,3 +395,126 @@ func mustRead(t *testing.T, p string) []byte {
 	}
 	return b
 }
+
+func backupOf(t *testing.T, f *fixture) {
+	t.Helper()
+	if _, err := Backup(context.Background(), OSOps(), f.plan); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestReplacedDBAndManifestRejected(t *testing.T) {
+	f := newFixture(t)
+	backupOf(t, f)
+	// Build a different, internally consistent database and manifest.
+	other := newFixture(t)
+	db := openSrc(t, other.src)
+	write(t, db, 9)
+	db.Close()
+	other.plan.ID = "b1"
+	if _, err := Backup(context.Background(), OSOps(), other.plan); err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range []string{dbName, manifestName} {
+		if err := os.WriteFile(filepath.Join(f.root, "b1", n), mustRead(t, filepath.Join(other.root, "b1", n)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := Validate(context.Background(), OSOps(), f.plan); !errors.Is(err, ErrMismatch) {
+		t.Fatalf("got %v", err)
+	}
+	if _, err := LoadReceipt(f.root, "b1"); !errors.Is(err, ErrNoReceipt) {
+		t.Fatalf("got %v", err)
+	}
+}
+
+func TestManifestPathTraversalAndDroppedRetainedRejected(t *testing.T) {
+	pred := filepath.Join(t.TempDir(), "pred.bak")
+	if err := os.WriteFile(pred, []byte("old"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for name, edit := range map[string]func(string) string{
+		"traversal": func(s string) string { return strings.Replace(s, `"path":"provider.key"`, `"path":"../../escaped"`, 1) },
+		"dropped retained": func(s string) string {
+			i := strings.Index(s, `"retained":[`)
+			return s[:i] + `"retained":[]}`
+		},
+	} {
+		f := newFixture(t)
+		f.plan.Retain = []string{pred}
+		backupOf(t, f)
+		mp := filepath.Join(f.root, "b1", manifestName)
+		if err := os.WriteFile(mp, []byte(edit(string(mustRead(t, mp)))), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Validate(context.Background(), OSOps(), f.plan); !errors.Is(err, ErrMismatch) {
+			t.Fatalf("%s: got %v", name, err)
+		}
+		if _, err := os.Stat(filepath.Join(filepath.Dir(f.restore), "escaped")); !os.IsNotExist(err) {
+			t.Fatalf("%s: wrote outside restore dir", name)
+		}
+	}
+}
+
+func TestPlanSidecarSetMustMatchJournal(t *testing.T) {
+	f := newFixture(t)
+	backupOf(t, f)
+	f.plan.Sidecars = nil
+	if _, err := Validate(context.Background(), OSOps(), f.plan); !errors.Is(err, ErrMismatch) {
+		t.Fatalf("got %v", err)
+	}
+}
+
+func TestTornTailAfterCommitFailsClosed(t *testing.T) {
+	f := newFixture(t)
+	backupOf(t, f)
+	jp := filepath.Join(f.root, "b1.journal")
+	before := mustRead(t, jp)
+	if err := os.WriteFile(jp, append(before, []byte(`{"v":1,"seq":99`)...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Validate(context.Background(), OSOps(), f.plan); !errors.Is(err, ErrJournalTorn) {
+		t.Fatalf("got %v", err)
+	}
+	if got := mustRead(t, jp); string(got) != string(before)+`{"v":1,"seq":99` {
+		t.Fatal("journal was appended to after a torn tail")
+	}
+	if _, err := os.Stat(f.restore); !os.IsNotExist(err) {
+		t.Fatal("restore must not start")
+	}
+}
+
+func TestReceiptFieldEditRejected(t *testing.T) {
+	f := newFixture(t)
+	db := openSrc(t, f.src)
+	write(t, db, 2)
+	db.Close()
+	backupOf(t, f)
+	if _, err := Validate(context.Background(), OSOps(), f.plan); err != nil {
+		t.Fatal(err)
+	}
+	rp := filepath.Join(f.root, "b1.receipt.json")
+	orig := mustRead(t, rp)
+	for name, edit := range map[string]func(string) string{
+		"id":    func(s string) string { return strings.Replace(s, `"id":"b1"`, `"id":"zz"`, 1) },
+		"later": func(s string) string { return strings.Replace(s, `"laterWrites":0`, `"laterWrites":5`, 1) },
+		"mark":  func(s string) string { return strings.Replace(s, `"changeSeq":2`, `"changeSeq":9`, 1) },
+	} {
+		e := edit(string(orig))
+		if e == string(orig) {
+			t.Fatalf("%s: edit did not apply: %s", name, orig)
+		}
+		if err := os.WriteFile(rp, []byte(e), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := LoadReceipt(f.root, "b1"); !errors.Is(err, ErrNoReceipt) {
+			t.Fatalf("%s: got %v", name, err)
+		}
+	}
+	if err := os.WriteFile(rp, orig, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadReceipt(f.root, "b1"); err != nil {
+		t.Fatal(err)
+	}
+}

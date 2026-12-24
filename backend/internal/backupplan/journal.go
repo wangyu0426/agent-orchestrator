@@ -22,6 +22,10 @@ var (
 	// ErrJournalIncomplete means the journal ends in a torn record or has no
 	// terminal record; the plan it describes is not complete.
 	ErrJournalIncomplete = errors.New("backupplan: journal is incomplete")
+	// ErrJournalTorn is the torn-tail case of ErrJournalIncomplete: bytes
+	// follow the last valid record. Appending after it would corrupt the
+	// journal, so callers must fail closed.
+	ErrJournalTorn = errors.New("backupplan: journal has a torn tail")
 )
 
 // Journal event names.
@@ -29,6 +33,7 @@ const (
 	EventPlanned   = "planned"
 	EventSnapshot  = "snapshot"
 	EventSidecar   = "sidecar"
+	EventRetained  = "retained"
 	EventCommitted = "committed"
 	EventRestored  = "restored"
 	EventReceipt   = "receipt"
@@ -133,7 +138,7 @@ func ReadJournal(data []byte) ([]Record, error) {
 		}
 		if err := json.Unmarshal(line, &head); err != nil {
 			if torn && i == len(lines)-1 {
-				return out, ErrJournalIncomplete
+				return out, fmt.Errorf("%w: %w", ErrJournalIncomplete, ErrJournalTorn)
 			}
 			return out, fmt.Errorf("%w: %w", ErrJournalCorrupt, err)
 		}
@@ -152,7 +157,7 @@ func ReadJournal(data []byte) ([]Record, error) {
 		out = append(out, r)
 	}
 	if torn {
-		return out, ErrJournalIncomplete
+		return out, fmt.Errorf("%w: %w", ErrJournalIncomplete, ErrJournalTorn)
 	}
 	if len(out) == 0 || !terminal(out[len(out)-1].Event) {
 		return out, ErrJournalIncomplete

@@ -295,10 +295,10 @@ func backup(ctx context.Context, ops Ops, p Plan, j *Journal, final string) (Man
 		return Manifest{}, err
 	}
 	dbRef.Path = dbName
-	if err := j.Append(EventSnapshot, map[string]string{
-		"sha256": dbRef.SHA256, "changeSeq": strconv.FormatInt(mark.ChangeSeq, 10),
-		"schemaVersion": strconv.FormatInt(mark.SchemaVersion, 10),
-	}); err != nil {
+	snapFields := fileFields(dbRef)
+	snapFields["changeSeq"] = strconv.FormatInt(mark.ChangeSeq, 10)
+	snapFields["schemaVersion"] = strconv.FormatInt(mark.SchemaVersion, 10)
+	if err := j.Append(EventSnapshot, snapFields); err != nil {
 		return Manifest{}, err
 	}
 	m := Manifest{Format: manifestFormat, ID: p.ID, DB: dbRef, Mark: mark, Sidecars: []FileRef{}, Retained: []FileRef{}}
@@ -313,7 +313,7 @@ func backup(ctx context.Context, ops Ops, p Plan, j *Journal, final string) (Man
 		}
 		ref.Path = rel
 		m.Sidecars = append(m.Sidecars, ref)
-		if err := j.Append(EventSidecar, map[string]string{"path": rel, "sha256": ref.SHA256}); err != nil {
+		if err := j.Append(EventSidecar, fileFields(ref)); err != nil {
 			return Manifest{}, err
 		}
 	}
@@ -324,6 +324,9 @@ func backup(ctx context.Context, ops Ops, p Plan, j *Journal, final string) (Man
 		}
 		ref.Path = r
 		m.Retained = append(m.Retained, ref)
+		if err := j.Append(EventRetained, fileFields(ref)); err != nil {
+			return Manifest{}, err
+		}
 	}
 	b, err := json.Marshal(m)
 	if err != nil {
@@ -335,7 +338,7 @@ func backup(ctx context.Context, ops Ops, p Plan, j *Journal, final string) (Man
 	if err := ops.Rename(stage, final); err != nil {
 		return Manifest{}, fmt.Errorf("commit: %w", err)
 	}
-	if err := j.Append(EventCommitted, map[string]string{"dir": p.ID}); err != nil {
+	if err := j.Append(EventCommitted, map[string]string{"dir": p.ID, "manifestSha256": manifestHash(b)}); err != nil {
 		return Manifest{}, err
 	}
 	return m, nil
@@ -371,15 +374,22 @@ func Validate(ctx context.Context, ops Ops, p Plan) (Receipt, error) {
 		return Receipt{}, err
 	}
 	recs, err := ReadJournal(raw)
-	if err == nil || errors.Is(err, ErrJournalIncomplete) {
-		if len(recs) == 0 || recs[len(recs)-1].Event != EventCommitted {
-			return Receipt{}, fmt.Errorf("%w: backup %s is not committed", ErrNoReceipt, p.ID)
-		}
-	} else {
+	if err != nil && (!errors.Is(err, ErrJournalIncomplete) || errors.Is(err, ErrJournalTorn)) {
+		// Corrupt, unsupported or torn: appending would bury the damage.
+		return Receipt{}, err
+	}
+	if len(recs) == 0 || recs[len(recs)-1].Event != EventCommitted {
+		return Receipt{}, fmt.Errorf("%w: backup %s is not committed", ErrNoReceipt, p.ID)
+	}
+	want, err := fromJournal(p.ID, recs)
+	if err != nil {
+		return Receipt{}, err
+	}
+	if err := want.bindPlan(p); err != nil {
 		return Receipt{}, err
 	}
 	j := &Journal{ops: ops, path: jpath, seq: len(recs), prev: recs[len(recs)-1].Hash}
-	r, err := validate(ctx, ops, p, final, j)
+	r, err := validate(ctx, ops, p, final, j, want)
 	if err != nil {
 		_ = j.Append(EventFailed, map[string]string{"phase": "validate", "error": err.Error()})
 		return Receipt{}, err
@@ -387,15 +397,17 @@ func Validate(ctx context.Context, ops Ops, p Plan) (Receipt, error) {
 	return r, nil
 }
 
-func validate(ctx context.Context, ops Ops, p Plan, final string, j *Journal) (Receipt, error) {
+func validate(ctx context.Context, ops Ops, p Plan, final string, j *Journal, want anchored) (Receipt, error) {
 	mb, err := os.ReadFile(filepath.Join(final, manifestName))
 	if err != nil {
 		return Receipt{}, fmt.Errorf("%w: manifest: %w", ErrMismatch, err)
 	}
-	var m Manifest
-	if err := json.Unmarshal(mb, &m); err != nil || m.Format != manifestFormat || m.ID != p.ID {
-		return Receipt{}, fmt.Errorf("%w: manifest", ErrMismatch)
+	var disk Manifest
+	if err := json.Unmarshal(mb, &disk); err != nil || manifestHash(mb) != want.ManifestHash || !sameManifest(disk, want.Manifest) {
+		return Receipt{}, fmt.Errorf("%w: manifest differs from committed journal", ErrMismatch)
 	}
+	// From here on only journal-anchored values are used.
+	m := want.Manifest
 	if err := os.Mkdir(p.RestoreDir, 0o700); err != nil {
 		return Receipt{}, fmt.Errorf("%w: restore dir must be new: %w", ErrInvalidPlan, err)
 	}
@@ -452,7 +464,7 @@ func validate(ctx context.Context, ops Ops, p Plan, final string, j *Journal) (R
 	if err := j.Append(EventRestored, map[string]string{"dir": p.RestoreDir}); err != nil {
 		return Receipt{}, err
 	}
-	rc := Receipt{ID: p.ID, ManifestHash: manifestHash(mb), Mark: m.Mark, SourceAtCheck: live, LaterWrites: later}
+	rc := Receipt{ID: p.ID, ManifestHash: want.ManifestHash, Mark: m.Mark, SourceAtCheck: live, LaterWrites: later}
 	rb, err := json.Marshal(rc)
 	if err != nil {
 		return Receipt{}, err
@@ -463,7 +475,7 @@ func validate(ctx context.Context, ops Ops, p Plan, final string, j *Journal) (R
 	if err := writeFile(ops, final+".receipt.json", rb); err != nil {
 		return Receipt{}, err
 	}
-	if err := j.Append(EventReceipt, map[string]string{"manifestSha256": rc.ManifestHash}); err != nil {
+	if err := j.Append(EventReceipt, map[string]string{"manifestSha256": rc.ManifestHash, "receiptSha256": manifestHash(rb)}); err != nil {
 		_ = os.Remove(final + ".receipt.json")
 		return Receipt{}, err
 	}
@@ -486,17 +498,33 @@ func LoadReceipt(root, id string) (Receipt, error) {
 	if err != nil || recs[len(recs)-1].Event != EventReceipt {
 		return Receipt{}, fmt.Errorf("%w: journal does not end in a receipt", ErrNoReceipt)
 	}
+	want, err := fromJournal(id, recs)
+	if err != nil {
+		return Receipt{}, err
+	}
 	rb, err := os.ReadFile(final + ".receipt.json")
 	if err != nil {
 		return Receipt{}, fmt.Errorf("%w: %w", ErrNoReceipt, err)
+	}
+	last := recs[len(recs)-1].Fields
+	if manifestHash(rb) != last["receiptSha256"] || last["manifestSha256"] != want.ManifestHash {
+		return Receipt{}, fmt.Errorf("%w: receipt does not match journal", ErrNoReceipt)
 	}
 	var rc Receipt
 	if err := json.Unmarshal(rb, &rc); err != nil {
 		return Receipt{}, fmt.Errorf("%w: %w", ErrNoReceipt, err)
 	}
 	mb, err := os.ReadFile(filepath.Join(final, manifestName))
-	if err != nil || manifestHash(mb) != rc.ManifestHash || recs[len(recs)-1].Fields["manifestSha256"] != rc.ManifestHash {
+	if err != nil || manifestHash(mb) != want.ManifestHash {
 		return Receipt{}, fmt.Errorf("%w: manifest does not match", ErrNoReceipt)
+	}
+	var disk Manifest
+	if err := json.Unmarshal(mb, &disk); err != nil || !sameManifest(disk, want.Manifest) {
+		return Receipt{}, fmt.Errorf("%w: manifest does not match journal", ErrNoReceipt)
+	}
+	if rc.ID != id || rc.ManifestHash != want.ManifestHash || rc.Mark != want.Manifest.Mark ||
+		rc.LaterWrites < 0 || rc.LaterWrites != rc.SourceAtCheck.ChangeSeq-rc.Mark.ChangeSeq {
+		return Receipt{}, fmt.Errorf("%w: receipt fields are inconsistent", ErrNoReceipt)
 	}
 	return rc, nil
 }
