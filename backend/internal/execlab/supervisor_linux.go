@@ -121,19 +121,22 @@ func (s *Supervisor) Start(release, role, native, scope string) (*Proc, error) {
 	}
 	p := &Proc{Role: role, Scope: scope, Release: release, Native: native, PID: cmd.Process.Pid, Seq: seq, done: make(chan struct{})}
 	go func() { _ = cmd.Wait(); close(p.done) }()
+	abort := func(err error) (*Proc, error) {
+		_ = syscall.Kill(-p.PID, syscall.SIGKILL)
+		return nil, errors.Join(err, waitGone(func() bool { return !p.Alive() }))
+	}
 	var r ready
 	if err := waitReady(rp, &r); err != nil {
-		_ = syscall.Kill(-p.PID, syscall.SIGKILL)
-		return nil, err
+		return abort(err)
 	}
 	p.ToolPID = r.ToolPID
 	var err error
 	if p.Identity, err = processidentity.Capture(p.PID); err != nil {
-		return nil, err
+		return abort(err)
 	}
 	if p.ToolPID != 0 {
 		if p.ToolIdentity, err = processidentity.Capture(p.ToolPID); err != nil {
-			return nil, err
+			return abort(err)
 		}
 	}
 	s.mu.Lock()
