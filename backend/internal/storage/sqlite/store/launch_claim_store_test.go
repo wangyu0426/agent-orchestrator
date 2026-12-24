@@ -255,15 +255,26 @@ func TestLaunchClaimFailedLaunchRollbackCancelsIntentAndFreesSeed(t *testing.T) 
 	if err != nil || len(rows) != 1 || rows[0].ID != c1.IntentID {
 		t.Fatalf("claim = %+v, %v", rows, err)
 	}
+	// While the send may be in flight the claim and the seed stay held.
+	if err := f.st.ReleaseLaunchClaim(ctx, f.fence, c1.ID, "launch failed", ledgerEpoch); !errors.Is(err, launchclaim.ErrLaunchInFlight) {
+		t.Fatalf("release of in-flight intent = %v", err)
+	}
+	if _, err := f.commit(f.request("k1x", "s1")); !errors.Is(err, launchclaim.ErrSessionClaimed) {
+		t.Fatalf("seed not held during in-flight send: %v", err)
+	}
+	// The deliverer reports the failed send, returning the intent to pending.
+	if err := f.st.ReleaseCommandIntent(ctx, f.fence, c1.IntentID, "tok", "send failed"); err != nil {
+		t.Fatal(err)
+	}
 	if err := f.st.ReleaseLaunchClaim(ctx, f.fence, c1.ID, "launch failed", ledgerEpoch); err != nil {
 		t.Fatal(err)
 	}
 	if err := f.st.ReleaseLaunchClaim(ctx, f.fence, c1.ID, "again", ledgerEpoch); !errors.Is(err, launchclaim.ErrNotSettleable) {
 		t.Fatalf("double release = %v", err)
 	}
-	// The late deliverer cannot ack, and the next intent is not blocked.
+	// The cancelled intent cannot be claimed or acked, and the next is not blocked.
 	if err := f.st.AckCommandIntent(ctx, f.fence, c1.IntentID, "tok", "late"); err == nil {
-		t.Fatal("late ack of a cancelled intent succeeded")
+		t.Fatal("ack of a cancelled intent succeeded")
 	}
 	next, err := f.st.ClaimCommandIntents(ctx, f.fence, "tok2", []string{launchclaim.IntentKind}, 5)
 	if err != nil || len(next) != 1 || next[0].ID != c2.IntentID {

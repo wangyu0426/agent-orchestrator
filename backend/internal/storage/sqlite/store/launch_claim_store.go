@@ -122,29 +122,34 @@ UPDATE launch_claims SET state = 'confirmed', receipt = ?, settled_at = ? WHERE 
 }
 
 // ReleaseLaunchClaim rolls back a claim whose launch failed or was cancelled,
-// and cancels its launch intent in the same transaction so a late deliverer can
-// no longer send it. Only a named reason releases a claim; nothing releases one
-// by elapsed time.
+// and cancels its still-pending launch intent in the same transaction. An
+// intent a deliverer holds claimed may already be in an external send that a
+// database update cannot retract, so the claim stays live and the seed held
+// until the deliverer returns the intent with ReleaseCommandIntent (a failed
+// send) or acknowledges it. Only a named reason releases a claim; nothing
+// releases one by elapsed time.
 func (s *Store) ReleaseLaunchClaim(ctx context.Context, fence bootepoch.Fence, id, reason string, now time.Time) error {
 	if strings.TrimSpace(reason) == "" {
 		return launchclaim.ErrInvalidRequest
 	}
 	return s.CommitFenced(ctx, fence, "release launch claim", func(db gen.DBTX) error {
-		var intentID, origin string
+		var intentID, origin, intentState string
 		err := db.QueryRowContext(ctx, `
-SELECT lc.intent_id, ci.origin FROM launch_claims lc JOIN command_intents ci ON ci.id = lc.intent_id
-WHERE lc.id = ? AND lc.state = 'claimed'`, id).Scan(&intentID, &origin)
+SELECT lc.intent_id, ci.origin, ci.state FROM launch_claims lc JOIN command_intents ci ON ci.id = lc.intent_id
+WHERE lc.id = ? AND lc.state = 'claimed'`, id).Scan(&intentID, &origin, &intentState)
 		if errors.Is(err, sql.ErrNoRows) {
 			return launchclaim.ErrNotSettleable
 		}
 		if err != nil {
 			return err
 		}
+		if intentState == cmdoutbox.StateClaimed {
+			return launchclaim.ErrLaunchInFlight
+		}
 		if _, err := db.ExecContext(ctx, `
 UPDATE command_intents SET state = 'acknowledged', receipt = ?, acknowledged_at = ?, last_error = '',
-    claim_token = CASE WHEN claim_token = '' THEN 'launchclaim-release' ELSE claim_token END,
-    claim_epoch = CASE WHEN claim_epoch = 0 THEN ? ELSE claim_epoch END
-WHERE id = ? AND state <> 'acknowledged'`, "cancelled:"+reason, now.UTC(), fence.Epoch, intentID); err != nil {
+    claim_token = 'launchclaim-release', claim_epoch = ?
+WHERE id = ? AND state = 'pending'`, "cancelled:"+reason, now.UTC(), fence.Epoch, intentID); err != nil {
 			return err
 		}
 		if _, err := db.ExecContext(ctx,
