@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+	"github.com/aoagents/agent-orchestrator/backend/internal/drainbarrier"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 )
 
@@ -200,6 +201,11 @@ func (m *Manager) StartInterfaceTransition(
 	if rec.IsTerminated {
 		return domain.SessionInterfaceTransition{}, ErrTerminated
 	}
+	releaseAdmission, err := m.admit(ctx, rec.ProjectID, drainbarrier.SourceInterface)
+	if err != nil {
+		return domain.SessionInterfaceTransition{}, err
+	}
+	defer releaseAdmission()
 	source := domain.NormalizeSessionMode(rec.Mode)
 	if target == source {
 		return domain.SessionInterfaceTransition{}, fmt.Errorf("%w: session %s is already in %s mode",

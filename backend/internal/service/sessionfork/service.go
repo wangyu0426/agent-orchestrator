@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+	"github.com/aoagents/agent-orchestrator/backend/internal/drainbarrier"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 )
 
@@ -368,7 +369,7 @@ func (s *Service) ForkTurn(ctx context.Context, sourceID domain.SessionID, clien
 		}
 		cfg.AgentAccountID = account
 	}
-	rec, _, _, err := s.deps.Spawner.Spawn(ctx, cfg)
+	rec, _, _, err := s.deps.Spawner.Spawn(drainbarrier.WithSource(ctx, drainbarrier.SourceHandoff), cfg)
 	if err != nil {
 		plan.dropSeed(ctx, s.deps.Seeds)
 		return domain.SessionRecord{}, err

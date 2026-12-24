@@ -35,6 +35,7 @@ type Store struct {
 	dependencyGraphGates *dependencyGraphGateRegistry
 	// drainSources holds each admission source's live inventory provider.
 	drainSources          *drainSourceRegistry
+	admission             *drainAdmission
 	usageTelemetryAllowed func() bool
 	// The session search index lives in its own file, search.db
 	// (storage/sqlite/search_db.go), and is optional: nothing outside search
@@ -225,6 +226,7 @@ func NewStore(writeDB, readDB *sql.DB, opts ...Option) *Store {
 		writeMu:               newContextMutex(),
 		dependencyGraphGates:  &dependencyGraphGateRegistry{gates: make(map[string]*sync.RWMutex)},
 		drainSources:          &drainSourceRegistry{fns: make(map[drainbarrier.Source]DrainInventoryFunc)},
+		admission:             newDrainAdmission(),
 		taskClaimsEnabled:     new(atomic.Bool),
 		launchReceiptVerifier: new(atomic.Pointer[launchclaim.HMACVerifier]),
 	}

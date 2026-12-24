@@ -4,6 +4,7 @@ import (
 	"context"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+	"github.com/aoagents/agent-orchestrator/backend/internal/drainbarrier"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 	"github.com/aoagents/agent-orchestrator/backend/internal/sessionguard"
 )
@@ -12,6 +13,14 @@ import (
 // provide equivalent acknowledgement, so admit reserves its one write before
 // any bytes are sent.
 func (m *Manager) DeliverReviewFeedback(ctx context.Context, run domain.ReviewRun, message string, admit func(context.Context, bool) error) (string, error) {
+	if releaseAdmission, err := m.admitSession(ctx, run.SessionID, drainbarrier.SourceReview); err != nil {
+		if isAdmissionHeld(err) {
+			return "delivery_deferred", nil
+		}
+		return "", err
+	} else {
+		defer releaseAdmission()
+	}
 	rec, found, err := m.store.GetSession(ctx, run.SessionID)
 	if err != nil {
 		return "", err

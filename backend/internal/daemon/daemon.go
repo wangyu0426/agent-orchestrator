@@ -329,6 +329,12 @@ func Run(buildVersion string) (retErr error) {
 		return fmt.Errorf("open store: %w", err)
 	}
 	defer func() { _ = store.Close() }()
+	// Every admission source checks the drain barrier and reports its in-flight
+	// work from here on. Registering is not activation: with no bridge row no
+	// barrier is consulted and admissions behave as before.
+	if err := store.RegisterProductionDrainSources(); err != nil {
+		return fmt.Errorf("register drain admission sources: %w", err)
+	}
 	if _, err := store.RequeueClaimedReports(context.Background()); err != nil {
 		return fmt.Errorf("recover report delivery claims: %w", err)
 	}
@@ -953,6 +959,7 @@ func Run(buildVersion string) (retErr error) {
 	}
 	roadmapSvc := roadmapsvc.New(dependencyGraphSvc, store)
 	scheduledIntakes := scheduledintakesvc.New(store, cfg.ProjectDefaults, nil)
+	scheduledIntakes.SetAdmission(store)
 	var dependencyGraphPlanner *dependencygraphsvc.Planner
 	if graphWriter, ok := tracker.(ports.GitHubDependencyGraphWriter); ok {
 		scheduledIntakes.SetIssueAssigner(graphWriter, ghAuth.operatorLogin)
@@ -1276,6 +1283,7 @@ func Run(buildVersion string) (retErr error) {
 	automationSvc, automationDone := startAutomations(ctx, store, sessionSvc, telemetrySink, log)
 	lcStack.automationDone = automationDone
 	autoReview := autoreview.New(store, reviewSvc, autoreview.Config{
+		Admission:       store,
 		Logger:          log,
 		Quota:           cfg.ReviewerQuota,
 		QuotaFailures:   store.WorkerQuotaFailures,

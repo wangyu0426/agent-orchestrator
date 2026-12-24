@@ -2,6 +2,7 @@ package scheduledintake
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strconv"
@@ -9,6 +10,7 @@ import (
 	"time"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+	"github.com/aoagents/agent-orchestrator/backend/internal/drainbarrier"
 	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/apierr"
 	"github.com/aoagents/agent-orchestrator/backend/internal/observe/trackerintake"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
@@ -58,6 +60,18 @@ func (s *Service) assign(ctx context.Context, entry domain.TrackerScheduledIntak
 	if persisted.AssignmentConfirmed {
 		return persisted
 	}
+
+	// A held assignment changes nothing on GitHub and stays pending.
+	releaseAdmission, err := drainbarrier.Admit(ctx, s.admission, drainbarrier.ProjectScope(string(persisted.ProjectID)), drainbarrier.SourceResolverAssign)
+	if err != nil {
+		if errors.Is(err, drainbarrier.ErrHeld) {
+			persisted.StatusReason = "assignment pending: a drain barrier holds new admissions; repeat the same request"
+			return persisted
+		}
+		entry.StatusReason = "assignment pending: could not check the drain barrier; repeat the same request"
+		return entry
+	}
+	defer releaseAdmission()
 
 	assignmentCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
