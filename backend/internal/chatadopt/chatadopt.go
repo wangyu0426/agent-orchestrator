@@ -236,6 +236,9 @@ type Continuity struct {
 	NativeTurnActive bool
 	// PendingResultEventID is the unacknowledged prompt result, if any.
 	PendingResultEventID string
+	// AckedResultEventID is the most recent result the daemon durably committed
+	// and acknowledged. It is the only evidence that lets a pending result go.
+	AckedResultEventID string
 	// PendingInteractions are persistent request IDs awaiting a human answer.
 	PendingInteractions []string
 	// NextRequestID is the request high-water mark.
@@ -261,9 +264,13 @@ func VerifyContinuity(before, after Continuity) error {
 	if before.NativeTurnActive && !after.NativeTurnActive && after.PendingResultEventID == "" {
 		bad("native turn ended without a retained result")
 	}
-	if before.PendingResultEventID != "" && after.PendingResultEventID != "" &&
-		before.PendingResultEventID != after.PendingResultEventID {
-		bad("pending result changed from %q to %q", before.PendingResultEventID, after.PendingResultEventID)
+	if p := before.PendingResultEventID; p != "" && after.PendingResultEventID != p {
+		switch {
+		case after.PendingResultEventID != "":
+			bad("pending result changed from %q to %q", p, after.PendingResultEventID)
+		case after.AckedResultEventID != p:
+			bad("pending result %q disappeared without ACK evidence", p)
+		}
 	}
 	have := make(map[string]bool, len(after.PendingInteractions))
 	for _, id := range after.PendingInteractions {

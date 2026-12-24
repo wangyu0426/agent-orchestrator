@@ -201,11 +201,13 @@ func TestVerifyContinuity(t *testing.T) {
 		t.Fatal(err)
 	}
 	cases := map[string]func(*chatadopt.Continuity){
-		"turn lost":   func(c *chatadopt.Continuity) { c.NativeTurnActive, c.PendingResultEventID = false, "" },
-		"result swap": func(c *chatadopt.Continuity) { c.PendingResultEventID = "e2" },
-		"interaction": func(c *chatadopt.Continuity) { c.PendingInteractions = []string{"p1"} },
-		"high-water":  func(c *chatadopt.Continuity) { c.NextRequestID = 9 },
-		"journal ack": func(c *chatadopt.Continuity) { c.JournalAckedThrough = 4 },
+		"turn lost":        func(c *chatadopt.Continuity) { c.NativeTurnActive, c.PendingResultEventID = false, "" },
+		"idle result lost": func(c *chatadopt.Continuity) { c.PendingResultEventID = "" },
+		"wrong ack":        func(c *chatadopt.Continuity) { c.PendingResultEventID, c.AckedResultEventID = "", "e0" },
+		"result swap":      func(c *chatadopt.Continuity) { c.PendingResultEventID = "e2" },
+		"interaction":      func(c *chatadopt.Continuity) { c.PendingInteractions = []string{"p1"} },
+		"high-water":       func(c *chatadopt.Continuity) { c.NextRequestID = 9 },
+		"journal ack":      func(c *chatadopt.Continuity) { c.JournalAckedThrough = 4 },
 	}
 	for name, mut := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -216,6 +218,11 @@ func TestVerifyContinuity(t *testing.T) {
 				t.Fatalf("got %v", err)
 			}
 		})
+	}
+	// An inactive turn's result may go only with explicit ACK evidence.
+	idle := chatadopt.Continuity{PendingResultEventID: "e1"}
+	if err := chatadopt.VerifyContinuity(idle, chatadopt.Continuity{AckedResultEventID: "e1"}); err != nil {
+		t.Fatal(err)
 	}
 	// A finished turn that retained its result, and a higher mark, are fine.
 	after := before
