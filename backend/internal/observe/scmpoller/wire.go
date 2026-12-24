@@ -80,9 +80,13 @@ type RateLimitError struct {
 	ResetAt    time.Time
 }
 
-func (e *RateLimitError) Error() string                { return "scmpoller: rate limited: " + e.Message }
+func (e *RateLimitError) Error() string { return "scmpoller: rate limited: " + e.Message }
+
+// GetRetryAfter returns the provider-suggested wait.
 func (e *RateLimitError) GetRetryAfter() time.Duration { return e.RetryAfter }
-func (e *RateLimitError) GetResetAt() time.Time        { return e.ResetAt }
+
+// GetResetAt returns when the provider limit resets, if known.
+func (e *RateLimitError) GetResetAt() time.Time { return e.ResetAt }
 
 type remoteError struct {
 	code, msg string
@@ -153,13 +157,13 @@ func (w *wireResult) decode() scmjobs.Result {
 func writeFrame(w io.Writer, v any) error {
 	body, err := json.Marshal(v)
 	if err != nil {
-		return fmt.Errorf("%w: %v", ErrMalformed, err)
+		return fmt.Errorf("%w: %w", ErrMalformed, err)
 	}
 	if len(body) > MaxFrame {
 		return fmt.Errorf("%w: frame of %d bytes exceeds %d", ErrMalformed, len(body), MaxFrame)
 	}
 	buf := make([]byte, 4, 4+len(body))
-	binary.BigEndian.PutUint32(buf, uint32(len(body)))
+	binary.BigEndian.PutUint32(buf, uint32(len(body))) //nolint:gosec // bounded by MaxFrame above
 	_, err = w.Write(append(buf, body...))
 	return err
 }
@@ -182,7 +186,7 @@ func readFrame(r io.Reader, v any) error {
 	dec := json.NewDecoder(bytes.NewReader(body))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(v); err != nil {
-		return fmt.Errorf("%w: %v", ErrMalformed, err)
+		return fmt.Errorf("%w: %w", ErrMalformed, err)
 	}
 	if dec.More() {
 		return fmt.Errorf("%w: trailing data", ErrMalformed)

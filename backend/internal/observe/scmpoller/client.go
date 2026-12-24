@@ -124,9 +124,9 @@ func (c *Client) roundTrip(ctx context.Context, job scmjobs.Job) (scmjobs.Result
 	var d net.Dialer
 	conn, err := d.DialContext(ctx, "unix", c.Path)
 	if err != nil {
-		return scmjobs.Result{}, fmt.Errorf("%w: %v", ErrTransport, err)
+		return scmjobs.Result{}, fmt.Errorf("%w: %w", ErrTransport, err)
 	}
-	defer conn.Close()
+	defer func() { _ = conn.Close() }()
 	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	defer stop()
 	deadline := time.Now().Add(timeout)
@@ -135,7 +135,7 @@ func (c *Client) roundTrip(ctx context.Context, job scmjobs.Job) (scmjobs.Result
 	}
 	_ = conn.SetDeadline(deadline)
 	if uid, err := peerUID(conn); err != nil {
-		return scmjobs.Result{}, fmt.Errorf("%w: %v", ErrInvalidPeer, err)
+		return scmjobs.Result{}, fmt.Errorf("%w: %w", ErrInvalidPeer, err)
 	} else if uid != c.PeerUID {
 		return scmjobs.Result{}, fmt.Errorf("%w: poller runs as uid %d", ErrInvalidPeer, uid)
 	}
@@ -165,7 +165,7 @@ func wrapIO(err error) error {
 	if errors.Is(err, ErrMalformed) {
 		return err
 	}
-	return fmt.Errorf("%w: %v", ErrTransport, err)
+	return fmt.Errorf("%w: %w", ErrTransport, err)
 }
 
 const defaultCooldown = 30 * time.Second
@@ -198,12 +198,12 @@ func (c *Client) noteRateLimit(err error) {
 	if wait <= 0 {
 		wait = defaultCooldown
 	}
-	max := c.MaxCooldown
-	if max <= 0 {
-		max = 15 * time.Minute
+	limit := c.MaxCooldown
+	if limit <= 0 {
+		limit = 15 * time.Minute
 	}
-	if wait > max {
-		wait = max
+	if wait > limit {
+		wait = limit
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()

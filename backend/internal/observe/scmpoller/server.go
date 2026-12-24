@@ -87,7 +87,7 @@ func (s *Server) Serve(ln net.Listener) error {
 }
 
 func (s *Server) handle(conn net.Conn) {
-	defer conn.Close()
+	defer func() { _ = conn.Close() }()
 	timeout := s.JobTimeout
 	if timeout <= 0 {
 		timeout = 60 * time.Second

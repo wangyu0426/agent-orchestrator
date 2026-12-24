@@ -13,7 +13,7 @@ func CheckResult(job Job, res Result) (Result, error) {
 		return Result{}, fmt.Errorf("%w: job %q answered as %q/%s/%q", ErrResultMismatch, job.ID, res.JobID, res.Operation, res.SourceGeneration)
 	}
 	if res.Err != nil {
-		return res, nil
+		return res, nil //nolint:nilerr // res.Err is a provider outcome carried in the envelope, not a rejection
 	}
 	if job.Operation != OpFetchPullRequests && len(res.Observations) != 0 {
 		return Result{}, fmt.Errorf("%w: %s carried observations", ErrResultMismatch, job.Operation)
@@ -39,7 +39,7 @@ func CheckResult(job Job, res Result) (Result, error) {
 				return Result{}, fmt.Errorf("%w: stalled pagination", ErrResultMismatch)
 			}
 			if _, err := decodePageToken(job, res.NextPageToken); err != nil {
-				return Result{}, fmt.Errorf("%w: continuation token: %v", ErrResultMismatch, err)
+				return Result{}, fmt.Errorf("%w: continuation token: %w", ErrResultMismatch, err)
 			}
 		}
 	}

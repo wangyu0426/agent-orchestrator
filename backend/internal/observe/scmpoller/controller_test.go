@@ -324,8 +324,6 @@ func TestResultFromRevokedGenerationIsDiscarded(t *testing.T) {
 	// Earn evidence with the gate open, then close it again.
 	close(rg.remote.gate)
 	rg.promote()
-	rg.remote.mu.Lock()
-	rg.remote.mu.Unlock()
 	gate := make(chan struct{})
 	rg.remote.gate = gate
 

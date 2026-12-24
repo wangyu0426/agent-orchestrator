@@ -147,8 +147,7 @@ func rogue(t *testing.T, reply func(net.Conn)) string {
 }
 
 func rawFrame(c net.Conn, body string) {
-	hdr := make([]byte, 4)
-	binary.BigEndian.PutUint32(hdr, uint32(len(body)))
+	hdr := binary.BigEndian.AppendUint32(nil, uint32(len(body))) //nolint:gosec // test input
 	_, _ = c.Write(append(hdr, body...))
 }
 
@@ -236,13 +235,13 @@ func TestStalledPaginationRejected(t *testing.T) {
 	}
 	// A real continuation token, to make "empty page with a valid token" the
 	// only defect in the first case.
-	real := scmjobs.Job{ID: "j", Operation: scmjobs.OpListPRsByRepo, SourceGeneration: "g1", Repo: repoA, PageSize: 2}
+	realJob := scmjobs.Job{ID: "j", Operation: scmjobs.OpListPRsByRepo, SourceGeneration: "g1", Repo: repoA, PageSize: 2}
 	e, _ := scmjobs.NewEmbedded(&fakeReader{prs: prs}, "g1")
-	first, _ := e.Execute(context.Background(), real)
+	first, _ := e.Execute(context.Background(), realJob)
 	token = first.NextPageToken
 	for _, mode := range []string{"empty", "forged", "oversize"} {
 		p := startPoller(t, sockPath(t), stall(mode), myUID)
-		if _, err := newClient(p.path, "g1").Execute(context.Background(), real); !errors.Is(err, scmjobs.ErrResultMismatch) {
+		if _, err := newClient(p.path, "g1").Execute(context.Background(), realJob); !errors.Is(err, scmjobs.ErrResultMismatch) {
 			t.Fatalf("%s: want mismatch, got %v", mode, err)
 		}
 	}
