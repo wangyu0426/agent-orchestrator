@@ -1046,3 +1046,22 @@ func TestRetainedReleaseMustMatchTheControllerUnit(t *testing.T) {
 		t.Fatal("no controller must block rollback")
 	}
 }
+
+func TestUnsetOrInvalidPlanFormatBlocksRollback(t *testing.T) {
+	for _, pf := range []int{0, -1} {
+		f := newFx(t)
+		f.in.PlanFormat = pf
+		f.units.digests["ao-controller.service"] = sum("rogue")
+		v := f.verifier()
+		st, _ := v.Status(context.Background(), f.in)
+		if st.Rollback.Compatible {
+			t.Fatalf("plan format %d must not be compatible", pf)
+		}
+		if _, err := v.Rollback(context.Background(), f.in, f.auth(ActionRollback, "n")); !errors.Is(err, ErrRollbackBlocked) {
+			t.Fatalf("plan format %d: %v", pf, err)
+		}
+		if f.selected() != "r2" || len(f.units.started) != 0 {
+			t.Fatal("refused rollback changed something")
+		}
+	}
+}

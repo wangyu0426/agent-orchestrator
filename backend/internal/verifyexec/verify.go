@@ -368,8 +368,9 @@ func (v *Verifier) assess(in Input, jerr error, store StoreState, serr error, pe
 				why = append(why, fmt.Sprintf("pending command %s has effect version %d the previous release cannot honor", pc.ID, pc.EffectVersion))
 			}
 		}
-		if in.PlanFormat > r.PlanFormatMax {
-			why = append(why, "the previous release cannot read the active plan format")
+		// An unset or negative format proves nothing about what the reader can parse.
+		if in.PlanFormat < 1 || in.PlanFormat > r.PlanFormatMax {
+			why = append(why, "the previous release is not proven able to read the active plan format")
 		}
 	}
 	return Assessment{Compatible: len(why) == 0, Reasons: why}
