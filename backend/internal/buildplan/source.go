@@ -7,8 +7,9 @@ import (
 	"encoding/hex"
 	"fmt"
 	"os"
-	"os/exec"
 	"strings"
+
+	"github.com/aoagents/agent-orchestrator/backend/internal/process"
 )
 
 // Tree is a read-only snapshot of the repository at one commit.
@@ -79,7 +80,7 @@ func (g GitSource) git(args ...string) ([]byte, error) {
 type gitTree struct{ repo, sha string }
 
 func runGit(repo string, args ...string) ([]byte, error) {
-	cmd := exec.CommandContext(context.Background(), "git", append([]string{"-C", repo}, args...)...) //nolint:gosec // fixed read-only plumbing verbs
+	cmd := process.CommandContext(context.Background(), "git", append([]string{"-C", repo}, args...)...) //nolint:gosec // fixed read-only plumbing verbs
 	cmd.Env = gitEnv()
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
@@ -116,7 +117,7 @@ func (t gitTree) ReadMany(paths []string) (map[string][]byte, error) {
 	for _, p := range paths {
 		in.WriteString(t.sha + ":" + p + "\n")
 	}
-	cmd := exec.CommandContext(context.Background(), "git", "-C", t.repo, "cat-file", "--batch") //nolint:gosec // fixed read-only verb
+	cmd := process.CommandContext(context.Background(), "git", "-C", t.repo, "cat-file", "--batch") //nolint:gosec // fixed read-only verb
 	cmd.Env = gitEnv()
 	cmd.Stdin = &in
 	out, err := cmd.Output()

@@ -261,7 +261,7 @@ func (c *classifier) classify(p string) (units map[Unit]bool, known bool) {
 		for i := range c.graphs {
 			for u, cl := range c.closure[i] {
 				if cl[dir] {
-					units[u], matched = true, true
+					units[u] = true
 				}
 			}
 		}

@@ -95,7 +95,7 @@ func Seal(plan *Plan, ev Evidence, inv Inventory, builds []Artifact, launcher in
 	}
 
 	set.Reused = sortedUnits(reuse)
-	set.HostSelectors = hostSelectors(set, inv)
+	set.HostSelectors = hostSelectors(set)
 	set.RollbackAllowed = true
 	compat(set, installed, plan.Platforms)
 
@@ -145,7 +145,7 @@ func checkBuild(b Artifact, target string, launcher int) error {
 }
 
 // hostSelectors proposes the host build for new sessions. It is data only.
-func hostSelectors(set *ReleaseSet, inv Inventory) []HostSelector {
+func hostSelectors(set *ReleaseSet) []HostSelector {
 	var out []HostSelector
 	for _, e := range set.Entries {
 		if e.Unit != UnitHost {
