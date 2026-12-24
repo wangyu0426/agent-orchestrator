@@ -80,14 +80,24 @@ type Input struct {
 type Trusted struct {
 	Revision  string
 	Artifacts map[string]string // unit -> expected digest
-	// RequiredGates must each be present and passed.
-	RequiredGates []string
+	// PacketDigest is the digest of the recorded soak packet, obtained from
+	// the independently stored packet, never from the candidate.
+	PacketDigest string
+	// Signatures maps unit to the signing reference verified by the trusted
+	// signing records.
+	Signatures map[string]string
+	// Gates maps each required gate name to the evidence reference in the
+	// trusted result store. Each must be present, passed and match.
+	Gates map[string]string
+	// DrillEvidence is the trusted record of the operator recovery drill.
+	DrillEvidence string
 	// Exceptions maps exception ID to the approval reference recorded
 	// independently of the candidate. An exception passes only when its
 	// reference matches.
 	Exceptions map[string]string
-	// Owners are the identities allowed to record a decision.
-	Owners []string
+	// Owners maps an owner attestation reference, recorded by the owner
+	// outside the candidate and automation, to the identity that made it.
+	Owners map[string]string
 }
 
 // Dossier is the immutable release dossier. It carries no approval.
@@ -143,6 +153,9 @@ func Reconcile(d Dossier, t Trusted) []string {
 	if !d.Packet.Verify() {
 		add("soak packet fails its digest")
 	}
+	if t.PacketDigest == "" || d.Packet.Digest != t.PacketDigest {
+		add("soak packet is not the trusted recorded packet")
+	}
 
 	units := map[string]bool{}
 	for _, a := range d.Artifacts {
@@ -157,8 +170,8 @@ func Reconcile(d Dossier, t Trusted) []string {
 		case want != a.Digest:
 			add("artifact %q digest differs from the trusted digest", a.Unit)
 		}
-		if a.Signature == "" {
-			add("artifact %q has no verified signature", a.Unit)
+		if a.Signature == "" || t.Signatures[a.Unit] != a.Signature {
+			add("artifact %q has no trusted verified signature", a.Unit)
 		}
 	}
 	for u := range t.Artifacts {
@@ -194,9 +207,13 @@ func Reconcile(d Dossier, t Trusted) []string {
 			add("gate %q failed or has no evidence", g.Name)
 		}
 	}
-	for _, name := range t.RequiredGates {
-		if _, ok := gates[name]; !ok {
+	for name, ev := range t.Gates {
+		g, ok := gates[name]
+		switch {
+		case !ok:
 			add("required gate %q has no recorded result", name)
+		case ev == "" || g.Evidence != ev:
+			add("gate %q evidence does not match the trusted record", name)
 		}
 	}
 
@@ -205,8 +222,9 @@ func Reconcile(d Dossier, t Trusted) []string {
 			add("exception %q has no trusted human approval", e.ID)
 		}
 	}
-	if !d.Drill.Performed || !d.Drill.Passed || d.Drill.Evidence == "" {
-		add("operator recovery drill missing, failed or without evidence")
+	if !d.Drill.Performed || !d.Drill.Passed || d.Drill.Evidence == "" ||
+		t.DrillEvidence == "" || d.Drill.Evidence != t.DrillEvidence {
+		add("operator recovery drill missing, failed or not matching the trusted record")
 	}
 	sort.Strings(b)
 	return b

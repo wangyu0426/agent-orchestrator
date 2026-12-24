@@ -186,7 +186,7 @@ func (s Store) Decide(r Record, t Trusted) error {
 	if r.Dossier != d.Digest {
 		return fmt.Errorf("%w: record names a different dossier digest", ErrRequalify)
 	}
-	if r.Owner == "" || r.Attestation == "" || !slices.Contains(t.Owners, r.Owner) {
+	if r.Owner == "" || r.Attestation == "" || t.Owners[r.Attestation] != r.Owner {
 		return ErrNotOwner
 	}
 	switch r.Decision {

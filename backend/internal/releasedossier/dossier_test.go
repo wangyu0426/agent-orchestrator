@@ -62,11 +62,14 @@ func fixture(t *testing.T) (Input, Trusted) {
 	}
 	tr := Trusted{
 		Revision:      "rev-1",
+		Signatures:    map[string]string{"daemon": "sig-d", "host": "sig-h"},
+		DrillEvidence: "drill-1",
 		Artifacts:     map[string]string{"daemon": "sha-daemon", "host": "sha-host"},
-		RequiredGates: []string{"soak", "crash"},
-		Owners:        []string{"owner"},
+		Gates:         map[string]string{"soak": "e1", "crash": "e2"},
+		Owners:        map[string]string{"att-1": "owner"},
 		Exceptions:    map[string]string{"x1": "owner-note-1"},
 	}
+	tr.PacketDigest = in.Packet.Digest
 	return in, tr
 }
 
@@ -115,7 +118,7 @@ func TestBlockers(t *testing.T) {
 		{"changed revision", func(in *Input, _ *Trusted) { in.Revision = "rev-2" }, "revision"},
 		{"empty trusted revision", func(_ *Input, tr *Trusted) { tr.Revision = "" }, "revision"},
 		{"digest differs", func(in *Input, _ *Trusted) { in.Artifacts[0].Digest = "other" }, "digest differs"},
-		{"missing signature", func(in *Input, _ *Trusted) { in.Artifacts[1].Signature = "" }, "no verified signature"},
+		{"missing signature", func(in *Input, _ *Trusted) { in.Artifacts[1].Signature = "" }, "no trusted verified signature"},
 		{"missing artifact", func(in *Input, _ *Trusted) { in.Artifacts = in.Artifacts[:1] }, "missing from the dossier"},
 		{"untrusted artifact", func(_ *Input, tr *Trusted) { delete(tr.Artifacts, "host") }, "not in the trusted set"},
 		{"packet tested other build", func(in *Input, _ *Trusted) { in.Artifacts[0].Digest = "sha-x" }, "artifact set differs"},
@@ -134,6 +137,13 @@ func TestBlockers(t *testing.T) {
 			in.Packet.Digest = ""
 		}, "artifact set differs"},
 		{"drill missing", func(in *Input, _ *Trusted) { in.Drill = Drill{} }, "drill"},
+		{"invented packet", func(in *Input, _ *Trusted) {
+			in.Packet = packet(t, "codex-chat", "agy-acp", "native-pty")
+			in.Scope = append(in.Scope, "native-pty")
+		}, "not the trusted recorded packet"},
+		{"forged signature", func(in *Input, _ *Trusted) { in.Artifacts[0].Signature = "forged" }, "no trusted verified signature"},
+		{"forged gate evidence", func(in *Input, _ *Trusted) { in.Gates[0].Evidence = "fabricated" }, "does not match the trusted record"},
+		{"forged drill evidence", func(in *Input, _ *Trusted) { in.Drill.Evidence = "fabricated" }, "drill"},
 		{"drill failed", func(in *Input, _ *Trusted) { in.Drill.Passed = false }, "drill"},
 	}
 	for _, c := range cases {
@@ -184,7 +194,7 @@ func TestAcceptRecordsExactSet(t *testing.T) {
 		t.Fatalf("%+v %v", cur, err)
 	}
 	other := rec(d, Accept, d.Scope...)
-	other.Attestation = "other"
+	other.Reason = "other"
 	if err := s.Decide(other, tr); !errors.Is(err, ErrExists) {
 		t.Fatalf("a different second decision must be refused, got %v", err)
 	}
@@ -383,8 +393,22 @@ func TestDecideResumesAfterApplyFailure(t *testing.T) {
 		t.Fatalf("applied retry is idempotent: %v", err)
 	}
 	other := r
-	other.Attestation = "different"
+	other.Reason = "different"
 	if err := s.Decide(other, tr); !errors.Is(err, ErrExists) {
 		t.Fatalf("a different record must be refused: %v", err)
+	}
+}
+
+func TestForgedAttestationRefused(t *testing.T) {
+	s, d, tr := saved(t, nil)
+	r := rec(d, Accept, d.Scope...)
+	r.Attestation = "made-up"
+	if err := s.Decide(r, tr); !errors.Is(err, ErrNotOwner) {
+		t.Fatalf("unknown attestation: %v", err)
+	}
+	r = rec(d, Accept, d.Scope...)
+	tr.Owners = map[string]string{"att-1": "someone-else"}
+	if err := s.Decide(r, tr); !errors.Is(err, ErrNotOwner) {
+		t.Fatalf("attestation bound to another identity: %v", err)
 	}
 }
