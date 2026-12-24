@@ -7,7 +7,9 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
@@ -53,6 +55,8 @@ type Report struct {
 	OutageSeconds   int               `json:"controlOutageVirtualSeconds"`
 	RequestsQueued  int               `json:"requestsQueued"`
 	RequestsDrained int               `json:"requestsDrained"`
+	QueuedSessions  []string          `json:"queuedSessions"`
+	DrainedSessions []string          `json:"drainedSessions,omitempty"`
 	Calls           map[string]int    `json:"calls"`
 	BindingsBefore  []Binding         `json:"bindingsBefore"`
 	BindingsAfter   []Binding         `json:"bindingsAfter"`
@@ -138,9 +142,9 @@ func Run(scratch string, layout Layout, c Case) (rep Report, err error) {
 		return rep, err
 	}
 	if down {
-		for range f.Sessions {
+		for _, s := range f.Sessions {
 			f.Clock.Advance(OutageStep)
-			f.Tracker.Enqueue("any")
+			rep.QueuedSessions = append(rep.QueuedSessions, f.Tracker.Enqueue(s.ID).Session)
 		}
 		rep.RequestsQueued = f.Tracker.Backlog()
 	}
@@ -149,7 +153,11 @@ func Run(scratch string, layout Layout, c Case) (rep Report, err error) {
 		if rep.Restore, err = f.Restore(); err != nil {
 			return rep, err
 		}
-		rep.RequestsDrained = len(f.Tracker.Drain())
+		drained := f.Tracker.Drain()
+		rep.RequestsDrained = len(drained)
+		for _, r := range drained {
+			rep.DrainedSessions = append(rep.DrainedSessions, r.Session)
+		}
 		rep.AfterRestore = f.snapshot(red)
 		rep.OutageSeconds = int(f.Clock.Now().Sub(start).Seconds())
 	}
@@ -180,13 +188,25 @@ func Preserve(dir string, r Report) (string, error) {
 		return "", err
 	}
 	path := filepath.Join(dir, d+".json")
-	if old, err := os.ReadFile(path); err == nil {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if errors.Is(err, fs.ErrExist) {
+		old, rerr := os.ReadFile(path)
+		if rerr != nil {
+			return "", rerr
+		}
 		if !bytes.Equal(old, b) {
 			return "", fmt.Errorf("digest collision at %s", path)
 		}
 		return d, nil
 	}
-	return d, os.WriteFile(path, b, 0o600)
+	if err != nil {
+		return "", err
+	}
+	if _, err := f.Write(b); err != nil {
+		_ = f.Close()
+		return "", err
+	}
+	return d, f.Close()
 }
 
 // Verify rereads a preserved result and checks its name matches its content.

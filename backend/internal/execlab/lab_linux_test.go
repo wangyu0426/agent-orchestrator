@@ -152,6 +152,9 @@ func TestOutageBacklogAndBindingsAreRecorded(t *testing.T) {
 	if rep.OutageSeconds != 10 || rep.RequestsQueued != 2 || rep.RequestsDrained != 2 {
 		t.Fatalf("outage=%d queued=%d drained=%d", rep.OutageSeconds, rep.RequestsQueued, rep.RequestsDrained)
 	}
+	if want := []string{"s1", "s2"}; !reflect.DeepEqual(rep.QueuedSessions, want) || !reflect.DeepEqual(rep.DrainedSessions, want) {
+		t.Fatalf("backlog attribution queued=%v drained=%v", rep.QueuedSessions, rep.DrainedSessions)
+	}
 	if !reflect.DeepEqual(rep.BindingsBefore, rep.BindingsAfter) || len(rep.BindingsAfter) != 2 {
 		t.Fatalf("bindings changed: %+v -> %+v", rep.BindingsBefore, rep.BindingsAfter)
 	}
@@ -186,6 +189,41 @@ func TestReportsAreDeterministicAndPreservedByDigest(t *testing.T) {
 	}
 	if err := Verify(filepath.Join(dir, d+".json")); err == nil {
 		t.Fatal("tampered result verified")
+	}
+}
+
+func TestGitIgnoresInheritedRepositoryRouting(t *testing.T) {
+	outer := t.TempDir()
+	t.Setenv("GIT_DIR", filepath.Join(outer, "nope.git"))
+	t.Setenv("GIT_WORK_TREE", outer)
+	repo := filepath.Join(t.TempDir(), "repo")
+	if err := newRepo(repo); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(repo, ".git")); err != nil {
+		t.Fatalf("repo not created in requested dir: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(outer, "nope.git")); err == nil {
+		t.Fatal("inherited GIT_DIR was honored")
+	}
+}
+
+func TestPreserveNeverOverwrites(t *testing.T) {
+	r := run(t, LayoutIsolated, CaseFailedProbe)
+	dir := t.TempDir()
+	d, _, _ := r.Digest()
+	path := filepath.Join(dir, d+".json")
+	if err := os.WriteFile(path, []byte("existing"), 0o000); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Preserve(dir, r); err == nil {
+		t.Fatal("expected error for unreadable/mismatched existing file")
+	}
+	if err := os.Chmod(path, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(path); string(b) != "existing" {
+		t.Fatalf("existing file modified: %q", b)
 	}
 }
 

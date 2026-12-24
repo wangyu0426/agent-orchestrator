@@ -9,10 +9,22 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/process"
 )
 
+// scrubbedEnv drops every inherited GIT_* variable (GIT_DIR, GIT_WORK_TREE,
+// GIT_INDEX_FILE, ...) so fixture commands stay confined to their directory.
+func scrubbedEnv() []string {
+	var env []string
+	for _, kv := range os.Environ() {
+		if !strings.HasPrefix(kv, "GIT_") {
+			env = append(env, kv)
+		}
+	}
+	return env
+}
+
 func git(dir string, args ...string) (string, error) {
 	cmd := process.Command("git", args...)
 	cmd.Dir = dir
-	cmd.Env = append(os.Environ(),
+	cmd.Env = append(scrubbedEnv(),
 		"GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_SYSTEM=/dev/null",
 		"GIT_AUTHOR_NAME=lab", "GIT_AUTHOR_EMAIL=lab@example.invalid",
 		"GIT_COMMITTER_NAME=lab", "GIT_COMMITTER_EMAIL=lab@example.invalid",
