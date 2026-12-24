@@ -136,7 +136,7 @@ func (p Plan) Validate() error {
 	seen := map[string]bool{}
 	for _, u := range p.Units {
 		m := unitPattern.FindStringSubmatch(u.Name)
-		if m == nil || UnitKind(m[1]) != u.Kind {
+		if len(m) != 2 || UnitKind(m[1]) != u.Kind {
 			return fmt.Errorf("%w: unit %q is not a typed controller, poller or gateway unit", ErrUnsafeStopScope, u.Name)
 		}
 		if seen[u.Name] || !digestPattern.MatchString(u.FromDigest) || !digestPattern.MatchString(u.ToDigest) {
