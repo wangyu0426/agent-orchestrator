@@ -177,6 +177,9 @@ type sessionGrant struct {
 	canonicalFull map[string]string
 	branches      map[string]RepositoryBranch
 	revoked       bool
+	// held fails closed: adoption could not prove the grant, so it is refused
+	// but not destroyed. Never persisted.
+	held bool
 }
 
 // Broker authenticates worker sessions and mints least-privilege,
@@ -199,6 +202,7 @@ type Broker struct {
 	publicationStateClearer  func(ctx context.Context, id domain.SessionID, repository, head, base, headSHA string) error
 	localCommitResolver      func(ctx context.Context, id domain.SessionID, repository, branch string) (string, error)
 	pullRequestChecker       SessionPullRequestChecker
+	adoptionResolver         AdoptionResolver
 
 	mu         sync.RWMutex
 	createPRMu sync.Mutex
@@ -593,6 +597,7 @@ func (b *Broker) IssueToken(ctx context.Context, req IssueRequest) (IssueRespons
 	if b == nil {
 		return IssueResponse{}, ErrDisabled
 	}
+	b.retryHeld(ctx, req.SessionID)
 	projectID, fullRepo, repoName, err := b.authorize("issue_token", req)
 	if err != nil {
 		return IssueResponse{}, err
@@ -737,6 +742,12 @@ func (b *Broker) authorize(operation string, req IssueRequest) (projectID domain
 		b.mu.RUnlock()
 		b.logAuthRejected(operation, req.SessionID, projectID, AuthRejectReasonRevokedGrant)
 		return "", "", "", &AuthRejectionError{Reason: AuthRejectReasonRevokedGrant}
+	}
+	if grant.held {
+		projectID = grant.projectID
+		b.mu.RUnlock()
+		b.logAuthRejected(operation, req.SessionID, projectID, AuthRejectReasonAdoptionHeld)
+		return "", "", "", &AuthRejectionError{Reason: AuthRejectReasonAdoptionHeld}
 	}
 	expected := grant.verifier
 	projectID = grant.projectID
