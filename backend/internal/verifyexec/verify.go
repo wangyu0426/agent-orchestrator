@@ -115,9 +115,8 @@ func (v *Verifier) Status(ctx context.Context, in Input) (Status, error) {
 }
 
 type collector struct {
-	holds   []Hold
-	rollbak []string
-	facts   []string
+	holds []Hold
+	facts []string
 }
 
 func (c *collector) hold(code, detail, recovery string) {
@@ -232,7 +231,7 @@ func (v *Verifier) status(ctx context.Context, in Input, j *journal, jerr error)
 	sort.Strings(c.facts)
 	sum := sha256.Sum256([]byte(p.Digest() + "\x00" + target + "\x00" + strings.Join(c.facts, "\x00")))
 	st.Evidence = hex.EncodeToString(sum[:])
-	st.AdmissionHeld = !(st.Phase == phaseResumed && st.Healthy)
+	st.AdmissionHeld = st.Phase != phaseResumed || !st.Healthy
 	if b, err := v.c.Barriers.Barrier(p.Barrier.PlanID); err == nil && b.PlanID == p.Barrier.PlanID && !b.State.Active() &&
 		(st.Phase == phaseResumed || st.Phase == phaseResuming) {
 		st.AdmissionHeld = false

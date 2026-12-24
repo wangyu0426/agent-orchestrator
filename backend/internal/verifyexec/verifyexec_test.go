@@ -57,7 +57,6 @@ func (f *fakeUnits) Hosts(context.Context) ([]switchexec.Host, error) {
 
 // fakeProbe is configurable evidence; down makes every read fail.
 type fakeProbe struct {
-	mu        sync.Mutex
 	down      bool
 	endpoint  Endpoint
 	store     StoreState
