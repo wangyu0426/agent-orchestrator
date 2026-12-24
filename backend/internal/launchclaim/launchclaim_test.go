@@ -51,7 +51,8 @@ func TestValidateAndIDAreStrict(t *testing.T) {
 	if !errors.Is(bad.Validate(), ErrInvalidRequest) {
 		t.Fatal("unknown variant accepted")
 	}
-	if ID("a") == ID("b") || ID("a") != ID("a") {
+	again := ID("a")
+	if ID("a") == ID("b") || ID("a") != again {
 		t.Fatal("ID is not a deterministic function of the key")
 	}
 }

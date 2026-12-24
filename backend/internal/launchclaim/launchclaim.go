@@ -27,6 +27,7 @@ import (
 // Variant is the kind of execution a claim admits.
 type Variant string
 
+// Variants.
 const (
 	VariantWorker   Variant = "worker"
 	VariantReviewer Variant = "reviewer"
