@@ -1,0 +1,224 @@
+//go:build linux
+
+package execlab
+
+import (
+	"os"
+	"path/filepath"
+	"reflect"
+	"testing"
+)
+
+func TestMain(m *testing.M) {
+	if MaybeRunHelper() {
+		return
+	}
+	os.Exit(m.Run())
+}
+
+func run(t *testing.T, l Layout, c Case) Report {
+	t.Helper()
+	rep, err := Run(t.TempDir(), l, c)
+	if err != nil {
+		t.Fatalf("%s/%s: %v", l, c, err)
+	}
+	return rep
+}
+
+func hostEntries(inv Inventory) []Entry {
+	var out []Entry
+	for _, e := range inv {
+		if e.Role == "provider" {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+func controller(inv Inventory, release string) Entry {
+	for _, e := range inv {
+		if e.Role == "controller" && e.Release == release {
+			return e
+		}
+	}
+	return Entry{}
+}
+
+// Survival is read before Restore runs, so a surviving host is never mistaken
+// for a restored one.
+func TestDaemonOnlyTerminationLeavesHostsAlive(t *testing.T) {
+	for _, l := range []Layout{LayoutShared, LayoutIsolated} {
+		rep := run(t, l, CaseDaemonTermination)
+		if controller(rep.AfterFault, "v1").Alive {
+			t.Fatalf("%s: controller survived", l)
+		}
+		for _, h := range hostEntries(rep.AfterFault) {
+			if !h.Alive || !h.ToolAlive {
+				t.Fatalf("%s: host %s lost (alive=%v tool=%v)", l, h.Native, h.Alive, h.ToolAlive)
+			}
+		}
+		for n, m := range rep.Restore {
+			if m != "adopted" {
+				t.Fatalf("%s: %s restore=%s, want adopted", l, n, m)
+			}
+		}
+		if rep.Calls["provider.launch"] != 2 || rep.Calls["provider.adopt"] != 2 {
+			t.Fatalf("calls = %v", rep.Calls)
+		}
+		// Same birth IDs before and after: adoption, not respawn.
+		before, after := hostEntries(rep.Before), hostEntries(rep.AfterRestore)
+		for i := range before {
+			if before[i].Birth != after[i].Birth {
+				t.Fatalf("host %s birth changed", before[i].Native)
+			}
+		}
+		if controller(rep.AfterRestore, "v2").Birth == controller(rep.Before, "v1").Birth {
+			t.Fatal("v2 controller must have a new birth")
+		}
+	}
+}
+
+func TestQuitStopsHostsButPreservesRecords(t *testing.T) {
+	rep := run(t, LayoutIsolated, CaseQuit)
+	for _, h := range hostEntries(rep.AfterFault) {
+		if h.Alive || h.ToolAlive {
+			t.Fatalf("quit left %s running", h.Native)
+		}
+	}
+	for n, m := range rep.Restore {
+		if m != "relaunched" {
+			t.Fatalf("%s restore=%s, want relaunched", n, m)
+		}
+	}
+	if rep.Calls["quit.stop_agent"] != 2 || rep.Calls["provider.launch"] != 4 {
+		t.Fatalf("calls = %v", rep.Calls)
+	}
+	// Relaunch keeps native IDs but takes new births.
+	for _, e := range hostEntries(rep.AfterRestore) {
+		if e.Release == "v2" && e.Birth == "birth-2" {
+			t.Fatal("relaunched host reused birth")
+		}
+	}
+}
+
+func TestWholeServiceStopRespectsScopeLayout(t *testing.T) {
+	// Negative control: hosts in the service scope are removed with it.
+	shared := run(t, LayoutShared, CaseServiceStop)
+	for _, h := range hostEntries(shared.AfterFault) {
+		if h.Alive || h.ToolAlive {
+			t.Fatalf("shared layout: host %s survived service stop", h.Native)
+		}
+	}
+	for n, m := range shared.Restore {
+		if m != "relaunched" {
+			t.Fatalf("shared %s restore=%s", n, m)
+		}
+	}
+	iso := run(t, LayoutIsolated, CaseServiceStop)
+	if controller(iso.AfterFault, "v1").Alive {
+		t.Fatal("service stop left controller")
+	}
+	for _, h := range hostEntries(iso.AfterFault) {
+		if !h.Alive || !h.ToolAlive {
+			t.Fatalf("isolated layout: host %s lost", h.Native)
+		}
+	}
+	for n, m := range iso.Restore {
+		if m != "adopted" {
+			t.Fatalf("isolated %s restore=%s", n, m)
+		}
+	}
+}
+
+func TestFailedProbeIsNotDeath(t *testing.T) {
+	rep := run(t, LayoutShared, CaseFailedProbe)
+	for n, v := range rep.Verdicts {
+		if v != "unavailable" {
+			t.Fatalf("%s verdict=%s", n, v)
+		}
+	}
+	for _, h := range hostEntries(rep.AfterFault) {
+		if !h.Alive {
+			t.Fatal("failed probe must not touch hosts")
+		}
+	}
+	if rep.Restore != nil || rep.OutageSeconds != 0 || rep.Calls["provider.launch"] != 2 {
+		t.Fatalf("unexpected restore/outage/launch: %+v", rep)
+	}
+}
+
+func TestOutageBacklogAndBindingsAreRecorded(t *testing.T) {
+	rep := run(t, LayoutIsolated, CaseDaemonTermination)
+	if rep.OutageSeconds != 10 || rep.RequestsQueued != 2 || rep.RequestsDrained != 2 {
+		t.Fatalf("outage=%d queued=%d drained=%d", rep.OutageSeconds, rep.RequestsQueued, rep.RequestsDrained)
+	}
+	if !reflect.DeepEqual(rep.BindingsBefore, rep.BindingsAfter) || len(rep.BindingsAfter) != 2 {
+		t.Fatalf("bindings changed: %+v -> %+v", rep.BindingsBefore, rep.BindingsAfter)
+	}
+	for _, b := range rep.BindingsAfter {
+		if rep.WorktreeHeads[b.Session] != b.Head {
+			t.Fatalf("worktree head for %s drifted", b.Session)
+		}
+	}
+}
+
+func TestReportsAreDeterministicAndPreservedByDigest(t *testing.T) {
+	a := run(t, LayoutIsolated, CaseDaemonTermination)
+	b := run(t, LayoutIsolated, CaseDaemonTermination)
+	da, _, err := a.Digest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, _, _ := b.Digest()
+	if da != db {
+		t.Fatalf("digest not deterministic: %s vs %s", da, db)
+	}
+	dir := t.TempDir()
+	d, err := Preserve(dir, a)
+	if err != nil || d != da {
+		t.Fatalf("preserve: %s %v", d, err)
+	}
+	if err := Verify(filepath.Join(dir, d+".json")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, d+".json"), []byte("tampered"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := Verify(filepath.Join(dir, d+".json")); err == nil {
+		t.Fatal("tampered result verified")
+	}
+}
+
+func TestCloseDestroysScratchAndProcesses(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "lab")
+	f, err := NewFixture(dir, LayoutIsolated)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var procs []*Proc
+	procs = append(procs, f.Controller)
+	for _, s := range f.Sessions {
+		procs = append(procs, s.Host)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(dir); !os.IsNotExist(err) {
+		t.Fatalf("scratch survived: %v", err)
+	}
+	for _, p := range procs {
+		if p.Alive() || p.ToolAlive() {
+			t.Fatalf("%s %s still running", p.Role, p.Native)
+		}
+	}
+}
+
+func TestUnknownCaseFailsAndCleansUp(t *testing.T) {
+	scratch := t.TempDir()
+	if _, err := Run(scratch, LayoutShared, "bogus"); err == nil {
+		t.Fatal("expected error")
+	}
+	if left, _ := os.ReadDir(scratch); len(left) != 0 {
+		t.Fatalf("scratch not cleaned: %v", left)
+	}
+}
