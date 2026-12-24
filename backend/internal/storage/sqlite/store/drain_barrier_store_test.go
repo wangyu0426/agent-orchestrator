@@ -17,7 +17,7 @@ func (f *claimFixture) plan(id, scope string) drainbarrier.Plan {
 
 func (f *claimFixture) activate() {
 	f.t.Helper()
-	if err := f.st.ActivateDrainBridge(context.Background(), f.fence, ledgerEpoch); err != nil {
+	if err := f.st.ActivateDrainBridge(context.Background(), f.fence, drainbarrier.Sources, ledgerEpoch); err != nil {
 		f.t.Fatal(err)
 	}
 }
@@ -28,6 +28,17 @@ func (f *claimFixture) ackAll(plan string) {
 		if err := f.st.AckDrainBarrier(context.Background(), f.fence, plan, s, ledgerEpoch); err != nil {
 			f.t.Fatal(err)
 		}
+	}
+}
+
+func TestActivationRefusesUngatedSources(t *testing.T) {
+	f := newClaimFixture(t)
+	err := f.st.ActivateDrainBridge(context.Background(), f.fence, drainbarrier.Sources[1:], ledgerEpoch)
+	if !errors.Is(err, drainbarrier.ErrSourcesUngated) {
+		t.Fatalf("partial declaration err = %v", err)
+	}
+	if n := f.count(`SELECT COUNT(*) FROM drain_bridge`); n != 0 {
+		t.Fatalf("refused activation wrote %d rows", n)
 	}
 }
 

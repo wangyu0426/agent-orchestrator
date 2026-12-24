@@ -60,8 +60,14 @@ func (s *Store) AdmitUnderBarrier(ctx context.Context, fence bootepoch.Fence, sc
 
 // ActivateDrainBridge activates the barrier bridge. It is an explicit act at a
 // known-safe point and is idempotent. Until it runs no admission consults a
-// barrier and no barrier can be committed.
-func (s *Store) ActivateDrainBridge(ctx context.Context, fence bootepoch.Fence, now time.Time) error {
+// barrier and no barrier can be committed. The caller must declare every
+// admission source as gated (checking the barrier before it admits and
+// reporting its in-flight work); an incomplete declaration refuses activation,
+// so a source that is not wired can never be left admitting behind a barrier.
+func (s *Store) ActivateDrainBridge(ctx context.Context, fence bootepoch.Fence, gated []drainbarrier.Source, now time.Time) error {
+	if err := drainbarrier.CheckGated(gated); err != nil {
+		return err
+	}
 	return s.CommitFenced(ctx, fence, "activate drain bridge", func(db gen.DBTX) error {
 		_, err := db.ExecContext(ctx,
 			`INSERT INTO drain_bridge (id, last_epoch, activated_at) VALUES (1, 0, ?) ON CONFLICT (id) DO NOTHING`, now.UTC())

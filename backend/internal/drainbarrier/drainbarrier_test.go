@@ -79,3 +79,18 @@ func TestPlanValidationAndOwnerMatch(t *testing.T) {
 		t.Fatal("owner match wrong")
 	}
 }
+
+func TestUnknownStateIsNeverQuiescent(t *testing.T) {
+	if Check(Barrier{PlanID: "p", Scope: ScopeAll, State: "future", Acks: ackedAll()}, nil).Quiescent {
+		t.Fatal("unknown state reported quiescent")
+	}
+}
+
+func TestCheckGatedNeedsEverySource(t *testing.T) {
+	if err := CheckGated(Sources); err != nil {
+		t.Fatal(err)
+	}
+	if err := CheckGated(Sources[1:]); !errors.Is(err, ErrSourcesUngated) {
+		t.Fatalf("err = %v", err)
+	}
+}

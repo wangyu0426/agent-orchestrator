@@ -107,6 +107,9 @@ var (
 	// ErrBridgeInactive means the bridge has not been activated, so no barrier
 	// can be committed.
 	ErrBridgeInactive = errors.New("drainbarrier: bridge is not active")
+	// ErrSourcesUngated means activation did not declare every admission
+	// source as gated by the barrier and reporting its inventory.
+	ErrSourcesUngated = errors.New("drainbarrier: not every admission source is gated")
 	// ErrHeld means a barrier holds this admission. The caller commits nothing.
 	ErrHeld = errors.New("drainbarrier: admission held by a barrier")
 	// ErrPlanExists means the plan already has a barrier with different terms.
@@ -231,6 +234,30 @@ func Check(b Barrier, items []Item) Verdict {
 		}
 		return v.Blockers[i].ID < v.Blockers[j].ID
 	})
-	v.Quiescent = len(v.Missing) == 0 && len(v.Blockers) == 0 && b.State != StateCleared
+	known := b.State == StateDraining || b.State == StateQuiescent
+	if !known {
+		v.Blockers = append(v.Blockers, Item{Kind: "barrier", ID: b.PlanID, State: ItemInflight})
+	}
+	v.Quiescent = known && len(v.Missing) == 0 && len(v.Blockers) == 0
 	return v
+}
+
+// CheckGated verifies that declared names every admission source. The bridge
+// may be activated only when each source checks the barrier before admitting
+// and contributes its in-flight work to the inventory.
+func CheckGated(declared []Source) error {
+	have := map[Source]bool{}
+	for _, s := range declared {
+		have[s] = true
+	}
+	var missing []string
+	for _, s := range Sources {
+		if !have[s] {
+			missing = append(missing, string(s))
+		}
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf("%w: %s", ErrSourcesUngated, strings.Join(missing, ", "))
+	}
+	return nil
 }
