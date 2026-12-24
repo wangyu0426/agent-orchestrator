@@ -543,6 +543,29 @@ type DeletedSessionAccountUsage struct {
 	EstimatedCostNanos int64
 }
 
+type DrainAck struct {
+	PlanID  string
+	Source  string
+	AckedAt time.Time
+}
+
+type DrainBarrier struct {
+	PlanID      string
+	Scope       string
+	Epoch       int64
+	State       string
+	OwnerDigest string
+	Reason      string
+	CreatedAt   time.Time
+	UpdatedAt   time.Time
+}
+
+type DrainBridge struct {
+	ID          int64
+	LastEpoch   int64
+	ActivatedAt time.Time
+}
+
 type LaunchAdmissionGate struct {
 	ID        int64
 	Open      int64
