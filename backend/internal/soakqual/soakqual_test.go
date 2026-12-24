@@ -304,3 +304,11 @@ func TestRequiredTrendsPolicyIsFixed(t *testing.T) {
 		t.Fatalf("%+v", v)
 	}
 }
+
+func TestNegativeTrendSamplesRejected(t *testing.T) {
+	r := good("t")
+	r.Trends[0].Samples = []float64{-10, -10, 0, 0, 10, 10}
+	if _, err := Evaluate(input(r)); !errors.Is(err, ErrInvalid) {
+		t.Fatal(err)
+	}
+}

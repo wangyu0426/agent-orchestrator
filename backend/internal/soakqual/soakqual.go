@@ -214,6 +214,9 @@ func (r Run) validate() error {
 			if math.IsNaN(x) || math.IsInf(x, 0) {
 				return bad("non-finite trend sample")
 			}
+			if x < 0 {
+				return bad("negative trend sample")
+			}
 		}
 	}
 	return nil
