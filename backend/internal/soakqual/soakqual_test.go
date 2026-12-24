@@ -201,3 +201,27 @@ func TestStoreImmutable(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestWeakerGatesRejectedStricterAccepted(t *testing.T) {
+	for name, mut := range map[string]func(*Gates){
+		"zero":     func(g *Gates) { *g = Gates{} },
+		"cycles":   func(g *Gates) { g.Cycles = 1 },
+		"soak":     func(g *Gates) { g.Soak = time.Hour },
+		"replace":  func(g *Gates) { g.Replacements = 0 },
+		"outage":   func(g *Gates) { g.OutageP95 = time.Hour },
+		"adoption": func(g *Gates) { g.AdoptionMax = time.Hour },
+		"requests": func(g *Gates) { g.SteadyRequests = 1000 },
+		"regress":  func(g *Gates) { g.RegressionPercent = 500 },
+	} {
+		in := input(good("t"))
+		mut(&in.Gates)
+		if _, err := Evaluate(in); !errors.Is(err, ErrInvalid) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	in := input(good("t"))
+	in.Gates.OutageP95 = 10 * time.Second
+	if _, err := Evaluate(in); err != nil {
+		t.Fatal(err)
+	}
+}

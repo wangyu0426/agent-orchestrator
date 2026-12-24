@@ -44,6 +44,20 @@ func DefaultGates() Gates {
 	}
 }
 
+// validate rejects gates weaker than DefaultGates. Callers may tighten the
+// thresholds, never relax them.
+func (g Gates) validate() error {
+	d := DefaultGates()
+	if g.Cycles < d.Cycles || g.Soak < d.Soak || g.Replacements < d.Replacements ||
+		g.OutageP95 <= 0 || g.OutageP95 > d.OutageP95 ||
+		g.AdoptionMax <= 0 || g.AdoptionMax > d.AdoptionMax ||
+		g.SteadyRequests <= 0 || g.SteadyRequests > d.SteadyRequests ||
+		g.RegressionPercent < 0 || g.RegressionPercent > d.RegressionPercent {
+		return fmt.Errorf("%w: gates weaker than the qualification defaults", ErrInvalid)
+	}
+	return nil
+}
+
 // Baseline is the same-load measurement on the pinned and bridge builds.
 type Baseline struct {
 	LatencyP95 time.Duration
@@ -230,6 +244,9 @@ func Evaluate(in Input) (Packet, error) {
 	if in.Campaign == "" || in.Fixture == "" || len(in.Artifacts) == 0 ||
 		in.Baseline.LatencyP95 <= 0 || in.Baseline.PeakRSS == 0 || len(in.Runs) == 0 {
 		return Packet{}, fmt.Errorf("%w: campaign, fixture, artifacts, baseline and runs are required", ErrInvalid)
+	}
+	if err := in.Gates.validate(); err != nil {
+		return Packet{}, err
 	}
 	seen := map[string]bool{}
 	for _, r := range in.Runs {
