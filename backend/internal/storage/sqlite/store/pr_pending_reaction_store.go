@@ -125,6 +125,23 @@ func (s *Store) WriteSCMObservationWithReaction(ctx context.Context, pr domain.P
 		if err := writePRRows(ctx, q, pr, checks, reviews, threads, comments, reviewMode, false, true, s.usageAllowed()); err != nil {
 			return err
 		}
+		// writePRRows may have stored the PR under a canonical URL different from
+		// the one observed (a weak or stable-identity alias). Bind the reaction to
+		// the stored PR, not to the alias.
+		for _, candidate := range []string{in.PRURL, pr.URL} {
+			if candidate == "" {
+				continue
+			}
+			stored, err := q.GetPRByURLOrAlias(ctx, candidate)
+			if errors.Is(err, sql.ErrNoRows) {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			in.PRURL = stored.URL
+			break
+		}
 		var err error
 		outcome, err = AppendPendingReactionTx(ctx, db, in, time.Now())
 		return err

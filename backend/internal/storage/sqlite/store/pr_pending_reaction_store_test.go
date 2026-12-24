@@ -261,3 +261,34 @@ func TestReconcileHoldsUncertainHistoricalAndGatesScans(t *testing.T) {
 		t.Fatalf("hold not released: %+v", p)
 	}
 }
+
+// An observation under a URL alias (renamed repository) binds its pending
+// reaction to the canonical stored PR instead of failing and rolling back.
+func TestAliasObservationBindsReactionToCanonicalPR(t *testing.T) {
+	e := newReactEnv(t)
+	ctx := context.Background()
+	e.enable(t)
+	oldURL := "https://github.com/old-owner/example/pull/30"
+	currentURL := "https://github.com/new-owner/example/pull/30"
+	if err := e.s.WriteSCMObservation(ctx, domain.PullRequest{
+		URL: currentURL, URLAlias: oldURL, SessionID: e.owner, Number: 30, Provider: "github", Host: "github.com", ProviderID: "PR_stable_30", UpdatedAt: e.base,
+	}, nil, nil, nil, nil, ports.ReviewWritePreserve); err != nil {
+		t.Fatal(err)
+	}
+	// Legacy/weak observation: only the old URL, no provider identity.
+	in := intentAt("alias", e.base.Add(time.Minute))
+	in.PRURL = oldURL
+	out, err := e.s.WriteSCMObservationWithReaction(ctx,
+		domain.PullRequest{URL: oldURL, SessionID: e.owner, Number: 30, CI: domain.CIFailing, UpdatedAt: e.base.Add(time.Minute)},
+		nil, nil, nil, nil, ports.ReviewWritePreserve, in)
+	if err != nil || out != reactpending.Appended {
+		t.Fatalf("out=%s err=%v", out, err)
+	}
+	row, ok, _ := e.s.GetPendingReaction(ctx, currentURL)
+	if !ok || row.Revision != 1 {
+		t.Fatalf("reaction not bound to canonical URL: %+v ok=%v", row, ok)
+	}
+	if _, ok, _ := e.s.GetPendingReaction(ctx, oldURL); ok {
+		t.Fatal("reaction stored under alias")
+	}
+}
