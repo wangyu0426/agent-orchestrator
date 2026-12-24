@@ -111,7 +111,7 @@ func Run(scratch string, layout Layout, c Case) (rep Report, err error) {
 	}
 	f, err := NewFixture(dir, layout)
 	if err != nil {
-		return rep, err
+		return rep, errors.Join(err, os.RemoveAll(dir))
 	}
 	defer func() {
 		if cerr := f.Close(); err == nil {

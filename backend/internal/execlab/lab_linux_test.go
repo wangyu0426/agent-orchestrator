@@ -284,3 +284,20 @@ func TestGroupAliveSeesDescendantsAfterLeaderExit(t *testing.T) {
 		t.Fatal("group still alive after killTree")
 	}
 }
+
+func TestInvalidLayoutRejectedBeforeAnyResource(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "lab")
+	if _, err := NewFixture(dir, Layout("typo")); err == nil {
+		t.Fatal("expected error for unsupported layout")
+	}
+	if _, err := os.Stat(dir); !os.IsNotExist(err) {
+		t.Fatalf("resources created for invalid layout: %v", err)
+	}
+	scratch := t.TempDir()
+	if _, err := Run(scratch, Layout("typo"), CaseQuit); err == nil {
+		t.Fatal("Run accepted unsupported layout")
+	}
+	if left, _ := os.ReadDir(scratch); len(left) != 0 {
+		t.Fatalf("scratch not cleaned: %v", left)
+	}
+}

@@ -45,6 +45,9 @@ type Fixture struct {
 // NewFixture builds releases v1 and v2, a Git repo with two worktrees bound to
 // fake PRs, a v1 controller and one v1 provider host per session.
 func NewFixture(dir string, layout Layout) (*Fixture, error) {
+	if layout != LayoutShared && layout != LayoutIsolated {
+		return nil, fmt.Errorf("unsupported layout %q", layout)
+	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
