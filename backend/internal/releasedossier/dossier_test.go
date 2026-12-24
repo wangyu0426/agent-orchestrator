@@ -61,13 +61,13 @@ func fixture(t *testing.T) (Input, Trusted) {
 		Drill:  Drill{Performed: true, Passed: true, Evidence: "drill-1"},
 	}
 	tr := Trusted{
-		Revision:      "rev-1",
-		Signatures:    map[string]string{"daemon": "sig-d", "host": "sig-h"},
-		DrillEvidence: "drill-1",
-		Artifacts:     map[string]string{"daemon": "sha-daemon", "host": "sha-host"},
-		Gates:         map[string]string{"soak": "e1", "crash": "e2"},
-		Owners:        map[string]string{"att-1": "owner"},
-		Exceptions:    map[string]string{"x1": "owner-note-1"},
+		Revision:   "rev-1",
+		Signatures: map[string]string{"daemon": "sig-d", "host": "sig-h"},
+		Drill:      Drill{Performed: true, Passed: true, Evidence: "drill-1"},
+		Artifacts:  map[string]string{"daemon": "sha-daemon", "host": "sha-host"},
+		Gates:      map[string]Gate{"soak": {Passed: true, Evidence: "e1"}, "crash": {Passed: true, Evidence: "e2"}},
+		Owners:     map[string]string{"att-1": "owner"},
+		Exceptions: map[string]string{"x1": "owner-note-1"},
 	}
 	tr.PacketDigest = in.Packet.Digest
 	return in, tr
@@ -142,8 +142,11 @@ func TestBlockers(t *testing.T) {
 			in.Scope = append(in.Scope, "native-pty")
 		}, "not the trusted recorded packet"},
 		{"forged signature", func(in *Input, _ *Trusted) { in.Artifacts[0].Signature = "forged" }, "no trusted verified signature"},
-		{"forged gate evidence", func(in *Input, _ *Trusted) { in.Gates[0].Evidence = "fabricated" }, "does not match the trusted record"},
+		{"forged gate evidence", func(in *Input, _ *Trusted) { in.Gates[0].Evidence = "fabricated" }, "trusted passing record"},
 		{"forged drill evidence", func(in *Input, _ *Trusted) { in.Drill.Evidence = "fabricated" }, "drill"},
+		{"trusted gate failed", func(_ *Input, tr *Trusted) { tr.Gates["soak"] = Gate{Passed: false, Evidence: "e1"} }, "trusted passing record"},
+		{"trusted drill failed", func(_ *Input, tr *Trusted) { tr.Drill.Passed = false }, "drill"},
+		{"trusted drill absent", func(_ *Input, tr *Trusted) { tr.Drill = Drill{} }, "drill"},
 		{"drill failed", func(in *Input, _ *Trusted) { in.Drill.Passed = false }, "drill"},
 	}
 	for _, c := range cases {

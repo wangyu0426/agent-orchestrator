@@ -86,11 +86,12 @@ type Trusted struct {
 	// Signatures maps unit to the signing reference verified by the trusted
 	// signing records.
 	Signatures map[string]string
-	// Gates maps each required gate name to the evidence reference in the
-	// trusted result store. Each must be present, passed and match.
-	Gates map[string]string
-	// DrillEvidence is the trusted record of the operator recovery drill.
-	DrillEvidence string
+	// Gates maps each required gate name to its result in the trusted result
+	// store. The candidate's outcome and evidence must equal it, and a trusted
+	// failed result can never clear a blocker.
+	Gates map[string]Gate
+	// Drill is the trusted record of the operator recovery drill.
+	Drill Drill
 	// Exceptions maps exception ID to the approval reference recorded
 	// independently of the candidate. An exception passes only when its
 	// reference matches.
@@ -212,8 +213,8 @@ func Reconcile(d Dossier, t Trusted) []string {
 		switch {
 		case !ok:
 			add("required gate %q has no recorded result", name)
-		case ev == "" || g.Evidence != ev:
-			add("gate %q evidence does not match the trusted record", name)
+		case !ev.Passed || ev.Evidence == "" || g != ev.withName(name):
+			add("gate %q result does not match a trusted passing record", name)
 		}
 	}
 
@@ -222,8 +223,7 @@ func Reconcile(d Dossier, t Trusted) []string {
 			add("exception %q has no trusted human approval", e.ID)
 		}
 	}
-	if !d.Drill.Performed || !d.Drill.Passed || d.Drill.Evidence == "" ||
-		t.DrillEvidence == "" || d.Drill.Evidence != t.DrillEvidence {
+	if !d.Drill.Performed || !d.Drill.Passed || d.Drill.Evidence == "" || d.Drill != t.Drill {
 		add("operator recovery drill missing, failed or not matching the trusted record")
 	}
 	sort.Strings(b)
@@ -250,3 +250,5 @@ func uniqueSorted(s []string) []string {
 	out := sorted(s)
 	return slices.Compact(out)
 }
+
+func (g Gate) withName(n string) Gate { g.Name = n; return g }
