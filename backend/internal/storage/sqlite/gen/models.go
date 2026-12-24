@@ -752,6 +752,26 @@ type PRDetail struct {
 	ProviderUpdatedAt    sql.NullTime
 }
 
+type PRPendingReaction struct {
+	PRURL      string
+	SessionID  string
+	Revision   int64
+	State      string
+	Signature  string
+	HeadSha    string
+	ObservedAt time.Time
+	Partial    int64
+	Blockers   string
+	HoldReason string
+	UpdatedAt  time.Time
+	ConsumedAt sql.NullTime
+}
+
+type PRReactionScanState struct {
+	ID           int64
+	ReconciledAt time.Time
+}
+
 type PRReview struct {
 	PRURL            string
 	ReviewID         string

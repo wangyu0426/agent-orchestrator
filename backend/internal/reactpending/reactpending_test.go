@@ -1,6 +1,7 @@
 package reactpending
 
 import (
+	"errors"
 	"reflect"
 	"testing"
 	"time"
@@ -43,7 +44,7 @@ func TestIntentValidate(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, bad := range []Intent{{Signature: "s", ObservedAt: time.Now()}, {PRURL: "u", ObservedAt: time.Now()}, {PRURL: "u", Signature: "s"}} {
-		if bad.Validate() != ErrInvalidIntent {
+		if !errors.Is(bad.Validate(), ErrInvalidIntent) {
 			t.Fatalf("%+v accepted", bad)
 		}
 	}

@@ -241,41 +241,9 @@ func (s *Store) ReconcileHistoricalReactions(ctx context.Context, now time.Time)
 		if db == nil {
 			return errors.New("reconcile historical reactions needs its own transaction")
 		}
-		rows, qerr := db.QueryContext(ctx, `
-SELECT p.url, p.session_id, p.head_sha, p.observed_at, p.updated_at,
-       p.last_nudge_signature <> '' AS signed,
-       (p.ci_state = ? OR p.review_decision = ? OR p.mergeability = ?) AS owes
-FROM pr p
-WHERE p.pr_state IN (?, ?) AND NOT EXISTS (SELECT 1 FROM pr_pending_reactions r WHERE r.pr_url = p.url)`,
-			domain.CIFailing, domain.ReviewChangesRequest, domain.MergeConflicting, domain.PRStateDraft, domain.PRStateOpen)
-		if qerr != nil {
-			return qerr
-		}
-		type hist struct {
-			url, session, head string
-			observed, updated  time.Time
-			signed, owes       bool
-		}
-		var all []hist
-		for rows.Next() {
-			var h hist
-			var observed sql.NullTime
-			if err := rows.Scan(&h.url, &h.session, &h.head, &observed, &h.updated, &h.signed, &h.owes); err != nil {
-				_ = rows.Close()
-				return err
-			}
-			h.observed = h.updated
-			if observed.Valid {
-				h.observed = observed.Time
-			}
-			all = append(all, h)
-		}
-		if err := rows.Err(); err != nil {
-			_ = rows.Close()
-			return err
-		}
-		if err := rows.Close(); err != nil {
-			return err
+		all, lerr := listUnreconciledPRs(ctx, db)
+		if lerr != nil {
+			return lerr
 		}
 		for _, h := range all {
 			state, hold := reactpending.StateConsumed, ""
@@ -297,4 +265,38 @@ VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, ?)`,
 		return err
 	})
 	return consumed, held, err
+}
+
+type historicalPR struct {
+	url, session, head string
+	observed, updated  time.Time
+	signed, owes       bool
+}
+
+func listUnreconciledPRs(ctx context.Context, db gen.DBTX) ([]historicalPR, error) {
+	rows, err := db.QueryContext(ctx, `
+SELECT p.url, p.session_id, p.head_sha, p.observed_at, p.updated_at,
+       p.last_nudge_signature <> '' AS signed,
+       (p.ci_state = ? OR p.review_decision = ? OR p.mergeability = ?) AS owes
+FROM pr p
+WHERE p.pr_state IN (?, ?) AND NOT EXISTS (SELECT 1 FROM pr_pending_reactions r WHERE r.pr_url = p.url)`,
+		domain.CIFailing, domain.ReviewChangesRequest, domain.MergeConflicting, domain.PRStateDraft, domain.PRStateOpen)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var all []historicalPR
+	for rows.Next() {
+		var h historicalPR
+		var observed sql.NullTime
+		if err := rows.Scan(&h.url, &h.session, &h.head, &observed, &h.updated, &h.signed, &h.owes); err != nil {
+			return nil, err
+		}
+		h.observed = h.updated
+		if observed.Valid {
+			h.observed = observed.Time
+		}
+		all = append(all, h)
+	}
+	return all, rows.Err()
 }
