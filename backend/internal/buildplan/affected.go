@@ -235,7 +235,9 @@ func (c *classifier) classify(p string) (units map[Unit]bool, known bool) {
 			}
 		}
 	}
-	if ignorable(p) {
+	// Markdown under the module may be embedded by a package, so it is only
+	// ignorable when no enclosing package embeds files.
+	if ignorable(p) && !(strings.HasPrefix(p, moduleDir+"/") && strings.HasSuffix(p, ".md")) {
 		return units, true
 	}
 	if strings.HasPrefix(p, moduleDir+"/") {
@@ -253,7 +255,7 @@ func (c *classifier) classify(p string) (units map[Unit]bool, known bool) {
 		switch {
 		case isGo && path.Dir(p) == dir:
 		case c.embeds(dir):
-		case hasSegment(p, "testdata"):
+		case hasSegment(p, "testdata"), strings.HasSuffix(p, ".md"):
 			return units, true
 		default:
 			return units, matched
