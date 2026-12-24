@@ -97,3 +97,35 @@ func taskLedgerTestSchema(t *testing.T, db *sql.DB) string {
 	}
 	return schema
 }
+
+func TestBootEpochMigrationDownRefusesOnceInitialized(t *testing.T) {
+	const prior = 20261223222638342
+	dir := t.TempDir()
+	db, err := sql.Open("sqlite", databaseURI(dir)+pragmas)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.SetMaxOpenConns(1)
+	t.Cleanup(func() { _ = db.Close() })
+	if err := migrate(db); err != nil {
+		t.Fatal(err)
+	}
+	// Uninitialized: rolls back and applies again.
+	downTo(t, db, prior)
+	if err := migrate(db); err != nil {
+		t.Fatalf("reapply: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO boot_epoch_state (id, epoch, incarnation, fence_version, booted_at) VALUES (1, 1, 'i', 1, CURRENT_TIMESTAMP)`); err != nil {
+		t.Fatal(err)
+	}
+	gooseMu.Lock()
+	err = goose.DownTo(db, "migrations", prior)
+	gooseMu.Unlock()
+	if err == nil || !strings.Contains(err.Error(), "boot_epoch_must_be_uninitialized") {
+		t.Fatalf("down after init = %v, want refusal", err)
+	}
+	var n int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM goose_db_version WHERE version_id = 20261224010000000 AND is_applied = 1`).Scan(&n); err != nil || n != 1 {
+		t.Fatalf("version recorded = %d, %v", n, err)
+	}
+}
