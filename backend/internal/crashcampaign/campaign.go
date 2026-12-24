@@ -38,7 +38,7 @@ type Schedule struct {
 
 // Boundaries lists every "<op>_<phase>" pair of the matrix.
 func Boundaries() []string {
-	var out []string
+	out := make([]string, 0, 2*len(Ops))
 	for _, op := range Ops {
 		out = append(out, op+"_"+Before, op+"_"+After)
 	}
@@ -75,7 +75,7 @@ func splitBoundary(b string) (op, phase string) {
 func Schedules(seed uint64, boundary string, n int) []Schedule {
 	h := fnv.New64a()
 	_, _ = h.Write([]byte(boundary))
-	rng := rand.New(rand.NewPCG(seed, h.Sum64()))
+	rng := rand.New(rand.NewPCG(seed, h.Sum64())) //nolint:gosec // deterministic fault schedules, not security
 	op, _ := splitBoundary(boundary)
 	out := make([]Schedule, 0, n)
 	for i := 0; i < n; i++ {
@@ -136,12 +136,12 @@ type Report struct {
 }
 
 // Meets reports whether every boundary ran at least min schedules.
-func (r Report) Meets(min int) bool {
+func (r Report) Meets(atLeast int) bool {
 	if len(r.PerBound) != len(Boundaries()) {
 		return false
 	}
 	for _, n := range r.PerBound {
-		if n < min {
+		if n < atLeast {
 			return false
 		}
 	}
@@ -227,7 +227,7 @@ func child(c Config, spec Spec) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	cmd := exec.Command(c.Exe)
+	cmd := exec.Command(c.Exe) //nolint:forbidigo // lab child must be a plain re-exec of the test binary
 	cmd.Env = append(os.Environ(), ChildEnv+"="+string(raw))
 	err = cmd.Run()
 	var ee *exec.ExitError
@@ -283,7 +283,7 @@ func runIn(c Config, s Schedule, dir string) ([]Breach, bool, error) {
 	}
 	for i := 0; i < 1+b2i(s.RecoverTwice); i++ {
 		if err := Recover(img, c.Defects, s.Opaque); err != nil {
-			return []Breach{{BLedgerCorrupt, "recovery: " + err.Error()}}, code == ExitCrash, nil
+			return []Breach{{BLedgerCorrupt, "recovery: " + err.Error()}}, code == ExitCrash, nil //nolint:nilerr // a failed recovery is the finding, not an error of the runner
 		}
 	}
 	if s.Contender {
@@ -357,7 +357,7 @@ func Minimize(c Config, s Schedule) (Schedule, error) {
 }
 
 func retain(c Config, s Schedule) (Failure, error) {
-	min, err := Minimize(c, s)
+	smallest, err := Minimize(c, s)
 	if err != nil {
 		return Failure{}, err
 	}
@@ -366,12 +366,12 @@ func retain(c Config, s Schedule) (Failure, error) {
 		return Failure{}, err
 	}
 	defer func() { _ = os.RemoveAll(dir) }()
-	b, _, err := runIn(c, min, dir)
+	b, _, err := runIn(c, smallest, dir)
 	if err != nil {
 		return Failure{}, err
 	}
 	led, _ := Image{Dir: dir}.Read()
-	f := Failure{Schedule: min, Original: s.ID, Defects: c.Defects, Breaches: b, Ledger: led}
+	f := Failure{Schedule: smallest, Original: s.ID, Defects: c.Defects, Breaches: b, Ledger: led}
 	if c.RetainDir == "" {
 		return f, nil
 	}

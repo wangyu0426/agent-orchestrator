@@ -79,7 +79,8 @@ func (r *runner) crashPoint(op, phase string) {
 	if r.s.CrashOp != op || r.s.CrashPhase != phase {
 		return
 	}
-	if r.hits[op+phase]++; r.hits[op+phase] == r.s.CrashHit {
+	r.hits[op+phase]++
+	if r.hits[op+phase] == r.s.CrashHit {
 		os.Exit(ExitCrash) // abrupt: no defers, no flush beyond what was synced
 	}
 }

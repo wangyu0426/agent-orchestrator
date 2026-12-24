@@ -295,11 +295,11 @@ func TestMinimizeShrinksToTheSmallestBreachingSchedule(t *testing.T) {
 	if b, _, err := RunSchedule(c, big); err != nil || len(b) == 0 {
 		t.Fatalf("seed schedule must breach: %v %v", b, err)
 	}
-	min, err := Minimize(c, big)
+	got, err := Minimize(c, big)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if min.Effects != 1 || min.Hit != 1 || min.Contender || min.RecoverTwice {
-		t.Fatalf("not minimal: %+v", min)
+	if got.Effects != 1 || got.Hit != 1 || got.Contender || got.RecoverTwice {
+		t.Fatalf("not minimal: %+v", got)
 	}
 }
