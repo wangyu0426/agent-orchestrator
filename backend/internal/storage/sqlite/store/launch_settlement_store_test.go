@@ -223,7 +223,7 @@ func TestOnlySettlementOwnerAdvancesJournal(t *testing.T) {
 	}
 }
 
-func TestSettleRefusesWhenClaimAlreadySettled(t *testing.T) {
+func TestOpenSettlementOwnsTerminalClaimTransitions(t *testing.T) {
 	f := newClaimFixture(t, "s1")
 	c := f.liveClaim()
 	ctx := context.Background()
@@ -232,14 +232,33 @@ func TestSettleRefusesWhenClaimAlreadySettled(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := f.st.ConfirmLaunchClaim(ctx, f.fence, c.ID, "other-receipt", ledgerEpoch); err != nil {
-		t.Fatal(err)
+	if err := f.st.ConfirmLaunchClaim(ctx, f.fence, c.ID, "other-receipt", ledgerEpoch); !errors.Is(err, launchsettle.ErrSettlementOpen) {
+		t.Fatalf("confirm err = %v", err)
 	}
-	if err := f.st.SettleLaunch(ctx, f.fence, c.ID, "orig", ledgerEpoch); !errors.Is(err, launchsettle.ErrNotSettleable) {
+	if err := f.st.ReleaseLaunchClaim(ctx, f.fence, c.ID, "r", ledgerEpoch); !errors.Is(err, launchsettle.ErrSettlementOpen) {
+		t.Fatalf("release err = %v", err)
+	}
+	if err := f.st.SettleLaunch(ctx, f.fence, c.ID, "orig", ledgerEpoch); err != nil {
 		t.Fatalf("settle err = %v", err)
 	}
-	if st, _, _ := f.st.GetLaunchSettlement(ctx, c.ID); st.State != "settling" {
-		t.Fatalf("settlement = %+v", st)
+	got, _, _ := f.st.GetLaunchClaim(ctx, "k")
+	if got.State != launchclaim.StateConfirmed {
+		t.Fatalf("claim = %+v", got)
+	}
+}
+
+func TestFrozenLaunchClaimCannotBeConfirmedOrReleased(t *testing.T) {
+	f := newClaimFixture(t, "s1")
+	c := f.liveClaim()
+	ctx := context.Background()
+	if err := f.st.FreezeLaunch(ctx, f.fence, c.ID, "unprovable", ledgerEpoch); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.st.ConfirmLaunchClaim(ctx, f.fence, c.ID, "r", ledgerEpoch); !errors.Is(err, launchsettle.ErrSettlementOpen) {
+		t.Fatalf("confirm err = %v", err)
+	}
+	if err := f.st.ReleaseLaunchClaim(ctx, f.fence, c.ID, "r", ledgerEpoch); !errors.Is(err, launchsettle.ErrSettlementOpen) {
+		t.Fatalf("release err = %v", err)
 	}
 }
 

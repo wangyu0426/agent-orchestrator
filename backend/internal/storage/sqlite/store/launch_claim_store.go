@@ -12,6 +12,7 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/bootepoch"
 	"github.com/aoagents/agent-orchestrator/backend/internal/cmdoutbox"
 	"github.com/aoagents/agent-orchestrator/backend/internal/launchclaim"
+	"github.com/aoagents/agent-orchestrator/backend/internal/launchsettle"
 	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite/gen"
 )
 
@@ -111,6 +112,9 @@ func (s *Store) ConfirmLaunchClaim(ctx context.Context, fence bootepoch.Fence, i
 		return cmdoutbox.ErrReceiptRequired
 	}
 	return s.CommitFenced(ctx, fence, "confirm launch claim", func(db gen.DBTX) error {
+		if err := refuseOpenSettlement(ctx, db, id); err != nil {
+			return err
+		}
 		res, err := db.ExecContext(ctx, `
 UPDATE launch_claims SET state = 'confirmed', receipt = ?, settled_at = ? WHERE id = ? AND state = 'claimed'`,
 			receipt, now.UTC(), id)
@@ -201,6 +205,9 @@ func (s *Store) ReleaseLaunchClaim(ctx context.Context, fence bootepoch.Fence, i
 		return launchclaim.ErrInvalidRequest
 	}
 	return s.CommitFenced(ctx, fence, "release launch claim", func(db gen.DBTX) error {
+		if err := refuseOpenSettlement(ctx, db, id); err != nil {
+			return err
+		}
 		var intentID, origin, intentState string
 		var attempts int64
 		err := db.QueryRowContext(ctx, `
@@ -322,6 +329,21 @@ func scanLaunchClaim(r rowScanner) (launchclaim.Claim, error) {
 	c.Variant = launchclaim.Variant(variant)
 	c.ObservedAt, c.ValidUntil = observed.Time, valid.Time
 	return c, err
+}
+
+// refuseOpenSettlement keeps a claim and its settlement from diverging: while a
+// settlement is settling or frozen, only SettleLaunch may confirm the claim, and
+// release is refused so a frozen launch stays held.
+func refuseOpenSettlement(ctx context.Context, db gen.DBTX, claimID string) error {
+	var n int
+	if err := db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM launch_settlements WHERE claim_id = ? AND state IN ('settling', 'frozen')`, claimID).Scan(&n); err != nil {
+		return err
+	}
+	if n > 0 {
+		return launchsettle.ErrSettlementOpen
+	}
+	return nil
 }
 
 func requireOneRow(res sql.Result, notFound error) error {

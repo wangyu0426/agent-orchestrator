@@ -98,6 +98,9 @@ var (
 	// ErrNotSettleable means the owner does not hold an open settlement, or the
 	// journal does not yet reach a run outcome.
 	ErrNotSettleable = errors.New("launchsettle: launch is not ready to settle")
+	// ErrSettlementOpen means a settlement is open or frozen on the claim, so
+	// only the settlement may move the claim to a terminal state.
+	ErrSettlementOpen = errors.New("launchsettle: an open settlement owns this claim")
 	// ErrNoClaim means the launch claim is unknown or already released.
 	ErrNoClaim = errors.New("launchsettle: no live launch claim")
 )
