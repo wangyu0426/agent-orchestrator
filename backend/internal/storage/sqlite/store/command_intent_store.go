@@ -123,7 +123,8 @@ func (s *Store) ClaimCommandIntents(ctx context.Context, fence bootepoch.Fence, 
 	args = append(args, limit)
 	var out []cmdoutbox.Row
 	err := s.CommitFenced(ctx, fence, "claim command intents", func(db gen.DBTX) error {
-		rows, err := db.QueryContext(ctx, `
+		var err error
+		out, err = queryIntents(ctx, db, `
 SELECT `+prefixed("ci.", intentColumns)+` FROM command_intents ci
 LEFT JOIN command_intent_watermarks w ON w.origin = ci.origin
 WHERE ci.origin_seq = COALESCE(w.applied_seq, 0) + 1
@@ -131,20 +132,6 @@ WHERE ci.origin_seq = COALESCE(w.applied_seq, 0) + 1
   AND ci.effect_kind IN (`+marks+`)
 ORDER BY ci.seq LIMIT ?`, args...)
 		if err != nil {
-			return err
-		}
-		for rows.Next() {
-			r, err := scanIntent(rows)
-			if err != nil {
-				_ = rows.Close()
-				return err
-			}
-			out = append(out, r)
-		}
-		if err := rows.Close(); err != nil {
-			return err
-		}
-		if err := rows.Err(); err != nil {
 			return err
 		}
 		for i := range out {
@@ -261,4 +248,21 @@ func prefixed(p, cols string) string {
 		parts[i] = p + strings.TrimSpace(c)
 	}
 	return strings.Join(parts, ", ")
+}
+
+func queryIntents(ctx context.Context, db gen.DBTX, query string, args ...any) ([]cmdoutbox.Row, error) {
+	rows, err := db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var out []cmdoutbox.Row
+	for rows.Next() {
+		r, err := scanIntent(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
 }
