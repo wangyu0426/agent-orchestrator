@@ -25,6 +25,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/aoagents/agent-orchestrator/backend/internal/datadirlock"
 	aoprocess "github.com/aoagents/agent-orchestrator/backend/internal/process"
 	"github.com/aoagents/agent-orchestrator/backend/internal/processalive"
 	"github.com/aoagents/agent-orchestrator/backend/internal/processidentity"
@@ -37,6 +38,8 @@ const (
 	startupTimeout   = 10 * time.Second
 	// Host hello is local control-plane I/O and must not stall daemon recovery.
 	handshakeTimeout = time.Second
+	// reclaimGuardWait covers another launcher reclaiming the same stale lock.
+	reclaimGuardWait = 5 * time.Second
 	// unknownActionError is wire-stable: it identifies a live host to probes.
 	unknownActionError = "unknown chat host action"
 	// A stopped provider gets providerStdinGrace (providerQuickGrace for a quick
@@ -254,6 +257,14 @@ func acquireHostLock(dataDir, sessionID string) (func(), error) {
 	path, _ := lockPath(dataDir, sessionID)
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600) //nolint:gosec // AO-owned capability directory.
 	if errors.Is(err, os.ErrExist) {
+		// Only one launcher at a time may judge and replace a lock. Without this a
+		// second one could remove the fresh lock the first created from the same
+		// stale evidence. The OS drops the guard if its holder dies.
+		guard, guardErr := datadirlock.Acquire(context.Background(), dir, reclaimGuardWait)
+		if guardErr != nil {
+			return nil, fmt.Errorf("%w: guard launch lock reclaim: %w", ErrOwnershipInconclusive, guardErr)
+		}
+		defer func() { _ = guard.Release() }()
 		recorded, readErr := readLockFile(path)
 		if readErr != nil {
 			return nil, fmt.Errorf("read chat host lock: %w", readErr)

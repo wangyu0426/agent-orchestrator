@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"strconv"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -257,6 +258,52 @@ func TestLegacyRunningHostSurvivesClockJump(t *testing.T) {
 	case <-done:
 	case <-time.After(10 * time.Second):
 		t.Fatal("running host was not shut down")
+	}
+}
+
+// Two launchers judging the same stale lock must not both end up owning it: the
+// slower one may not remove the lock the faster one has just created.
+func TestConcurrentStaleLockReclaimAdmitsOneOwner(t *testing.T) {
+	dataDir := t.TempDir()
+	old := time.Now().Add(-30 * 24 * time.Hour)
+	writeLegacyLock(t, dataDir, "race", os.Getpid(), old)
+
+	type result struct {
+		release func()
+		err     error
+	}
+	rival := make(chan result, 1)
+	var calls atomic.Int32
+	stubBootTime(t, time.Time{}, nil)
+	readBootTime = func() (time.Time, error) {
+		if calls.Add(1) == 1 {
+			// Pause the first launcher between judging the lock and removing it.
+			go func() {
+				release, err := acquireHostLock(dataDir, "race")
+				rival <- result{release, err}
+			}()
+			select {
+			case got := <-rival:
+				rival <- got
+			case <-time.After(300 * time.Millisecond):
+			}
+		}
+		return time.Now(), nil
+	}
+
+	release, err := acquireHostLock(dataDir, "race")
+	other := <-rival
+	owners := 0
+	for _, got := range []result{{release, err}, other} {
+		if got.err == nil {
+			owners++
+			defer got.release()
+		} else if !errors.Is(got.err, ErrHostExists) {
+			t.Errorf("losing launcher error = %v, want ErrHostExists", got.err)
+		}
+	}
+	if owners != 1 {
+		t.Fatalf("%d launchers own the lock, want 1", owners)
 	}
 }
 
