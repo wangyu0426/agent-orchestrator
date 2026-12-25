@@ -198,7 +198,7 @@ func (m *Manager) selectWorkerQuota(ctx context.Context, cfg *ports.SpawnConfig,
 		if assessment.Decision == workerquota.DecisionQuotaExhausted {
 			// Confirmed exhaustion only opens the last-resort gate for a route
 			// that is otherwise launchable; unready routes keep it closed.
-			exhaustedRoutes[route] = policy.LastResort != nil && m.quotaTargetReady(ctx, route, project.Config, *cfg).ready
+			exhaustedRoutes[route] = policy.LastResort != nil && !hasReservedWindow(assessment.Windows) && m.quotaTargetReady(ctx, route, project.Config, *cfg).ready
 		}
 		if assessment.Decision != workerquota.DecisionAllowed {
 			blocked = true
@@ -521,4 +521,15 @@ func (m *Manager) selectLastResort(ctx context.Context, policy *workerquota.Poli
 	}
 	m.logger.Info("worker quota last resort has no available free route", "project", cfg.ProjectID)
 	return workerquota.Target{}, "", false
+}
+
+// hasReservedWindow reports whether any assessed window is blocked only by a
+// reserve floor, which is a policy choice rather than confirmed exhaustion.
+func hasReservedWindow(windows []workerquota.Window) bool {
+	for _, w := range windows {
+		if w.Decision == workerquota.DecisionQuotaReserved {
+			return true
+		}
+	}
+	return false
 }

@@ -443,6 +443,18 @@ func TestWorkerQuotaLastResortOnlyWhenAgyAndCodexConfirmedExhausted(t *testing.T
 		t.Fatal("codex recovered: free route selected")
 	}
 
+	// A route with an exhausted window plus a reserve-blocked window is not
+	// confirmed exhausted and keeps the gate closed.
+	source[codex] = []workerquota.Window{
+		{BucketID: "a", ObservedAt: now.Add(-time.Minute), ValidUntil: now.Add(time.Hour), ResetAt: now.Add(time.Hour), Exhausted: true},
+		{BucketID: "b", ObservedAt: now.Add(-time.Minute), ValidUntil: now.Add(time.Hour), Remaining: 1, RemainingKnown: true, ReserveFloor: 10, HasReserveFloor: true},
+	}
+	cfg, p = spawn(), project()
+	_, _ = manager.selectWorkerQuotaTarget(t.Context(), &cfg, &p)
+	if cfg.Harness == free.Harness {
+		t.Fatal("reserve-floor block opened the last-resort gate")
+	}
+
 	// An exhausted but unready (unauthenticated) route keeps the gate closed.
 	source[codex] = window(true)
 	manager.agentReadiness = quotaTestReadiness{byHarness: map[domain.AgentHarness]domain.AgentReadinessSnapshot{
