@@ -103,7 +103,7 @@ element under `internal/`, or `pkg`.
 | `internal/adapters/chatdriver/opencodeacp` | live | adapters, domain, ports |
 | `internal/adapters/chatdriver/opencodeidentity` | live | domain, ports |
 | `internal/adapters/chatdriver/opencodev2acp` | live | adapters, domain, ports |
-| `internal/adapters/chatdriver/persistenthost` | live | process, processalive, processidentity |
+| `internal/adapters/chatdriver/persistenthost` | live | datadirlock, process, processalive, processidentity |
 | `internal/adapters/chatdriver/piacp` | live | adapters, domain, ports |
 | `internal/adapters/chatdriver/processenv` | live | - |
 | `internal/adapters/chatdriver/qwenacp` | live | adapters, domain, ports, process |

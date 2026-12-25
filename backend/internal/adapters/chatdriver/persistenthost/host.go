@@ -16,6 +16,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -25,6 +26,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/aoagents/agent-orchestrator/backend/internal/datadirlock"
 	aoprocess "github.com/aoagents/agent-orchestrator/backend/internal/process"
 	"github.com/aoagents/agent-orchestrator/backend/internal/processalive"
 	"github.com/aoagents/agent-orchestrator/backend/internal/processidentity"
@@ -37,6 +39,10 @@ const (
 	startupTimeout   = 10 * time.Second
 	// Host hello is local control-plane I/O and must not stall daemon recovery.
 	handshakeTimeout = time.Second
+	// reclaimGuardWait covers another launcher reclaiming the same stale lock.
+	reclaimGuardWait = 5 * time.Second
+	// unknownActionError is wire-stable: it identifies a live host to probes.
+	unknownActionError = "unknown chat host action"
 	// A stopped provider gets providerStdinGrace (providerQuickGrace for a quick
 	// stop) to exit on stdin closing, then SIGTERM, then a kill at the deadline.
 	providerStdinGrace   = time.Second
@@ -106,6 +112,8 @@ var (
 	ErrOwnershipInconclusive = errors.New("chat host ownership is inconclusive")
 	// ErrNotRunning means a reconnect-only probe found no surviving host.
 	ErrNotRunning = errors.New("chat host is not running")
+
+	errUnexpectedAddress = errors.New("chat host address is not a loopback endpoint")
 )
 
 var (
@@ -129,6 +137,9 @@ type Descriptor struct {
 type hostLockOwner struct {
 	PID          int                      `json:"pid"`
 	HostIdentity processidentity.Identity `json:"hostIdentity,omitempty"`
+	// recordedAt is the lock file's modification time, the only date a launch
+	// lock without a process identity carries.
+	recordedAt time.Time
 }
 
 // Config identifies one provider process and its AO session ownership.
@@ -222,15 +233,14 @@ func readHostLockOwner(dataDir, sessionID string) (hostLockOwner, bool, error) {
 	if err != nil {
 		return hostLockOwner{}, false, err
 	}
-	data, err := os.ReadFile(path) //nolint:gosec // AO-owned path derived from validated session id.
+	owner, err := readLockFile(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return hostLockOwner{}, false, nil
 	}
 	if err != nil {
 		return hostLockOwner{}, true, fmt.Errorf("read chat host launch lock: %w", err)
 	}
-	var owner hostLockOwner
-	if err := json.Unmarshal(data, &owner); err != nil || owner.PID <= 0 || owner.HostIdentity.Empty() {
+	if owner.HostIdentity.Empty() && owner.evidence() != processidentity.PreviousBoot {
 		return hostLockOwner{}, true, fmt.Errorf("%w: legacy or malformed launch lock", ErrOwnershipInconclusive)
 	}
 	return owner, true, nil
@@ -250,16 +260,19 @@ func acquireHostLock(dataDir, sessionID string) (func(), error) {
 	path, _ := lockPath(dataDir, sessionID)
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600) //nolint:gosec // AO-owned capability directory.
 	if errors.Is(err, os.ErrExist) {
-		owner, readErr := os.ReadFile(path) //nolint:gosec // AO-owned path derived from validated session id.
-		var recorded hostLockOwner
-		parseErr := json.Unmarshal(owner, &recorded)
+		// Only one launcher at a time may judge and replace a lock. Without this a
+		// second one could remove the fresh lock the first created from the same
+		// stale evidence. The OS drops the guard if its holder dies.
+		guard, guardErr := datadirlock.Acquire(context.Background(), dir, reclaimGuardWait)
+		if guardErr != nil {
+			return nil, fmt.Errorf("%w: guard launch lock reclaim: %w", ErrOwnershipInconclusive, guardErr)
+		}
+		defer func() { _ = guard.Release() }()
+		recorded, readErr := readLockFile(path)
 		if readErr != nil {
 			return nil, fmt.Errorf("read chat host lock: %w", readErr)
 		}
-		if parseErr != nil || recorded.PID <= 0 {
-			return nil, fmt.Errorf("%w: legacy or malformed launch lock", ErrOwnershipInconclusive)
-		}
-		state := inspectProcessIdentity(recorded.PID, recorded.HostIdentity)
+		state := recorded.evidence()
 		if state != processidentity.PreviousBoot {
 			if state == processidentity.Exact {
 				return nil, ErrHostExists
@@ -268,7 +281,8 @@ func acquireHostLock(dataDir, sessionID string) (func(), error) {
 		}
 		// A host can die after atomically creating its launch lock but before it
 		// publishes host.json. Reclaim only a lock whose owner belongs to a prior
-		// boot; same-boot PID absence can leave the provider tree alive.
+		// boot; same-boot PID absence can leave the provider tree alive. Whatever
+		// holds the recorded pid now is unrelated, so it is never signalled.
 		if removeErr := os.Remove(path); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
 			return nil, ErrHostExists
 		}
@@ -381,8 +395,10 @@ func validateDescriptor(cfg Config, d Descriptor) error {
 // ConnectOrStart attaches to an existing compatible host or starts one with the
 // current AO executable. Failed/incompatible probes never terminate that host.
 func ConnectOrStart(ctx context.Context, cfg Config) (*Transport, error) {
+	// A prior boot's descriptor stays on disk until the replacement overwrites it.
+	staleToken := ""
 	if d, err := readDescriptor(cfg.DataDir, cfg.SessionID); err == nil {
-		state := inspectProcessIdentity(d.PID, d.HostIdentity)
+		state := descriptorEvidence(ctx, d)
 		knownPriorBoot := state == processidentity.PreviousBoot
 		if !knownPriorBoot && !d.HostIdentity.Empty() && state != processidentity.Exact {
 			return nil, ownershipInconclusive(d.PID, d.HostIdentity, state)
@@ -423,6 +439,7 @@ func ConnectOrStart(ctx context.Context, cfg Config) (*Transport, error) {
 			}
 			return nil, fmt.Errorf("%w: %w", ownershipInconclusive(d.PID, d.HostIdentity, state), attachErr)
 		}
+		staleToken = d.Token
 		// Never remove a stale descriptor here. The detached host's exclusive
 		// lock remains the single authority for replacement and race recovery.
 	} else if !errors.Is(err, os.ErrNotExist) {
@@ -435,7 +452,7 @@ func ConnectOrStart(ctx context.Context, cfg Config) (*Transport, error) {
 			return nil, lockErr
 		}
 		if lockExists {
-			state := inspectProcessIdentity(owner.PID, owner.HostIdentity)
+			state := owner.evidence()
 			if state != processidentity.PreviousBoot {
 				return nil, ownershipInconclusive(owner.PID, owner.HostIdentity, state)
 			}
@@ -476,7 +493,9 @@ func ConnectOrStart(ctx context.Context, cfg Config) (*Transport, error) {
 			return nil, err
 		}
 		d, err := readDescriptor(cfg.DataDir, cfg.SessionID)
-		if err == nil {
+		if err == nil && d.Token == staleToken {
+			lastErr = errors.New("replacement chat host has not published its descriptor")
+		} else if err == nil {
 			if compatibleErr := validateDescriptor(cfg, d); compatibleErr != nil {
 				return nil, compatibleErr
 			}
@@ -491,7 +510,7 @@ func ConnectOrStart(ctx context.Context, cfg Config) (*Transport, error) {
 		time.Sleep(5 * time.Millisecond)
 	}
 	if d, readErr := readDescriptor(cfg.DataDir, cfg.SessionID); readErr == nil {
-		state := inspectProcessIdentity(d.PID, d.HostIdentity)
+		state := descriptorEvidence(ctx, d)
 		if state != processidentity.PreviousBoot {
 			return nil, fmt.Errorf("%w: %w", ownershipInconclusive(d.PID, d.HostIdentity, state), lastErr)
 		}
@@ -532,7 +551,7 @@ func Reconcile(ctx context.Context, dataDir string, keep map[string]struct{}) er
 				continue
 			}
 			if lockExists {
-				state := inspectProcessIdentity(owner.PID, owner.HostIdentity)
+				state := owner.evidence()
 				if state != processidentity.PreviousBoot {
 					errs = append(errs, ownershipInconclusive(owner.PID, owner.HostIdentity, state))
 					continue
@@ -549,7 +568,7 @@ func Reconcile(ctx context.Context, dataDir string, keep map[string]struct{}) er
 		if d.Version != ProtocolVersion {
 			continue
 		}
-		state := inspectProcessIdentity(d.PID, d.HostIdentity)
+		state := descriptorEvidence(ctx, d)
 		if state == processidentity.PreviousBoot {
 			// Claim the launch lock before cleaning a dead descriptor. If a new host
 			// already owns it, preserve its descriptor instead of deleting ownership
@@ -582,8 +601,7 @@ func attach(ctx context.Context, d Descriptor, reconnected bool) (*Transport, er
 	}
 	handshakeCtx, cancel := context.WithTimeout(ctx, handshakeTimeout)
 	defer cancel()
-	dialer := net.Dialer{}
-	conn, err := dialer.DialContext(handshakeCtx, "tcp", d.Address)
+	conn, err := dialHost(handshakeCtx, d.Address)
 	if err != nil {
 		return nil, err
 	}
@@ -622,6 +640,16 @@ func attach(ctx context.Context, d Descriptor, reconnected bool) (*Transport, er
 		Stdin: conn, Stdout: reader, Reconnected: reconnected,
 		NextRequestID: response.NextRequestID, ACPState: response.ACPState,
 	}, nil
+}
+
+// dialHost connects only where a chat host listens. The address comes from a
+// file, and whatever answers it is sent the host token.
+func dialHost(ctx context.Context, address string) (net.Conn, error) {
+	endpoint, err := netip.ParseAddrPort(address)
+	if err != nil || endpoint.Addr() != netip.AddrFrom4([4]byte{127, 0, 0, 1}) || endpoint.Port() == 0 {
+		return nil, errUnexpectedAddress
+	}
+	return (&net.Dialer{}).DialContext(ctx, "tcp", address)
 }
 
 func bindConnToContext(ctx context.Context, conn net.Conn) func(error) error {
@@ -711,7 +739,7 @@ func shutdown(ctx context.Context, dataDir, sessionID string, quick bool) error 
 	if d.Version != ProtocolVersion {
 		return ErrIncompatible
 	}
-	state := inspectProcessIdentity(d.PID, d.HostIdentity)
+	state := descriptorEvidence(ctx, d)
 	if state == processidentity.PreviousBoot {
 		return nil
 	}
@@ -720,7 +748,7 @@ func shutdown(ctx context.Context, dataDir, sessionID string, quick bool) error 
 	}
 	handshakeCtx, cancel := context.WithTimeout(ctx, handshakeTimeout)
 	defer cancel()
-	conn, err := (&net.Dialer{}).DialContext(handshakeCtx, "tcp", d.Address)
+	conn, err := dialHost(handshakeCtx, d.Address)
 	if err != nil {
 		return errors.Join(ownershipInconclusive(d.PID, d.HostIdentity, inspectProcessIdentity(d.PID, d.HostIdentity)), err)
 	}
@@ -795,7 +823,7 @@ func confirmMissingHostReleased(ctx context.Context, dataDir, sessionID string) 
 	if !lockExists {
 		return fmt.Errorf("%w: no saved host descriptor or launch lock", ErrOwnershipInconclusive)
 	}
-	state := inspectProcessIdentity(owner.PID, owner.HostIdentity)
+	state := owner.evidence()
 	if state != processidentity.PreviousBoot {
 		return ownershipInconclusive(owner.PID, owner.HostIdentity, state)
 	}
@@ -1092,7 +1120,7 @@ func (h *host) handle(conn net.Conn) {
 		return
 	}
 	if request.Action != "attach" {
-		_ = json.NewEncoder(conn).Encode(helloResponse{Error: "unknown chat host action"})
+		_ = json.NewEncoder(conn).Encode(helloResponse{Error: unknownActionError})
 		_ = conn.Close()
 		return
 	}
