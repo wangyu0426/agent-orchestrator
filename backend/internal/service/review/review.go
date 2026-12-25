@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+	"github.com/aoagents/agent-orchestrator/backend/internal/drainbarrier"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 	"github.com/aoagents/agent-orchestrator/backend/internal/reqid"
 	reviewcore "github.com/aoagents/agent-orchestrator/backend/internal/review"
@@ -114,6 +115,7 @@ type Service struct {
 	strictReceiptMgr   StrictReceiptManager
 	strictPilot        *reviewauthority.Pilot
 	handoff            NativeReviewHandoff
+	admission          drainbarrier.Guard
 	submitLockMu       sync.Mutex
 	submitLocks        map[string]*sync.Mutex
 	// engineTrigger indirects the engine's source-tagged trigger so the
@@ -198,6 +200,12 @@ const prRefreshTimeout = 10 * time.Second
 
 // Option customizes the review service.
 type Option func(*Service)
+
+// WithAdmission holds a manual review trigger behind the drain barrier. Auto
+// review is held by its coordinator before it reaches this service.
+func WithAdmission(g drainbarrier.Guard) Option {
+	return func(s *Service) { s.admission = g }
+}
 
 // WithPRRefresher refreshes a worker's PRs from the provider before a
 // requested review, so the pass covers the commit actually on the PR.
@@ -693,6 +701,13 @@ func (s *Service) TriggerRequested(ctx context.Context, workerID domain.SessionI
 	if req.Rerun && req.RejectReviewedHead {
 		return TriggerOutcome{}, fmt.Errorf("%w: rerun cannot be combined with rejecting an already-reviewed head", ErrInvalid)
 	}
+	// Held before anything is attached or started; the section stays open
+	// until the pass is launched so the barrier inventories it.
+	release, err := s.admitManualReview(ctx, workerID)
+	if err != nil {
+		return TriggerOutcome{}, err
+	}
+	defer release()
 	branchLookupFoundNone, err := s.refreshPRs(ctx, workerID, strings.TrimSpace(req.PRURL))
 	if err != nil {
 		return TriggerOutcome{}, err
@@ -733,6 +748,27 @@ func (s *Service) TriggerRequested(ctx context.Context, workerID domain.SessionI
 	}
 	outcome.AutoInjectEnabled = updated
 	return outcome, nil
+}
+
+// admitManualReview opens a review admission section scoped to the worker's
+// project. A worker that cannot be read has an unknown scope, which every
+// barrier holds. A held trigger is a conflict the operator can retry.
+func (s *Service) admitManualReview(ctx context.Context, workerID domain.SessionID) (func(), error) {
+	if s.admission == nil {
+		return func() {}, nil
+	}
+	scope := ""
+	if rec, ok, err := s.store.GetSession(ctx, workerID); err == nil && ok {
+		scope = drainbarrier.ScopeForProject(string(rec.ProjectID))
+	}
+	release, err := drainbarrier.Admit(ctx, s.admission, scope, drainbarrier.SourceReview)
+	if err != nil {
+		if errors.Is(err, drainbarrier.ErrHeld) {
+			return nil, fmt.Errorf("%w: a drain barrier holds new review admissions; retry after it clears: %w", ErrConflict, err)
+		}
+		return nil, err
+	}
+	return release, nil
 }
 
 // refreshPRs fetches the worker's PRs fresh from the provider before a

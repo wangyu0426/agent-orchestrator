@@ -40,3 +40,19 @@ func TestEvaluateSessionHeldByDrainBarrierTriggersNothing(t *testing.T) {
 		t.Fatalf("admitted as %s in %s", guard.source, guard.scope)
 	}
 }
+
+func TestEvaluateSessionEmptyProjectIsUnknownScope(t *testing.T) {
+	now := time.Date(2026, 8, 5, 12, 0, 0, 0, time.UTC)
+	store := &fakeStore{
+		session: domain.SessionRecord{ID: "s1", Kind: domain.KindWorker, Harness: domain.AgentHarness("codex"), AutoReviewEnabled: true, Activity: domain.Activity{State: domain.ActivityIdle, LastActivityAt: now.Add(-time.Minute)}},
+		project: domain.ProjectRecord{},
+		prs:     []domain.PullRequest{{URL: "pr1", Number: 1, HeadSHA: "sha1"}},
+	}
+	guard := &holdGuard{}
+	if _, err := New(store, &fakeTrigger{}, Config{Clock: func() time.Time { return now }, Admission: guard}).EvaluateSession(context.Background(), "s1"); err != nil {
+		t.Fatal(err)
+	}
+	if guard.scope != "" {
+		t.Fatalf("empty project admitted in scope %q, want unknown scope", guard.scope)
+	}
+}

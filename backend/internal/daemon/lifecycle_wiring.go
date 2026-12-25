@@ -582,6 +582,7 @@ func startSessionWithReviewReceipts(ctx context.Context, cfg config.Config, ghAu
 	if reviewRefresher != nil {
 		reviewOpts = append(reviewOpts, reviewsvc.WithThreadRefresher(reviewRefresher))
 	}
+	reviewOpts = append(reviewOpts, reviewsvc.WithAdmission(store))
 	reviewSvc := reviewsvc.New(reviewEngine, store, reviewOpts...)
 	mgr.SetReviewerTerminator(reviewSvc)
 	return sessionSvc, reviewSvc, mgr, nil

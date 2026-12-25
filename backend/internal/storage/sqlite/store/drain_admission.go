@@ -125,7 +125,7 @@ func (s *Store) RegisterProductionDrainSources() error {
 				}
 				scope := ""
 				if def, found, err := s.GetAutomation(ctx, run.AutomationID); err == nil && found && def.ProjectID != "" {
-					scope = drainbarrier.ProjectScope(string(def.ProjectID))
+					scope = drainbarrier.ScopeForProject(string(def.ProjectID))
 				}
 				out = append(out, drainbarrier.Item{Kind: "automation_run", ID: string(run.ID), Scope: scope, State: drainbarrier.ItemInflight})
 			}
@@ -140,7 +140,7 @@ func (s *Store) RegisterProductionDrainSources() error {
 			for _, t := range active {
 				scope := ""
 				if rec, found, err := s.GetSession(ctx, t.SessionID); err == nil && found && rec.ProjectID != "" {
-					scope = drainbarrier.ProjectScope(string(rec.ProjectID))
+					scope = drainbarrier.ScopeForProject(string(rec.ProjectID))
 				}
 				out = append(out, drainbarrier.Item{Kind: "interface_transition", ID: t.ID, Scope: scope, State: drainbarrier.ItemInflight})
 			}

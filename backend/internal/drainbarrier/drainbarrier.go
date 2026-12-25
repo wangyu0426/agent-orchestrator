@@ -87,10 +87,20 @@ const ScopeAll = "*"
 // ProjectScope is the scope of one project.
 func ProjectScope(projectID string) string { return "project:" + projectID }
 
+// ScopeForProject is the admission scope of a project id. An empty id is an
+// unknown scope, returned as "", which every barrier holds; ProjectScope("")
+// would yield a malformed "project:" that a project-level barrier misses.
+func ScopeForProject(projectID string) string {
+	if strings.TrimSpace(projectID) == "" {
+		return ""
+	}
+	return ProjectScope(projectID)
+}
+
 // Covers reports whether a barrier scope holds an admission scope. An admission
 // scope that is empty or malformed is covered by every barrier: unknown holds.
 func Covers(barrier, admission string) bool {
-	if barrier == ScopeAll || admission == "" || !strings.HasPrefix(admission, "project:") {
+	if barrier == ScopeAll || admission == "" || !strings.HasPrefix(admission, "project:") || admission == "project:" {
 		return true
 	}
 	return barrier == admission
