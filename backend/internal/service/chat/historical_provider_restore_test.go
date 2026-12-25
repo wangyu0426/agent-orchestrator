@@ -135,7 +135,7 @@ func historicalControllerReady(
 		metadata.ProviderConversationID = started.ProviderConversationID
 		metadata.ControllerGeneration = started.ControllerGeneration
 		if started.ProviderBoundary == nil {
-			if err := lcm.MarkSpawned(context.Background(), target.ID, metadata); err != nil {
+			if err := lcm.MarkSpawned(context.Background(), target.ID, target.ControllerOwner(), metadata); err != nil {
 				return chatsvc.ControllerCommit{}, err
 			}
 			return chatsvc.ControllerCommit{Conversation: started.Conversation}, nil
@@ -143,11 +143,11 @@ func historicalControllerReady(
 		var err error
 		if started.CommitProviderHistory == nil {
 			err = lcm.MarkChatSpawned(
-				context.Background(), target.ID, metadata, *started.ProviderBoundary,
+				context.Background(), target.ID, target.ControllerOwner(), metadata, *started.ProviderBoundary,
 			)
 		} else {
 			err = lcm.MarkChatSpawnedPrepared(
-				context.Background(), target.ID, metadata, *started.ProviderBoundary,
+				context.Background(), target.ID, target.ControllerOwner(), metadata, *started.ProviderBoundary,
 				nil, started.CommitProviderHistory,
 			)
 		}

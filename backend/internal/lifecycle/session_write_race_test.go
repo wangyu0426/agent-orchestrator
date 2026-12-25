@@ -2,6 +2,7 @@ package lifecycle
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -79,7 +80,7 @@ func TestTerminationKeepsAFactWrittenOutsideTheLifecycleLock(t *testing.T) {
 func TestMarkSpawnedKeepsAFactWrittenOutsideTheLifecycleLock(t *testing.T) {
 	m, st, rec := newWriteRace(t)
 	st.after = 1
-	if err := m.MarkSpawned(context.Background(), rec.ID, domain.SessionMetadata{RuntimeHandleID: "handle-2", RuntimeLaunchID: "launch-2"}); err != nil {
+	if err := m.MarkSpawned(context.Background(), rec.ID, rec.ControllerOwner(), domain.SessionMetadata{RuntimeHandleID: "handle-2", RuntimeLaunchID: "launch-2"}); err != nil {
 		t.Fatal(err)
 	}
 	got, _, err := st.Store.GetSession(context.Background(), rec.ID)
@@ -104,7 +105,7 @@ func TestMarkSpawnedDoesNotReviveASessionEndedMeanwhile(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := m.MarkSpawned(ctx, rec.ID, domain.SessionMetadata{RuntimeHandleID: "handle-2", RuntimeLaunchID: "launch-2"}); err == nil {
+	if err := m.MarkSpawned(ctx, rec.ID, rec.ControllerOwner(), domain.SessionMetadata{RuntimeHandleID: "handle-2", RuntimeLaunchID: "launch-2"}); err == nil {
 		t.Fatal("a launch took over a session that ended meanwhile")
 	}
 	got, _, err := st.Store.GetSession(ctx, rec.ID)
@@ -134,11 +135,92 @@ func TestChatSpawnCommitKeepsAFactWrittenOutsideTheLifecycleLock(t *testing.T) {
 	}
 	boundary := domain.ConversationBranch{ID: "boundary-1", ConversationID: conversation.ID, SessionID: rec.ID, ProviderConversationID: "thread-1",
 		ParentBranchID: conversation.ActiveBranchID, ForkAfterSequence: conversation.LatestSequence, ProviderScopeID: "boundary-1", CreatedAt: at}
-	if err := m.MarkChatSpawned(ctx, rec.ID, domain.SessionMetadata{ProviderConversationID: "thread-1", ControllerGeneration: "generation-1"}, boundary); err != nil {
+	if err := m.MarkChatSpawned(ctx, rec.ID, rec.ControllerOwner(), domain.SessionMetadata{ProviderConversationID: "thread-1", ControllerGeneration: "generation-1"}, boundary); err != nil {
 		t.Fatal(err)
 	}
 	got, _, err := st.Store.GetSession(ctx, rec.ID)
 	if err != nil || got.Metadata.ProviderConversationID != "thread-1" || got.Metadata.PreviewURL != "http://localhost:4321" {
 		t.Fatalf("thread=%q preview=%q err=%v", got.Metadata.ProviderConversationID, got.Metadata.PreviewURL, err)
+	}
+}
+
+// Starting an agent takes long enough for a newer launch to commit before this
+// one reads the session at all. That owner is not this launch's starting point.
+func TestMarkSpawnedRefusesASessionTakenWhileItStarted(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name   string
+		mode   domain.SessionMode
+		launch domain.SessionMetadata
+		taken  func(*domain.SessionRecord)
+		want   error // nil when the launch may still take the session
+	}{
+		{name: "newer terminal launch", mode: domain.SessionModeTUI, launch: domain.SessionMetadata{RuntimeLaunchID: "own"},
+			taken: func(rec *domain.SessionRecord) { rec.Metadata.RuntimeLaunchID = "newer" }, want: ports.ErrSessionLaunchSuperseded},
+		{name: "newer chat controller", mode: domain.SessionModeChat, launch: domain.SessionMetadata{ProviderConversationID: "thread-1", ControllerGeneration: "own"},
+			taken: func(rec *domain.SessionRecord) { rec.Metadata.ControllerGeneration = "newer" }, want: ports.ErrSessionLaunchSuperseded},
+		{name: "switched provider", mode: domain.SessionModeTUI, launch: domain.SessionMetadata{RuntimeLaunchID: "own"},
+			taken: func(rec *domain.SessionRecord) { rec.Harness = domain.HarnessCodex }, want: ports.ErrSessionLaunchSuperseded},
+		{name: "ended", mode: domain.SessionModeTUI, launch: domain.SessionMetadata{RuntimeLaunchID: "own"},
+			taken: func(rec *domain.SessionRecord) { rec.IsTerminated = true }, want: ports.ErrSessionTerminated},
+		{name: "own launch already saved", mode: domain.SessionModeTUI, launch: domain.SessionMetadata{RuntimeLaunchID: "own"},
+			taken: func(rec *domain.SessionRecord) { rec.Metadata.RuntimeLaunchID = "own" }},
+		{name: "own generation already claimed", mode: domain.SessionModeChat, launch: domain.SessionMetadata{ProviderConversationID: "thread-1", ControllerGeneration: "own"},
+			taken: func(rec *domain.SessionRecord) { rec.Metadata.ControllerGeneration = "own" }},
+		{name: "agent reported its session", mode: domain.SessionModeTUI, launch: domain.SessionMetadata{RuntimeLaunchID: "own"},
+			taken: func(rec *domain.SessionRecord) { rec.Metadata.AgentSessionID = "native-1" }},
+	} {
+		for _, boundary := range []bool{false, true} {
+			if boundary && tc.mode != domain.SessionModeChat {
+				continue
+			}
+			name := tc.name
+			if boundary {
+				name += ", with a provider boundary"
+			}
+			t.Run(name, func(t *testing.T) {
+				m, st, terminal := newWriteRace(t)
+				at := terminal.CreatedAt
+				rec, err := st.CreateSession(ctx, domain.SessionRecord{ProjectID: "mer", Kind: domain.KindWorker, Harness: domain.HarnessClaudeCode,
+					Mode: tc.mode, CreatedAt: at, UpdatedAt: at, Activity: domain.Activity{State: domain.ActivityIdle, LastActivityAt: at}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				conversation, err := st.CreateConversation(ctx, "chat-1", domain.ConversationScopeSession, "mer", rec.ID, at)
+				if err != nil {
+					t.Fatal(err)
+				}
+				taken := rec
+				tc.taken(&taken)
+				if err := st.UpdateSession(ctx, taken); err != nil {
+					t.Fatal(err)
+				}
+				before, _, err := st.Store.GetSession(ctx, rec.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				if boundary {
+					err = m.MarkChatSpawned(ctx, rec.ID, rec.ControllerOwner(), tc.launch, domain.ConversationBranch{ID: "boundary-1", ConversationID: conversation.ID,
+						SessionID: rec.ID, ProviderConversationID: "thread-1", ParentBranchID: conversation.ActiveBranchID,
+						ForkAfterSequence: conversation.LatestSequence, ProviderScopeID: "boundary-1", CreatedAt: at})
+				} else {
+					err = m.MarkSpawned(ctx, rec.ID, rec.ControllerOwner(), tc.launch)
+				}
+				if !errors.Is(err, tc.want) {
+					t.Fatalf("err = %v, want %v", err, tc.want)
+				}
+				got, _, err := st.Store.GetSession(ctx, rec.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if tc.want != nil && got.Revision != before.Revision {
+					t.Fatalf("the refused launch wrote the session: %+v", got.ControllerOwner())
+				}
+				if own := tc.launch; tc.want == nil && (got.Metadata.RuntimeLaunchID != own.RuntimeLaunchID || got.Metadata.ControllerGeneration != own.ControllerGeneration) {
+					t.Fatalf("owner = %+v, want this launch", got.ControllerOwner())
+				}
+			})
+		}
 	}
 }

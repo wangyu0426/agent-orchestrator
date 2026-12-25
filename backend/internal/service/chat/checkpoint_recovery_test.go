@@ -131,7 +131,7 @@ func TestInterfaceHandoffNewTrustedTUIPromptCannotBorrowOldFailedChatOutcome(t *
 	if rec.Metadata.LatestUserPrompt != "" || rec.Metadata.ConversationCheckpointState != domain.ConversationCheckpointEmpty {
 		t.Fatalf("Chat -> TUI did not retire the source checkpoint: %+v", rec.Metadata)
 	}
-	if err := lcm.MarkSpawned(ctx, testSession, domain.SessionMetadata{
+	if err := lcm.MarkSpawned(ctx, testSession, rec.ControllerOwner(), domain.SessionMetadata{
 		RuntimeLaunchID: "terminal-generation", RuntimeHandleID: "terminal-handle",
 		AgentSessionID: "thread-1", AgentSessionIDLaunchID: "terminal-generation",
 		ProviderConversationID: "thread-1",

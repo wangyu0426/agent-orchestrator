@@ -139,10 +139,10 @@ func TestNativeForkHandoffRetainsEachExchangeOnce(t *testing.T) {
 					var err error
 					conversation := start.Conversation
 					if start.ProviderBoundary != nil {
-						err = lcm.MarkChatSpawnedPrepared(ctx, rec.ID, metadata, *start.ProviderBoundary, reservation, start.CommitProviderHistory)
+						err = lcm.MarkChatSpawnedPrepared(ctx, rec.ID, rec.ControllerOwner(), metadata, *start.ProviderBoundary, reservation, start.CommitProviderHistory)
 						conversation.ActiveBranchID = start.ProviderBoundary.ID
 					} else {
-						err = lcm.MarkSpawned(ctx, rec.ID, metadata)
+						err = lcm.MarkSpawned(ctx, rec.ID, rec.ControllerOwner(), metadata)
 					}
 					return chatsvc.ControllerCommit{Conversation: conversation}, err
 				},
@@ -199,6 +199,9 @@ func TestNativeForkHandoffRetainsEachExchangeOnce(t *testing.T) {
 			}
 			svc = chatsvc.New(chatsvc.Options{Store: st, Sessions: st, Reader: reader, Drivers: handoffDriverRegistry{restartedDriver}, NewID: uuid.NewString})
 			cfg.ProviderHandoff = nil
+			if rec, _, err = st.GetSession(ctx, rec.ID); err != nil {
+				t.Fatal(err)
+			}
 			if _, err := svc.Start(ctx, cfg); err != nil {
 				t.Fatal(err)
 			}

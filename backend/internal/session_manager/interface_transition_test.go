@@ -605,6 +605,7 @@ func (*sqliteTransitionLifecycle) ReleaseLaunch(domain.SessionID, string)       
 func (l *sqliteTransitionLifecycle) MarkSpawned(
 	ctx context.Context,
 	id domain.SessionID,
+	from domain.SessionControllerOwner,
 	metadata domain.SessionMetadata,
 ) error {
 	rec, ok, err := l.store.GetSession(ctx, id)
@@ -614,6 +615,9 @@ func (l *sqliteTransitionLifecycle) MarkSpawned(
 		}
 		return ErrNotFound
 	}
+	if !rec.LaunchMayTake(from, metadata) {
+		return ports.ErrSessionLaunchSuperseded
+	}
 	rec.Metadata = preserveCheckpointOnFakeMarkSpawned(rec.Metadata, metadata)
 	rec.Activity = domain.Activity{State: domain.ActivityIdle, LastActivityAt: time.Now()}
 	rec.FirstSignalAt = time.Now()
@@ -622,6 +626,7 @@ func (l *sqliteTransitionLifecycle) MarkSpawned(
 func (l *sqliteTransitionLifecycle) MarkChatSpawned(
 	ctx context.Context,
 	id domain.SessionID,
+	from domain.SessionControllerOwner,
 	metadata domain.SessionMetadata,
 	boundary domain.ConversationBranch,
 ) error {
@@ -631,6 +636,9 @@ func (l *sqliteTransitionLifecycle) MarkChatSpawned(
 			return err
 		}
 		return ErrNotFound
+	}
+	if !rec.LaunchMayTake(from, metadata) {
+		return ports.ErrSessionLaunchSuperseded
 	}
 	rec.Metadata = preserveCheckpointOnFakeMarkSpawned(rec.Metadata, metadata)
 	rec.Activity = domain.Activity{State: domain.ActivityIdle, LastActivityAt: time.Now()}
