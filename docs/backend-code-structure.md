@@ -394,7 +394,7 @@ graph TD
 
 ```
 
-**Current observation packages:**
+**Examples of observation packages** (not exhaustive; list the directory `internal/observe/` for the current set, and see the generated package inventory once it lands from #346 block 4b):
 
 - `internal/observe/scm` — provider-neutral SCM observer loop for GitHub and GitLab
 - `internal/observe/reaper` — Runtime liveness observation loop

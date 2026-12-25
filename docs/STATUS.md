@@ -90,8 +90,10 @@ surface (`npm run sqlc`, `npm run api`).
 - Project CRUD plus per-project config (`PUT /projects/{id}/config`).
 - PR action engine wired into the API: `POST /prs/{id}/merge` and
   `/prs/{id}/resolve-comments`.
-- Review routes registered: `GET /reviews`, `POST /reviews/execute`,
-  `POST /reviews/{id}/send`.
+- Review routes registered (session-scoped): `GET /sessions/{sessionId}/reviews`,
+  `POST /sessions/{sessionId}/reviews/trigger`, and `POST /sessions/{sessionId}/reviews/submit`,
+  plus cancel, kill, restore, switch, rerequest and comment-resolve siblings. See
+  `backend/internal/httpd/controllers/reviews.go` for the full list.
 - Interactive reviewer adapters: Aider, Agy, Amp, Auggie, Autohand,
   Claude Code, Cline, Codex, GitHub Copilot, Crush, Cursor, Devin, Droid,
   Grok, Kilo Code, Kimchi, Kiro, Kimi, Muse, OpenCode 1 and 2, and Pi.
