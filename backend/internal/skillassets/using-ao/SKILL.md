@@ -16,7 +16,7 @@ trigger: "Using the `ao` CLI, importing existing agent sessions, managing Orches
 | `agent` | Inspect installed harnesses and launch readiness | Choosing or diagnosing an agent harness | `ao agent ls --refresh` |
 | `pr` | Merge a PR or resolve its review threads | Completing a reviewed change | `ao pr merge` / `ao pr resolve-comments` |
 | `project` | Register, inspect, configure, or remove projects | Setting up or managing repos Orchestrator knows about | [commands/project.md](commands/project.md) |
-| `project dependency-graph` | Read dependency scheduler/graph state; preview and apply a dependency DAG plan | Planning or authoring issues for a project with dependency roots, or touching a root issue's `ao-dag/v1` manifest. Native sub-issues, blocked-by and prose are not scheduling inputs | [commands/dependency-dag.md](commands/dependency-dag.md) |
+| `project dependency-graph` | Read dependency scheduler/graph state; preview a dependency DAG plan. Writes are owner-only | Planning or authoring issues for a project with dependency roots, or touching a root issue's `ao-dag/v1` manifest. Native sub-issues, blocked-by and prose are not scheduling inputs | [commands/dependency-dag.md](commands/dependency-dag.md) |
 | `automation` | Manage durable recurring session automations | Creating, editing, disabling, deleting, and inspecting scheduled runs | [commands/automation.md](commands/automation.md) |
 | `cue` | Create or list reusable project Cues | Saving a repetitive command or agent task at the user's request | [commands/cue.md](commands/cue.md) |
 | `orchestrator` | List orchestrator sessions | Viewing which sessions are orchestrators | [commands/orchestrator.md](commands/orchestrator.md) |
@@ -43,7 +43,7 @@ trigger: "Using the `ao` CLI, importing existing agent sessions, managing Orches
 
 - **Configuration:** before editing project settings or daemon configuration, read the safe configuration checklist in [commands/project.md](commands/project.md). Inspect current state first; do not treat a full JSON replacement as a patch or override owner-only permissions.
 
-- **Dependency roots:** a root issue's `ao-dag/v1` manifest is the only scheduling graph. Before planning or authoring issues for such a project, or editing a root issue, read [commands/dependency-dag.md](commands/dependency-dag.md). GitHub sub-issues, blocked-by links and issue prose do not schedule work; do not edit a configured root or apply a plan without the owner's approval.
+- **Dependency roots:** a root issue's `ao-dag/v1` manifest is the only scheduling graph. Before planning or authoring issues for such a project, or editing a root issue, read [commands/dependency-dag.md](commands/dependency-dag.md). GitHub sub-issues, blocked-by links and issue prose do not schedule work; do not edit a configured root without the owner's approval. `apply`, `recover`, `remove-root` and submitting `approve-manifest` are owner-only and refuse agent sessions.
 - For importing existing agent conversations from outside Orchestrator, read [commands/import.md](commands/import.md). This includes Claude Code and Codex terminal sessions.
 - Most read commands accept `--json` for machine-readable output.
 - `-p / --project` scopes session subcommand lookups to one project.

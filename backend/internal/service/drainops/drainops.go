@@ -8,6 +8,8 @@
 // quiescence is decided only by the store's verification, which requires every
 // source's acknowledgement and an empty in-flight inventory, and a barrier
 // clears only after verification, against its own plan and owner request.
+//
+//ao:lifecycle dormant
 package drainops
 
 import (

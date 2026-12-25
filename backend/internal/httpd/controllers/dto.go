@@ -134,6 +134,11 @@ type ReviewPolicyOwnerHeader struct {
 	Authorization string `header:"Authorization" required:"true" description:"Bearer token configured by the daemon owner."`
 }
 
+// OperatorTokenHeader authenticates owner routes under /api/v1/owner.
+type OperatorTokenHeader struct {
+	Authorization string `header:"Authorization" required:"true" description:"Bearer operator gateway token. The daemon checks it against the gateway's stored SHA-256."`
+}
+
 // RegisterOwnerReviewPolicyRequest registers an explicit v1 owner policy and
 // task acceptance snapshot. It does not enable strict review behavior.
 type RegisterOwnerReviewPolicyRequest struct {

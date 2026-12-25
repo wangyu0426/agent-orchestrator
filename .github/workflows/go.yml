@@ -19,6 +19,16 @@ env:
   GOFLAGS: -gcflags=modernc.org/...=-race=false
 
 jobs:
+  lab-isolation:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-go-cached
+        with:
+          name: lab-isolation
+      - name: Production code must not depend on internal/lab
+        run: scripts/check-lab-isolation.sh
   backend-core:
     runs-on: ubuntu-latest
     timeout-minutes: 20

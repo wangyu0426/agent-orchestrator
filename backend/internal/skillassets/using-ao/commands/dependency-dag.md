@@ -72,10 +72,18 @@ Meaning, for root issue `#100` in this example:
 - Only roots the **owner** has configured on the project (`dependencyRoots`,
   each with a release assignee) are scheduled. A manifest in any other issue does
   nothing. Do not add or change dependency roots or project config yourself.
+- Five writes are **owner-only**: registering a root, removing a root, approving
+  a manifest revision, applying a plan and recovering an operation. They need
+  the owner's operator token and go through the operator gateway. The CLI
+  refuses them in an agent session and the daemon's ordinary routes answer
+  `403 OWNER_ROUTE_REQUIRED`. Do not look for a way around this or ask for the
+  token. You can read the graph, read an operation, and run `preview` and the
+  read-only form of `approve-manifest`; hand the result to the owner.
+- Ordinary project config writes cannot remove a registered root or change its
+  approved revision, whatever `dependencyRoots` they send.
 - Do not edit a configured root's body or manifest, create or assign tasks that
-  change what AO will release, run Apply, or use `ao project dependency-graph
-  recover` without the owner's explicit approval. Propose the exact manifest
-  diff to the owner instead.
+  change what AO will release, without the owner's explicit approval. Propose the
+  exact manifest diff to the owner instead.
 - **A valid manifest is not authority.** Anyone with write access can edit a
   root body, so AO runs a root only while the manifest in its body hashes to the
   **owner-approved revision** (`approvedManifestHash`). An edit that adds a
@@ -93,12 +101,13 @@ Meaning, for root issue `#100` in this example:
    `ao project dependency-graph preview <project> --plan-file plan.json`. It
    validates and writes nothing; it returns a plan hash, approval token,
    idempotency key and a manifest summary (members, edges, root body hash).
-2. The owner approves that exact preview. Never apply without that approval.
-3. `ao project dependency-graph apply <project> --plan-file plan.json
+2. Hand the plan file and the preview output to the owner, who reviews that
+   exact preview.
+3. The owner runs `ao project dependency-graph apply <project> --plan-file plan.json
    --approved-identity <login> --approved-plan-hash <hash> --approval-token
    <token> --idempotency-key <key>` with the values preview returned. AO creates the child issues **unassigned** and
    returns `state: "applying"` with a `manifestBlock`.
-4. The operator adds that exact block to the root issue body (prose
+4. The owner adds that exact block to the root issue body (prose
    preserved) and retries apply with the same idempotency key. AO verifies the
    body carries exactly the approved manifest, then registers the root. A
    different manifest in the body is `needs_repair`.
@@ -126,7 +135,8 @@ ao project dependency-graph approve-manifest <project> --root <N> \
 
 The approval fails if the body changed since the preview, if the approved
 revision changed since the preview, or if the token is for a different
-transition (stale approvals are rejected). A plan published through
+transition (stale approvals are rejected). Submitting it needs
+`AO_OPERATOR_TOKEN` in the owner's shell. A plan published through
 preview/apply pins its own approved revision.
 
 ## Check state and validate

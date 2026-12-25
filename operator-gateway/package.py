@@ -21,6 +21,7 @@ RELEASE_FILES = (
     "merge_gate.py",
     "register_gate.py",
     "send_gate.py",
+    "dag_gate.py",
     "allowlist.json",
     "ao-operator-gateway.service",
     "README.md",

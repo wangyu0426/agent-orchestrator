@@ -1,4 +1,4 @@
-# AO operator gateway (read-only plus merge, root-register, and session-send routes)
+# AO operator gateway (read-only plus merge, session-send, and dependency-graph owner routes)
 
 This is the repository-managed source for the small Python gateway used by the
 operator-facing Muse integration. It stays a separate process and preserves
@@ -12,10 +12,17 @@ Muse client → operator-managed Tailscale HTTPS :8443
 
 The gateway does not configure Tailscale, change its HTTPS exposure or
 authentication, manage the AO daemon, or expose daemon write routes other than
-the three routes below sharing one operator bearer token
-(`POST /api/v1/prs/{n}/merge`,
-`POST /api/v1/projects/{id}/dependency-graph/roots/{root}/register`, and
-`POST /api/v1/sessions/{sessionId}/send`). The
+the seven routes below sharing one operator bearer token:
+
+- `POST /api/v1/prs/{n}/merge`
+- `POST /api/v1/sessions/{sessionId}/send`
+- `POST /api/v1/projects/{id}/dependency-graph/roots/{root}/register`
+- `DELETE /api/v1/projects/{id}/dependency-graph/roots/{root}`
+- `POST /api/v1/projects/{id}/dependency-graph/manifest-approval`
+- `POST /api/v1/projects/{id}/dependency-graph/apply`
+- `POST /api/v1/projects/{id}/dependency-graph/operations/{operationId}/recover`
+
+The
 operator owns production installation and the tailnet. The daemon owns API
 semantics and project/session state. Muse is a client of the gateway; it does
 not decide which AO routes the gateway forwards.
@@ -60,7 +67,7 @@ without a handler keep `BaseHTTPRequestHandler` behavior (501) and are never
 forwarded. Encoded segments, dot segments, repeated separators, fragments, and
 unapproved suffixes do not match. Deliberately not exposed: conversation,
 history, workspace, events/streams, credential/account/settings/system routes,
-and every non-GET route.
+and every non-GET route other than the seven above.
 
 ### Query-string policy
 
@@ -90,13 +97,14 @@ Routes whose daemon contract requires `prUrl` are denied without it.
 ### Deferred: `sessions/{id}/reviews/hold`
 
 The daemon requires an `Authorization` bearer header for this route, and the
-gateway forwards no request headers. Forwarding a credential is a
-credential-surface change that needs an owner decision, so the route is not
+gateway forwards no request headers on read routes. Forwarding a credential
+there is a credential-surface change that needs an owner decision, so the route is not
 allowlisted (403) and is deferred on issue #282.
 
 Forwarding sends requests to `127.0.0.1:3301` with a 10-second timeout for read
 routes and root registration. The merge route has a separate 60-second upstream
-timeout because the daemon waits on GitHub's merge API. Responses larger than
+timeout because the daemon waits on GitHub's merge API, and the other four
+dependency-graph writes have 70 seconds because the daemon calls GitHub. Responses larger than
 8 MiB become 502; upstream status and body are preserved; response headers are
 limited to JSON content type, `Cache-Control: no-store`, and content length;
 socket errors become 502. A graph response with stale or unavailable snapshot
@@ -118,9 +126,9 @@ network socket itself, and the Python server still binds only loopback.
 
 ## Trusted merge write path (issue #284)
 
-Exactly one write route is exposed: `POST /api/v1/prs/{n}/merge`. It is an
+One write route is exposed here: `POST /api/v1/prs/{n}/merge`. It is an
 execution path for an owner-approved merge, not auto-merge and not eligibility
-policy. Every other POST (comments, dispatch, resolve-comments, state, stack
+policy. Every other PR POST (comments, dispatch, resolve-comments, state, stack
 merge, session control) still returns 501 and is never forwarded, with or
 without a valid token. Read routes and the allowlist are unchanged. The gateway
 adds authentication, validation, audit, idempotency, and a kill switch; the
@@ -291,9 +299,12 @@ Content-Type: application/json
 - Idempotency: registering the already-approved hash with matching
   `expectedPreviousApprovedManifestHash` returns 200 with `changed: false` and
   `rescanTriggered: false`.
-- Every other POST route (including `manifest-approval`, `apply`, `preview`,
-  comments, dispatch, and session mutation) returns 501. Read routes and the
-  allowlist are unchanged.
+- The daemon serves this on its owner route
+  (`/api/v1/owner/projects/{projectId}/dependency-graph/roots/{rootIssue}/register`).
+  The gateway forwards the verified token there and the daemon checks it again.
+- Every other POST route that this document does not list (including `preview`,
+  comments, dispatch, and other session mutation) returns 501. Read routes and
+  the allowlist are unchanged.
 - **Ambiguous timeouts / 502 / dropped connections**: read back
   `configuredRoots[].approvedManifestHash` from
   `GET /api/v1/projects/{projectId}/dependency-graph` before any retry. Never
@@ -380,12 +391,94 @@ curl -s -o /dev/null -w '%{http_code}\n' -X POST -H 'Content-Type: application/j
 curl -s -o /dev/null -w '%{http_code}\n' "$GATEWAY_HTTPS_URL/healthz"
 # 3. Other POST routes denied: expect 501.
 curl -s -o /dev/null -w '%{http_code}\n' -X POST \
-  "$GATEWAY_HTTPS_URL/api/v1/projects/<project>/dependency-graph/manifest-approval"
+  "$GATEWAY_HTTPS_URL/api/v1/projects/<project>/dependency-graph/preview"
 ```
 
 Then via Muse (with the token in Secure Vault): verify a wrong-hash call returns
 409, run a `dryRun: true` check against a real root, execute one owner-approved
 registration end to end, and read back `configuredRoots[].approvedManifestHash`.
+
+## Trusted dependency-graph owner writes (issue #344)
+
+Version `1.5.0` adds the other four dependency-graph writes. The daemon's
+shared routes refuse all five, so this gateway is the only supported way to run
+them. They reuse the #284 bearer token, and each has its own switch.
+
+| Route (under `/api/v1/projects/{id}/dependency-graph`) | Switch in `dag.json` | Required body fields |
+| --- | --- | --- |
+| `POST /manifest-approval` | `approveManifest` | `root`, `manifestHash`, `approvedIdentity`, `approvalToken`; optional `previousHash` |
+| `POST /apply` | `apply` | `plan`, `approvedProjectId`, `approvedIdentity`, `approvedPlanHash`, `idempotencyKey`; optional `approvalToken` |
+| `POST /operations/{operationId}/recover` | `recover` | `action`, `expectedPlanHash`, `idempotencyKey`, `reason`; optional `confirmNoWrites` |
+| `DELETE /roots/{root}` | `removeRoot` | none; a body is rejected |
+
+The owner normally runs these through the `ao` CLI (`approve-manifest`, `apply`,
+`recover`, `remove-root`), with the token in `AO_OPERATOR_TOKEN`. See
+[Owner writes](../docs/dependency-graph-api.md#owner-writes) for the request
+semantics, which the daemon keeps. The previews are ordinary daemon reads and
+are not exposed here.
+
+- Unknown fields, duplicate keys, a query string, and bodies over 8 KiB (516 KiB
+  for `apply`) are rejected before the daemon is called.
+- Missing or wrong token: 401. Switch off, or `dag.json` or `merge.json`
+  missing or invalid: 403.
+- **Ambiguous outcomes (timeout, 502, dropped connection):** read back the graph
+  or the operation before any retry. Retrying `apply` with the same body and
+  idempotency key resumes the same operation.
+
+### Switches
+
+`~/.config/ao-operator-gateway/dag.json` (override with `AO_GATEWAY_DAG_CONFIG`)
+is re-read on every request. Every switch is **off** unless it is exactly
+`true`, so the four routes are refused after an upgrade until the operator
+enables them:
+
+```bash
+umask 077; mkdir -p ~/.config/ao-operator-gateway
+printf '{"approveManifest": true, "apply": true, "recover": true, "removeRoot": true}\n' \
+  > ~/.config/ao-operator-gateway/dag.json
+```
+
+### The daemon checks the token too
+
+For all five dependency-graph writes the gateway forwards the verified bearer
+token to the daemon's `/api/v1/owner/...` route. The daemon reads `tokenSha256`
+from the same `merge.json` on every request. It ignores `enabled`, which is only
+the merge switch. Consequences:
+
+- Rotating the token takes effect in both processes on the next request.
+- Deleting `merge.json` revokes every owner write.
+- The daemon must be able to find the file. If the gateway unit overrides
+  `AO_GATEWAY_MERGE_CONFIG`, set the same value for the daemon.
+- The daemon refuses the file if its group or other users can write it. The
+  `umask 077` commands above create it correctly.
+- **Deploy the daemon before the gateway** (`scripts/deploy.sh` does). Between
+  the two steps, and if only the gateway is rolled back, an older gateway calls
+  the retired shared route and registration returns 403. Nothing is written.
+
+### Audit
+
+Every attempt is fsynced to `~/.local/state/ao-operator-gateway/dag-audit.jsonl`
+(mode `0600`, or `AO_GATEWAY_STATE_DIR/dag-audit.jsonl`) before the daemon is
+called; if that fails the route returns 503. Records name the route, project,
+target and hashes. They never contain the bearer token or the preview's
+`approvalToken`.
+
+### Post-deploy verification (separate operator step)
+
+```bash
+export GATEWAY_HTTPS_URL='https://<your-tailnet-host>:<port>'
+base=/api/v1/projects/<project>/dependency-graph
+# 1. No credential: expect 401 for an enabled route, 403 for a disabled one.
+for path in manifest-approval apply operations/none/recover; do
+  curl -s -o /dev/null -w "$path %{http_code}\n" -X POST -d '{' "$GATEWAY_HTTPS_URL$base/$path"
+done
+curl -s -o /dev/null -w 'remove %{http_code}\n' -X DELETE "$GATEWAY_HTTPS_URL$base/roots/2000000000"
+# 2. On the daemon host, the shared routes refuse everyone: expect 403.
+curl -s -o /dev/null -w '%{http_code}\n' -X POST -d '{}' "http://127.0.0.1:3301$base/apply"
+```
+
+Then, in the owner's shell with `AO_OPERATOR_TOKEN` set, run one real approval
+and read back `configuredRoots[].approvedManifestHash`.
 
 ## Trusted session send write path (issue #295)
 
@@ -445,10 +538,10 @@ printf '{"enabled": true}\n' > ~/.config/ao-operator-gateway/send.json
 ```
 
 - Disabling send (`"enabled": false`, or removing/corrupting `send.json`)
-  denies only the send route with 403; read routes, merge, and register stay
-  up.
+  denies only the send route with 403; read routes and the other write routes
+  stay up.
 - Rotating the token in `merge.json` immediately invalidates the old token on
-  all three write routes.
+  every write route.
 - **Audit**: every attempt is fsynced to
   `~/.local/state/ao-operator-gateway/send-audit.jsonl` (mode `0600`, or
   `AO_GATEWAY_STATE_DIR/send-audit.jsonl`) before the daemon is called.

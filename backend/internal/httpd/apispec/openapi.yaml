@@ -5079,6 +5079,425 @@ paths:
       summary: Start a worker task and refine its title in the background
       tags:
       - sessions
+  /api/v1/owner/projects/{id}/dependency-graph/apply:
+    post:
+      operationId: ownerApplyProjectDependencyGraph
+      parameters:
+      - description: Project identifier (registry key).
+        in: path
+        name: id
+        required: true
+        schema:
+          description: Project identifier (registry key).
+          type: string
+      - description: Bearer operator gateway token. The daemon checks it against the
+          gateway's stored SHA-256.
+        in: header
+        name: Authorization
+        required: true
+        schema:
+          description: Bearer operator gateway token. The daemon checks it against
+            the gateway's stored SHA-256.
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TrackerDependencyGraphApplyRequest'
+        required: true
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TrackerDependencyGraphOperationResult'
+          description: OK
+        "202":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TrackerDependencyGraphOperationResult'
+          description: Accepted
+        "400":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Bad Request
+        "403":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Forbidden
+        "404":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Found
+        "409":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Conflict
+        "500":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Internal Server Error
+        "501":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Implemented
+        "503":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Service Unavailable
+      summary: Apply an explicitly approved and identity-bound GitHub dependency graph
+        plan
+      tags:
+      - projects
+  /api/v1/owner/projects/{id}/dependency-graph/manifest-approval:
+    post:
+      operationId: ownerApproveProjectDependencyManifest
+      parameters:
+      - description: Project identifier (registry key).
+        in: path
+        name: id
+        required: true
+        schema:
+          description: Project identifier (registry key).
+          type: string
+      - description: Bearer operator gateway token. The daemon checks it against the
+          gateway's stored SHA-256.
+        in: header
+        name: Authorization
+        required: true
+        schema:
+          description: Bearer operator gateway token. The daemon checks it against
+            the gateway's stored SHA-256.
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TrackerDependencyManifestApprovalRequest'
+        required: true
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TrackerDependencyManifestApproval'
+          description: OK
+        "400":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Bad Request
+        "403":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Forbidden
+        "404":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Found
+        "409":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Conflict
+        "500":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Internal Server Error
+        "501":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Implemented
+        "503":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Service Unavailable
+      summary: Record the owner's identity- and revision-bound approval of a dependency
+        root manifest revision (AO configuration only; GitHub is never written)
+      tags:
+      - projects
+  /api/v1/owner/projects/{id}/dependency-graph/operations/{operationID}/recover:
+    post:
+      operationId: ownerRecoverProjectDependencyGraphOperation
+      parameters:
+      - description: Project identifier (registry key).
+        in: path
+        name: id
+        required: true
+        schema:
+          description: Project identifier (registry key).
+          type: string
+      - description: Exact durable dependency graph operation ID.
+        in: path
+        name: operationID
+        required: true
+        schema:
+          description: Exact durable dependency graph operation ID.
+          type: string
+      - description: Bearer operator gateway token. The daemon checks it against the
+          gateway's stored SHA-256.
+        in: header
+        name: Authorization
+        required: true
+        schema:
+          description: Bearer operator gateway token. The daemon checks it against
+            the gateway's stored SHA-256.
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TrackerDependencyGraphRecoveryRequest'
+        required: true
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TrackerDependencyGraphOperation'
+          description: OK
+        "400":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Bad Request
+        "403":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Forbidden
+        "404":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Found
+        "409":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Conflict
+        "500":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Internal Server Error
+        "501":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Implemented
+        "503":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Service Unavailable
+      summary: Explicitly cancel a no-write operation or quarantine partial dependency
+        graph publication
+      tags:
+      - projects
+  /api/v1/owner/projects/{id}/dependency-graph/roots/{root}:
+    delete:
+      operationId: ownerRemoveProjectDependencyRoot
+      parameters:
+      - description: Project identifier (registry key).
+        in: path
+        name: id
+        required: true
+        schema:
+          description: Project identifier (registry key).
+          type: string
+      - description: Positive GitHub issue number for the dependency root.
+        in: path
+        name: root
+        required: true
+        schema:
+          description: Positive GitHub issue number for the dependency root.
+          minimum: 1
+          type: integer
+      - description: Bearer operator gateway token. The daemon checks it against the
+          gateway's stored SHA-256.
+        in: header
+        name: Authorization
+        required: true
+        schema:
+          description: Bearer operator gateway token. The daemon checks it against
+            the gateway's stored SHA-256.
+          type: string
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DomainTrackerDependencyRootRemoveResult'
+          description: OK
+        "400":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Bad Request
+        "403":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Forbidden
+        "404":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Found
+        "409":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Conflict
+        "500":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Internal Server Error
+        "501":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Implemented
+        "503":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Service Unavailable
+      summary: Remove a configured dependency root and clear its approved manifest
+        hash without dispatching or stopping member sessions
+      tags:
+      - projects
+  /api/v1/owner/projects/{id}/dependency-graph/roots/{root}/register:
+    post:
+      operationId: ownerRegisterProjectDependencyRoot
+      parameters:
+      - description: Project identifier (registry key).
+        in: path
+        name: id
+        required: true
+        schema:
+          description: Project identifier (registry key).
+          type: string
+      - description: Positive GitHub issue number for the dependency root.
+        in: path
+        name: root
+        required: true
+        schema:
+          description: Positive GitHub issue number for the dependency root.
+          minimum: 1
+          type: integer
+      - description: Bearer operator gateway token. The daemon checks it against the
+          gateway's stored SHA-256.
+        in: header
+        name: Authorization
+        required: true
+        schema:
+          description: Bearer operator gateway token. The daemon checks it against
+            the gateway's stored SHA-256.
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TrackerDependencyRootRegisterRequest'
+        required: true
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TrackerDependencyRootRegisterResult'
+          description: OK
+        "400":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Bad Request
+        "403":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Forbidden
+        "404":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Found
+        "409":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Conflict
+        "500":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Internal Server Error
+        "501":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Implemented
+        "503":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Service Unavailable
+      summary: Validate a root issue's ao-dag manifest from GitHub and atomically
+        register or update its approved revision (AO configuration only; GitHub is
+        never written)
+      tags:
+      - projects
   /api/v1/projects:
     get:
       operationId: listProjects
@@ -5339,69 +5758,15 @@ paths:
         schema:
           description: Project identifier (registry key).
           type: string
-      requestBody:
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/TrackerDependencyGraphApplyRequest'
-        required: true
       responses:
-        "200":
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/TrackerDependencyGraphOperationResult'
-          description: OK
-        "202":
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/TrackerDependencyGraphOperationResult'
-          description: Accepted
-        "400":
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/APIError'
-          description: Bad Request
         "403":
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/APIError'
           description: Forbidden
-        "404":
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/APIError'
-          description: Not Found
-        "409":
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/APIError'
-          description: Conflict
-        "500":
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/APIError'
-          description: Internal Server Error
-        "501":
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/APIError'
-          description: Not Implemented
-        "503":
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/APIError'
-          description: Service Unavailable
-      summary: Apply an explicitly approved and identity-bound GitHub dependency graph
-        plan
+      summary: 'Retired: always refuses. The owner uses POST /api/v1/owner/projects/{id}/dependency-graph/apply
+        through the operator gateway'
       tags:
       - projects
   /api/v1/projects/{id}/dependency-graph/manifest-approval:
@@ -5415,63 +5780,15 @@ paths:
         schema:
           description: Project identifier (registry key).
           type: string
-      requestBody:
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/TrackerDependencyManifestApprovalRequest'
-        required: true
       responses:
-        "200":
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/TrackerDependencyManifestApproval'
-          description: OK
-        "400":
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/APIError'
-          description: Bad Request
         "403":
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/APIError'
           description: Forbidden
-        "404":
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/APIError'
-          description: Not Found
-        "409":
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/APIError'
-          description: Conflict
-        "500":
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/APIError'
-          description: Internal Server Error
-        "501":
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/APIError'
-          description: Not Implemented
-        "503":
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/APIError'
-          description: Service Unavailable
-      summary: Record the owner's identity- and revision-bound approval of a dependency
-        root manifest revision (AO configuration only; GitHub is never written)
+      summary: 'Retired: always refuses. The owner uses POST /api/v1/owner/projects/{id}/dependency-graph/manifest-approval
+        through the operator gateway'
       tags:
       - projects
   /api/v1/projects/{id}/dependency-graph/manifest-approval/preview:
@@ -5614,63 +5931,15 @@ paths:
         schema:
           description: Exact durable dependency graph operation ID.
           type: string
-      requestBody:
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/TrackerDependencyGraphRecoveryRequest'
-        required: true
       responses:
-        "200":
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/TrackerDependencyGraphOperation'
-          description: OK
-        "400":
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/APIError'
-          description: Bad Request
         "403":
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/APIError'
           description: Forbidden
-        "404":
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/APIError'
-          description: Not Found
-        "409":
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/APIError'
-          description: Conflict
-        "500":
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/APIError'
-          description: Internal Server Error
-        "501":
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/APIError'
-          description: Not Implemented
-        "503":
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/APIError'
-          description: Service Unavailable
-      summary: Explicitly cancel a no-write operation or quarantine partial dependency
-        graph publication
+      summary: 'Retired: always refuses. The owner uses POST /api/v1/owner/projects/{id}/dependency-graph/operations/{operationID}/recover
+        through the operator gateway'
       tags:
       - projects
   /api/v1/projects/{id}/dependency-graph/operations/by-key/{idempotencyKey}:
@@ -5816,50 +6085,14 @@ paths:
           minimum: 1
           type: integer
       responses:
-        "200":
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/DomainTrackerDependencyRootRemoveResult'
-          description: OK
-        "400":
+        "403":
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/APIError'
-          description: Bad Request
-        "404":
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/APIError'
-          description: Not Found
-        "409":
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/APIError'
-          description: Conflict
-        "500":
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/APIError'
-          description: Internal Server Error
-        "501":
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/APIError'
-          description: Not Implemented
-        "503":
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/APIError'
-          description: Service Unavailable
-      summary: Remove a configured dependency root and clear its approved manifest
-        hash without dispatching or stopping member sessions
+          description: Forbidden
+      summary: 'Retired: always refuses. The owner uses DELETE /api/v1/owner/projects/{id}/dependency-graph/roots/{root}
+        through the operator gateway'
       tags:
       - projects
   /api/v1/projects/{id}/dependency-graph/roots/{root}/register:
@@ -5881,58 +6114,15 @@ paths:
           description: Positive GitHub issue number for the dependency root.
           minimum: 1
           type: integer
-      requestBody:
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/TrackerDependencyRootRegisterRequest'
-        required: true
       responses:
-        "200":
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/TrackerDependencyRootRegisterResult'
-          description: OK
-        "400":
+        "403":
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/APIError'
-          description: Bad Request
-        "404":
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/APIError'
-          description: Not Found
-        "409":
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/APIError'
-          description: Conflict
-        "500":
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/APIError'
-          description: Internal Server Error
-        "501":
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/APIError'
-          description: Not Implemented
-        "503":
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/APIError'
-          description: Service Unavailable
-      summary: Validate a root issue's ao-dag manifest from GitHub and atomically
-        register or update its approved revision (AO configuration only; GitHub is
-        never written)
+          description: Forbidden
+      summary: 'Retired: always refuses. The owner uses POST /api/v1/owner/projects/{id}/dependency-graph/roots/{root}/register
+        through the operator gateway'
       tags:
       - projects
   /api/v1/projects/{id}/order-book:

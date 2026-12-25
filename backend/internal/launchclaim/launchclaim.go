@@ -29,6 +29,8 @@
 //
 // The claim ships unwired and behind a closed admission gate: no daemon path
 // commits a claim until a caller opts in and the gate is opened.
+//
+//ao:lifecycle dormant
 package launchclaim
 
 import (

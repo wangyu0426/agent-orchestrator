@@ -859,7 +859,7 @@ func remoteHost(remote string) string {
 
 // UpdateSettings atomically updates the project's stored display name and
 // config. Both values are validated before a single database update, and
-// existing dependency roots are preserved when the submitted config omits them.
+// registered dependency roots are always preserved.
 func (m *Service) UpdateSettings(ctx context.Context, id domain.ProjectID, in UpdateSettingsInput) (Project, error) {
 	if err := validateProjectID(id); err != nil {
 		return Project{}, err
@@ -905,8 +905,8 @@ func (m *Service) UpdateSettings(ctx context.Context, id domain.ProjectID, in Up
 	return m.projectFromRow(ctx, row), nil
 }
 
-// SetConfig replaces the project's stored config. Existing dependency roots
-// are preserved when omitted; the typed config is validated here so bad values
+// SetConfig replaces the project's stored config. Registered dependency roots
+// are always preserved; the typed config is validated here so bad values
 // are rejected when set rather than surfacing at spawn.
 func (m *Service) SetConfig(ctx context.Context, id domain.ProjectID, in SetConfigInput) (Project, error) {
 	if err := validateProjectID(id); err != nil {
@@ -970,14 +970,14 @@ func pinApprovedManifestHashes(current, requested domain.ProjectConfig) domain.P
 	return requested
 }
 
-// preserveProjectDependencyRoots keeps roots registered by graph publication
-// when a stale settings form omits them. Existing roots are server-owned and
-// add-only in settings updates; an explicit empty slice is the deliberate
-// request to clear all roots.
+// preserveProjectDependencyRoots keeps every registered root through generic
+// project writes, whether the request omits roots, lists only some, or sends an
+// empty list. Existing roots are server-owned and add-only here; removing one is
+// an owner operation (ao project dependency-graph remove-root).
 func preserveProjectDependencyRoots(current, requested domain.ProjectConfig) domain.ProjectConfig {
 	currentRoots := current.TrackerIntake.DependencyRoots
 	requestedRoots := requested.TrackerIntake.DependencyRoots
-	if len(currentRoots) == 0 || requestedRoots != nil && len(requestedRoots) == 0 {
+	if len(currentRoots) == 0 {
 		return requested
 	}
 

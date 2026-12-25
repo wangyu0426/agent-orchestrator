@@ -5,6 +5,8 @@
 // package only fixes identity, payload digest and the sentinel errors.
 //
 // The outbox ships unwired: no daemon path appends to or claims from it yet.
+//
+//ao:lifecycle dormant
 package cmdoutbox
 
 import (

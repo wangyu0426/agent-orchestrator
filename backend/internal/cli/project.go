@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/url"
 	"os"
 	"slices"
@@ -557,7 +558,7 @@ func newProjectDependencyGraphApplyCommand(ctx *commandContext) *cobra.Command {
 		Use:   "apply <id>",
 		Short: "Apply an explicitly approved dependency DAG and resume the same operation safely",
 		Long: "Apply a previewed plan only with the owner's explicit approval. AO creates the child issues unassigned and returns a manifestBlock; AO never writes a root issue body. " +
-			"Add that exact block to the root issue body, then rerun apply with the same idempotency key to verify it and register the root. See the using-ao skill, commands/dependency-dag.md.",
+			"Add that exact block to the root issue body, then rerun apply with the same idempotency key to verify it and register the root. Owner-only: set AO_OPERATOR_TOKEN in a trusted shell; the write goes through the operator gateway. See the using-ao skill, commands/dependency-dag.md.",
 		Args: func(cmd *cobra.Command, args []string) error {
 			if err := cobra.ExactArgs(1)(cmd, args); err != nil {
 				return usageError{err}
@@ -583,7 +584,7 @@ func newProjectDependencyGraphApplyCommand(ctx *commandContext) *cobra.Command {
 			}{plan, id, strings.TrimSpace(opts.approvedIdentity), strings.TrimSpace(opts.approvedPlanHash), strings.TrimSpace(opts.approvalToken), strings.TrimSpace(opts.idempotencyKey)}
 			var response dependencyGraphApplyResult
 			path := "projects/" + url.PathEscape(id) + "/dependency-graph/apply"
-			if err := ctx.postJSON(cmd.Context(), path, body, &response); err != nil {
+			if err := ctx.ownerGatewayJSON(cmd.Context(), http.MethodPost, path, body, &response); err != nil {
 				return err
 			}
 			if opts.json {
@@ -635,7 +636,7 @@ func newProjectDependencyGraphApproveManifestCommand(ctx *commandContext) *cobra
 		Long: "The root issue body can be edited by anyone with write access, so a valid manifest schedules nothing until its revision (hash) is the owner-approved one. " +
 			"Without --manifest-hash this reads the root's current manifest and prints its hash, the currently approved hash and a short-lived approval token (read-only). " +
 			"With --manifest-hash, --previous-hash (empty for the first approval), --approved-identity and --approval-token it records the approval in AO configuration; " +
-			"it fails if the root body or the approved revision changed since the preview. AO never writes the root issue. Only run it with the owner's explicit approval. " +
+			"it fails if the root body or the approved revision changed since the preview. AO never writes the root issue. Approving is owner-only: set AO_OPERATOR_TOKEN in a trusted shell; the write goes through the operator gateway. The preview needs no token. " +
 			"See the using-ao skill, commands/dependency-dag.md.",
 		Args: func(cmd *cobra.Command, args []string) error {
 			if err := cobra.ExactArgs(1)(cmd, args); err != nil {
@@ -659,8 +660,12 @@ func newProjectDependencyGraphApproveManifestCommand(ctx *commandContext) *cobra
 				ApprovalToken    string `json:"approvalToken,omitempty"`
 			}{opts.root, strings.TrimSpace(opts.manifestHash), strings.TrimSpace(opts.previousHash), strings.TrimSpace(opts.approvedIdentity), strings.TrimSpace(opts.approvalToken)}
 			path := "projects/" + url.PathEscape(id) + "/dependency-graph/manifest-approval"
+			// The preview is read-only and stays on the daemon. Approving is an owner write.
+			send := func(out any) error {
+				return ctx.ownerGatewayJSON(cmd.Context(), http.MethodPost, path, body, out)
+			}
 			if body.ManifestHash == "" {
-				path += "/preview"
+				send = func(out any) error { return ctx.postJSON(cmd.Context(), path+"/preview", body, out) }
 			}
 			var response struct {
 				ProjectID     string `json:"projectId"`
@@ -676,7 +681,7 @@ func newProjectDependencyGraphApproveManifestCommand(ctx *commandContext) *cobra
 				ApprovalToken string `json:"approvalToken"`
 				ExpiresAt     string `json:"expiresAt"`
 			}
-			if err := ctx.postJSON(cmd.Context(), path, body, &response); err != nil {
+			if err := send(&response); err != nil {
 				return err
 			}
 			if opts.json {
@@ -712,7 +717,7 @@ func newProjectDependencyGraphRemoveRootCommand(ctx *commandContext) *cobra.Comm
 		Use:   "remove-root <id>",
 		Short: "Remove a configured dependency root and clear its approval record",
 		Long: "Removes one configured dependency root and its approvedManifestHash from AO project configuration and triggers a non-blocking resolver rescan. " +
-			"It never dispatches or releases issues, never writes to GitHub, and leaves any in-flight member sessions running untouched.",
+			"It never dispatches or releases issues, never writes to GitHub, and leaves any in-flight member sessions running untouched. Owner-only: set AO_OPERATOR_TOKEN in a trusted shell; the write goes through the operator gateway.",
 		Args: func(cmd *cobra.Command, args []string) error {
 			if err := cobra.ExactArgs(1)(cmd, args); err != nil {
 				return usageError{err}
@@ -733,7 +738,7 @@ func newProjectDependencyGraphRemoveRootCommand(ctx *commandContext) *cobra.Comm
 				RemainingRoots               int     `json:"remainingRoots"`
 				RescanTriggered              bool    `json:"rescanTriggered"`
 			}
-			if err := ctx.deleteJSON(cmd.Context(), path, &response); err != nil {
+			if err := ctx.ownerGatewayJSON(cmd.Context(), http.MethodDelete, path, nil, &response); err != nil {
 				return err
 			}
 			if opts.json {
@@ -804,6 +809,7 @@ func newProjectDependencyGraphRecoverCommand(ctx *commandContext) *cobra.Command
 	cmd := &cobra.Command{
 		Use:   "recover <id>",
 		Short: "Cancel a confirmed no-write operation or quarantine its affected issues",
+		Long:  "End a stranded dependency graph operation without retrying provider writes. Owner-only: set AO_OPERATOR_TOKEN in a trusted shell; the write goes through the operator gateway.",
 		Args: func(cmd *cobra.Command, args []string) error {
 			if err := cobra.ExactArgs(1)(cmd, args); err != nil {
 				return usageError{err}
@@ -831,7 +837,7 @@ func newProjectDependencyGraphRecoverCommand(ctx *commandContext) *cobra.Command
 			}{action, opts.confirmNoWrites, strings.TrimSpace(opts.planHash), strings.TrimSpace(opts.idempotencyKey), strings.TrimSpace(opts.reason)}
 			path := "projects/" + url.PathEscape(id) + "/dependency-graph/operations/" + url.PathEscape(strings.TrimSpace(opts.operationID)) + "/recover"
 			var response json.RawMessage
-			if err := ctx.postJSON(cmd.Context(), path, body, &response); err != nil {
+			if err := ctx.ownerGatewayJSON(cmd.Context(), http.MethodPost, path, body, &response); err != nil {
 				return err
 			}
 			return writeDependencyGraphOperationRecord(cmd, response, opts.json)

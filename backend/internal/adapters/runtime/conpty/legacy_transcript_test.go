@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/aoagents/agent-orchestrator/backend/internal/compatwire"
+	"github.com/aoagents/agent-orchestrator/backend/internal/lab/compatwire"
 )
 
 // TestLegacyFrameTranscript pins one frame of every existing type. Hosts

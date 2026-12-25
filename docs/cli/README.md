@@ -86,9 +86,11 @@ See the [command reference](../../backend/internal/skillassets/using-ao/commands
 | `ao project get <id>`               | `GET /api/v1/projects/{id}`                    |
 | `ao project dependency-graph <id>`  | `GET /api/v1/projects/{id}/dependency-graph`   |
 | `ao project dependency-graph preview <id>` | `POST /api/v1/projects/{id}/dependency-graph/preview` (read-only plan validation) |
-| `ao project dependency-graph apply <id>` | `POST /api/v1/projects/{id}/dependency-graph/apply` (explicit approved plan, resumable by idempotency key) |
+| `ao project dependency-graph apply <id>` | Operator gateway `POST /api/v1/projects/{id}/dependency-graph/apply` (owner-only; explicit approved plan, resumable by idempotency key) |
+| `ao project dependency-graph approve-manifest <id>` | `POST /api/v1/projects/{id}/dependency-graph/manifest-approval/preview` (read-only); with approval arguments, operator gateway `POST /api/v1/projects/{id}/dependency-graph/manifest-approval` (owner-only) |
+| `ao project dependency-graph remove-root <id>` | Operator gateway `DELETE /api/v1/projects/{id}/dependency-graph/roots/{root}` (owner-only) |
 | `ao project dependency-graph operation <id>` | `GET /api/v1/projects/{id}/dependency-graph/operations/{operationID}` or `GET /api/v1/projects/{id}/dependency-graph/operations/by-key/{idempotencyKey}` (inspect a durable operation by exact ID or preview key) |
-| `ao project dependency-graph recover <id>` | `POST /api/v1/projects/{id}/dependency-graph/operations/{operationID}/recover` (explicit no-write cancellation or quarantine) |
+| `ao project dependency-graph recover <id>` | Operator gateway `POST /api/v1/projects/{id}/dependency-graph/operations/{operationID}/recover` (owner-only; explicit no-write cancellation or quarantine) |
 | `ao project set-config <id>`        | `PUT /api/v1/projects/{id}/config`             |
 | `ao review budget <session-id>`     | `PUT /api/v1/sessions/{sessionId}/reviews/round-budget` (audited per-PR owner limit) |
 | `ao project rm <id>`                | `DELETE /api/v1/projects/{id}`                 |
@@ -122,7 +124,8 @@ issues and edges while fencing affected issue IDs and unresolved create markers.
 See
 [the dependency graph API contract](../dependency-graph-api.md#declarative-preview-and-publication)
 for request examples, recovery states, operator cancellation, and the narrow
-gateway contract.
+gateway contract. The owner-only commands need `AO_OPERATOR_TOKEN`; see
+[Owner writes](../dependency-graph-api.md#owner-writes).
 | `ao session rename <id> <name>`     | `PATCH /api/v1/sessions/{id}`                  |
 | `ao session cleanup`                | `POST /api/v1/sessions/cleanup`                |
 | `ao session archive-merged`          | `POST /api/v1/sessions/archive-merged/preview`, then `POST /api/v1/sessions/archive-merged/apply` with `--apply` |

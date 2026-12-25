@@ -1,3 +1,5 @@
+//ao:lifecycle dormant
+
 package store
 
 import (
