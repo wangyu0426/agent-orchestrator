@@ -9,6 +9,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 )
 
 var errorsNewMalformedStat = errors.New("malformed process stat record")
@@ -21,6 +22,31 @@ func currentBootID() (string, error) {
 		return "", err
 	}
 	return strings.TrimSpace(string(data)), nil
+}
+
+// BootTime reports when the current host boot began, to the second. The kernel
+// derives it from the wall clock, so stepping the clock moves it too.
+func BootTime() (time.Time, error) {
+	data, err := os.ReadFile("/proc/stat")
+	if err != nil {
+		return time.Time{}, err
+	}
+	return parseBootTime(data)
+}
+
+func parseBootTime(stat []byte) (time.Time, error) {
+	for line := range strings.Lines(string(stat)) {
+		fields := strings.Fields(line)
+		if len(fields) != 2 || fields[0] != "btime" {
+			continue
+		}
+		seconds, err := strconv.ParseInt(fields[1], 10, 64)
+		if err != nil || seconds <= 0 {
+			return time.Time{}, fmt.Errorf("parse host boot time %q", fields[1])
+		}
+		return time.Unix(seconds, 0), nil
+	}
+	return time.Time{}, errors.New("host boot time is missing from /proc/stat")
 }
 
 func processStartTime(pid int) (string, error) {

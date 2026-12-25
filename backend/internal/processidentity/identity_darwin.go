@@ -5,11 +5,24 @@ package processidentity
 import (
 	"errors"
 	"fmt"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
 
 func currentBootID() (string, error) { return unix.Sysctl("kern.bootsessionuuid") }
+
+// BootTime reports when the current host boot began.
+func BootTime() (time.Time, error) {
+	boot, err := unix.SysctlTimeval("kern.boottime")
+	if err != nil {
+		return time.Time{}, err
+	}
+	if boot.Sec <= 0 {
+		return time.Time{}, errors.New("kernel reports no boot time")
+	}
+	return time.Unix(boot.Unix()), nil
+}
 
 func processStartTime(pid int) (string, error) {
 	info, err := unix.SysctlKinfoProc("kern.proc.pid", pid)

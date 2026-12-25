@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -28,6 +29,17 @@ func currentBootID() (string, error) {
 		return "", errors.New("windows boot identifier is empty")
 	}
 	return hex.EncodeToString(bootID[:]), nil
+}
+
+// BootTime reports when the current host boot began, from the wall clock and
+// the tick count. A Fast Startup shutdown keeps the tick count, which only makes
+// the boot look older.
+func BootTime() (time.Time, error) {
+	uptime := windows.DurationSinceBoot()
+	if uptime <= 0 {
+		return time.Time{}, errors.New("windows reports no uptime")
+	}
+	return time.Now().Add(-uptime), nil
 }
 
 func processStartTime(pid int) (string, error) {
