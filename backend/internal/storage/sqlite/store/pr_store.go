@@ -21,11 +21,10 @@ import (
 // "nothing known yet" value (matching the CHECK constraints), and ints widen to
 // int64.
 
-// Compile-time proof that *Store satisfies both ports it is wired into, so a
+// Compile-time proof that *Store satisfies the ports it is wired into, so a
 // drift between either interface and this implementation fails here at the point
 // of definition rather than later at the call sites in lifecycle_wiring / tests.
 var (
-	_ ports.PRWriter  = (*Store)(nil)
 	_ ports.SCMWriter = (*Store)(nil)
 	_ ports.PRClaimer = (*Store)(nil)
 )

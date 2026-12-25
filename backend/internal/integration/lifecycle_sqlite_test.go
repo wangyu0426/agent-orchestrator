@@ -22,7 +22,6 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/lifecycle"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 	agentsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/agent"
-	prsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/pr"
 	sessionsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/session"
 	sessionmanager "github.com/aoagents/agent-orchestrator/backend/internal/session_manager"
 	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite"
@@ -195,7 +194,6 @@ type stack struct {
 	sm    *sessionsvc.Service
 	mgr   *sessionmanager.Manager
 	lcm   *lifecycle.Manager
-	prm   *prsvc.Manager
 	rt    *stubRuntime
 	ws    *stubWorkspace
 	msg   *captureMessenger
@@ -222,14 +220,36 @@ func newStack(t *testing.T) *stack {
 	}
 	msg := &captureMessenger{}
 	lcm := lifecycle.New(store, msg)
-	prm := prsvc.New(prsvc.Deps{Writer: store, Lifecycle: lcm})
 	rt := &stubRuntime{}
 	ws := &stubWorkspace{}
 	mgr := sessionmanager.New(sessionmanager.Deps{Runtime: rt, Agents: stubAgents{}, Workspace: ws, Store: store, Messenger: msg, Lifecycle: lcm, LookPath: func(string) (string, error) { return "/usr/bin/true", nil }})
 	mgr.SetTerminalInputGate(integrationTerminalInputGate{})
 	lcm.SetCompletionTerminator(mgr)
 	sm := sessionsvc.New(mgr, store)
-	return &stack{store: store, sm: sm, mgr: mgr, lcm: lcm, prm: prm, rt: rt, ws: ws, msg: msg}
+	return &stack{store: store, sm: sm, mgr: mgr, lcm: lcm, rt: rt, ws: ws, msg: msg}
+}
+
+// observePR follows the SCM observer's order: persist the facts, then let
+// lifecycle react to the same observation.
+func (s *stack) observePR(ctx context.Context, t *testing.T, id domain.SessionID, obs ports.SCMObservation) {
+	t.Helper()
+	obs.Fetched = true
+	now := time.Now().UTC()
+	pr := domain.PullRequest{
+		URL: obs.PR.URL, SessionID: id, Number: obs.PR.Number, Merged: obs.PR.Merged,
+		CI: domain.CIState(obs.CI.Summary), Review: domain.ReviewDecision(obs.Review.Decision),
+		UpdatedAt: now, ObservedAt: now,
+	}
+	checks := make([]domain.PullRequestCheck, 0, len(obs.CI.FailedChecks))
+	for _, c := range obs.CI.FailedChecks {
+		checks = append(checks, domain.PullRequestCheck{Name: c.Name, CommitHash: obs.CI.HeadSHA, Status: domain.PRCheckStatus(c.Status), LogTail: c.LogTail, CreatedAt: now})
+	}
+	if err := s.store.WriteSCMObservation(ctx, pr, checks, nil, nil, nil, ports.ReviewWritePreserve); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.lcm.ApplySCMObservation(ctx, id, obs); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestDelegateEndpointDoesNotDependOnCodexDeviceReconciliation(t *testing.T) {
@@ -340,9 +360,7 @@ func TestMergedPRUsesDefaultPolicyAndHonorsSessionOptOut(t *testing.T) {
 		t.Fatal("new worker did not inherit the enabled archive-on-merge default")
 	}
 
-	if err := st.prm.ApplyObservation(ctx, sess.ID, ports.PRObservation{Fetched: true, URL: "pr1", Number: 1, Merged: true}); err != nil {
-		t.Fatal(err)
-	}
+	st.observePR(ctx, t, sess.ID, ports.SCMObservation{PR: ports.SCMPRObservation{URL: "pr1", Number: 1, Merged: true}})
 	if st.rt.destroyed != 1 || st.ws.destroyed != 1 {
 		t.Fatalf("default archive did not release worker resources: runtime=%d workspace=%d, want 1/1", st.rt.destroyed, st.ws.destroyed)
 	}
@@ -359,9 +377,7 @@ func TestMergedPRUsesDefaultPolicyAndHonorsSessionOptOut(t *testing.T) {
 	if sess2.TerminateOnPRMerge {
 		t.Fatal("explicit false session override did not opt out")
 	}
-	if err := st.prm.ApplyObservation(ctx, sess2.ID, ports.PRObservation{Fetched: true, URL: "pr2", Number: 2, Merged: true}); err != nil {
-		t.Fatal(err)
-	}
+	st.observePR(ctx, t, sess2.ID, ports.SCMObservation{PR: ports.SCMPRObservation{URL: "pr2", Number: 2, Merged: true}})
 	if st.rt.destroyed != 1 || st.ws.destroyed != 1 {
 		t.Fatalf("explicit false session override released resources: runtime=%d workspace=%d, want unchanged 1/1", st.rt.destroyed, st.ws.destroyed)
 	}
@@ -385,9 +401,10 @@ func TestSpawnPRKillRoundTrip(t *testing.T) {
 	if !ok || rec.Metadata.RuntimeHandleID != "mer-1" || rec.IsTerminated {
 		t.Fatalf("post-spawn row wrong: %+v", rec)
 	}
-	if err := st.prm.ApplyObservation(ctx, sess.ID, ports.PRObservation{Fetched: true, URL: "pr1", Number: 1, CI: domain.CIFailing, Checks: []ports.PRCheckObservation{{Name: "build", CommitHash: "c1", Status: domain.PRCheckFailed, LogTail: "boom"}}}); err != nil {
-		t.Fatal(err)
-	}
+	st.observePR(ctx, t, sess.ID, ports.SCMObservation{
+		PR: ports.SCMPRObservation{URL: "pr1", Number: 1},
+		CI: ports.SCMCIObservation{Summary: string(domain.CIFailing), HeadSHA: "c1", FailedChecks: []ports.SCMCheckObservation{{Name: "build", Status: string(domain.PRCheckFailed), LogTail: "boom"}}},
+	})
 	got, err := st.sm.Get(ctx, sess.ID)
 	if err != nil {
 		t.Fatal(err)
@@ -541,9 +558,10 @@ func TestCDCPollerReceivesSessionAndPREvents(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := st.prm.ApplyObservation(ctx, sess.ID, ports.PRObservation{Fetched: true, URL: "pr1", Number: 1, Review: domain.ReviewApproved}); err != nil {
-		t.Fatal(err)
-	}
+	st.observePR(ctx, t, sess.ID, ports.SCMObservation{
+		PR:     ports.SCMPRObservation{URL: "pr1", Number: 1},
+		Review: ports.SCMReviewObservation{Decision: string(domain.ReviewApproved)},
+	})
 	if err := poller.Poll(ctx); err != nil {
 		t.Fatal(err)
 	}

@@ -19,7 +19,7 @@ type PRObserver interface {
 // PRObservation is what the SCM poller reports for one PR. Fetched is the
 // failed-fetch guard: when false the rest is meaningless and lifecycle must not
 // read it as "PR closed". Checks/Comments are observation DTOs, not persistence
-// rows; the PR Manager owns mapping them into stored domain.PullRequest rows.
+// rows.
 type PRObservation struct {
 	Fetched      bool
 	URL          string

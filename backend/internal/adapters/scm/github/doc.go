@@ -112,7 +112,7 @@
 //
 // All other transport failures (decode errors, network failures, GraphQL
 // "errors" array) bubble up as wrapped errors with Fetched=false on the
-// observation, so the PR Manager keeps the prior row rather than
+// observation, so the prior row is kept rather than
 // fabricating a closed/merged transition from a failed observation.
 //
 // # Caching
