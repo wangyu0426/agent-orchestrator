@@ -52,6 +52,9 @@ func loadRoleQuotas() (workerquota.RolePolicies, error) {
 	if !policies.AnyEnabled() {
 		return policies, nil
 	}
+	if err := loadLastResort(policies.Worker); err != nil {
+		return workerquota.RolePolicies{}, err
+	}
 	if base := os.Getenv("AO_QUOTUM_URL"); base != "" {
 		var bindings map[domain.AgentHarness]workerquota.Binding
 		if err := workerQuotaJSON("AO_QUOTUM_BINDINGS", &bindings); err != nil {
@@ -170,4 +173,29 @@ func readQuotumSession(path string) (string, error) {
 		return "", fmt.Errorf("invalid AO_QUOTUM_SESSION_FILE contents")
 	}
 	return strings.TrimSpace(string(raw)), nil
+}
+
+// loadLastResort reads the opt-in AO_WORKER_QUOTA_LAST_RESORT JSON:
+// {"routes":[{"harness":"opencode","model":"...-free"}],"projects":["id"]}.
+// Unset leaves default routing untouched; it requires worker quota failover.
+func loadLastResort(worker *workerquota.Policy) error {
+	if strings.TrimSpace(os.Getenv("AO_WORKER_QUOTA_LAST_RESORT")) == "" {
+		return nil
+	}
+	if worker == nil {
+		return fmt.Errorf("AO_WORKER_QUOTA_LAST_RESORT requires AO_WORKER_QUOTA_FAILOVER")
+	}
+	var raw struct {
+		Routes   []workerquota.Target `json:"routes"`
+		Projects []string             `json:"projects"`
+	}
+	if err := workerQuotaJSON("AO_WORKER_QUOTA_LAST_RESORT", &raw); err != nil {
+		return err
+	}
+	lr, err := workerquota.NewLastResort(raw.Routes, raw.Projects)
+	if err != nil {
+		return fmt.Errorf("AO_WORKER_QUOTA_LAST_RESORT: %w", err)
+	}
+	worker.LastResort = lr
+	return nil
 }

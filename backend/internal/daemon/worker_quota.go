@@ -83,6 +83,10 @@ func (s workerQuotaSweep) reconcile(ctx context.Context, worker workerquota.Sess
 		return nil
 	}
 	failure.Target = current
+	if s.policy.LastResort != nil && workerquota.ValidateFreeRoute(current) == nil {
+		// A rate-limited free route cools down; it is never retried in a loop.
+		s.policy.LastResort.Cooldowns.Block(current, failure.ResetAt, time.Now())
+	}
 	if p, ok := domain.AgentAccountProviderFor(rec.Harness); ok && s.accounts != nil {
 		account, err := s.accounts.SessionAccountID(ctx, rec.ID, rec.Harness)
 		if err == nil && account == domain.DeviceAgentAccountID(p) {

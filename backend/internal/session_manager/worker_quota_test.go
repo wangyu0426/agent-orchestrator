@@ -371,3 +371,83 @@ func TestWorkerQuotaExplicitModeOverrideAndReadinessIsolation(t *testing.T) {
 		t.Fatalf("incompatible routes error = %v, want ErrNoReadyRoute", err)
 	}
 }
+
+func TestWorkerQuotaLastResortOnlyWhenAgyAndCodexConfirmedExhausted(t *testing.T) {
+	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+	codex := workerquota.Target{Harness: domain.HarnessCodex, Model: "codex-model"}
+	agy := workerquota.Target{Harness: domain.HarnessAgy, Model: "agy-model", Mode: domain.SessionModeTUI}
+	free := workerquota.Target{Harness: domain.HarnessOpenCode, Model: "opencode/test-flash-free"}
+	window := func(exhausted bool) []workerquota.Window {
+		return []workerquota.Window{{ObservedAt: now.Add(-time.Minute), ValidUntil: now.Add(time.Hour), ResetAt: now.Add(time.Hour), Exhausted: exhausted}}
+	}
+	lr, err := workerquota.NewLastResort([]workerquota.Target{free}, []string{"project"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := staticQuotaWindows{codex: window(true), agy: window(true)}
+	manager := &Manager{
+		clock: func() time.Time { return now }, logger: slog.New(slog.DiscardHandler),
+		agents: fakeAgents{}, agentReadiness: quotaTestReadiness{},
+		workerQuota: &workerquota.Policy{Role: workerquota.RoleWorker, Fallbacks: []workerquota.Target{agy}, Source: source, LastResort: lr},
+	}
+	project := func() domain.ProjectRecord {
+		return domain.ProjectRecord{ID: "project", Config: domain.ProjectConfig{Worker: domain.RoleOverride{
+			Harness: codex.Harness, AgentConfig: domain.AgentConfig{Model: codex.Model},
+		}}}
+	}
+	spawn := func() ports.SpawnConfig {
+		return ports.SpawnConfig{ProjectID: "project", Kind: domain.KindWorker, CreatedBy: domain.SessionCreatedByAutomation}
+	}
+
+	// Both exhausted: free route selected.
+	cfg, p := spawn(), project()
+	if _, err := manager.selectWorkerQuotaTarget(t.Context(), &cfg, &p); err != nil ||
+		cfg.Harness != free.Harness || cfg.AgentConfig.Model != free.Model {
+		t.Fatalf("both exhausted: cfg=%+v err=%v, want free route", cfg, err)
+	}
+
+	// Cooldown on the only free route defers normally.
+	lr.Cooldowns.Block(free, now.Add(time.Hour), now)
+	cfg, p = spawn(), project()
+	_, err = manager.selectWorkerQuotaTarget(t.Context(), &cfg, &p)
+	var deferred *workerquota.DeferredError
+	if !errors.As(err, &deferred) || cfg.Harness != "" {
+		t.Fatalf("cooled-down free route: cfg=%+v err=%v, want deferral", cfg, err)
+	}
+	lr.Cooldowns = workerquota.NewRouteCooldowns()
+
+	// Unopted project defers.
+	cfg, p = spawn(), project()
+	cfg.ProjectID, p.ID = "other", "other"
+	if _, err := manager.selectWorkerQuotaTarget(t.Context(), &cfg, &p); !errors.As(err, &deferred) || cfg.Harness == free.Harness {
+		t.Fatalf("unopted project: cfg=%+v err=%v", cfg, err)
+	}
+
+	// Either pool recovering, or unknown evidence, never selects the free route.
+	for name, w := range map[string][]workerquota.Window{
+		"agy recovered": window(false),
+		"agy unknown":   nil,
+	} {
+		source[agy] = w
+		cfg, p = spawn(), project()
+		_, err := manager.selectWorkerQuotaTarget(t.Context(), &cfg, &p)
+		if cfg.Harness == free.Harness {
+			t.Fatalf("%s: free route selected, err=%v", name, err)
+		}
+	}
+	source[agy] = window(true)
+	source[codex] = window(false)
+	cfg, p = spawn(), project()
+	_, _ = manager.selectWorkerQuotaTarget(t.Context(), &cfg, &p)
+	if cfg.Harness == free.Harness {
+		t.Fatal("codex recovered: free route selected")
+	}
+
+	// Without LastResort configured, default routing defers as before.
+	source[codex] = window(true)
+	manager.workerQuota.LastResort = nil
+	cfg, p = spawn(), project()
+	if _, err := manager.selectWorkerQuotaTarget(t.Context(), &cfg, &p); !errors.As(err, &deferred) {
+		t.Fatalf("default routing: err=%v, want deferral", err)
+	}
+}

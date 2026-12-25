@@ -230,6 +230,8 @@ type Policy struct {
 	Source               Source
 	ComputerLogin        func(context.Context, domain.AgentHarness) bool
 	DiscoverDefaultModel func(context.Context, domain.ProjectRecord, domain.AgentHarness) string
+	// LastResort is the optional, opt-in emergency pool. Worker role only.
+	LastResort *LastResort
 }
 
 // Targets preserves the first occurrence of each launch choice.

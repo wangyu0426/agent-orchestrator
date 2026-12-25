@@ -172,6 +172,7 @@ func (m *Manager) selectWorkerQuota(ctx context.Context, cfg *ports.SpawnConfig,
 	var unready bool
 	var firstPauseErr error
 	var firstSandboxErr error
+	exhaustedRoutes := make(map[workerquota.Target]bool, len(targets))
 	compatibleTargets := make([]workerquota.Target, 0, len(targets))
 	decisionWindows := make(map[workerquota.Target][]workerquota.Window, len(targets))
 	now := m.clock()
@@ -194,6 +195,7 @@ func (m *Manager) selectWorkerQuota(ctx context.Context, cfg *ports.SpawnConfig,
 		}
 		assessment := workerquota.Assess(routeWindows, now, cfg.RequireFreshQuota)
 		decisionWindows[route] = assessment.Windows
+		exhaustedRoutes[route] = assessment.Decision == workerquota.DecisionQuotaExhausted
 		if assessment.Decision != workerquota.DecisionAllowed {
 			blocked = true
 			reserved = reserved || assessment.Decision == workerquota.DecisionQuotaReserved
@@ -238,6 +240,13 @@ func (m *Manager) selectWorkerQuota(ctx context.Context, cfg *ports.SpawnConfig,
 	}
 	if err := ctx.Err(); err != nil {
 		return quotaSelection{}, err
+	}
+	if selected.Harness == "" && role == workerquota.RoleWorker && firstPauseErr == nil && !unready && firstSandboxErr == nil &&
+		len(compatibleTargets) == len(targets) {
+		if route, mode, ok := m.selectLastResort(ctx, policy, cfg, project, targets, exhaustedRoutes, now); ok {
+			selected, selectedMode, selectedPreflighted = route, mode, true
+			remaining = []workerquota.Target{}
+		}
 	}
 	if selected.Harness == "" {
 		if firstPauseErr != nil {
@@ -466,4 +475,46 @@ func (m *Manager) quotaTargetPermissions(ctx context.Context, target workerquota
 		}
 	}
 	return permissions
+}
+
+// selectLastResort applies the opt-in emergency pool after normal routing has
+// found nothing. It returns false unless the strict exhaustion gate holds, the
+// project is opted in, and an allowlisted free route is ready and not cooling.
+func (m *Manager) selectLastResort(ctx context.Context, policy *workerquota.Policy, cfg *ports.SpawnConfig, project *domain.ProjectRecord,
+	targets []workerquota.Target, exhausted map[workerquota.Target]bool, now time.Time) (workerquota.Target, domain.SessionMode, bool) {
+	lr := policy.LastResort
+	if lr == nil {
+		return workerquota.Target{}, "", false
+	}
+	if !lr.ProjectAllowed(string(cfg.ProjectID)) {
+		return workerquota.Target{}, "", false
+	}
+	if !lr.Eligible(targets, exhausted) {
+		m.logger.Debug("worker quota last resort gate closed", "project", cfg.ProjectID)
+		return workerquota.Target{}, "", false
+	}
+	admitter := autoSpawnAdmitterFrom(ctx)
+	for _, route := range lr.Routes {
+		if workerquota.ValidateFreeRoute(route) != nil || lr.Cooldowns.Blocked(route, now) {
+			continue
+		}
+		if !m.quotaTargetReady(ctx, route, project.Config, *cfg).ready {
+			continue
+		}
+		mode, _, err := m.resolveQuotaRouteMode(ctx, route, project.Config, *cfg)
+		if err != nil {
+			continue
+		}
+		if admitter != nil {
+			if ok, _ := admitter.TryAdmit(route.Harness, route.Model, route.Effort, mode); !ok {
+				continue
+			}
+		}
+		m.logger.Warn("worker quota last resort selected free route",
+			"project", cfg.ProjectID, "harness", route.Harness, "model", route.Model,
+			"reason", "agy and codex pools confirmed quota-exhausted")
+		return route, mode, true
+	}
+	m.logger.Info("worker quota last resort has no available free route", "project", cfg.ProjectID)
+	return workerquota.Target{}, "", false
 }
