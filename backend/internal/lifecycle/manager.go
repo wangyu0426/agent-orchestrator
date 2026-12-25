@@ -2066,17 +2066,13 @@ func mergeMetadata(base, in domain.SessionMetadata) domain.SessionMetadata {
 	set(&base.AgentSessionID, in.AgentSessionID)
 	set(&base.AgentSessionIDLaunchID, in.AgentSessionIDLaunchID)
 	set(&base.Prompt, in.Prompt)
-	set(&base.LatestUserPrompt, in.LatestUserPrompt)
-	if !in.LatestUserPromptAt.IsZero() {
-		base.LatestUserPromptAt = in.LatestUserPromptAt
-	}
-	if !in.LatestAssistantUpdateAt.IsZero() {
-		base.LatestAssistantUpdateAt = in.LatestAssistantUpdateAt
+	base.SeedLatestUserPrompt(in.LatestUserPrompt, in.LatestUserPromptAt)
+	if base.LatestAssistantUpdate == "" && base.LatestAssistantUpdateAt.IsZero() {
+		base.LatestAssistantUpdate, base.LatestAssistantUpdateAt = in.LatestAssistantUpdate, in.LatestAssistantUpdateAt
 	}
 	if !in.NativeIdentityObservedAt.IsZero() {
 		base.NativeIdentityObservedAt = in.NativeIdentityObservedAt
 	}
-	set(&base.LatestAssistantUpdate, in.LatestAssistantUpdate)
 	set(&base.NativeTranscriptPath, in.NativeTranscriptPath)
 	set(&base.Model, in.Model)
 	set(&base.Effort, in.Effort)

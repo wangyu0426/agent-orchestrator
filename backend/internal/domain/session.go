@@ -418,6 +418,15 @@ type SessionMetadata struct {
 	BrowserCapabilityVerifier string `json:"-"`
 }
 
+// SeedLatestUserPrompt records the prompt a launch started with. Agent signals
+// own the latest prompt: once one has recorded it, the launch's copy, gathered
+// before the agent reported, is older and changes nothing.
+func (m *SessionMetadata) SeedLatestUserPrompt(prompt string, at time.Time) {
+	if m.LatestUserPrompt == "" && m.LatestUserPromptAt.IsZero() {
+		m.LatestUserPrompt, m.LatestUserPromptAt = prompt, at
+	}
+}
+
 // WorkerQuotaTarget is a configured harness, model, reasoning effort, optional session interface, and optional account binding.
 type WorkerQuotaTarget struct {
 	Harness AgentHarness `json:"harness"`
