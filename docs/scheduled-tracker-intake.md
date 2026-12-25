@@ -34,9 +34,11 @@ variable before launching workers. Keep the capability out of arguments, project
 environment settings, issue bodies, chat, and logs. If the capability is absent
 or invalid, mutations fail closed.
 
-The CLI rejects mutation calls from agent sessions. A worker that can read the
+The CLI and the daemon both reject mutation calls that name an agent session, even
+with a valid capability. The session header is self-declared, so its absence
+authorizes nothing. A worker that can read the
 owner’s files or inspect the owner’s processes under the same OS user can still
-obtain the capability and bypass that CLI check. Use a separate OS identity or a
+obtain the capability and bypass that check. Use a separate OS identity or a
 sandbox that protects the owner’s data and processes for untrusted workers.
 
 ## CLI commands
