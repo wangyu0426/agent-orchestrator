@@ -6,7 +6,7 @@ isolation experiment, and the evidence below does not argue for enabling it.
 
 ## What exists
 
-`backend/internal/observe/scmpoller` on top of the OBSERVE job contract
+`backend/internal/lab/observe/scmpoller` on top of the OBSERVE job contract
 (`scmjobs`):
 
 - **Transport**: one job per connection over a Unix socket (directory `0700`,

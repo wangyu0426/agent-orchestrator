@@ -51,18 +51,18 @@ func (c *ProjectsController) Register(r chi.Router) {
 	r.Post("/projects/initialize", c.initialize)
 	r.Get("/projects/{id}/dependency-graph", c.dependencyGraph)
 	r.Get("/projects/{id}/order-book", c.orderBook)
-	r.Post("/projects/{id}/dependency-graph/preview", c.previewDependencyGraph)
-	r.Post("/projects/{id}/dependency-graph/apply", c.applyDependencyGraph)
-	r.Post("/projects/{id}/dependency-graph/manifest-approval/preview", c.previewManifestApproval)
-	r.Post("/projects/{id}/dependency-graph/manifest-approval", c.approveManifest)
-	r.Post("/projects/{id}/dependency-graph/roots/{root}/register", c.registerDependencyRoot)
-	r.Delete("/projects/{id}/dependency-graph/roots/{root}", c.removeDependencyRoot)
+	r.Method(http.MethodPost, "/projects/{id}/dependency-graph/preview", agentRoute(c.previewDependencyGraph))
+	r.Method(http.MethodPost, "/projects/{id}/dependency-graph/apply", retiredRoute("POST /api/v1/owner/projects/{id}/dependency-graph/apply"))
+	r.Method(http.MethodPost, "/projects/{id}/dependency-graph/manifest-approval/preview", agentRoute(c.previewManifestApproval))
+	r.Method(http.MethodPost, "/projects/{id}/dependency-graph/manifest-approval", retiredRoute("POST /api/v1/owner/projects/{id}/dependency-graph/manifest-approval"))
+	r.Method(http.MethodPost, "/projects/{id}/dependency-graph/roots/{root}/register", retiredRoute("POST /api/v1/owner/projects/{id}/dependency-graph/roots/{root}/register"))
+	r.Method(http.MethodDelete, "/projects/{id}/dependency-graph/roots/{root}", retiredRoute("DELETE /api/v1/owner/projects/{id}/dependency-graph/roots/{root}"))
 	r.Get("/projects/{id}/review-authority/{sourceID}", c.inspectReviewAuthority)
 	r.Put("/projects/{id}/review-authority/{sourceID}", c.registerReviewAuthority)
 	r.Post("/projects/{id}/review-authority/{sourceID}/revoke", c.revokeReviewAuthority)
 	r.Get("/projects/{id}/dependency-graph/operations/by-key/{idempotencyKey}", c.dependencyGraphOperationByKey)
 	r.Get("/projects/{id}/dependency-graph/operations/{operationID}", c.dependencyGraphOperation)
-	r.Post("/projects/{id}/dependency-graph/operations/{operationID}/recover", c.recoverDependencyGraphOperation)
+	r.Method(http.MethodPost, "/projects/{id}/dependency-graph/operations/{operationID}/recover", retiredRoute("POST /api/v1/owner/projects/{id}/dependency-graph/operations/{operationID}/recover"))
 	r.Get("/projects/{id}/roadmap", c.roadmap)
 	r.Get("/projects/{id}/roadmap/issues/{number}", c.roadmapIssue)
 	r.Get("/scheduled-intakes", c.listScheduledIntakes)
@@ -97,78 +97,30 @@ func (c *ProjectsController) previewDependencyGraph(w http.ResponseWriter, r *ht
 }
 
 func (c *ProjectsController) previewManifestApproval(w http.ResponseWriter, r *http.Request) {
-	c.manifestApproval(w, r, "/api/v1/projects/{id}/dependency-graph/manifest-approval/preview", func(in domain.TrackerDependencyManifestApprovalRequest) (domain.TrackerDependencyManifestApproval, error) {
-		return c.DependencyGraphPlans.PreviewManifestApproval(r.Context(), projectID(r), in)
-	})
-}
-
-func (c *ProjectsController) approveManifest(w http.ResponseWriter, r *http.Request) {
-	c.manifestApproval(w, r, "/api/v1/projects/{id}/dependency-graph/manifest-approval", func(in domain.TrackerDependencyManifestApprovalRequest) (domain.TrackerDependencyManifestApproval, error) {
-		return c.DependencyGraphPlans.ApproveManifest(r.Context(), projectID(r), in)
-	})
-}
-
-func (c *ProjectsController) manifestApproval(w http.ResponseWriter, r *http.Request, path string, do func(domain.TrackerDependencyManifestApprovalRequest) (domain.TrackerDependencyManifestApproval, error)) {
 	if c.DependencyGraphPlans == nil {
-		apispec.NotImplemented(w, r, "POST", path)
+		apispec.NotImplemented(w, r, "POST", "/api/v1/projects/{id}/dependency-graph/manifest-approval/preview")
 		return
 	}
+	in, ok := decodeManifestApproval(w, r)
+	if !ok {
+		return
+	}
+	out, err := c.DependencyGraphPlans.PreviewManifestApproval(r.Context(), projectID(r), in)
+	if err != nil {
+		envelope.WriteError(w, r, err)
+		return
+	}
+	envelope.WriteJSON(w, http.StatusOK, out)
+}
+
+func decodeManifestApproval(w http.ResponseWriter, r *http.Request) (domain.TrackerDependencyManifestApprovalRequest, bool) {
 	r.Body = http.MaxBytesReader(w, r.Body, 8192)
 	var in domain.TrackerDependencyManifestApprovalRequest
 	if err := decodeJSONStrict(r, &in); err != nil {
 		envelope.WriteAPIError(w, r, http.StatusBadRequest, "bad_request", "INVALID_JSON", "Invalid or oversized JSON body", nil)
-		return
+		return in, false
 	}
-	out, err := do(in)
-	if err != nil {
-		envelope.WriteError(w, r, err)
-		return
-	}
-	envelope.WriteJSON(w, http.StatusOK, out)
-}
-
-func (c *ProjectsController) registerDependencyRoot(w http.ResponseWriter, r *http.Request) {
-	if c.DependencyGraphPlans == nil {
-		apispec.NotImplemented(w, r, "POST", "/api/v1/projects/{id}/dependency-graph/roots/{root}/register")
-		return
-	}
-	rootRaw := chi.URLParam(r, "root")
-	root, ok := parseDependencyRootIssueParam(rootRaw)
-	if !ok {
-		envelope.WriteAPIError(w, r, http.StatusBadRequest, "bad_request", "INVALID_ROOT_ISSUE", "Root issue number must be a positive integer without leading zeros", nil)
-		return
-	}
-	r.Body = http.MaxBytesReader(w, r.Body, 4096)
-	var in domain.TrackerDependencyRootRegisterRequest
-	if err := decodeSingleJSONStrict(r, &in); err != nil {
-		envelope.WriteAPIError(w, r, http.StatusBadRequest, "bad_request", "INVALID_JSON", "Invalid, unknown-field, or oversized JSON body", nil)
-		return
-	}
-	out, err := c.DependencyGraphPlans.RegisterRootManifest(r.Context(), projectID(r), root, in)
-	if err != nil {
-		envelope.WriteError(w, r, err)
-		return
-	}
-	envelope.WriteJSON(w, http.StatusOK, out)
-}
-
-func (c *ProjectsController) removeDependencyRoot(w http.ResponseWriter, r *http.Request) {
-	if c.DependencyGraphPlans == nil {
-		apispec.NotImplemented(w, r, "DELETE", "/api/v1/projects/{id}/dependency-graph/roots/{root}")
-		return
-	}
-	rootRaw := chi.URLParam(r, "root")
-	root, ok := parseDependencyRootIssueParam(rootRaw)
-	if !ok {
-		envelope.WriteAPIError(w, r, http.StatusBadRequest, "bad_request", "INVALID_ROOT_ISSUE", "Root issue number must be a positive integer without leading zeros", nil)
-		return
-	}
-	out, err := c.DependencyGraphPlans.RemoveRoot(r.Context(), projectID(r), root)
-	if err != nil {
-		envelope.WriteError(w, r, err)
-		return
-	}
-	envelope.WriteJSON(w, http.StatusOK, out)
+	return in, true
 }
 
 func parseDependencyRootIssueParam(raw string) (int, bool) {
@@ -260,29 +212,6 @@ func rejectDuplicateJSONValue(dec *json.Decoder) error {
 	}
 }
 
-func (c *ProjectsController) applyDependencyGraph(w http.ResponseWriter, r *http.Request) {
-	if c.DependencyGraphPlans == nil {
-		apispec.NotImplemented(w, r, "POST", "/api/v1/projects/{id}/dependency-graph/apply")
-		return
-	}
-	r.Body = http.MaxBytesReader(w, r.Body, domain.MaxTrackerDependencyPlanBytes+4096)
-	var in domain.TrackerDependencyGraphApplyRequest
-	if err := decodeJSONStrict(r, &in); err != nil {
-		envelope.WriteAPIError(w, r, http.StatusBadRequest, "bad_request", "INVALID_JSON", "Invalid or oversized JSON body", nil)
-		return
-	}
-	result, err := c.DependencyGraphPlans.Apply(r.Context(), projectID(r), in)
-	if err != nil {
-		envelope.WriteError(w, r, err)
-		return
-	}
-	status := http.StatusOK
-	if result.State == "applying" {
-		status = http.StatusAccepted
-	}
-	envelope.WriteJSON(w, status, result)
-}
-
 func (c *ProjectsController) dependencyGraphOperation(w http.ResponseWriter, r *http.Request) {
 	if c.DependencyGraphPlans == nil {
 		apispec.NotImplemented(w, r, "GET", "/api/v1/projects/{id}/dependency-graph/operations/{operationID}")
@@ -302,25 +231,6 @@ func (c *ProjectsController) dependencyGraphOperationByKey(w http.ResponseWriter
 		return
 	}
 	operation, err := c.DependencyGraphPlans.GetOperationByKey(r.Context(), projectID(r), chi.URLParam(r, "idempotencyKey"))
-	if err != nil {
-		envelope.WriteError(w, r, err)
-		return
-	}
-	envelope.WriteJSON(w, http.StatusOK, operation)
-}
-
-func (c *ProjectsController) recoverDependencyGraphOperation(w http.ResponseWriter, r *http.Request) {
-	if c.DependencyGraphPlans == nil {
-		apispec.NotImplemented(w, r, "POST", "/api/v1/projects/{id}/dependency-graph/operations/{operationID}/recover")
-		return
-	}
-	r.Body = http.MaxBytesReader(w, r.Body, 8192)
-	var in domain.TrackerDependencyGraphRecoveryRequest
-	if err := decodeJSONStrict(r, &in); err != nil {
-		envelope.WriteAPIError(w, r, http.StatusBadRequest, "bad_request", "INVALID_JSON", "Invalid or oversized JSON body", nil)
-		return
-	}
-	operation, err := c.DependencyGraphPlans.Recover(r.Context(), projectID(r), chi.URLParam(r, "operationID"), in)
 	if err != nil {
 		envelope.WriteError(w, r, err)
 		return

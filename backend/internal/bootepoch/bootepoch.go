@@ -7,6 +7,8 @@
 // until a caller opts in, so session and PR behavior is unchanged. The lock in
 // package datadirlock stays the only way to own the data dir; the epoch never
 // lets a process take the host over by timeout or by starting a second daemon.
+//
+//ao:lifecycle dormant
 package bootepoch
 
 import (

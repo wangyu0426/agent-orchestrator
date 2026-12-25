@@ -104,6 +104,12 @@ ao project dependency-graph approve-manifest <project> --root 213 \
   --approved-identity <login> --approval-token <token>
 ```
 
+The second command is an owner write: it goes through the operator gateway and
+needs `AO_OPERATOR_TOKEN` in the owner's shell and `approveManifest` enabled in
+the gateway's `dag.json` (see
+[Owner writes](dependency-graph-api.md#owner-writes)). `apply`, `recover` and
+`remove-root` work the same way.
+
 The approval is a signed, short-lived token bound to the project, planner
 identity, root, previous revision and new revision. It fails if the root body
 changed since the preview (stale revision), if the approved revision changed

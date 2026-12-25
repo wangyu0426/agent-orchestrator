@@ -25,6 +25,7 @@ SHA = "c" * 40
 PROJECT = "path-of-reasoning"
 ROOT = 737
 PATH = f"/api/v1/projects/{PROJECT}/dependency-graph/roots/{ROOT}/register"
+OWNER_PATH = PATH.replace("/api/v1/", "/api/v1/owner/", 1)
 MERGE_PATH = "/api/v1/prs/12/merge"
 MERGE_URL = "https://github.com/owner/repo/pull/12"
 
@@ -161,13 +162,13 @@ class RegisterGateTests(unittest.TestCase):
             conn.close()
 
     def register_calls(self):
-        return [c for c in self.upstream.calls if c[1] == PATH]
+        return [c for c in self.upstream.calls if c[1] == OWNER_PATH]
 
     def audit_records(self):
         path = self.dir / "state" / "register-audit.jsonl"
         return [json.loads(line) for line in path.read_text().splitlines()]
 
-    def test_valid_request_forwards_body_without_auth_header(self):
+    def test_valid_request_reaches_the_owner_route_with_the_operator_token(self):
         payload = {
             "expectedManifestHash": HASH_B,
             "expectedPreviousApprovedManifestHash": HASH_A,
@@ -180,8 +181,8 @@ class RegisterGateTests(unittest.TestCase):
         self.assertEqual(len(self.register_calls()), 1)
         _, _, forwarded_body, forwarded_headers = self.register_calls()[0]
         self.assertEqual(json.loads(forwarded_body), payload)
-        self.assertNotIn("Authorization", forwarded_headers)
-        self.assertNotIn("authorization", forwarded_headers)
+        self.assertEqual(forwarded_headers["Authorization"], f"Bearer {SHARED_TOKEN}")
+        self.assertEqual(len(self.upstream.calls), 1)
         self.assertEqual(self.audit_records()[-1]["outcome"], "registered")
 
     def test_idempotent_noop_and_dry_run_outcomes_are_audited(self):
@@ -266,7 +267,9 @@ class RegisterGateTests(unittest.TestCase):
             with self.subTest(valid_project=project_id):
                 status, _ = self.post(path=path)
                 self.assertEqual(status, 200)
-                self.assertEqual(self.upstream.calls[-1][1], path)
+                self.assertEqual(
+                    self.upstream.calls[-1][1], path.replace("/api/v1/", "/api/v1/owner/", 1)
+                )
 
         calls_before = len(self.upstream.calls)
         for project_id in (".", "..", ".foo", "foo..bar", "foo..", "_foo", "-foo", "foo%2ebar"):
@@ -278,9 +281,9 @@ class RegisterGateTests(unittest.TestCase):
 
     def test_other_post_routes_and_ambiguous_paths_are_denied(self):
         for bad_path in (
-            f"/api/v1/projects/{PROJECT}/dependency-graph/manifest-approval",
-            f"/api/v1/projects/{PROJECT}/dependency-graph/apply",
             f"/api/v1/projects/{PROJECT}/dependency-graph/preview",
+            f"/api/v1/projects/{PROJECT}/dependency-graph/manifest-approval/preview",
+            OWNER_PATH,
             f"/api/v1/projects/{PROJECT}/config",
             "/api/v1/prs/12/comments",
             "/api/v1/sessions/s-1/conversation/messages",

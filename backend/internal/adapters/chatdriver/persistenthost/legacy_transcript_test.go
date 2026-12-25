@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/aoagents/agent-orchestrator/backend/internal/compatwire"
+	"github.com/aoagents/agent-orchestrator/backend/internal/lab/compatwire"
 )
 
 // TestLegacyControlTranscript pins the version 1 control lines. Hosts running

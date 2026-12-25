@@ -673,9 +673,9 @@ func TestProjectDependencyGraphPreviewPostsPlanWithoutTransformingIt(t *testing.
 }
 
 func TestProjectDependencyGraphApplyRequiresApprovalAndPostsBoundFields(t *testing.T) {
-	cfg := setConfigEnv(t)
+	setConfigEnv(t)
 	srv, capture := projectServer(t, http.StatusAccepted, `{"operationId":"op1","projectId":"demo","repository":"acme/demo","identity":"alice","planHash":"abc123","idempotencyKey":"dag-key-00000001","state":"applying","issueNumbers":{},"lastError":"waiting","repairRequired":false,"manifestBlock":"<!-- ao-dag:begin -->\\nBLOCK\\n<!-- ao-dag:end -->","updatedAt":"2026-11-30T00:00:00Z"}`)
-	writeRunFileFor(t, cfg, srv)
+	useOwnerGateway(t, srv)
 	planPath := filepath.Join(t.TempDir(), "plan.json")
 	if err := os.WriteFile(planPath, []byte(`{"rootKey":"root","releaseAssignee":"alice","nodes":[{"key":"root","issue":"#100"}]}`), 0o600); err != nil {
 		t.Fatal(err)
@@ -712,9 +712,9 @@ func TestProjectDependencyGraphApplyRequiresApprovalAndPostsBoundFields(t *testi
 }
 
 func TestProjectDependencyGraphApplyCanResumeWithoutApprovalToken(t *testing.T) {
-	cfg := setConfigEnv(t)
+	setConfigEnv(t)
 	srv, capture := projectServer(t, http.StatusAccepted, `{"operationId":"op1","projectId":"demo","repository":"acme/demo","identity":"alice","planHash":"abc123","idempotencyKey":"dag-key-00000001","state":"applying","issueNumbers":{},"lastError":"waiting","repairRequired":false,"updatedAt":"2026-11-30T00:00:00Z"}`)
-	writeRunFileFor(t, cfg, srv)
+	useOwnerGateway(t, srv)
 	planPath := filepath.Join(t.TempDir(), "plan.json")
 	if err := os.WriteFile(planPath, []byte(`{"rootKey":"root","releaseAssignee":"alice","nodes":[{"key":"root","issue":"#100"}]}`), 0o600); err != nil {
 		t.Fatal(err)
@@ -787,9 +787,9 @@ func TestProjectDependencyGraphOperationRequiresExactlyOneLookupSelector(t *test
 }
 
 func TestProjectDependencyGraphRecoverPostsExactIdentityAndQuarantineAction(t *testing.T) {
-	cfg := setConfigEnv(t)
+	setConfigEnv(t)
 	srv, capture := projectServer(t, http.StatusOK, `{"id":"op-1","state":"quarantined"}`)
-	writeRunFileFor(t, cfg, srv)
+	useOwnerGateway(t, srv)
 	_, errOut, err := executeCLI(t, Deps{ProcessAlive: func(int) bool { return true }}, "project", "dependency-graph", "recover", "demo",
 		"--operation-id", "op-1", "--plan-hash", "hash", "--idempotency-key", "dag-key-00000001", "--reason", "partial edge retained", "--quarantine")
 	if err != nil {
@@ -1086,6 +1086,7 @@ func TestProjectDependencyGraphApproveManifestPreviewsThenApprovesExactRevision(
 	if _, errOut, err := executeCLI(t, deps, "project", "dependency-graph", "approve-manifest", "demo", "--root", "100", "--manifest-hash", hash); err == nil {
 		t.Fatalf("approving without identity and token must be a usage error (stderr=%s)", errOut)
 	}
+	useOwnerGateway(t, srv)
 	out, errOut, err = executeCLI(t, deps, "project", "dependency-graph", "approve-manifest", "demo", "--root", "100",
 		"--manifest-hash", hash, "--previous-hash", strings.Repeat("b", 64), "--approved-identity", "alice", "--approval-token", "tok")
 	if err != nil {
@@ -1107,10 +1108,10 @@ func TestProjectDependencyGraphApproveManifestPreviewsThenApprovesExactRevision(
 }
 
 func TestProjectDependencyGraphRemoveRootCallsDeleteEndpoint(t *testing.T) {
-	cfg := setConfigEnv(t)
+	setConfigEnv(t)
 	prev := strings.Repeat("b", 64)
 	srv, capture := projectServer(t, http.StatusOK, `{"projectId":"demo","root":177,"removed":true,"previousApprovedManifestHash":"`+prev+`","remainingRoots":15,"rescanTriggered":true}`)
-	writeRunFileFor(t, cfg, srv)
+	useOwnerGateway(t, srv)
 	deps := Deps{ProcessAlive: func(int) bool { return true }}
 
 	if _, _, err := executeCLI(t, deps, "project", "dependency-graph", "remove-root", "demo"); err == nil {

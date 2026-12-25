@@ -85,7 +85,7 @@ class DeploymentTests(unittest.TestCase):
         self.assertEqual(second_checksum.read_text(encoding="ascii"), first_checksum)
         self.assertEqual(hashlib.sha256(first).hexdigest(), first_checksum.split()[0])
         version, files = deploy.read_bundle(self.archive)
-        self.assertEqual(version, "1.4.0")
+        self.assertEqual(version, "1.5.0")
         self.assertEqual(set(files), deploy.RELEASE_FILES)
 
     def test_install_validates_before_enabling_and_switches_atomically(self):
@@ -94,8 +94,8 @@ class DeploymentTests(unittest.TestCase):
         with patch("deploy.shutil.which", return_value="/usr/bin/fake"):
             release = manager.install(self.archive)
 
-        self.assertEqual(Path(release).name, "1.4.0")
-        self.assertEqual(manager.current.readlink(), Path("releases/1.4.0"))
+        self.assertEqual(Path(release).name, "1.5.0")
+        self.assertEqual(manager.current.readlink(), Path("releases/1.5.0"))
         systemd_verify = next(i for i, call in enumerate(runner.calls) if call[0] == "systemd-analyze")
         enable = next(i for i, call in enumerate(runner.calls) if call[2:4] == ["enable", "--now"])
         self.assertLess(systemd_verify, enable)
@@ -171,7 +171,7 @@ class DeploymentTests(unittest.TestCase):
         self.assertIn(["systemctl", "--user", "restart", deploy.UNIT_NAME], runner.calls)
 
     def test_bundle_rejects_unexpected_archive_entries(self):
-        archive_path = self.output / "ao-operator-gateway-1.4.0.tar.gz"
+        archive_path = self.output / "ao-operator-gateway-1.5.0.tar.gz"
         with tarfile.open(archive_path, mode="w:gz") as archive:
             for name in deploy.RELEASE_FILES:
                 content = (COMPONENT_DIR / name).read_bytes()
@@ -210,6 +210,7 @@ class DeploymentTests(unittest.TestCase):
             ("1.1.0", deploy._BASE_RELEASE_FILES),
             ("1.2.0", deploy._BASE_RELEASE_FILES | {"merge_gate.py"}),
             ("1.3.1", deploy._BASE_RELEASE_FILES | {"merge_gate.py", "register_gate.py"}),
+            ("1.4.0", deploy._BASE_RELEASE_FILES | {"merge_gate.py", "register_gate.py", "send_gate.py"}),
         )
         for old_version, file_set in legacy_sets:
             with self.subTest(old_version=old_version):
@@ -221,8 +222,8 @@ class DeploymentTests(unittest.TestCase):
                 self._seed_release(manager, old_version, file_set)
                 with patch("deploy.shutil.which", return_value="/usr/bin/fake"):
                     installed = manager.install(self.archive)
-                self.assertEqual(Path(installed).name, "1.4.0")
-                self.assertEqual(manager.current.readlink(), Path("releases/1.4.0"))
+                self.assertEqual(Path(installed).name, "1.5.0")
+                self.assertEqual(manager.current.readlink(), Path("releases/1.5.0"))
 
                 with patch("deploy.shutil.which", return_value="/usr/bin/fake"):
                     rolled = manager.rollback(old_version)

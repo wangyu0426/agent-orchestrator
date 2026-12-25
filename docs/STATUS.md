@@ -90,8 +90,10 @@ surface (`npm run sqlc`, `npm run api`).
 - Project CRUD plus per-project config (`PUT /projects/{id}/config`).
 - PR action engine wired into the API: `POST /prs/{id}/merge` and
   `/prs/{id}/resolve-comments`.
-- Review routes registered: `GET /reviews`, `POST /reviews/execute`,
-  `POST /reviews/{id}/send`.
+- Review routes registered (session-scoped): `GET /sessions/{sessionId}/reviews`,
+  `POST /sessions/{sessionId}/reviews/trigger`, and `POST /sessions/{sessionId}/reviews/submit`,
+  plus cancel, kill, restore, switch, rerequest and comment-resolve siblings. See
+  `backend/internal/httpd/controllers/reviews.go` for the full list.
 - Interactive reviewer adapters: Aider, Agy, Amp, Auggie, Autohand,
   Claude Code, Cline, Codex, GitHub Copilot, Crush, Cursor, Devin, Droid,
   Grok, Kilo Code, Kimchi, Kiro, Kimi, Muse, OpenCode 1 and 2, and Pi.
@@ -293,6 +295,8 @@ surface (`npm run sqlc`, `npm run api`).
   ([#110](https://github.com/Untrivial-ai/agent-orchestrator/issues/110)) and in
   `ao session get` ([#111](https://github.com/Untrivial-ai/agent-orchestrator/issues/111))
   is still open.
+
+**Execution OS V2 is frozen** (2026-12-25): merged V2 packages are either dormant (marked `//ao:lifecycle dormant`) or lab (`backend/internal/lab/`, never imported by production code; see the isolation script and its CI wiring note). See [execution-os-v2/README.md](execution-os-v2/README.md#freeze-status-what-is-live-dormant-or-lab).
 
 Tracking milestone:
 [`rewrite`](https://github.com/Untrivial-ai/agent-orchestrator/milestone/1).

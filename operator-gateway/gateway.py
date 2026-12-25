@@ -1,8 +1,10 @@
 """Loopback HTTP gateway for the operator's Tailscale front door.
 
-Read-only except for three bearer-authenticated write routes sharing one operator
-token with independent per-route kill switches: PR merge (see merge_gate),
-DAG root registration (see register_gate), and session send (see send_gate).
+Read-only except for bearer-authenticated write routes sharing one operator token
+with independent per-route kill switches: PR merge (see merge_gate), DAG root
+registration (see register_gate), session send (see send_gate), and the other four
+DAG owner writes (see dag_gate). DAG writes go to the daemon's owner routes, which
+check the same token again.
 """
 
 from __future__ import annotations
@@ -11,6 +13,7 @@ import http.client
 import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+from dag_gate import DagGate, DagRoute, match_route, validate_body as validate_dag_body
 from merge_gate import (
     MAX_BODY_BYTES,
     MergeGate,
@@ -44,6 +47,8 @@ UPSTREAM_HOST = "127.0.0.1"
 UPSTREAM_PORT = 3301
 UPSTREAM_TIMEOUT_SECONDS = 10
 MERGE_UPSTREAM_TIMEOUT_SECONDS = 60
+# Longer than the daemon's 60-second request limit, so its answer arrives first.
+DAG_UPSTREAM_TIMEOUT_SECONDS = 70
 MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 
 
@@ -64,8 +69,18 @@ def _read_complete(response: http.client.HTTPResponse) -> bytes:
     return data
 
 
+def _owner_path(path: str) -> str:
+    """Map a gateway DAG route to the daemon's owner route for the same write."""
+    return "/api/v1/owner" + path.removeprefix("/api/v1")
+
+
+def _owner_authorization(headers) -> str:
+    """Return the already verified token with the exact scheme the daemon expects."""
+    return "Bearer " + headers["Authorization"].partition(" ")[2]
+
+
 class GatewayHandler(BaseHTTPRequestHandler):
-    """Forward approved GET routes and the single merge POST to the AO daemon."""
+    """Forward approved GET routes and the approved write routes to the AO daemon."""
 
     def log_message(self, format, *args):  # noqa: A002
         # Request line and status only; headers (Authorization) are never logged.
@@ -81,7 +96,8 @@ class GatewayHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_POST(self) -> None:
-        # Every POST other than merge, root-register, and session send is unsupported.
+        # Every POST other than merge, session send, and the DAG owner writes is
+        # unsupported.
         if self.raw_target != self.path:
             self.send_error(501)
             return
@@ -94,7 +110,110 @@ class GatewayHandler(BaseHTTPRequestHandler):
         if is_send_path(self.path):
             self._send_session_message()
             return
+        dag = match_route("POST", self.path)
+        if dag is not None:
+            self._dag_write(*dag)
+            return
         self.send_error(501)
+
+    def do_DELETE(self) -> None:
+        # Removing a dependency root is the only DELETE.
+        dag = match_route("DELETE", self.path) if self.raw_target == self.path else None
+        if dag is None:
+            self.send_error(501)
+            return
+        self._dag_write(*dag)
+
+    def _dag_write(self, route: DagRoute, match) -> None:
+        gate: DagGate = self.server.dag_gate
+        found = match.groupdict()
+        audit = {
+            "requestId": gate.new_request_id(),
+            "route": route.action,
+            "projectId": found["project"],
+        }
+        if "root" in found:
+            audit["root"] = int(found["root"])
+        if "operation" in found:
+            audit["operationId"] = found["operation"]
+        enabled = gate.config.enabled(route.action)
+        _, token_hash = self.server.merge_gate.config.load()
+        if not enabled or not token_hash:
+            gate.audit(**audit, outcome="disabled", status=403, tokenId=None)
+            self._send_json(403, {"error": "forbidden"})
+            return
+        if not bearer_matches(self.headers.get("Authorization"), token_hash):
+            gate.audit(**audit, outcome="unauthorized", status=401, tokenId=None)
+            self._send_json(401, {"error": "unauthorized"})
+            return
+        audit["tokenId"] = fingerprint(token_hash)
+
+        raw, reason = self._read_dag_body(route)
+        body = None
+        if not reason and route.max_body:
+            body, reason = validate_dag_body(route, raw, found["project"])
+        if reason:
+            gate.audit(**audit, outcome="rejected", reason=reason, status=400)
+            self._send_json(400, {"error": "invalid_request", "reason": reason})
+            return
+        audit.update({name: body.get(name) for name in route.audited})
+
+        with gate.lock:
+            try:
+                # Durable attempt record first: no write runs unaudited.
+                gate.audit(strict=True, **audit, outcome="attempt", status=None)
+            except OSError:
+                self._send_json(503, {"error": "audit_unavailable"})
+                return
+            conn = http.client.HTTPConnection(
+                self.server.upstream_host,
+                self.server.upstream_port,
+                timeout=self.server.dag_upstream_timeout_seconds,
+            )
+            try:
+                headers = {"Authorization": _owner_authorization(self.headers)}
+                if route.max_body:
+                    headers["Content-Type"] = "application/json"
+                conn.request(route.method, _owner_path(self.path), body=raw or None, headers=headers)
+                response = conn.getresponse()
+                data = _read_complete(response)
+            except (OSError, http.client.HTTPException):
+                data = None
+            finally:
+                conn.close()
+            if data is None or len(data) > MAX_RESPONSE_BYTES:
+                # Ambiguous outcome: the client must read back the graph or the
+                # operation before retrying.
+                gate.audit(**audit, outcome="upstream_error", status=502)
+                self._send_json(502, {"error": "bad_gateway"})
+                return
+            outcome = {200: "done", 202: "accepted", 404: "not_found", 409: "conflict"}.get(
+                response.status, "refused"
+            )
+            gate.audit(**audit, outcome=outcome, status=response.status)
+            self.send_response(response.status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            try:
+                self.wfile.write(data)
+            except OSError:
+                # Already audited; the caller stopped waiting.
+                pass
+
+    def _read_dag_body(self, route: DagRoute) -> tuple[bytes, str]:
+        """Return (body, "") or (b"", reason)."""
+        if self.headers.get("Transfer-Encoding") is not None:
+            return b"", "invalid_length"
+        try:
+            length = int(self.headers.get("Content-Length", "" if route.max_body else "0"))
+        except ValueError:
+            return b"", "invalid_length"
+        if not 0 <= length <= route.max_body:
+            return b"", "invalid_length"
+        raw = self.rfile.read(length)
+        return (raw, "") if len(raw) == length else (b"", "truncated_body")
 
     def _send_session_message(self) -> None:
         gate: SendGate = self.server.send_gate
@@ -262,11 +381,13 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 timeout=self.server.upstream_timeout_seconds,
             )
             try:
+                # The daemon's owner route checks the same operator token.
                 conn.request(
                     "POST",
-                    self.path,
+                    _owner_path(self.path),
                     body=raw,
                     headers={
+                        "Authorization": _owner_authorization(self.headers),
                         "Content-Type": "application/json",
                         "Content-Length": str(len(raw)),
                     },
@@ -468,17 +589,21 @@ class GatewayServer(ThreadingHTTPServer):
         upstream_port: int = UPSTREAM_PORT,
         upstream_timeout_seconds: float = UPSTREAM_TIMEOUT_SECONDS,
         merge_upstream_timeout_seconds: float = MERGE_UPSTREAM_TIMEOUT_SECONDS,
+        dag_upstream_timeout_seconds: float = DAG_UPSTREAM_TIMEOUT_SECONDS,
         merge_gate: MergeGate | None = None,
         register_gate: RegisterGate | None = None,
         send_gate: SendGate | None = None,
+        dag_gate: DagGate | None = None,
     ) -> None:
         self.merge_gate = merge_gate or MergeGate()
         self.register_gate = register_gate or RegisterGate()
         self.send_gate = send_gate or SendGate()
+        self.dag_gate = dag_gate or DagGate()
         self.upstream_host = upstream_host
         self.upstream_port = upstream_port
         self.upstream_timeout_seconds = upstream_timeout_seconds
         self.merge_upstream_timeout_seconds = merge_upstream_timeout_seconds
+        self.dag_upstream_timeout_seconds = dag_upstream_timeout_seconds
         super().__init__(server_address, GatewayHandler)
 
 
