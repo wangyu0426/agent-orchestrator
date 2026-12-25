@@ -893,7 +893,7 @@ What a writer does about a conflict depends on what it writes:
 | Write | On a conflict |
 |---|---|
 | One or two facts | Read again, check that the change still applies, and retry with `sessionwrite.Retry` |
-| Ownership transfer: provider switch, spawn commit | Read again and check that the transfer still owns the session. If not, stop and roll back |
+| Ownership transfer: provider switch, spawn commit | Read again and check that the owner is still the one captured before the agent started. If not, stop and roll back |
 | Termination or failure cleanup | Retry, writing only its own facts, and never over a newer launch |
 
 `sessionwrite.Retry` gives up after a few attempts, logs it, and returns an error that still
