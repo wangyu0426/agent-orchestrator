@@ -65,7 +65,8 @@ func NewLANManager(handler http.Handler, state *authState, defaultPort int, log 
 // new chat sessions at /api/v1/settings/computer-use, and personal
 // Codex account-management routes under /api/v1/agents/codex/accounts and
 // /api/v1/agents/codex/account-switches (the harmless read-only Codex model
-// routes stay reachable so mobile can pick a model). Some routes
+// routes stay reachable so mobile can pick a model), and the operator-token
+// owner routes under /api/v1/owner. Some routes
 // are gated in the shared router by localControlRequest, which trusts the
 // client-supplied Host header. That header is spoofable by any LAN client. The
 // LAN listener is the one thing a caller cannot spoof: it is the physical socket
@@ -84,6 +85,7 @@ var lanControlBlockedPrefixes = []string{
 	"/api/v1/computer-use",
 	"/api/v1/settings/computer-use",
 	"/api/v1/agents/codex/accounts",
+	"/api/v1/owner",
 	"/api/v1/usage/codex-efficiency",
 	"/api/v1/agents/codex/account-switches",
 }

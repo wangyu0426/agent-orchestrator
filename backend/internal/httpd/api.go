@@ -30,16 +30,20 @@ import (
 // APIDeps bundles every service the API layer's controllers depend on.
 type APIDeps struct {
 	// SessionForks serves the experimental fork routes. Nil refuses them.
-	SessionForks            controllers.SessionForkService
-	UsageFlush              func(context.Context)
-	Awake                   controllers.AwakeService
-	Agents                  controllers.AgentCatalog
-	CodexAccounts           controllers.CodexAccountService
-	AgentAccounts           controllers.AgentAccountService
-	Projects                projectsvc.Manager
-	DependencyGraphs        controllers.DependencyGraphService
-	OrderBook               controllers.OrderBookService
-	DependencyGraphPlans    controllers.DependencyGraphPlannerService
+	SessionForks         controllers.SessionForkService
+	UsageFlush           func(context.Context)
+	Awake                controllers.AwakeService
+	Agents               controllers.AgentCatalog
+	CodexAccounts        controllers.CodexAccountService
+	AgentAccounts        controllers.AgentAccountService
+	Projects             projectsvc.Manager
+	DependencyGraphs     controllers.DependencyGraphService
+	OrderBook            controllers.OrderBookService
+	DependencyGraphPlans controllers.DependencyGraphPlannerService
+	DependencyGraphOwner controllers.DependencyGraphOwnerService
+	// OwnerCredential returns the SHA-256 of the operator token that owner routes
+	// require. Nil refuses every owner request.
+	OwnerCredential         func() ([32]byte, error)
 	Roadmap                 controllers.RoadmapService
 	ScheduledIntakes        controllers.ScheduledIntakeService
 	IntakeOwnerDigest       [32]byte
@@ -174,6 +178,7 @@ type API struct {
 	codexAccounts *controllers.CodexAccountsController
 	agentAccounts *controllers.AgentAccountsController
 	projects      *controllers.ProjectsController
+	ownerGraph    *controllers.OwnerDependencyGraphController
 	sessions      *controllers.SessionsController
 	sessionForks  *controllers.SessionForksController
 	automations   *controllers.AutomationsController
@@ -235,6 +240,10 @@ func newAPIWithLogger(cfg config.Config, deps APIDeps, log *slog.Logger) *API {
 			IntakeOwnerDigest:       deps.IntakeOwnerDigest,
 			ReviewPolicies:          deps.ReviewPolicies,
 			ReviewPolicyOwnerDigest: deps.ReviewPolicyOwnerDigest,
+		},
+		ownerGraph: &controllers.OwnerDependencyGraphController{
+			Svc:   deps.DependencyGraphOwner,
+			Entry: controllers.OwnerEntry{Credential: deps.OwnerCredential},
 		},
 		sessionForks: &controllers.SessionForksController{Svc: deps.SessionForks},
 		sessions: &controllers.SessionsController{
@@ -403,6 +412,7 @@ func (a *API) Register(root chi.Router) {
 			a.codexAccounts.Register(r)
 			a.agentAccounts.Register(r)
 			a.projects.Register(r)
+			a.ownerGraph.Register(r)
 			a.sessions.Register(r)
 			a.sessionForks.Register(r)
 			a.automations.Register(r)

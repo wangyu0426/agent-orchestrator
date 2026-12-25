@@ -212,6 +212,11 @@ func Run(buildVersion string) (retErr error) {
 	if ownerToken != "" {
 		scheduledIntakeOwnerDigest = sha256.Sum256([]byte(ownerToken))
 	}
+	// Only the owner's CLI uses the operator token. The daemon checks its digest
+	// from the gateway's credential file, so drop an inherited value.
+	if err := os.Unsetenv(config.OperatorTokenEnv); err != nil {
+		return fmt.Errorf("scrub operator gateway token: %w", err)
+	}
 	// A daemon started from an AO shell tab must not pass that tab's marker to
 	// the agents it launches, or none of them would name itself to the daemon.
 	// Shell tabs set it again explicitly.
@@ -1462,6 +1467,8 @@ func Run(buildVersion string) (retErr error) {
 		DependencyGraphs:        dependencyGraphSvc,
 		OrderBook:               orderbooksvc.New(store, dependencyGraphSvc, tracker, cfg.ProjectDefaults),
 		DependencyGraphPlans:    dependencyGraphPlanner,
+		DependencyGraphOwner:    dependencyGraphPlanner,
+		OwnerCredential:         config.OperatorTokenDigest,
 		Roadmap:                 roadmapSvc,
 		ScheduledIntakes:        scheduledIntakes,
 		IntakeOwnerDigest:       scheduledIntakeOwnerDigest,

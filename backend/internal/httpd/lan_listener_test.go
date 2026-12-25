@@ -302,6 +302,7 @@ func TestLANManagerBlocksLoopbackOnlyControlRoutes(t *testing.T) {
 		"/api/v1/browser/status",
 		"/api/v1/desktop/sessions/ao-1/workspace",
 		"/api/v1/desktop/sessions/ao-1/artifacts",
+		"/api/v1/owner/projects/demo/dependency-graph/apply",
 		"/api/v1/system/install/tmux",
 		"/api/v1/system/install/cua-driver",
 		"/api/v1/computer-use/status",
