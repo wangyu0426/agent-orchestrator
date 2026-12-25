@@ -1309,4 +1309,4 @@ This architecture enables parallel AI agents to work safely while maintaining co
 
 ## Frozen Execution OS V2 code
 
-Packages under `backend/internal/lab/` are frozen V2 work: tested in CI but never imported by production code (`scripts/check-lab-isolation.sh` enforces this). Dormant production packages carry a `//ao:lifecycle dormant` marker. See [execution-os-v2/README.md](execution-os-v2/README.md#freeze-status-what-is-live-dormant-or-lab).
+Packages under `backend/internal/lab/` are frozen V2 work: tested in CI but never imported by production code (`scripts/check-lab-isolation.sh` enforces this once its CI job is applied). Dormant production packages carry a `//ao:lifecycle dormant` marker. See [execution-os-v2/README.md](execution-os-v2/README.md#freeze-status-what-is-live-dormant-or-lab).

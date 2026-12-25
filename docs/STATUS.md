@@ -294,7 +294,7 @@ surface (`npm run sqlc`, `npm run api`).
   `ao session get` ([#111](https://github.com/Untrivial-ai/agent-orchestrator/issues/111))
   is still open.
 
-**Execution OS V2 is frozen** (2026-12-25): merged V2 packages are either dormant (marked `//ao:lifecycle dormant`) or lab (`backend/internal/lab/`, never imported by production code, enforced by CI). See [execution-os-v2/README.md](execution-os-v2/README.md#freeze-status-what-is-live-dormant-or-lab).
+**Execution OS V2 is frozen** (2026-12-25): merged V2 packages are either dormant (marked `//ao:lifecycle dormant`) or lab (`backend/internal/lab/`, never imported by production code; see the isolation script and its CI wiring note). See [execution-os-v2/README.md](execution-os-v2/README.md#freeze-status-what-is-live-dormant-or-lab).
 
 Tracking milestone:
 [`rewrite`](https://github.com/Untrivial-ai/agent-orchestrator/milestone/1).

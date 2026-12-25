@@ -28,7 +28,13 @@ fi
 
 for goos in linux darwin windows; do
 	for target in . ./cmd/ao; do
-		if deps="$(GOOS=$goos go list -deps -f '{{.ImportPath}}' "$target" | grep -F "$lab/" || true)" && [[ -n "$deps" ]]; then
+		# Fail on go list errors; only grep's no-match is an empty result.
+		if ! all="$(GOOS=$goos go list -deps -f '{{.ImportPath}}' "$target")"; then
+			echo "lab isolation: go list failed for $target ($goos); cannot verify its dependency closure" >&2
+			status=1
+			continue
+		fi
+		if deps="$(grep -F "$lab/" <<<"$all" || true)" && [[ -n "$deps" ]]; then
 			echo "lab isolation: $target ($goos) depends on:" >&2
 			echo "$deps" >&2
 			echo "$hint" >&2

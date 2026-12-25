@@ -31,7 +31,7 @@ These are effort ranges, not elapsed dates. Budget roughly one to two weeks per 
 
 - **live**: reachable from the running daemon or CLI.
 - **dormant**: in production code and compiled in, but not activated. Marked `//ao:lifecycle dormant` in source (one line in the package doc comment or at the top of the file). `grep -rn '^//ao:lifecycle' backend` lists them.
-- **lab**: under `backend/internal/lab/`. Built and tested in CI, never imported by production code. `scripts/check-lab-isolation.sh` (the `lab-isolation` job in `go.yml`) fails if a non-test file outside `lab/` imports it or if the `cmd/ao` or backend root dependency closure contains a lab package on linux, darwin or windows. Test-only imports are allowed (`observe/scm` to `scmjobs`, `persistenthost` and `conpty` to `compatwire`, `sqlite/store` to `reviewfeedback`).
+- **lab**: under `backend/internal/lab/`. Built and tested in CI, never imported by production code. `scripts/check-lab-isolation.sh` fails if a non-test file outside `lab/` imports it or if the `cmd/ao` or backend root dependency closure contains a lab package on linux, darwin or windows. The script exists; wiring it into CI as a `lab-isolation` job in `go.yml` needs a `workflows`-permission change that is applied separately (see PR #349), so until then run it by hand. Test-only imports are allowed (`observe/scm` to `scmjobs`, `persistenthost` and `conpty` to `compatwire`, `sqlite/store` to `reviewfeedback`).
 
 | Part | State | Location |
 | --- | --- | --- |
