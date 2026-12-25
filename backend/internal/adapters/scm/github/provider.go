@@ -41,7 +41,7 @@ type ProviderOptions struct {
 }
 
 // Provider observes one GitHub pull request and returns a normalized
-// ports.PRObservation for the PR Manager to persist. There is no polling
+// ports.PRObservation. There is no polling
 // loop in v1 — the loop is a follow-up PR (#35); this adapter is the
 // observation primitive that loop will call.
 type Provider struct {

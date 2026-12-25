@@ -816,7 +816,7 @@ func TestObserve_BotAuthorFiltering(t *testing.T) {
 
 // TestObserve_AllBotThreadsYieldsNilComments pins that a PR whose review
 // threads are 100% bot-authored produces Comments == nil but a fully
-// fetched observation. The PR Manager downstream must handle a nil
+// fetched observation. Consumers must handle a nil
 // Comments slice without panicking, and Fetched=true means lifecycle
 // can still apply the rest of the observation.
 func TestObserve_AllBotThreadsYieldsNilComments(t *testing.T) {

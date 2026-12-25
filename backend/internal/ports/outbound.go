@@ -9,15 +9,6 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 )
 
-// PRWriter records the PR facts a PR observation carries. The pr table's own DB
-// triggers emit the CDC; this just writes the rows.
-type PRWriter interface {
-	// WritePR persists a full PR observation — scalar facts, check runs, and the
-	// replacement comment set — in one transaction, so the rows and the CDC
-	// events they emit are all-or-nothing.
-	WritePR(ctx context.Context, pr domain.PullRequest, checks []domain.PullRequestCheck, comments []domain.PullRequestComment) error
-}
-
 // ReviewWriteMode describes how an SCM observation should update normalized
 // review-thread/comment rows.
 type ReviewWriteMode int

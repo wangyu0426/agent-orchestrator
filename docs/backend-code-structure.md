@@ -195,7 +195,7 @@ graph LR
 | `SCM`            | PR/CI observation       | `github`, `gitlab`, `multi` |
 | `Tracker`        | Issue tracking          | `github`, `gitlab`, `multi` |
 | `AgentMessenger` | Agent communication     | Agent hooks             |
-| `PRWriter`       | PR persistence          | `pr.Manager`            |
+| `SCMWriter`      | PR persistence          | `sqlite` store          |
 
 ---
 
@@ -346,7 +346,7 @@ graph LR
 - Display status persistence (use service layer instead)
 - HTTP/CLI DTOs
 - Direct adapter implementation details
-- PR row persistence (use `pr.Manager`)
+- PR row persistence (the SCM observer writes PR rows through `WriteSCMObservation`)
 
 **Key invariant:** The UI status is derived at read time by service code. Do not store display status in lifecycle or SQLite.
 

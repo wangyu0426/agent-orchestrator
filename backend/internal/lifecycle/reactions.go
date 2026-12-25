@@ -103,8 +103,8 @@ type pendingNudge struct {
 	urgent bool
 }
 
-// ApplyPRObservation reacts to a fetched PR observation after the PR service has
-// persisted it. It does not write PR rows; it owns PR-driven lifecycle effects
+// ApplyPRObservation reacts to a fetched PR observation after its facts have
+// been persisted. It does not write PR rows; it owns PR-driven lifecycle effects
 // and sends actionable agent nudges such as rebase, fix-CI, and
 // address-review-feedback prompts.
 func (m *Manager) ApplyPRObservation(ctx context.Context, id domain.SessionID, o ports.PRObservation) error {

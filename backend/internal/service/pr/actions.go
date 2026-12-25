@@ -1,3 +1,5 @@
+// Package pr serves guarded mutations and reads for pull requests associated
+// with sessions.
 package pr
 
 import (

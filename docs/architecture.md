@@ -1039,7 +1039,6 @@ flowchart LR
 
     subgraph Core["Core Processing"]
         LCM[Lifecycle Manager]
-        PRMgr[PR Manager]
     end
 
     subgraph Storage["Persistence"]
@@ -1049,9 +1048,8 @@ flowchart LR
     GitHub --> SCM
     Runtimes --> Reaper
 
-    SCM --> PRMgr
-    PRMgr --> SQLite
-    PRMgr --> LCM
+    SCM --> SQLite
+    SCM --> LCM
 
     Reaper --> LCM
     LCM --> SQLite
