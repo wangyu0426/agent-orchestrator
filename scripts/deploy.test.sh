@@ -1551,6 +1551,30 @@ EOF
   expect_refusal "no sqlite support" "no usable sqlite3 module"
 }
 
+test_failed_metadata_write_leaves_no_backup_files() {
+  local sb="$1"
+  push_change "${sb}" "${MIGRATION}" '-- m'
+  local before name out rc
+  before="$(sha256sum "${sb}/home/orchestrator-eval/bin/ao")"
+  # Point one metadata write of the backup program into a missing directory.
+  cat > "${sb}/bin/python3" <<EOF
+#!/usr/bin/env bash
+if [[ "\${1:-} \${2:-}" == "-I -" ]]; then
+  sed "s|write_durably(\\"\${FAIL_WRITE}\\"|write_durably(\\"missing/\${FAIL_WRITE}\\"|" | $(command -v python3) "\$@"
+else
+  exec $(command -v python3) "\$@"
+fi
+EOF
+  chmod 755 "${sb}/bin/python3"
+  for name in ao.db.sha256 manifest.json; do
+    rc=0
+    out="$(FAIL_WRITE="${name}" run_deploy "${sb}" --apply 2>&1)" || rc=$?
+    assert_eq "${rc}" "1" "failed ${name} write exits 1"
+    assert_contains "${out}" "missing/${name}" "failed ${name} write reported"
+    assert_live_untouched "${sb}" "${before}" "failed ${name} write"
+  done
+}
+
 test_data_dir_comes_from_running_daemon() {
   local sb="$1"
   push_change "${sb}" "${MIGRATION}" '-- m'
@@ -1618,7 +1642,10 @@ test_db_backup_retention() {
   # Newer than every verified backup, but unverified: not counted, not removed.
   mkdir -p "${root}/tx-20260105T000000Z-1" "${root}/tx-20260106T000000Z-1" "${root}/other"
   printf 'unverified\n' > "${root}/tx-20260105T000000Z-1/ao.db"
+  # A run killed just before the final rename.
   printf 'partial\n' > "${root}/tx-20260106T000000Z-1/ao.db.partial"
+  printf 'sum\n' > "${root}/tx-20260106T000000Z-1/ao.db.sha256"
+  printf '{}\n' > "${root}/tx-20260106T000000Z-1/manifest.json"
   printf 'keep\n' > "${root}/other/ao.db"
 
   push_change "${sb}" "${MIGRATION}" '-- m'
@@ -1681,6 +1708,7 @@ run_test "migration backs up the database before switching" test_migration_backs
 run_test "schema code change backs up the database" test_schema_code_change_backs_up
 run_test "unknown revision backs up the database" test_unknown_revision_backs_up
 run_test "DB backup failures leave the service alone" test_db_backup_failures_leave_service_alone
+run_test "failed metadata write leaves no backup files" test_failed_metadata_write_leaves_no_backup_files
 run_test "data dir comes from the running daemon" test_data_dir_comes_from_running_daemon
 run_test "DB backup is consistent under concurrent writes" test_backup_is_consistent_under_concurrent_writes
 run_test "DB backup retention keeps 3 verified and touches nothing else" test_db_backup_retention

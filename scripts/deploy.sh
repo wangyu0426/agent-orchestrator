@@ -1230,12 +1230,16 @@ remove_partial_db_backup() {
   local dir="$1"
   rm -f -- "${dir}/ao.db.partial" "${dir}/ao.db.partial-journal" \
     "${dir}/ao.db.partial-wal" "${dir}/ao.db.partial-shm" 2>/dev/null || true
+  # Written before ao.db gets its final name; without it they describe nothing.
+  [[ -e "${dir}/ao.db" ]] ||
+    rm -f -- "${dir}/ao.db.sha256" "${dir}/manifest.json" 2>/dev/null || true
   rmdir -- "${dir}" 2>/dev/null || true
 }
 
 # Take a consistent online backup of ao.db into <state>/db-backups/<tx-id>/ and
-# verify it. manifest.json is written last: only a directory that has one holds
-# a verified backup. Sets DB_BACKUP_PATH and DB_BACKUP_SCHEMA.
+# verify it. Renaming ao.db.partial to ao.db is the last step, so any earlier
+# failure leaves a partial that is cleaned up, and only a directory with both
+# ao.db and manifest.json holds a verified backup. Sets DB_BACKUP_PATH and DB_BACKUP_SCHEMA.
 create_db_backup() {
   local tx_id="$1" from_sha="$2" target_sha="$3"
   local root="${CFG_STATE_DIR}/db-backups"
@@ -1291,9 +1295,14 @@ with open(partial, "rb") as fh:
     for chunk in iter(lambda: fh.read(1 << 20), b""):
         digest.update(chunk)
     os.fsync(fh.fileno())
-final = out / "ao.db"
-os.rename(partial, final)
-(out / "ao.db.sha256").write_text(f"{digest.hexdigest()}  ao.db\n")
+
+def write_durably(name, text):
+    with open(out / name, "w") as fh:
+        fh.write(text)
+        fh.flush()
+        os.fsync(fh.fileno())
+
+write_durably("ao.db.sha256", f"{digest.hexdigest()}  ao.db\n")
 manifest = {
     "id": tx_id,
     "created": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -1301,10 +1310,11 @@ manifest = {
     "daemon_sha": from_sha,
     "target_daemon_sha": target_sha,
     "schema_version": max(versions),
-    "bytes": final.stat().st_size,
+    "bytes": partial.stat().st_size,
     "integrity_check": "ok",
 }
-(out / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+write_durably("manifest.json", json.dumps(manifest, indent=2) + "\n")
+os.rename(partial, out / "ao.db")
 fd = os.open(out, os.O_RDONLY)
 os.fsync(fd)
 os.close(fd)
