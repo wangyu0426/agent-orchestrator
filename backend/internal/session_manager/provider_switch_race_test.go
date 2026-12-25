@@ -79,6 +79,59 @@ func TestProviderSwitchRestoreKeepsFactsWrittenMeanwhile(t *testing.T) {
 	}
 }
 
+func (s *raceStore) SessionLaunchOptions(ctx context.Context, id domain.SessionID) (domain.AgentLaunchOptions, error) {
+	if err := s.failOptions; err != nil {
+		s.failOptions = nil
+		return domain.AgentLaunchOptions{}, err
+	}
+	return s.Store.SessionLaunchOptions(ctx, id)
+}
+
+// What the source recorded while it stopped must survive a failed read: the
+// restore may not fall back to the row, or to empty launch choices, from before.
+func TestProviderSwitchRestoreNeverUsesAFailedRead(t *testing.T) {
+	busy := errors.New("database is busy")
+	for name, fail := range map[string]func(*raceStore){
+		"session":        func(st *raceStore) { st.failRead = busy },
+		"launch choices": func(st *raceStore) { st.failOptions = busy },
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			m, st, runtime, id := newSwitchRace(t)
+			choices := domain.AgentLaunchOptions{Ultracode: true}
+			if err := st.SetSessionLaunchOptions(ctx, id, choices); err != nil {
+				t.Fatal(err)
+			}
+			runtime.onDestroy = func(int, ports.RuntimeHandle) {
+				rec, _, err := st.Store.GetSession(ctx, id)
+				if err != nil {
+					t.Fatal(err)
+				}
+				rec.Metadata.LatestAssistantUpdate = "the source's last words"
+				if applied, err := st.UpdateSessionFromActivitySignal(ctx, rec, rec.Revision); err != nil || !applied {
+					t.Fatalf("activity signal: applied=%v err=%v", applied, err)
+				}
+				fail(st)
+			}
+			if err := m.SwitchTUIProvider(ctx, id, domain.ProviderSwitchRequest{TargetHarness: domain.HarnessCodex, HandoffNote: "handoff"}); err == nil {
+				t.Fatal("the switch succeeded")
+			}
+			got, _, err := st.Store.GetSession(ctx, id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			options, err := st.Store.SessionLaunchOptions(ctx, id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.Harness != domain.HarnessClaudeCode || got.Metadata.AgentSessionID != "source-native" ||
+				got.Metadata.LatestAssistantUpdate != "the source's last words" || options != choices {
+				t.Fatalf("restored source: %s last=%q options=%+v", got.Harness, got.Metadata.LatestAssistantUpdate, options)
+			}
+		})
+	}
+}
+
 // Publishing the target is a read and a write too.
 func TestProviderSwitchPublishKeepsFactsWrittenMeanwhile(t *testing.T) {
 	ctx := context.Background()

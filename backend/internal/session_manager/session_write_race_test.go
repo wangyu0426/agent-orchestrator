@@ -16,9 +16,15 @@ import (
 type raceStore struct {
 	*sqlite.Store
 	between func()
+	// failRead and failOptions make one later read fail, as a busy database does.
+	failRead, failOptions error
 }
 
 func (s *raceStore) GetSession(ctx context.Context, id domain.SessionID) (domain.SessionRecord, bool, error) {
+	if err := s.failRead; err != nil {
+		s.failRead = nil
+		return domain.SessionRecord{}, false, err
+	}
 	rec, ok, err := s.Store.GetSession(ctx, id)
 	if between := s.between; between != nil {
 		s.between = nil

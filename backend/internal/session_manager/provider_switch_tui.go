@@ -99,8 +99,9 @@ func (m *Manager) SwitchTUIProvider(ctx context.Context, id domain.SessionID, re
 	// write: a stop between two would leave one provider owning the session with
 	// the other's choices or handoff. Each attempt starts from the row as it is
 	// now, so what the user or the source wrote meanwhile stays, and move refuses
-	// a session this switch no longer owns.
-	writeOwner := func(ctx context.Context, operation string, options domain.AgentLaunchOptions, move func(*domain.SessionRecord) error) (written domain.SessionRecord, err error) {
+	// a session this switch no longer owns. move returns the launch choices to
+	// save, or nil to leave them alone.
+	writeOwner := func(ctx context.Context, operation string, move func(*domain.SessionRecord) (*domain.AgentLaunchOptions, error)) (written domain.SessionRecord, err error) {
 		err = sessionwrite.Retry(ctx, id, operation, func() error {
 			current, err := m.getRecord(ctx, id)
 			if err != nil {
@@ -109,47 +110,52 @@ func (m *Manager) SwitchTUIProvider(ctx context.Context, id domain.SessionID, re
 			if current.IsTerminated || domain.NormalizeSessionMode(current.Mode) != domain.SessionModeTUI {
 				return errSwitchOwnerLost
 			}
-			if err := move(&current); err != nil {
+			options, err := move(&current)
+			if err != nil {
 				return err
 			}
 			current.UpdatedAt = m.clock()
 			written = current
-			if launchStore != nil {
-				return launchStore.UpdateSessionWithLaunchOptions(ctx, current, options)
+			if launchStore != nil && options != nil {
+				return launchStore.UpdateSessionWithLaunchOptions(ctx, current, *options)
 			}
 			return m.store.UpdateSession(ctx, current)
 		})
 		return written, err
 	}
-	// The source may have recorded more of its last turn while it stopped.
-	source := rec
-	if current, err := m.getRecord(ctx, id); err == nil && ownsLaunch(current, rec) {
-		source = current
-	}
+	// What the source leaves behind, taken from the read that publishes the
+	// target: the source may have recorded more of its last turn while it
+	// stopped. Neither is put back unless the target was published.
+	var (
+		source       domain.SessionRecord
+		sourceLaunch domain.AgentLaunchOptions
+	)
 
-	// Any failure from here brings the source back on its old native thread, so
-	// the user is never left with a blank terminal. The target's launch choices
-	// are saved before it starts, and the source's put back if it is restored.
-	sourceLaunch := m.sessionLaunchOptions(ctx, id)
 	// The picker shows Codex's fast mode off unless it was turned on, so that is how it starts.
 	targetLaunch := domain.AgentLaunchOptions{
 		FastMode: request.FastMode, FastModeOff: !request.FastMode && target == domain.HarnessCodex,
 		Ultracode: request.Ultracode, AutoCompactWindow: request.AutoCompactWindow,
 	}
+	// Any failure from here brings the source back on its old native thread, so
+	// the user is never left with a blank terminal. The target's launch choices
+	// are saved before it starts, and the source's put back if it is restored.
 	restoreSource := func(cause error, what string) error {
 		// A target that used up the switch's time still leaves the restore its own.
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*interfaceTransitionStepLimit)
 		defer cancel()
-		restored, restoreErr := writeOwner(ctx, "restore source provider", sourceLaunch, func(current *domain.SessionRecord) error {
-			// Every launch under the target's name is this switch's own. Under the
-			// source's name only the stopped launch is: the target was never
-			// published.
-			if current.Harness != target && !ownsLaunch(*current, rec) {
-				return errSwitchOwnerLost
+		restored, restoreErr := writeOwner(ctx, "restore source provider", func(current *domain.SessionRecord) (*domain.AgentLaunchOptions, error) {
+			var options *domain.AgentLaunchOptions
+			if current.Harness == target {
+				// Every launch under the target's name is this switch's own.
+				putBackProvider(current, source)
+				options = &sourceLaunch
+			} else if !ownsLaunch(*current, rec) {
+				// The target was never published, so the row still holds the source's
+				// own facts, and only the stopped launch is this switch's.
+				return nil, errSwitchOwnerLost
 			}
-			putBackProvider(current, source)
 			releaseTerminalLaunch(current, domain.ActivityIdle, m.clock())
-			return nil
+			return options, nil
 		})
 		if restoreErr == nil {
 			_, restoreErr = m.relaunchSessionWithPolicy(ctx, "restore source provider", restored, project, ws, nil, false, false, domain.SessionInterfaceTransitionHistoryStrict)
@@ -182,9 +188,16 @@ func (m *Manager) SwitchTUIProvider(ctx context.Context, id domain.SessionID, re
 	// relaunch before then (the daemon stopped) hands over again instead of
 	// replaying the task. Both move with ownership in one write.
 	targetLaunch.HandoffNote = request.HandoffNote
-	targetRecord, err := writeOwner(ctx, "publish target provider", targetLaunch, func(current *domain.SessionRecord) error {
+	targetRecord, err := writeOwner(ctx, "publish target provider", func(current *domain.SessionRecord) (*domain.AgentLaunchOptions, error) {
 		if !ownsLaunch(*current, rec) {
-			return errSwitchOwnerLost
+			return nil, errSwitchOwnerLost
+		}
+		source = *current
+		if launchStore != nil {
+			var err error
+			if sourceLaunch, err = launchStore.SessionLaunchOptions(ctx, id); err != nil {
+				return nil, fmt.Errorf("read the source's launch choices: %w", err)
+			}
 		}
 		current.Harness = target
 		releaseTerminalLaunch(current, domain.ActivityIdle, m.clock())
@@ -193,7 +206,7 @@ func (m *Manager) SwitchTUIProvider(ctx context.Context, id domain.SessionID, re
 		md.Model, md.Effort, md.LatestUserPrompt, md.LatestAssistantUpdate = request.Model, request.Effort, "", ""
 		md.ConversationCheckpointState, md.ConversationCheckpointGeneration = domain.ConversationCheckpointEmpty, ""
 		md.ConversationCheckpointNativeID, md.ConversationCheckpointTurnID, md.ConversationCheckpointUnsettled = "", "", false
-		return nil
+		return &targetLaunch, nil
 	})
 	if err != nil {
 		return restoreSource(err, "could not publish target provider ownership")
