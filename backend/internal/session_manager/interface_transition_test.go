@@ -684,6 +684,10 @@ func (l *sqliteTransitionLifecycle) RestoreControllerEpoch(
 		ctx, id, source, target, nativeConversationID, time.Now(),
 	)
 }
+func (l *sqliteTransitionLifecycle) MarkLaunchTerminated(ctx context.Context, id domain.SessionID, _ string) error {
+	return l.MarkTerminated(ctx, id)
+}
+
 func (l *sqliteTransitionLifecycle) MarkTerminated(
 	ctx context.Context,
 	id domain.SessionID,
