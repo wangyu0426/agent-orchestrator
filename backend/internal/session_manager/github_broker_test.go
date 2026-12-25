@@ -633,6 +633,7 @@ func TestResumeChatController_LiveReconnectPreservesGitHubBrokerGrantAcrossDaemo
 			// and revokes the old capability immediately.
 			coldBroker := newBroker()
 			coldLauncher := &persistentHostBrokerLauncher{liveReconnect: false}
+			rec = store.sessions[rec.ID] // the reconnects above rotated its generation
 			coldMgr := newBrokerChatTestManager(store, coldLauncher, dataDir, coldBroker)
 			if _, err := coldMgr.resumeChatController(ctx, "cold resume", rec, project, ws, false, false, "gen-cold-2", domain.SessionInterfaceTransitionHistoryStrict); err != nil {
 				t.Fatalf("cold resume: %v", err)

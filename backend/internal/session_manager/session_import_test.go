@@ -753,6 +753,9 @@ func TestImportReplayBoundaryIsFixedAtAdoption(t *testing.T) {
 		t.Fatalf("adopted import = %+v, want boundary 7", got)
 	}
 	st.conversation.LatestSequence = 12 // AO turns after adoption
+	if _, err := launcher.started[0].PrepareControllerEnv(context.Background(), st.sessions[sessionID].ControllerOwner()); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := launcher.started[0].ControllerReady(ChatStarted{ProviderConversationID: "thread-1", ControllerGeneration: "gen-2"}); err != nil {
 		t.Fatal(err)
 	}

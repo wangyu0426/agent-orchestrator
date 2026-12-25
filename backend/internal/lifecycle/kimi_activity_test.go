@@ -270,7 +270,7 @@ func TestKimiApprovalSpawnResetsCacheAndFencesOldLaunch(t *testing.T) {
 	m, st, _ := newManager()
 	seedKimi(st)
 	mustApply(t, m, "mer-1", kimiApprovalSignal("permission-resolved", "a"))
-	if err := m.MarkSpawned(ctx, "mer-1", domain.SessionMetadata{RuntimeLaunchID: "new-launch"}); err != nil {
+	if err := m.MarkSpawned(ctx, "mer-1", st.sessions["mer-1"].ControllerOwner(), domain.SessionMetadata{RuntimeLaunchID: "new-launch"}); err != nil {
 		t.Fatal(err)
 	}
 	if _, ok := m.flights["mer-1"]; ok {

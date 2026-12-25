@@ -569,9 +569,12 @@ func (l *fakeLCM) CancelLaunch(id domain.SessionID, launchID string) {
 func (l *fakeLCM) ReleaseLaunch(id domain.SessionID, launchID string) {
 	l.cancelled = append(l.cancelled, string(id)+":"+launchID)
 }
-func (l *fakeLCM) MarkSpawned(_ context.Context, id domain.SessionID, metadata domain.SessionMetadata) error {
-	l.completed++
+func (l *fakeLCM) MarkSpawned(_ context.Context, id domain.SessionID, from domain.SessionControllerOwner, metadata domain.SessionMetadata) error {
 	rec := l.store.sessions[id]
+	if !rec.LaunchMayTake(from, metadata) {
+		return ports.ErrSessionLaunchSuperseded
+	}
+	l.completed++
 	rec.IsTerminated = false
 	rec.Activity = domain.Activity{State: domain.ActivityIdle, LastActivityAt: time.Now()}
 	rec.FirstSignalAt = time.Now()
@@ -601,11 +604,12 @@ func (l *fakeLCM) MarkChatReconnected(_ context.Context, id domain.SessionID, me
 func (l *fakeLCM) MarkChatSpawned(
 	ctx context.Context,
 	id domain.SessionID,
+	from domain.SessionControllerOwner,
 	metadata domain.SessionMetadata,
 	boundary domain.ConversationBranch,
 ) error {
 	l.chatBoundaries = append(l.chatBoundaries, boundary)
-	return l.MarkSpawned(ctx, id, metadata)
+	return l.MarkSpawned(ctx, id, from, metadata)
 }
 
 // Production Lifecycle Manager merges launch handles into the existing row;

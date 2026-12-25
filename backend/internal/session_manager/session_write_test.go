@@ -133,6 +133,10 @@ func TestAutomationLaunchKeepsWhatTheAgentReportedWhileStarting(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			m, st, id := newRaceManager(t, func(*domain.SessionRecord) {})
+			before, _, err := st.Store.GetSession(ctx, id)
+			if err != nil {
+				t.Fatal(err)
+			}
 			if tc.signal {
 				st.signalBetween(t, id)
 			}
@@ -151,7 +155,7 @@ func TestAutomationLaunchKeepsWhatTheAgentReportedWhileStarting(t *testing.T) {
 				t.Fatal(err)
 			}
 			check("the launch record")
-			if err := lifecycle.New(st.Store, nil).MarkSpawned(ctx, id, launch); err != nil {
+			if err := lifecycle.New(st.Store, nil).MarkSpawned(ctx, id, before.ControllerOwner(), launch); err != nil {
 				t.Fatal(err)
 			}
 			check("MarkSpawned")

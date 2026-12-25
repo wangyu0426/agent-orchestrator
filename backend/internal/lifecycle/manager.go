@@ -1589,8 +1589,12 @@ func (m *Manager) MarkChatReconnected(ctx context.Context, id domain.SessionID, 
 }
 
 // MarkSpawned marks a newly spawned or restored session live and stores runtime/workspace handles.
-func (m *Manager) MarkSpawned(ctx context.Context, id domain.SessionID, metadata domain.SessionMetadata) error {
-	return m.markSpawned(ctx, id, metadata, nil, nil, nil)
+// from is the session's owner as the launch found it, captured before anything
+// external started. If another launch has taken the session since, MarkSpawned
+// returns ports.ErrSessionLaunchSuperseded, or ports.ErrSessionTerminated if the
+// session ended, and the caller rolls its launch back.
+func (m *Manager) MarkSpawned(ctx context.Context, id domain.SessionID, from domain.SessionControllerOwner, metadata domain.SessionMetadata) error {
+	return m.markSpawned(ctx, id, from, metadata, nil, nil, nil)
 }
 
 // MarkChatSpawned atomically marks a Chat controller live and publishes the
@@ -1598,6 +1602,7 @@ func (m *Manager) MarkSpawned(ctx context.Context, id domain.SessionID, metadata
 func (m *Manager) MarkChatSpawned(
 	ctx context.Context,
 	id domain.SessionID,
+	from domain.SessionControllerOwner,
 	metadata domain.SessionMetadata,
 	boundary domain.ConversationBranch,
 ) error {
@@ -1607,7 +1612,7 @@ func (m *Manager) MarkChatSpawned(
 		strings.TrimSpace(metadata.ControllerGeneration) == "" {
 		return fmt.Errorf("lifecycle: Chat provider boundary for %q has incomplete or mismatched ownership", id)
 	}
-	return m.markSpawned(ctx, id, metadata, &boundary, nil, nil)
+	return m.markSpawned(ctx, id, from, metadata, &boundary, nil, nil)
 }
 
 // MarkChatSpawnedPrepared publishes native history together with its reserved
@@ -1617,6 +1622,7 @@ func (m *Manager) MarkChatSpawned(
 func (m *Manager) MarkChatSpawnedPrepared(
 	ctx context.Context,
 	id domain.SessionID,
+	from domain.SessionControllerOwner,
 	metadata domain.SessionMetadata,
 	boundary domain.ConversationBranch,
 	handoff *domain.ChatProviderHandoff,
@@ -1631,12 +1637,13 @@ func (m *Manager) MarkChatSpawnedPrepared(
 		strings.TrimSpace(metadata.ControllerGeneration) == "" {
 		return fmt.Errorf("lifecycle: Chat provider boundary for %q has incomplete or mismatched ownership", id)
 	}
-	return m.markSpawned(ctx, id, metadata, &boundary, handoff, prepare)
+	return m.markSpawned(ctx, id, from, metadata, &boundary, handoff, prepare)
 }
 
 func (m *Manager) markSpawned(
 	ctx context.Context,
 	id domain.SessionID,
+	from domain.SessionControllerOwner,
 	metadata domain.SessionMetadata,
 	boundary *domain.ConversationBranch,
 	handoff *domain.ChatProviderHandoff,
@@ -1649,12 +1656,9 @@ func (m *Manager) markSpawned(
 		defer m.finishLaunchLocked(id, launchID)
 		// Writers outside m.mu can still touch the row. One that changed only
 		// unrelated facts is merged by starting over from its result; one that
-		// ended the session or took it over fails this launch, and the caller
-		// rolls it back.
-		var (
-			rec   domain.SessionRecord
-			owner *domain.SessionControllerOwner
-		)
+		// ended the session or took it over, at any time since the launch began,
+		// fails this launch, and the caller rolls it back.
+		var rec domain.SessionRecord
 		if err := sessionwrite.Retry(ctx, id, "mark session spawned", func() error {
 			current, ok, err := m.store.GetSession(ctx, id)
 			if err != nil {
@@ -1663,11 +1667,11 @@ func (m *Manager) markSpawned(
 			if !ok {
 				return fmt.Errorf("lifecycle: MarkSpawned for unknown session %q", id)
 			}
-			if owner == nil {
-				before := current.ControllerOwner()
-				owner = &before
-			} else if current.ControllerOwner() != *owner {
-				return fmt.Errorf("lifecycle: session %q changed owner while its launch was being recorded", id)
+			if current.IsTerminated && !from.IsTerminated {
+				return fmt.Errorf("lifecycle: MarkSpawned for session %q: %w", id, ports.ErrSessionTerminated)
+			}
+			if !current.LaunchMayTake(from, metadata) {
+				return fmt.Errorf("lifecycle: MarkSpawned for session %q: %w", id, ports.ErrSessionLaunchSuperseded)
 			}
 			rec = current
 			now := m.clock()

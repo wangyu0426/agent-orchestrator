@@ -20,8 +20,8 @@ var ErrSessionRevisionConflict = errors.New("session changed since it was read")
 // terminated session. Only an explicit spawn, restore or relaunch may.
 var ErrSessionTerminated = errors.New("session is terminated")
 
-// ErrSessionLaunchSuperseded means a launch tried to clean up after itself on a
-// session that a newer launch now owns. Nothing was changed.
+// ErrSessionLaunchSuperseded means a launch tried to record itself on, or clean
+// up after itself on, a session that a newer launch now owns. Nothing was changed.
 var ErrSessionLaunchSuperseded = errors.New("a newer launch owns the session")
 
 // ErrActivityProjectionContention means no signal projection committed after

@@ -23,7 +23,7 @@ func TestNativeChatHandoffAtomicPublication(t *testing.T) {
 	for scenario, wantError := range map[string]string{
 		"success": "", "provider_failure": "provider unavailable",
 		"wrong_provider": "does not match requested handle", "history_failure": "transcript unavailable",
-		"projection_failure": "CHECK constraint failed", "controller_changed": "controller ownership changed",
+		"projection_failure": "CHECK constraint failed", "controller_changed": "a newer launch owns the session",
 		"history_changed": "handoff history changed", "owner_changed": "no longer owned by session",
 		"predecessor_revived": "not a retired predecessor", "competing_orchestrator": "competing live orchestrator",
 		"missing_boundary": "incomplete native Chat handoff reservation", "missing_provider": "incomplete native Chat handoff reservation",
@@ -138,7 +138,7 @@ func TestNativeChatHandoffAtomicPublication(t *testing.T) {
 				ControllerReady: func(started chatsvc.StartResult) (chatsvc.ControllerCommit, error) {
 					metadata := f.target.Metadata
 					metadata.ControllerGeneration = started.ControllerGeneration
-					err := lcm.MarkChatSpawnedPrepared(ctx, f.target.ID, metadata, *started.ProviderBoundary, handoff, started.CommitProviderHistory)
+					err := lcm.MarkChatSpawnedPrepared(ctx, f.target.ID, f.target.ControllerOwner(), metadata, *started.ProviderBoundary, handoff, started.CommitProviderHistory)
 					committed := started.Conversation
 					committed.ActiveBranchID = handoff.BoundaryID
 					committed.SessionID = f.target.ID

@@ -244,9 +244,11 @@ type lifecycleRecorder interface {
 	PrepareLaunch(id domain.SessionID, launchID string) error
 	CancelLaunch(id domain.SessionID, launchID string)
 	ReleaseLaunch(id domain.SessionID, launchID string)
-	MarkSpawned(ctx context.Context, id domain.SessionID, metadata domain.SessionMetadata) error
+	// MarkSpawned and MarkChatSpawned take the session's owner as captured before
+	// the launch started anything, and refuse a session another launch has taken.
+	MarkSpawned(ctx context.Context, id domain.SessionID, from domain.SessionControllerOwner, metadata domain.SessionMetadata) error
 	MarkChatReconnected(ctx context.Context, id domain.SessionID, metadata domain.SessionMetadata) error
-	MarkChatSpawned(ctx context.Context, id domain.SessionID, metadata domain.SessionMetadata, boundary domain.ConversationBranch) error
+	MarkChatSpawned(ctx context.Context, id domain.SessionID, from domain.SessionControllerOwner, metadata domain.SessionMetadata, boundary domain.ConversationBranch) error
 	CommitControllerEpoch(ctx context.Context, id domain.SessionID, source, target domain.SessionMode, nativeConversationID string, startFresh bool) (bool, error)
 	CommitControllerEpochArchivedChat(ctx context.Context, id domain.SessionID, source, target domain.SessionMode, nativeConversationID string, startFresh bool) (bool, error)
 	RestoreControllerEpoch(ctx context.Context, id domain.SessionID, source, target domain.SessionMode, nativeConversationID string, startFresh bool) (bool, error)
@@ -1861,6 +1863,7 @@ func (m *Manager) Spawn(ctx context.Context, cfg ports.SpawnConfig) (result doma
 		return domain.SessionRecord{}, 0, 0, fmt.Errorf("spawn %s: %w", id, err)
 	}
 	defer releaseCodexAdmission()
+	from := rec.ControllerOwner()
 	// From here a rollback cleans up after this launch and no other.
 	rec.Metadata.RuntimeLaunchID = launchID
 	started := BeginSpawnStep(ctx, SpawnStepAgentStart)
@@ -1911,7 +1914,7 @@ func (m *Manager) Spawn(ctx context.Context, cfg ports.SpawnConfig) (result doma
 			return domain.SessionRecord{}, 0, 0, wrapSpawnStage(id, ErrSpawnCommit, err)
 		}
 	}
-	if err := m.lcm.MarkSpawned(ctx, id, metadata); err != nil {
+	if err := m.lcm.MarkSpawned(ctx, id, from, metadata); err != nil {
 		runtimeDestroyed := m.destroySpawnRuntimeAfterFailure(ctx, handle)
 		m.rollbackPreparedSpawnWorkspaceAfterFailure(ctx, rec, ws, workspaceProject, runtimeDestroyed)
 		m.markSpawnFailedTerminatedAfterFailure(ctx, rec, false)
@@ -3744,7 +3747,7 @@ func (m *Manager) RestoreWithMode(ctx context.Context, id domain.SessionID) (res
 			}
 		}
 		meta.RuntimeHandleID, meta.RuntimeLaunchID = "", ""
-		if err := m.lcm.MarkSpawned(ctx, id, meta); err != nil {
+		if err := m.lcm.MarkSpawned(ctx, id, rec.ControllerOwner(), meta); err != nil {
 			return RestoreResult{}, fmt.Errorf("restore %s: %w", id, err)
 		}
 		current, err := m.getRecord(ctx, id)
@@ -4661,6 +4664,7 @@ func (m *Manager) relaunchSessionWithPolicyAndGeneration(ctx context.Context, op
 		return RestoreResult{}, relaunchFailed("controller admission", fmt.Errorf("%s %s: %w", operation, rec.ID, err))
 	}
 	defer releaseCodexAdmission()
+	from := rec.ControllerOwner()
 	runtimeCfg := ports.RuntimeConfig{
 		SessionID:     rec.ID,
 		WorkspacePath: launchPath,
@@ -4735,7 +4739,7 @@ func (m *Manager) relaunchSessionWithPolicyAndGeneration(ctx context.Context, op
 	if initialization == nil && (bindNativeIdentity || (requireNativeHistory && !forceFresh)) && strings.TrimSpace(metadata.AgentSessionID) != "" {
 		metadata.AgentSessionIDLaunchID = launchID
 	}
-	if err := m.lcm.MarkSpawned(ctx, rec.ID, metadata); err != nil {
+	if err := m.lcm.MarkSpawned(ctx, rec.ID, from, metadata); err != nil {
 		m.destroySpawnRuntimeAfterFailure(ctx, handle)
 		m.cleanupSystemPromptDir(rec.ID)
 		return RestoreResult{}, relaunchFailed("record launch", fmt.Errorf("%s %s: completed: %w", operation, rec.ID, err))

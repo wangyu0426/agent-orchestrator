@@ -306,6 +306,7 @@ func (m *Manager) launchChatController(ctx context.Context, in chatSpawn) (domai
 	// Chosen here so that cleanup can tell this launch's controller from a newer
 	// one, even if the start fails before it reports anything.
 	generation := m.newLaunchID()
+	from := in.record.ControllerOwner()
 	_, err = m.chat.StartChat(ctx, ChatStart{
 		SessionID:               id,
 		ProviderConversationID:  providerConversationID,
@@ -327,6 +328,7 @@ func (m *Manager) launchChatController(ctx context.Context, in chatSpawn) (domai
 		ExpectedControllerOwner: in.record.ControllerOwner(),
 		ControllerGeneration:    generation,
 		PrepareControllerEnv: func(launchCtx context.Context, expected domain.SessionControllerOwner) (map[string]string, error) {
+			from = expected
 			prepared, launchEnv, prepareErr := m.prepareChatControllerEnv(
 				launchCtx, in.record, in.project.Config.Env, expected,
 			)
@@ -360,7 +362,7 @@ func (m *Manager) launchChatController(ctx context.Context, in chatSpawn) (domai
 				Effort:                    agentConfig.Effort,
 			}
 			committedConversation, commitErr := m.markChatControllerSpawned(
-				ctx, id, metadata, started.Conversation, started.ProviderBoundary,
+				ctx, id, from, metadata, started.Conversation, started.ProviderBoundary,
 				started.CommitProviderHistory, nil, started.LiveReconnect,
 			)
 			completionErr = commitErr
@@ -652,6 +654,7 @@ func (m *Manager) resumeChatController(
 		awakeTarget = &target
 	}
 	var completionErr error
+	from := rec.ControllerOwner()
 	_, err = m.chat.StartChat(ctx, ChatStart{
 		AwakeReconnectTarget:    awakeTarget,
 		ReconnectOnly:           reconnectOnly,
@@ -671,6 +674,7 @@ func (m *Manager) resumeChatController(
 		MCPServers:              m.aoMCPServers(ctx, rec.Harness, env),
 		ExpectedControllerOwner: rec.ControllerOwner(),
 		PrepareControllerEnv: func(launchCtx context.Context, expected domain.SessionControllerOwner) (map[string]string, error) {
+			from = expected
 			if preparedImportEnv {
 				// The import preparer already saw this resolved environment. Only
 				// bind its verifier to the gate's exact owner; do not issue again.
@@ -746,7 +750,7 @@ func (m *Manager) resumeChatController(
 			metadata.ControllerGeneration = started.ControllerGeneration
 
 			committedConversation, commitErr := m.markChatControllerSpawned(
-				ctx, rec.ID, metadata, started.Conversation, started.ProviderBoundary,
+				ctx, rec.ID, from, metadata, started.Conversation, started.ProviderBoundary,
 				started.CommitProviderHistory, providerHandoff, started.LiveReconnect,
 			)
 			if commitErr == nil {
@@ -850,6 +854,7 @@ func (m *Manager) replaceUnpersistedChatProvider(ctx context.Context, rec domain
 func (m *Manager) markChatControllerSpawned(
 	ctx context.Context,
 	id domain.SessionID,
+	from domain.SessionControllerOwner,
 	metadata domain.SessionMetadata,
 	conversation domain.ConversationRecord,
 	providerBoundary *domain.ConversationBranch,
@@ -867,16 +872,17 @@ func (m *Manager) markChatControllerSpawned(
 		return domain.ConversationRecord{}, errors.New("native Chat handoff requires atomic history publication")
 	}
 	if providerBoundary == nil {
-		return conversation, m.lcm.MarkSpawned(ctx, id, metadata)
+		return conversation, m.lcm.MarkSpawned(ctx, id, from, metadata)
 	}
 	var err error
 	if commitProviderHistory == nil {
-		err = m.lcm.MarkChatSpawned(ctx, id, metadata, *providerBoundary)
+		err = m.lcm.MarkChatSpawned(ctx, id, from, metadata, *providerBoundary)
 	} else {
 		prepared, ok := m.lcm.(interface {
 			MarkChatSpawnedPrepared(
 				context.Context,
 				domain.SessionID,
+				domain.SessionControllerOwner,
 				domain.SessionMetadata,
 				domain.ConversationBranch,
 				*domain.ChatProviderHandoff,
@@ -889,7 +895,7 @@ func (m *Manager) markChatControllerSpawned(
 			)
 		}
 		err = prepared.MarkChatSpawnedPrepared(
-			ctx, id, metadata, *providerBoundary, handoff, commitProviderHistory,
+			ctx, id, from, metadata, *providerBoundary, handoff, commitProviderHistory,
 		)
 	}
 	if err != nil {

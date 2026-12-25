@@ -810,6 +810,26 @@ func (r SessionRecord) ControllerOwner() SessionControllerOwner {
 	}
 }
 
+// LaunchMayTake reports whether a launch that found the session owned by from,
+// before it started anything, may still record itself as launch. Each owner
+// field must be as the launch found it, or already hold the launch's own value:
+// a Chat controller claims its generation, and a scheduled run saves its launch
+// ID, before this check. Any other value belongs to a newer launch.
+//
+// The agent's own session ID is left out. The agent reports it at any time, and
+// a newer launch always shows in its launch ID or generation as well.
+func (r SessionRecord) LaunchMayTake(from SessionControllerOwner, launch SessionMetadata) bool {
+	current := r.ControllerOwner()
+	unchanged := func(now, before, own string) bool {
+		return now == before || now != "" && now == own
+	}
+	return current.Harness == from.Harness && current.Mode == from.Mode &&
+		current.IsTerminated == from.IsTerminated &&
+		unchanged(current.RuntimeLaunchID, from.RuntimeLaunchID, launch.RuntimeLaunchID) &&
+		unchanged(current.ControllerGeneration, from.ControllerGeneration, launch.ControllerGeneration) &&
+		unchanged(current.ProviderConversationID, from.ProviderConversationID, launch.ProviderConversationID)
+}
+
 // Session is the read-model returned across the API boundary: a SessionRecord
 // plus derived display facts. None of Status, SCMStatus, or KanbanColumn is
 // persisted.
