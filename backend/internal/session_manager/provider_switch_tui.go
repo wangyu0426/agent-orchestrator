@@ -164,6 +164,8 @@ func (m *Manager) SwitchTUIProvider(ctx context.Context, id domain.SessionID, re
 			if !errors.Is(restoreErr, errSwitchOwnerLost) {
 				// No agent runs now, so the session must not read as idle. The
 				// restore may have used up its own time; this write still has to land.
+				// It starts from the current row, and no other launch can start while
+				// this switch holds the session's agent operation.
 				exitCtx, cancel := spawnRollbackContext(ctx)
 				defer cancel()
 				restoreErr = errors.Join(restoreErr, m.mutateSession(exitCtx, id, "record failed provider switch", func(rec *domain.SessionRecord) bool {
