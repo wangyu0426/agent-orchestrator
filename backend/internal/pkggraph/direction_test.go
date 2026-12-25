@@ -16,8 +16,9 @@ var directionRules = []struct {
 	from, to []string
 }{
 	{from: []string{"service"}, to: []string{"httpd"}},
-	{from: coreAreas, to: []string{"service"}},
-	{from: []string{"storage", "adapters"}, to: append([]string{"service"}, coreAreas...)},
+	{from: coreAreas, to: []string{"service", "cli"}},
+	{from: []string{"storage", "adapters"}, to: append([]string{"service", "httpd"}, coreAreas...)},
+	{from: []string{"terminal"}, to: []string{"httpd"}},
 	{from: []string{"domain", "ports"}, to: featureAreas},
 }
 
@@ -115,16 +116,24 @@ func TestDirectionRulesCatchReverseImports(t *testing.T) {
 	add("internal/lab/z", "internal/lab/y")
 	add("internal/daemon", "internal/lab/y")
 	add(".", "internal/lab/z")
+	add("internal/terminal", "internal/httpd")
+	add("internal/storage/other", "internal/httpd/apierr")
+	add("internal/adapters/y", "internal/httpd/controllers")
+	add("internal/observe/x", "internal/cli")
 
 	want := []string{
 		". -> internal/lab/z",
 		"internal/adapters/x -> internal/service/a",
+		"internal/adapters/y -> internal/httpd/controllers",
 		"internal/daemon -> internal/lab/y",
 		"internal/domain -> internal/adapters/x",
 		"internal/lifecycle -> internal/service/a",
+		"internal/observe/x -> internal/cli",
 		"internal/ports -> internal/observe/scm",
 		"internal/service/a -> internal/httpd/controllers",
+		"internal/storage/other -> internal/httpd/apierr",
 		"internal/storage/sqlite -> internal/session_manager",
+		"internal/terminal -> internal/httpd",
 	}
 	if got := directionViolations(g); !slices.Equal(got, want) {
 		t.Fatalf("violations = %q, want %q", got, want)
