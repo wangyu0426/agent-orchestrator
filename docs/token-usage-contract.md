@@ -57,11 +57,16 @@ are `native_reported`.
 - **Duplicates.** Each event has a stable source event key; replaying a file,
   re-reading after a restart or a replaced physical file does not insert it
   again.
-- **Resume.** The baseline and its confidence are saved with the source
-  cursor, so a resumed thread continues from the previous total. When only
-  last-event readings exist before the first cumulative snapshot, the origin is
-  provisional; the next cumulative snapshot sets the baseline without charging
-  earlier history and records a coverage gap.
+- **Resume.** The generic usage parser (`/api/v1/usage/*`) saves a cumulative
+  baseline with the source cursor, so a resumed thread continues from the
+  previous total. It does not track baseline confidence: a last-only reading
+  before the first cumulative snapshot is emitted while the baseline stays at
+  zero, so the first later cumulative snapshot can be charged from zero and
+  count that earlier increment again. Treat generic-report Codex totals for
+  such threads as possibly overstated. The Codex efficiency API handles this
+  separately: it carries baseline confidence across resumes, treats the origin
+  as provisional, sets the baseline at the next cumulative snapshot without
+  charging earlier history, and records a coverage gap.
 - **Counter resets / non-monotonic input.** Never emit negative usage; a reset
   starts a new epoch or records an anomaly.
 - **Retries and review rounds.** Each native turn is a separate attempt.
@@ -97,8 +102,12 @@ separate from the efficiency report, which has no cost or quota fields.
 
 ## Privacy
 
-Only numeric counters, timestamps, bounded identifiers (model, effort, native
-session/turn IDs) and cursor state are persisted. Prompts, tool arguments and
+Persisted: numeric counters, timestamps, bounded identifiers (model, effort,
+native session/turn IDs), cursor/parser state, and a bounded provider-specific
+usage JSON object per event (for example Claude's raw usage object with fields
+such as `speed`, including provider-added fields; AGY's per-call counters).
+That payload is the provider's usage record, not conversation content, but it
+is more than normalized counters. Prompts, tool arguments and
 results, and credentials are never stored for this feature. **MCP call counts
 and per-tool token attribution are not captured.** Native counters are per
 model request, so tokens cannot be attributed to a tool without extra
@@ -144,7 +153,7 @@ CLI version, native total, AO total and discrepancy when one is run.
 
 Fixture tests in `backend/internal/observe/usage/` cover cumulative and delta
 counters, repeats, oversized/invalid vectors, counter resets, resume and
-baseline-confidence persistence, replaced physical files, null info
+baseline-confidence persistence (efficiency API only), replaced physical files, null info
 (`parser_test.go`, `codex_efficiency_test.go`,
 `codex_efficiency_accounting_test.go`), AGY rows
 (`parser_agy_test.go`), and whole-issue aggregation across retries
