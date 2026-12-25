@@ -10,10 +10,13 @@ dumps), must resolve under `~/.ao` (overridable via `AO_DATA_DIR`/`AO_RUN_FILE`)
 Never write AO state to `~/Library/Application Support` or any other OS-default
 app-data location. The read exceptions are an explicit user-initiated import
 from a validated Chrome, Firefox, or Safari profile: read known source files
-without modifying them and keep snapshots and results under `~/.ao`; and chat
+without modifying them and keep snapshots and results under `~/.ao`; chat
 import reading Conductor's `com.conductor.app/conductor.db` with SQLite
-`mode=ro`, never writing or checkpointing it. The sole
-write exception is Chrome mode's native-messaging host manifest, which Chrome
+`mode=ro`, never writing or checkpointing it; and the daemon reading the
+operator token's SHA-256 from the operator gateway's
+`~/.config/ao-operator-gateway/merge.json` (`AO_GATEWAY_MERGE_CONFIG`) on every
+owner request, never writing it and refusing a file that group or others can
+write. The sole write exception is Chrome mode's native-messaging host manifest, which Chrome
 only reads from its own `NativeMessagingHosts` directory: written only by an
 explicit `ao browser chrome setup`, removed by `remove`, pointing at a wrapper
 under `~/.ao` and holding no AO state.
