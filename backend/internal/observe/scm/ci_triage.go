@@ -73,7 +73,7 @@ func (o *Observer) triageFailures(ctx context.Context, obs *ports.SCMObservation
 
 // triageOne returns the TriageState and reason for one failed check; an empty
 // state leaves the check for the worker.
-func (o *Observer) triageOne(ctx context.Context, st ciIncidentStore, reader ports.SCMCheckEvidenceReader, rerunner ports.SCMCheckRerunner, canRerun bool, repo ports.SCMRepo, ch ports.SCMCheckObservation, key cifailure.Incident, cached cifailure.Incident, now time.Time) (string, string) {
+func (o *Observer) triageOne(ctx context.Context, st ciIncidentStore, reader ports.SCMCheckEvidenceReader, rerunner ports.SCMCheckRerunner, canRerun bool, repo ports.SCMRepo, ch ports.SCMCheckObservation, key, cached cifailure.Incident, now time.Time) (string, string) {
 	var verdict cifailure.Verdict
 	if cached.JobID == ch.ProviderID && cached.Class != "" {
 		// Same job already classified (a repeat poll, or a restart): no refetch.
@@ -102,13 +102,10 @@ func (o *Observer) triageOne(ctx context.Context, st ciIncidentStore, reader por
 		}
 		verdict = cifailure.Classify(ev)
 	}
-	persist := func(next cifailure.Incident) (cifailure.Incident, bool) {
-		out, err := st.UpdateCIIncident(ctx, key, func(*cifailure.Incident) (cifailure.Incident, error) { return next, nil })
-		if err != nil {
+	persist := func(next cifailure.Incident) {
+		if _, err := st.UpdateCIIncident(ctx, key, func(*cifailure.Incident) (cifailure.Incident, error) { return next, nil }); err != nil {
 			o.logger.Warn("scm observer: persist ci incident failed", "pr", key.PRURL, "check", key.CheckName, "err", err)
-			return next, false
 		}
-		return out, true
 	}
 	switch verdict.Class {
 	case cifailure.ClassCode:

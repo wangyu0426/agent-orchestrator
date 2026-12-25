@@ -96,7 +96,7 @@ func executed(s Step) bool {
 	return s.Status == "in_progress"
 }
 
-func matchAnnotation(annotations []string, phrases []string) (string, bool) {
+func matchAnnotation(annotations, phrases []string) (string, bool) {
 	for _, a := range annotations {
 		low := strings.ToLower(a)
 		for _, p := range phrases {
@@ -191,6 +191,7 @@ var DefaultPolicy = Policy{MaxAttempts: 2, BaseBackoff: 2 * time.Minute, StaleAf
 // State is the durable incident state for one (PR, head, check).
 type State string
 
+// Incident states.
 const (
 	StateRetrying State = "retrying" // a rerun was requested or is backing off
 	StateBlocked  State = "blocked"  // needs a human
@@ -220,6 +221,7 @@ type Incident struct {
 // Action is what the observer must do next.
 type Action string
 
+// Actions Reserve can return.
 const (
 	ActionRerun Action = "rerun" // attempt already reserved in the returned Incident
 	ActionWait  Action = "wait"  // retry pending/backing off; do not wake the worker
