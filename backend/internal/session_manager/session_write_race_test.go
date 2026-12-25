@@ -62,6 +62,8 @@ func newRaceManager(t *testing.T, edit func(*domain.SessionRecord)) (*Manager, *
 	return &Manager{store: st, clock: func() time.Time { return at.Add(time.Hour) }, logger: slog.New(slog.DiscardHandler)}, st, rec.ID
 }
 
+var signalledAt = time.Date(2026, 12, 25, 9, 30, 0, 0, time.UTC)
+
 // signalBetween lands an agent's activity signal in the gap.
 func (s *raceStore) signalBetween(t *testing.T, id domain.SessionID) {
 	s.between = func() {
@@ -70,7 +72,8 @@ func (s *raceStore) signalBetween(t *testing.T, id domain.SessionID) {
 			t.Fatal(err)
 		}
 		rec.Activity.State = domain.ActivityActive
-		rec.Metadata.LatestUserPrompt = "typed while starting"
+		rec.Metadata.LatestUserPrompt, rec.Metadata.LatestUserPromptAt = "typed while starting", signalledAt
+		rec.Metadata.AgentSessionID = "reported-native"
 		if applied, err := s.UpdateSessionFromActivitySignal(context.Background(), rec, rec.Revision); err != nil || !applied {
 			t.Fatalf("activity signal: applied=%v err=%v", applied, err)
 		}

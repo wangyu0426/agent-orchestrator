@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/lifecycle"
@@ -113,12 +114,47 @@ func TestRecordAutomationLaunchRefusesASessionItNoLongerOwns(t *testing.T) {
 			}
 		})
 	}
-	m, st, id := newRaceManager(t, func(*domain.SessionRecord) {})
-	st.signalBetween(t, id)
-	if err := m.recordAutomationLaunch(context.Background(), id, launch); err != nil {
-		t.Fatal(err)
-	}
-	if got, _, _ := st.GetSession(context.Background(), id); got.Metadata.RuntimeLaunchID != "launch-1" || got.Activity.State != domain.ActivityActive {
-		t.Fatalf("launch=%q activity=%q", got.Metadata.RuntimeLaunchID, got.Activity.State)
+}
+
+// A launch gathers its facts before it writes them. What the agent reported in
+// that time is newer, through both writes: the launch record and MarkSpawned.
+func TestAutomationLaunchKeepsWhatTheAgentReportedWhileStarting(t *testing.T) {
+	ctx := context.Background()
+	launchedAt := signalledAt.Add(time.Minute)
+	launch := domain.SessionMetadata{RuntimeLaunchID: "launch-1", RuntimeHandleID: "handle-1", WorkspacePath: "/ws",
+		Prompt: "scheduled task", LatestUserPrompt: "scheduled task", LatestUserPromptAt: launchedAt}
+	for _, tc := range []struct {
+		name, prompt, native string
+		at                   time.Time
+		signal               bool
+	}{
+		{name: "agent reported", signal: true, prompt: "typed while starting", at: signalledAt, native: "reported-native"},
+		{name: "nothing reported", prompt: "scheduled task", at: launchedAt},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m, st, id := newRaceManager(t, func(*domain.SessionRecord) {})
+			if tc.signal {
+				st.signalBetween(t, id)
+			}
+			check := func(write string) {
+				t.Helper()
+				got, _, err := st.Store.GetSession(ctx, id)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if md := got.Metadata; md.RuntimeLaunchID != "launch-1" || md.Prompt != "scheduled task" || md.LatestUserPrompt != tc.prompt ||
+					!md.LatestUserPromptAt.Equal(tc.at) || md.AgentSessionID != tc.native {
+					t.Fatalf("after %s: launch=%q prompt=%q at %v native=%q", write, md.RuntimeLaunchID, md.LatestUserPrompt, md.LatestUserPromptAt, md.AgentSessionID)
+				}
+			}
+			if err := m.recordAutomationLaunch(ctx, id, launch); err != nil {
+				t.Fatal(err)
+			}
+			check("the launch record")
+			if err := lifecycle.New(st.Store, nil).MarkSpawned(ctx, id, launch); err != nil {
+				t.Fatal(err)
+			}
+			check("MarkSpawned")
+		})
 	}
 }

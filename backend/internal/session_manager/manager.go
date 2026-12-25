@@ -1973,9 +1973,13 @@ func (m *Manager) recordAutomationLaunch(ctx context.Context, id domain.SessionI
 		md.Branch, md.WorkspacePath, md.WorkspaceRepoPath = launch.Branch, launch.WorkspacePath, launch.WorkspaceRepoPath
 		md.DiffBaseSHA, md.DiffBaseRef = launch.DiffBaseSHA, launch.DiffBaseRef
 		md.RuntimeHandleID, md.RuntimeLaunchID = launch.RuntimeHandleID, launch.RuntimeLaunchID
-		md.AgentSessionID, md.BrowserCapabilityVerifier = launch.AgentSessionID, launch.BrowserCapabilityVerifier
-		md.Prompt, md.LatestUserPrompt, md.LatestUserPromptAt = launch.Prompt, launch.LatestUserPrompt, launch.LatestUserPromptAt
-		md.Model, md.Effort = launch.Model, launch.Effort
+		md.BrowserCapabilityVerifier = launch.BrowserCapabilityVerifier
+		md.Prompt, md.Model, md.Effort = launch.Prompt, launch.Model, launch.Effort
+		// The agent may already have reported its own session and a newer prompt.
+		if launch.AgentSessionID != "" {
+			md.AgentSessionID = launch.AgentSessionID
+		}
+		md.SeedLatestUserPrompt(launch.LatestUserPrompt, launch.LatestUserPromptAt)
 		rec.UpdatedAt = m.clock()
 		return true
 	})
