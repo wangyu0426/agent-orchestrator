@@ -16,6 +16,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -111,6 +112,8 @@ var (
 	ErrOwnershipInconclusive = errors.New("chat host ownership is inconclusive")
 	// ErrNotRunning means a reconnect-only probe found no surviving host.
 	ErrNotRunning = errors.New("chat host is not running")
+
+	errUnexpectedAddress = errors.New("chat host address is not a loopback endpoint")
 )
 
 var (
@@ -598,8 +601,7 @@ func attach(ctx context.Context, d Descriptor, reconnected bool) (*Transport, er
 	}
 	handshakeCtx, cancel := context.WithTimeout(ctx, handshakeTimeout)
 	defer cancel()
-	dialer := net.Dialer{}
-	conn, err := dialer.DialContext(handshakeCtx, "tcp", d.Address)
+	conn, err := dialHost(handshakeCtx, d.Address)
 	if err != nil {
 		return nil, err
 	}
@@ -638,6 +640,16 @@ func attach(ctx context.Context, d Descriptor, reconnected bool) (*Transport, er
 		Stdin: conn, Stdout: reader, Reconnected: reconnected,
 		NextRequestID: response.NextRequestID, ACPState: response.ACPState,
 	}, nil
+}
+
+// dialHost connects only where a chat host listens. The address comes from a
+// file, and whatever answers it is sent the host token.
+func dialHost(ctx context.Context, address string) (net.Conn, error) {
+	endpoint, err := netip.ParseAddrPort(address)
+	if err != nil || endpoint.Addr() != netip.AddrFrom4([4]byte{127, 0, 0, 1}) || endpoint.Port() == 0 {
+		return nil, errUnexpectedAddress
+	}
+	return (&net.Dialer{}).DialContext(ctx, "tcp", address)
 }
 
 func bindConnToContext(ctx context.Context, conn net.Conn) func(error) error {
@@ -736,7 +748,7 @@ func shutdown(ctx context.Context, dataDir, sessionID string, quick bool) error 
 	}
 	handshakeCtx, cancel := context.WithTimeout(ctx, handshakeTimeout)
 	defer cancel()
-	conn, err := (&net.Dialer{}).DialContext(handshakeCtx, "tcp", d.Address)
+	conn, err := dialHost(handshakeCtx, d.Address)
 	if err != nil {
 		return errors.Join(ownershipInconclusive(d.PID, d.HostIdentity, inspectProcessIdentity(d.PID, d.HostIdentity)), err)
 	}

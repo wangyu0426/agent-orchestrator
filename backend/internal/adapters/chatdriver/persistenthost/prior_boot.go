@@ -3,9 +3,9 @@ package persistenthost
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
-	"net"
 	"os"
 	"strconv"
 	"strings"
@@ -55,7 +55,10 @@ func descriptorEvidence(ctx context.Context, d Descriptor) processidentity.Evide
 func recordedHostMayBeAlive(ctx context.Context, d Descriptor) bool {
 	handshakeCtx, cancel := context.WithTimeout(ctx, handshakeTimeout)
 	defer cancel()
-	conn, err := (&net.Dialer{}).DialContext(handshakeCtx, "tcp", d.Address)
+	conn, err := dialHost(handshakeCtx, d.Address)
+	if errors.Is(err, errUnexpectedAddress) {
+		return true // Not ours to contact, so nothing is proven.
+	}
 	if err != nil {
 		// Nothing listens there. Windows can take longer than the timeout to
 		// refuse a loopback connection, so only the caller giving up is unknown.

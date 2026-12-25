@@ -226,6 +226,55 @@ func TestLegacySilentListenerStaysInconclusive(t *testing.T) {
 	}
 }
 
+// host.json supplies the address, so anything but 127.0.0.1 is never contacted,
+// and proves nothing about the host.
+func TestLegacyUnexpectedAddressIsNeverDialed(t *testing.T) {
+	stubBootTime(t, time.Now().Add(72*time.Hour), nil)
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var dialed atomic.Bool
+	accepted := make(chan struct{})
+	go func() {
+		defer close(accepted)
+		conn, err := listener.Accept()
+		if err == nil {
+			dialed.Store(true)
+			_ = conn.Close()
+		}
+	}()
+	_, port, _ := net.SplitHostPort(listener.Addr().String())
+
+	for _, address := range []string{
+		"localhost:" + port, "0.0.0.0:" + port, "[::ffff:127.0.0.1]:" + port,
+		"192.0.2.1:9", "[::1]:9", "example.invalid:80", "127.0.0.1:0", "",
+	} {
+		t.Run(address, func(t *testing.T) {
+			dataDir := t.TempDir()
+			d := legacyDescriptor("elsewhere", address, os.Getpid(), time.Now())
+			if address == "" {
+				if !recordedHostMayBeAlive(context.Background(), d) {
+					t.Fatal("empty address proved the host gone")
+				}
+				return
+			}
+			writeLegacyRecords(t, dataDir, d, time.Now())
+			if err := reachesLaunch(t, dataDir, d.SessionID); !errors.Is(err, ErrOwnershipInconclusive) {
+				t.Fatalf("ConnectOrStart = %v, want inconclusive", err)
+			}
+			if err := Shutdown(context.Background(), dataDir, d.SessionID); !errors.Is(err, ErrOwnershipInconclusive) {
+				t.Fatalf("Shutdown = %v, want inconclusive", err)
+			}
+		})
+	}
+	_ = listener.Close()
+	<-accepted
+	if dialed.Load() {
+		t.Fatal("an unexpected address was dialed")
+	}
+}
+
 // A clock that jumped by more than the margin makes a running host's record
 // look like a prior boot's. It must still be adopted, never duplicated.
 func TestLegacyRunningHostSurvivesClockJump(t *testing.T) {
