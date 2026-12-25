@@ -114,6 +114,8 @@ graph TD
 
 ## Package-by-Package Ownership
 
+This section explains the main packages. For the full list, with each package's status and dependencies, see the generated [package inventory](package-inventory.md).
+
 ### `internal/domain`
 
 **Purpose:** Shared product vocabulary and durable fact records. The single source of truth for domain concepts.
@@ -230,21 +232,7 @@ graph TD
 
 ```
 
-**Current service packages:**
-
-```mermaid
-graph LR
-    Controllers[HTTP Controllers] -->|call| Services
-
-    Services --> Project[internal/service/project<br/>Project CRUD]
-    Services --> Session[internal/service/session<br/>Session read-model assembly]
-    Services --> PR[internal/service/pr<br/>PR observation/actions]
-    Services --> Review[internal/service/review<br/>Code review]
-
-    Services -->|delegate to| SessionMgr[session_manager]
-    Services -->|query| Store[storage stores]
-
-```
+The [package inventory](package-inventory.md) lists every service package and what it depends on.
 
 **Belongs here:**
 
@@ -394,10 +382,7 @@ graph TD
 
 ```
 
-**Examples of observation packages** (not exhaustive; list the directory `internal/observe/` for the current set, and see the generated package inventory once it lands from #346 block 4b):
-
-- `internal/observe/scm` — provider-neutral SCM observer loop for GitHub and GitLab
-- `internal/observe/reaper` — Runtime liveness observation loop
+The [package inventory](package-inventory.md) lists every observation package.
 
 **Belongs here:**
 
