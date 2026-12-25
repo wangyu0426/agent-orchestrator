@@ -30,7 +30,11 @@ CFG_BUILD_TMP_BASE="${HOME}/ao-build-tmp"
 CFG_REQUIRED_CHECKS="ci-ok"
 CFG_GITHUB_REPO=""
 CFG_GO_TEST_PKGS="./internal/cli/... ./internal/httpd/... ./internal/service/... ./internal/storage/sqlite/..."
-
+# Empty means: read AO_DATA_DIR from the running daemon process.
+CFG_DATA_DIR=""
+# Free space required on top of the database backup (build temp space + margin).
+CFG_DB_BACKUP_RESERVE_BYTES=10737418240
+DB_BACKUP_KEEP=3
 # Runtime state tracked for cleanup/signals.
 LOCK_ACQUIRED=0
 LOCK_KIND=""
@@ -40,6 +44,7 @@ GH_CI_OUT_FILE=""
 GH_CI_ERR_FILE=""
 WORKTREE_DIR=""
 CREATED_WORKTREE=0
+DB_BACKUP_PARTIAL_DIR=""
 SIGNAL_CAUGHT=""
 APPLY_IN_PROGRESS=0
 PENDING_SIGNAL=""
@@ -78,6 +83,9 @@ Environment overrides:
   AO_DEPLOY_REQUIRED_CHECKS Comma-separated required GitHub check names (default: ci-ok).
   AO_DEPLOY_GITHUB_REPO    owner/repo override for GitHub CI verification.
   AO_DEPLOY_GO_TEST_PKGS   Space-separated Go test package patterns (run inside backend/).
+  AO_DEPLOY_DATA_DIR       Daemon data dir holding ao.db (default: read from the running daemon).
+  AO_DEPLOY_DB_BACKUP_RESERVE_BYTES
+                           Free space required beyond the DB backup itself (default: 10 GiB).
 
 Examples:
   scripts/deploy.sh
@@ -198,6 +206,8 @@ load_config_file() {
       AO_REQUIRED_CHECKS|AO_DEPLOY_REQUIRED_CHECKS) CFG_REQUIRED_CHECKS="${val}" ;;
       AO_GITHUB_REPO|AO_DEPLOY_GITHUB_REPO) CFG_GITHUB_REPO="${val}" ;;
       AO_GO_TEST_PKGS|AO_DEPLOY_GO_TEST_PKGS) CFG_GO_TEST_PKGS="${val}" ;;
+      AO_DEPLOY_DATA_DIR) CFG_DATA_DIR="${val}" ;;
+      AO_DEPLOY_DB_BACKUP_RESERVE_BYTES) CFG_DB_BACKUP_RESERVE_BYTES="${val}" ;;
       *) warn "ignoring unknown config key '${key}' in ${path}:${lineno}" ;;
     esac
   done < "${path}"
@@ -218,6 +228,8 @@ apply_env_overrides() {
   [[ -n "${AO_DEPLOY_REQUIRED_CHECKS:-}" ]] && CFG_REQUIRED_CHECKS="${AO_DEPLOY_REQUIRED_CHECKS}"
   [[ -n "${AO_DEPLOY_GITHUB_REPO:-}" ]] && CFG_GITHUB_REPO="${AO_DEPLOY_GITHUB_REPO}"
   [[ -n "${AO_DEPLOY_GO_TEST_PKGS:-}" ]] && CFG_GO_TEST_PKGS="${AO_DEPLOY_GO_TEST_PKGS}"
+  [[ -n "${AO_DEPLOY_DATA_DIR:-}" ]] && CFG_DATA_DIR="${AO_DEPLOY_DATA_DIR}"
+  [[ -n "${AO_DEPLOY_DB_BACKUP_RESERVE_BYTES:-}" ]] && CFG_DB_BACKUP_RESERVE_BYTES="${AO_DEPLOY_DB_BACKUP_RESERVE_BYTES}"
   return 0
 }
 
@@ -245,6 +257,12 @@ cleanup() {
   if [[ -n "${GH_CI_ERR_FILE}" && -f "${GH_CI_ERR_FILE}" ]]; then
     rm -f "${GH_CI_ERR_FILE}" 2>/dev/null || true
     GH_CI_ERR_FILE=""
+  fi
+
+  # An unfinished DB backup is never usable and is as large as the database.
+  if [[ -n "${DB_BACKUP_PARTIAL_DIR}" ]]; then
+    remove_partial_db_backup "${DB_BACKUP_PARTIAL_DIR}"
+    DB_BACKUP_PARTIAL_DIR=""
   fi
 
   # Remove only this invocation's private temp directory, never the base or siblings.
@@ -971,6 +989,7 @@ daemon_change = False
 daemon_reasons = []
 migrations = []
 migrations_unknown = False
+schema_code_changed = False
 skipped_files = []
 script_self_changed = False
 changed_files = []
@@ -1010,6 +1029,9 @@ else:
                     continue
                 if path.startswith("backend/internal/storage/sqlite/migrations/") and path.endswith(".sql"):
                     migrations.append(path)
+                # db.go rewrites schema and migration history at startup.
+                if path == "backend/internal/storage/sqlite/db.go":
+                    schema_code_changed = True
                 daemon_change = True
                 if len(daemon_reasons) < 5:
                     daemon_reasons.append(f"backend runtime changed: {path}")
@@ -1037,6 +1059,7 @@ result = {
     "gateway_target_exists_match": gw_target_exists_match,
     "migrations": migrations,
     "migrations_unknown": migrations_unknown,
+    "db_backup_required": daemon_change and bool(migrations or migrations_unknown or schema_code_changed),
     "changed_files_count": len(changed_files),
     "changed_files_sample": changed_files[:20],
     "skipped_files_count": len(skipped_files),
@@ -1090,6 +1113,7 @@ keys = [
     "previous_gateway_version", "target_gateway_version",
     "daemon_changed", "gateway_changed",
     "backup_dir", "migrations_present", "error",
+    "db_backup", "db_backup_schema_version",
 ]
 vals = sys.argv[1:]
 obj = {"timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
@@ -1152,6 +1176,170 @@ test_and_package_gateway() {
     env -C "${out_dir}" sha256sum -c "$(basename "${sha_file}")"
 
   log "Packaged and verified: ${archive}"
+}
+
+# Print the data dir of the database the daemon actually uses. Guessing would
+# back up the wrong file, so fail when it cannot be established.
+resolve_data_dir() {
+  local pid="" live="" environ
+  pid="$(systemctl --user show --property=MainPID --value "${CFG_AO_SERVICE}" 2>/dev/null || true)"
+  if [[ "${pid}" =~ ^[1-9][0-9]*$ && -r "/proc/${pid}/environ" ]]; then
+    environ="$(tr '\0' '\n' < "/proc/${pid}/environ" 2>/dev/null || true)"
+    live="$(sed -n 's/^AO_DATA_DIR=//p' <<<"${environ}" | head -n1)"
+    if [[ -z "${live}" && -n "${environ}" ]]; then
+      live="$(sed -n 's/^HOME=//p' <<<"${environ}" | head -n1)"
+      live="${live:+${live}/.ao/data}"
+    fi
+  fi
+  if [[ -n "${live}" && -n "${CFG_DATA_DIR}" && ! "${live}" -ef "${CFG_DATA_DIR}" ]]; then
+    err "AO_DEPLOY_DATA_DIR (${CFG_DATA_DIR}) is not the running daemon's data dir (${live})"
+    return 1
+  fi
+  local dir="${live:-${CFG_DATA_DIR}}"
+  if [[ "${dir}" != /* ]]; then
+    err "cannot determine the daemon data dir from ${CFG_AO_SERVICE}; set AO_DEPLOY_DATA_DIR to an absolute path"
+    return 1
+  fi
+  printf '%s' "${dir}"
+}
+
+# Fail unless ao.db can be backed up: a usable SQLite library, the database
+# itself, and room for the copy plus the reserve. Changes nothing.
+db_backup_preflight() {
+  local data_dir
+  data_dir="$(resolve_data_dir)" || die "refusing to switch without a database backup"
+  python3 -I -c 'import sqlite3; sqlite3.Connection.backup' 2>/dev/null ||
+    die "python3 has no usable sqlite3 module; refusing to switch without a database backup"
+  [[ -f "${data_dir}/ao.db" ]] ||
+    die "database not found at ${data_dir}/ao.db; refusing to switch without a database backup"
+  [[ "${CFG_DB_BACKUP_RESERVE_BYTES}" =~ ^[0-9]+$ ]] ||
+    die "AO_DEPLOY_DB_BACKUP_RESERVE_BYTES must be a number of bytes"
+  python3 -I - "${data_dir}/ao.db" "${CFG_STATE_DIR}" "${CFG_DB_BACKUP_RESERVE_BYTES}" <<'PY' ||
+import os, shutil, sys
+db, state_dir, reserve = sys.argv[1], sys.argv[2], int(sys.argv[3])
+size = sum(os.path.getsize(p) for p in (db, db + "-wal") if os.path.exists(p))
+free = shutil.disk_usage(state_dir).free
+print(f"DB backup space: need {size + reserve} bytes (database {size} + reserve {reserve}), free {free}")
+if free < size + reserve:
+    raise SystemExit(1)
+PY
+    die "not enough free space under ${CFG_STATE_DIR} for a database backup; refusing to switch"
+}
+
+remove_partial_db_backup() {
+  local dir="$1"
+  rm -f -- "${dir}/ao.db.partial" "${dir}/ao.db.partial-journal" \
+    "${dir}/ao.db.partial-wal" "${dir}/ao.db.partial-shm" 2>/dev/null || true
+  rmdir -- "${dir}" 2>/dev/null || true
+}
+
+# Take a consistent online backup of ao.db into <state>/db-backups/<tx-id>/ and
+# verify it. manifest.json is written last: only a directory that has one holds
+# a verified backup. Sets DB_BACKUP_PATH and DB_BACKUP_SCHEMA.
+create_db_backup() {
+  local tx_id="$1" from_sha="$2" target_sha="$3"
+  local root="${CFG_STATE_DIR}/db-backups"
+  local stale
+  # We hold the deploy lock, so any partial file is left over from a dead run.
+  for stale in "${root}"/tx-*; do
+    [[ -d "${stale}" && ! -L "${stale}" && -e "${stale}/ao.db.partial" ]] && remove_partial_db_backup "${stale}"
+  done
+
+  db_backup_preflight
+  local data_dir
+  data_dir="$(resolve_data_dir)" || die "refusing to switch without a database backup"
+
+  local dir="${root}/${tx_id}"
+  (umask 077 && mkdir -p "${dir}") || die "failed to create ${dir}; refusing to switch"
+  chmod 700 "${root}" "${dir}" || die "failed to protect ${dir}; refusing to switch"
+  DB_BACKUP_PARTIAL_DIR="${dir}"
+
+  log "Backing up ${data_dir}/ao.db and running integrity_check (this can take several minutes)..."
+  DB_BACKUP_SCHEMA="$(umask 077 && python3 -I - "${data_dir}/ao.db" "${dir}" "${tx_id}" "${from_sha}" "${target_sha}" <<'PY'
+import hashlib, json, os, pathlib, sqlite3, sys, time
+source, out_dir, tx_id, from_sha, target_sha = sys.argv[1:6]
+out = pathlib.Path(out_dir)
+partial = out / "ao.db.partial"
+
+def read_only(path):
+    return sqlite3.connect(pathlib.Path(path).resolve().as_uri() + "?mode=ro", uri=True, timeout=60)
+
+def applied_versions(conn):
+    return sorted(r[0] for r in conn.execute("SELECT version_id FROM goose_db_version WHERE is_applied = 1"))
+
+src = read_only(source)
+dst = sqlite3.connect(partial)
+# One step: a single read snapshot that concurrent WAL writers cannot restart.
+src.backup(dst, pages=-1)
+# A self-contained file: restoring must not depend on sidecar files.
+dst.execute("PRAGMA journal_mode=DELETE").fetchall()
+dst.close()
+
+check = read_only(partial)
+problems = [r[0] for r in check.execute("PRAGMA integrity_check")]
+if problems != ["ok"]:
+    sys.exit("integrity_check failed: " + "; ".join(problems[:5]))
+versions = applied_versions(check)
+check.close()
+live = applied_versions(src)
+src.close()
+if not versions or versions != live:
+    sys.exit("backup schema versions do not match the live database")
+
+digest = hashlib.sha256()
+with open(partial, "rb") as fh:
+    for chunk in iter(lambda: fh.read(1 << 20), b""):
+        digest.update(chunk)
+    os.fsync(fh.fileno())
+final = out / "ao.db"
+os.rename(partial, final)
+(out / "ao.db.sha256").write_text(f"{digest.hexdigest()}  ao.db\n")
+manifest = {
+    "id": tx_id,
+    "created": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    "source": source,
+    "daemon_sha": from_sha,
+    "target_daemon_sha": target_sha,
+    "schema_version": max(versions),
+    "bytes": final.stat().st_size,
+    "integrity_check": "ok",
+}
+(out / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+fd = os.open(out, os.O_RDONLY)
+os.fsync(fd)
+os.close(fd)
+print(max(versions))
+PY
+)" || die "database backup or verification failed; refusing to switch"
+  DB_BACKUP_PARTIAL_DIR=""
+  DB_BACKUP_PATH="${dir}/ao.db"
+  log "Verified database backup: ${DB_BACKUP_PATH} (daemon ${from_sha}, schema ${DB_BACKUP_SCHEMA})"
+  prune_db_backups "${tx_id}"
+}
+
+# Keep the newest DB_BACKUP_KEEP verified backups, always including the one just
+# made. Directories without a manifest are not backups and are not counted.
+# Only the files this script writes are removed.
+prune_db_backups() {
+  local current="$1"
+  local root="${CFG_STATE_DIR}/db-backups"
+  local dir kept=1
+  local -a dirs=("${root}"/tx-*)
+  local i
+  # Names start with a UTC timestamp, so reverse glob order is newest first.
+  for ((i = ${#dirs[@]} - 1; i >= 0; i--)); do
+    dir="${dirs[i]}"
+    [[ -d "${dir}" && ! -L "${dir}" && "${dir##*/}" != "${current}" ]] || continue
+    [[ -f "${dir}/manifest.json" && -f "${dir}/ao.db" ]] || continue
+    if [[ "${kept}" -lt "${DB_BACKUP_KEEP}" ]]; then
+      kept=$((kept + 1))
+      continue
+    fi
+    log "Removing old database backup: ${dir}"
+    rm -f -- "${dir}/manifest.json" "${dir}/ao.db" "${dir}/ao.db.sha256" ||
+      warn "could not remove old database backup: ${dir}"
+    rmdir -- "${dir}" 2>/dev/null || warn "kept ${dir}: it holds files this script did not create"
+  done
 }
 
 install_daemon_binary() {
@@ -1280,6 +1468,10 @@ PY
   log "Gateway: ${tgt_g} -> ${prev_g} (affected: $([[ "${g_chg}" == "1" ]] && echo yes || echo no))"
   log "Backup:  ${backup_dir:-none}"
 
+  local db_backup
+  db_backup="$(python3 -c 'import json,sys; print(json.load(sys.stdin).get("db_backup", ""))' <<<"${entry}")"
+  [[ -z "${db_backup}" ]] || log "DB backup: ${db_backup} (never restored automatically)"
+
   if [[ "${mig_present}" == "1" && "${ALLOW_MIGRATION_ROLLBACK}" -ne 1 ]]; then
     die "transition ${tx_id} included or could not rule out SQLite migrations; automatic rollback is blocked for DB safety. Inspect DB backup/schema first, or pass --allow-migration-rollback if safe."
   fi
@@ -1369,8 +1561,8 @@ run_plan_check_or_apply() {
   local cls_json
   cls_json="$(classify_changes "${daemon_rev}" "${target_sha}" "${gw_inst_ver}" "${gw_tgt_ver}" "${CFG_GATEWAY_ROOT}" "${CFG_REPO_DIR}")"
 
-  local daemon_change gw_change gw_conflict gw_conflict_reason gw_target_exists_match mig_count mig_unknown script_self_chg
-  read -r daemon_change gw_change gw_conflict gw_target_exists_match mig_count mig_unknown script_self_chg < <(
+  local daemon_change gw_change gw_conflict gw_conflict_reason gw_target_exists_match mig_count mig_unknown script_self_chg db_backup_required
+  read -r daemon_change gw_change gw_conflict gw_target_exists_match mig_count mig_unknown script_self_chg db_backup_required < <(
     python3 - 3<<<"${cls_json}" <<'PY'
 import json, os, sys
 with os.fdopen(3, encoding="utf-8") as fh:
@@ -1384,6 +1576,7 @@ print(
     len(c["migrations"]),
     b(c.get("migrations_unknown", False)),
     b(c["script_self_changed"]),
+    b(c["db_backup_required"]),
 )
 PY
   )
@@ -1410,6 +1603,7 @@ print("")
 print(f"Planned daemon action:  {'REBUILD & RESTART' if c['daemon_change'] else 'SKIP'}")
 for r in c["daemon_reasons"]:
     print(f"  - {r}")
+print(f"Database backup:        {'REQUIRED before switching' if c['db_backup_required'] else 'SKIP (no schema change)'}")
 print(f"Planned gateway action: {'TEST, PACKAGE & UPGRADE' if c['gateway_change'] else 'SKIP'}")
 for r in c["gateway_reasons"]:
     print(f"  - {r}")
@@ -1460,6 +1654,11 @@ PY
     return 0
   fi
 
+  # Fail before a long build when the backup taken later could not succeed.
+  if [[ "${mode}" == "apply" && "${db_backup_required}" -eq 1 ]]; then
+    db_backup_preflight
+  fi
+
   # Setup private disk-backed temp dir for both --check and --apply.
   setup_build_tmp
   prepare_worktree "${target_sha}"
@@ -1503,6 +1702,13 @@ PY
       (cd "${backup_dir}" && sha256sum -c ao.prev.sha256 >/dev/null)
     ) || die "failed to create and verify daemon backup at ${backup_dir}/ao.prev; refusing to switch"
     log "Backed up and verified previous daemon binary at ${backup_dir}/ao.prev"
+  fi
+
+  # Before any service is stopped or replaced.
+  DB_BACKUP_PATH=""
+  DB_BACKUP_SCHEMA=""
+  if [[ "${db_backup_required}" -eq 1 ]]; then
+    create_db_backup "${tx_id}" "${daemon_rev}" "${target_sha}"
   fi
 
   if [[ "${gw_change}" -eq 1 ]]; then
@@ -1576,7 +1782,8 @@ PY
   if [[ -z "${switch_err}" ]]; then
     if ! record_history "$(make_history_json "${tx_id}" "apply" "success" \
       "${daemon_rev}" "${target_sha}" "${gw_inst_ver}" "${gw_tgt_ver}" \
-      "${daemon_change}" "${gw_change}" "${backup_dir}" "${mig_flag}" "")"; then
+      "${daemon_change}" "${gw_change}" "${backup_dir}" "${mig_flag}" "" \
+      "${DB_BACKUP_PATH}" "${DB_BACKUP_SCHEMA}")"; then
       switch_err="failed to record apply success in ${CFG_STATE_DIR}/history.jsonl"
     else
       APPLY_IN_PROGRESS=0
@@ -1625,16 +1832,19 @@ PY
   if [[ "${rb_ok}" -eq 1 ]]; then
     record_history "$(make_history_json "${tx_id}" "apply" "rolled_back" \
       "${daemon_rev}" "${target_sha}" "${gw_inst_ver}" "${gw_tgt_ver}" \
-      "${daemon_change}" "${gw_change}" "${backup_dir}" "${mig_flag}" "${switch_err}")" \
+      "${daemon_change}" "${gw_change}" "${backup_dir}" "${mig_flag}" "${switch_err}" \
+      "${DB_BACKUP_PATH}" "${DB_BACKUP_SCHEMA}")" \
       || warn "failed to record rolled_back status in ${CFG_STATE_DIR}/history.jsonl"
     err "Automatic rollback completed and health rechecked."
   else
     record_history "$(make_history_json "${tx_id}" "apply" "rollback_failed" \
       "${daemon_rev}" "${target_sha}" "${gw_inst_ver}" "${gw_tgt_ver}" \
-      "${daemon_change}" "${gw_change}" "${backup_dir}" "${mig_flag}" "${switch_err}; rollback: ${rb_err}")" \
+      "${daemon_change}" "${gw_change}" "${backup_dir}" "${mig_flag}" "${switch_err}; rollback: ${rb_err}" \
+      "${DB_BACKUP_PATH}" "${DB_BACKUP_SCHEMA}")" \
       || warn "failed to record rollback_failed status in ${CFG_STATE_DIR}/history.jsonl"
     err "CRITICAL: automatic rollback FAILED: ${rb_err}"
     err "Manual recovery backup: ${backup_dir}"
+    [[ -z "${DB_BACKUP_PATH}" ]] || err "Database backup (restore is manual): ${DB_BACKUP_PATH}"
   fi
   APPLY_IN_PROGRESS=0
   exit 1

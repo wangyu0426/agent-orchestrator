@@ -61,6 +61,7 @@ AO_GATEWAY_PORT="3311"
 AO_GATEWAY_ROOT="$HOME/.local/lib/ao-operator-gateway"
 AO_BUILD_TMP_BASE="$HOME/ao-build-tmp"
 AO_DEPLOY_STATE_DIR="$HOME/.ao/deploy"
+# AO_DEPLOY_DATA_DIR="/path/to/daemon/data"  # only needed if the daemon is stopped
 AO_REQUIRED_CHECKS="ci-ok"
 ```
 
@@ -152,6 +153,81 @@ before switching services.
   status (`401` or `403` independently). No real merge, registration, or
   message send is performed, and no credentials are logged.
 
+## Database backup
+
+`--apply` backs up `ao.db` before it replaces anything when the daemon changes
+and any of these holds:
+
+- the delta touches `backend/internal/storage/sqlite/migrations/*.sql`;
+- the delta touches `backend/internal/storage/sqlite/db.go`, which also rewrites
+  schema at startup;
+- the live daemon revision is unknown, so the delta cannot be inspected.
+
+Otherwise no database backup is taken. `--plan` prints which case applies.
+
+- **Which database:** the script reads `AO_DATA_DIR` from the running daemon
+  process. If the daemon is not running, set `AO_DEPLOY_DATA_DIR`. It stops if
+  neither gives a path, or if the two disagree.
+- **Method:** SQLite's online backup API through Python's `sqlite3` module, in
+  one step, so the copy is a single consistent snapshot while the daemon keeps
+  writing. The live file is never copied with `cp`. There is no fallback: without
+  a usable module the deploy stops.
+- **Space:** free space under `$AO_DEPLOY_STATE_DIR` must cover the database and
+  its `-wal` file plus `AO_DEPLOY_DB_BACKUP_RESERVE_BYTES` (default 10 GiB, for
+  build temp space and margin). This is checked before the build and again
+  before the backup.
+- **Verification:** full `PRAGMA integrity_check`, and the applied
+  `goose_db_version` set must equal the live one. On this host (8.8 GB database,
+  2026-12-25) the backup took 85 s, `integrity_check` 17 s and `quick_check`
+  5 s, so the full check is used.
+- **Failure:** any failure stops the run before a service is touched.
+- **Result:** `$AO_DEPLOY_STATE_DIR/db-backups/<tx-id>/` holds `ao.db`,
+  `ao.db.sha256` and `manifest.json` (daemon revision, target revision, schema
+  version). `history.jsonl` records the path in `db_backup`.
+- **Retention:** the newest 3 verified backups are kept (about 26 GB here). Only
+  a directory with a `manifest.json` counts. Each retry of a migration deploy
+  takes a new backup, so after a failed one, copy the pre-migration backup
+  elsewhere before retrying more than once.
+
+`search.db` is not backed up; it is a rebuildable index.
+
+### Restoring a database backup
+
+The script never restores a database: everything written after the backup is
+lost, so the owner decides. Run these by hand, with the values from the history
+entry:
+
+```bash
+DATA_DIR=/path/to/daemon/data          # AO_DATA_DIR of the daemon
+TX=tx-YYYYMMDDTHHMMSSZ-PID             # the transaction to restore
+STATE_DIR="$HOME/.ao/deploy"           # AO_DEPLOY_STATE_DIR
+SERVICE=ao-orchestrator-eval.service
+
+# 1. Check the backup, then stop the daemon. Nothing may still hold the database.
+(cd "$STATE_DIR/db-backups/$TX" && sha256sum -c ao.db.sha256)
+systemctl --user stop "$SERVICE"
+fuser "$DATA_DIR"/ao.db*               # must print nothing
+
+# 2. Move away the database AND its -wal and -shm files. A leftover -wal would be
+#    replayed into the restored file and can corrupt it.
+SAVED="$DATA_DIR/before-restore-$(date -u +%Y%m%dT%H%M%SZ)"
+mkdir -m 700 "$SAVED"
+for f in ao.db ao.db-wal ao.db-shm; do
+  if [ -e "$DATA_DIR/$f" ]; then mv "$DATA_DIR/$f" "$SAVED/"; fi
+done
+
+# 3. Put the backup in place, with the daemon binary saved by the same deploy
+#    (a newer binary would migrate the database again).
+install -m 600 "$STATE_DIR/db-backups/$TX/ao.db" "$DATA_DIR/ao.db"
+install -m 755 "$STATE_DIR/backups/$TX/ao.prev" "$HOME/orchestrator-eval/bin/ao"
+
+# 4. Start and verify.
+systemctl --user start "$SERVICE"
+scripts/deploy.sh --status
+```
+
+Keep the `before-restore-*` directory until you are sure nothing in it is needed.
+
 ## Rollback, database safety, and interruption recovery
 
 - **Automatic rollback:** If activation or post-activation verification fails,
@@ -167,6 +243,7 @@ before switching services.
   `--rollback` blocks by default when a transition included migrations because
   restoring an older binary against a migrated SQLite schema may be unsafe.
   Verify DB compatibility/backups before passing `--allow-migration-rollback`.
+  `--rollback` restores programs only; see "Restoring a database backup".
 - **Interrupted runs:** If a run is killed with `SIGKILL` or power loss, remove
   any stale detached worktree with `git worktree prune`, inspect
   `$AO_DEPLOY_STATE_DIR/history.jsonl` and `$AO_DEPLOY_STATE_DIR/backups/`, and

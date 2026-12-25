@@ -193,6 +193,21 @@ echo "dev commit ${base_sha}"
 EOF
   chmod 755 "${sb}/home/orchestrator-eval/bin/ao"
 
+  # Temporary daemon database in WAL mode with a goose version table.
+  mkdir -p "${sb}/data"
+  python3 - "${sb}/data/ao.db" <<'PY'
+import sqlite3, sys
+c = sqlite3.connect(sys.argv[1])
+c.execute("PRAGMA journal_mode=WAL")
+c.executescript("""
+CREATE TABLE goose_db_version (version_id INTEGER, is_applied INTEGER);
+INSERT INTO goose_db_version VALUES (0, 1), (7, 1);
+CREATE TABLE a (n INTEGER);
+CREATE TABLE b (n INTEGER);
+""")
+c.close()
+PY
+
   # Fake systemctl.
   cat > "${sb}/bin/systemctl" <<'EOF'
 #!/usr/bin/env bash
@@ -213,7 +228,7 @@ case "${1:-}" in
     fi
     ;;
   show)
-    if [[ "$*" == *"MainPID"* ]]; then echo "0"; fi ;;
+    if [[ "$*" == *"MainPID"* ]]; then echo "${FAKE_MAIN_PID:-0}"; fi ;;
   restart)
     echo "systemctl restart ${2:-}" >> "${log}"
     if [[ "${FAKE_TERM_ON_DAEMON_RESTART:-0}" == "1" ]]; then
@@ -445,6 +460,8 @@ AO_DEPLOY_STATE_DIR=${sb}/state
 AO_BUILD_TMP_BASE=${sb}/build-tmp
 AO_GITHUB_REPO=example/ao
 AO_REQUIRED_CHECKS=ci-ok
+AO_DEPLOY_DATA_DIR=${sb}/data
+AO_DEPLOY_DB_BACKUP_RESERVE_BYTES=1048576
 EOF
 
   printf '%s' "${sb}"
@@ -468,7 +485,12 @@ run_test() {
   local sb
   sb="$(make_sandbox)"
   local rc=0
-  (set -euo pipefail; "${fn}" "${sb}") || rc=$?
+  # Not "( ... ) || rc=$?": that would switch errexit off inside the test, so a
+  # failed assertion followed by a passing one would still report PASS.
+  set +e
+  (set -euo pipefail; "${fn}" "${sb}")
+  rc=$?
+  set -e
   if [[ "${rc}" -eq 0 ]]; then
     echo "PASS: ${name}"
     PASS=$((PASS + 1))
@@ -1404,6 +1426,265 @@ EOF
   assert_not_contains "${out}" "migration status cannot be verified" "known history has no unknown-migration warning"
 }
 
+# Commit one file on top of the sandbox base and push it.
+push_change() {
+  local sb="$1" path="$2" content="$3"
+  mkdir -p "$(dirname "${sb}/repo/${path}")"
+  printf '%s\n' "${content}" > "${sb}/repo/${path}"
+  git -C "${sb}/repo" add -A
+  git -C "${sb}/repo" commit -m "change ${path}" >/dev/null
+  git -C "${sb}/repo" push origin main >/dev/null 2>&1
+}
+
+MIGRATION="backend/internal/storage/sqlite/migrations/002_x.sql"
+
+db_query() {
+  python3 - "$1" "$2" <<'PY'
+import pathlib, sqlite3, sys
+c = sqlite3.connect(pathlib.Path(sys.argv[1]).as_uri() + "?mode=ro", uri=True)
+print("|".join(str(v) for row in c.execute(sys.argv[2]) for v in row))
+PY
+}
+
+# The one backup directory of a sandbox that made exactly one.
+only_backup() {
+  local -a found=("$1/state/db-backups"/tx-*)
+  [[ "${#found[@]}" -eq 1 && -d "${found[0]}" ]] || { echo "expected one DB backup, got: ${found[*]}" >&2; return 1; }
+  printf '%s' "${found[0]}"
+}
+
+assert_live_untouched() {
+  local sb="$1" before="$2" msg="$3"
+  assert_eq "$(sha256sum "${sb}/home/orchestrator-eval/bin/ao")" "${before}" "${msg}: daemon binary unchanged"
+  assert_not_contains "$(cat "${sb}/logs/actions.log" 2>/dev/null)" "systemctl" "${msg}: no service action"
+  assert_eq "$(find "${sb}/state/db-backups" -type f 2>/dev/null)" "" "${msg}: no backup files left"
+}
+
+test_no_db_backup_without_schema_change() {
+  local sb="$1"
+  push_change "${sb}" backend/cmd/ao/helper.go 'package main // v2'
+  local out
+  out="$(run_deploy "${sb}" --apply 2>&1)"
+  assert_contains "${out}" "Database backup:        SKIP" "plan says no backup"
+  assert_contains "${out}" "Apply succeeded" "apply succeeds"
+  [[ ! -e "${sb}/state/db-backups" ]] || { echo "unexpected DB backup" >&2; return 1; }
+}
+
+test_migration_backs_up_before_switching() {
+  local sb="$1"
+  push_change "${sb}" "${MIGRATION}" '-- m'
+  local out dir base_sha
+  base_sha="$(cat "${sb}/base_sha")"
+  out="$(run_deploy "${sb}" --apply 2>&1)"
+  assert_contains "${out}" "Apply succeeded" "apply succeeds"
+  assert_contains "${out%%Activating new AO daemon*}" "Verified database backup" "backup precedes the switch"
+  dir="$(only_backup "${sb}")"
+  assert_eq "$(db_query "${dir}/ao.db" 'PRAGMA integrity_check')" "ok" "backup opens and is intact"
+  assert_eq "$(ls "${dir}" | tr '\n' ' ')" "ao.db ao.db.sha256 manifest.json " "self-contained backup"
+  (cd "${dir}" && sha256sum -c ao.db.sha256 >/dev/null)
+  assert_eq "$(stat -c %a "${dir}" "${dir}/ao.db" | tr '\n' ' ')" "700 600 " "private backup"
+  assert_contains "$(cat "${dir}/manifest.json")" "\"daemon_sha\": \"${base_sha}\"" "manifest records the version"
+  assert_contains "$(cat "${sb}/state/history.jsonl")" "\"db_backup\":\"${dir}/ao.db\"" "history records the path"
+  assert_contains "$(cat "${sb}/state/history.jsonl")" "\"db_backup_schema_version\":\"7\"" "history records schema"
+}
+
+test_schema_code_change_backs_up() {
+  local sb="$1"
+  push_change "${sb}" backend/internal/storage/sqlite/db.go 'package sqlite'
+  run_deploy "${sb}" --apply >/dev/null 2>&1
+  only_backup "${sb}" >/dev/null
+}
+
+test_unknown_revision_backs_up() {
+  local sb="$1"
+  printf '#!/usr/bin/env bash\necho dev\n' > "${sb}/home/orchestrator-eval/bin/ao"
+  push_change "${sb}" backend/cmd/ao/helper.go 'package main // v2'
+  run_deploy "${sb}" --apply >/dev/null 2>&1
+  only_backup "${sb}" >/dev/null
+}
+
+test_db_backup_failures_leave_service_alone() {
+  local sb="$1"
+  push_change "${sb}" "${MIGRATION}" '-- m'
+  local before out rc
+  before="$(sha256sum "${sb}/home/orchestrator-eval/bin/ao")"
+  cp "${sb}/data/ao.db" "${sb}/good.db"
+
+  expect_refusal() {
+    local msg="$1" needle="$2"
+    rc=0
+    out="$(run_deploy "${sb}" --apply 2>&1)" || rc=$?
+    assert_eq "${rc}" "1" "${msg} exits 1"
+    assert_contains "${out}" "${needle}" "${msg} reported"
+    assert_live_untouched "${sb}" "${before}" "${msg}"
+  }
+
+  AO_DEPLOY_DB_BACKUP_RESERVE_BYTES=999999999999999999 expect_refusal "no space" "not enough free space"
+  assert_not_contains "$(cat "${sb}/logs/env.log" 2>/dev/null)" "go-build" "no space fails before the build"
+
+  AO_DEPLOY_DATA_DIR="${sb}/nowhere" expect_refusal "missing database" "database not found"
+
+  head -c 8192 /dev/urandom > "${sb}/data/ao.db"
+  expect_refusal "unreadable database" "database backup or verification failed"
+
+  # An index whose definition no longer matches its content fails integrity_check.
+  cp "${sb}/good.db" "${sb}/data/ao.db"
+  python3 - "${sb}/data/ao.db" <<'PY'
+import sqlite3, sys
+c = sqlite3.connect(sys.argv[1], isolation_level=None)
+c.execute("CREATE TABLE t (x, y)")
+c.execute("INSERT INTO t VALUES (1, 2)")
+c.execute("CREATE INDEX i ON t (x)")
+c.execute("PRAGMA writable_schema=ON")
+c.execute("UPDATE sqlite_master SET sql='CREATE INDEX i ON t (y)' WHERE name='i'")
+c.close()
+PY
+  expect_refusal "failed integrity check" "integrity_check failed"
+
+  cp "${sb}/good.db" "${sb}/data/ao.db"
+  cat > "${sb}/bin/python3" <<EOF
+#!/usr/bin/env bash
+[[ "\$*" != *"import sqlite3; sqlite3.Connection.backup"* ]] || exit 1
+exec $(command -v python3) "\$@"
+EOF
+  chmod 755 "${sb}/bin/python3"
+  expect_refusal "no sqlite support" "no usable sqlite3 module"
+}
+
+test_data_dir_comes_from_running_daemon() {
+  local sb="$1"
+  push_change "${sb}" "${MIGRATION}" '-- m'
+  env AO_DATA_DIR="${sb}/data" sleep 60 &
+  local pid=$!
+  # shellcheck disable=SC2064
+  trap "kill ${pid} 2>/dev/null || true" EXIT
+  local out rc=0
+  out="$(FAKE_MAIN_PID="${pid}" AO_DEPLOY_DATA_DIR="${sb}" run_deploy "${sb}" --apply 2>&1)" || rc=$?
+  assert_eq "${rc}" "1" "conflicting data dir refused"
+  assert_contains "${out}" "is not the running daemon's data dir" "conflict reported"
+  sed -i '/^AO_DEPLOY_DATA_DIR=/d' "${sb}/config"
+  out="$(FAKE_MAIN_PID="${pid}" run_deploy "${sb}" --apply 2>&1)" || true
+  assert_contains "${out}" "Backing up ${sb}/data/ao.db" "uses the daemon's AO_DATA_DIR"
+}
+
+test_backup_is_consistent_under_concurrent_writes() {
+  local sb="$1"
+  push_change "${sb}" "${MIGRATION}" '-- m'
+  # Each transaction adds the same row to a and b, so any snapshot has equal counts.
+  python3 - "${sb}/data/ao.db" "${sb}/writer" <<'PY' &
+import os, sqlite3, sys, time
+c = sqlite3.connect(sys.argv[1], timeout=30, isolation_level=None)
+c.execute("CREATE TABLE pad (x BLOB)")
+c.execute("INSERT INTO pad VALUES (zeroblob(30000000))")
+n = 0
+end = time.time() + 120
+while time.time() < end and not os.path.exists(sys.argv[2] + ".stop"):
+    n += 1
+    c.execute("BEGIN IMMEDIATE")
+    c.execute("INSERT INTO a VALUES (?)", (n,))
+    c.execute("INSERT INTO b VALUES (?)", (n,))
+    c.execute("COMMIT")
+    if n == 50:
+        open(sys.argv[2] + ".ready", "w").close()
+    time.sleep(0.001)
+PY
+  local pid=$! i
+  # shellcheck disable=SC2064
+  trap "kill ${pid} 2>/dev/null || true" EXIT
+  for ((i = 0; i < 300; i++)); do
+    [[ -e "${sb}/writer.ready" ]] && break
+    sleep 0.1
+  done
+  run_deploy "${sb}" --apply >/dev/null 2>&1
+  kill -0 "${pid}" || { echo "writer died during backup" >&2; return 1; }
+  : > "${sb}/writer.stop"
+  wait "${pid}"
+  local db
+  db="$(only_backup "${sb}")/ao.db"
+  assert_eq "$(db_query "${db}" 'PRAGMA integrity_check')" "ok" "backup intact"
+  assert_eq "$(db_query "${db}" 'SELECT (SELECT COUNT(*) FROM a) = (SELECT COUNT(*) FROM b), (SELECT COUNT(*) FROM a) >= 50')" \
+    "1|1" "backup is one transactionally consistent snapshot"
+}
+
+test_db_backup_retention() {
+  local sb="$1"
+  local root="${sb}/state/db-backups" day
+  for day in 01 02 03 04; do
+    mkdir -p "${root}/tx-202601${day}T000000Z-1"
+    printf 'db\n' > "${root}/tx-202601${day}T000000Z-1/ao.db"
+    printf '{}\n' > "${root}/tx-202601${day}T000000Z-1/manifest.json"
+  done
+  printf 'keep\n' > "${root}/tx-20260101T000000Z-1/notes.txt"
+  # Newer than every verified backup, but unverified: not counted, not removed.
+  mkdir -p "${root}/tx-20260105T000000Z-1" "${root}/tx-20260106T000000Z-1" "${root}/other"
+  printf 'unverified\n' > "${root}/tx-20260105T000000Z-1/ao.db"
+  printf 'partial\n' > "${root}/tx-20260106T000000Z-1/ao.db.partial"
+  printf 'keep\n' > "${root}/other/ao.db"
+
+  push_change "${sb}" "${MIGRATION}" '-- m'
+  cp "${sb}/data/ao.db" "${sb}/good.db"
+  printf 'garbage garbage garbage\n' > "${sb}/data/ao.db"
+  run_deploy "${sb}" --apply >/dev/null 2>&1 && { echo "corrupt source accepted" >&2; return 1; }
+  [[ -f "${root}/tx-20260101T000000Z-1/ao.db" && -f "${root}/tx-20260102T000000Z-1/ao.db" ]] ||
+    { echo "failed backup rotated out a verified one" >&2; return 1; }
+  [[ ! -e "${root}/tx-20260106T000000Z-1" ]] || { echo "stale partial backup not removed" >&2; return 1; }
+
+  cp "${sb}/good.db" "${sb}/data/ao.db"
+  run_deploy "${sb}" --apply >/dev/null 2>&1
+  local kept
+  kept="$(cd "${root}" && find . -name manifest.json | sed 's|^\./||; s|/manifest.json||' | sort)"
+  assert_eq "$(wc -l <<<"${kept}" | tr -d ' ')" "3" "three verified backups kept"
+  assert_contains "${kept}" "tx-20260103T000000Z-1" "second newest old backup kept"
+  assert_contains "${kept}" "tx-20260104T000000Z-1" "newest old backup kept"
+  [[ ! -e "${root}/tx-20260102T000000Z-1" ]] || { echo "old backup not removed" >&2; return 1; }
+  [[ ! -e "${root}/tx-20260101T000000Z-1/ao.db" && -f "${root}/tx-20260101T000000Z-1/notes.txt" ]] ||
+    { echo "pruning must remove only its own files" >&2; return 1; }
+  [[ -f "${root}/tx-20260105T000000Z-1/ao.db" && -f "${root}/other/ao.db" ]] ||
+    { echo "pruning touched files that are not its backups" >&2; return 1; }
+}
+
+# Runs the restore commands exactly as docs/operator-deploy.md gives them.
+test_documented_restore_drill() {
+  local sb="$1"
+  push_change "${sb}" "${MIGRATION}" '-- m'
+  cp "${sb}/home/orchestrator-eval/bin/ao" "${sb}/old-ao"
+  run_deploy "${sb}" --apply >/dev/null 2>&1
+  local dir
+  dir="$(only_backup "${sb}")"
+
+  # Writes after the backup, left uncheckpointed by a killed process.
+  python3 - "${sb}/data/ao.db" <<'PY'
+import os, sqlite3, sys
+c = sqlite3.connect(sys.argv[1])
+c.execute("INSERT INTO a VALUES (99)")
+c.commit()
+os._exit(0)
+PY
+  [[ -s "${sb}/data/ao.db-wal" && -e "${sb}/data/ao.db-shm" ]] || { echo "drill needs leftover -wal/-shm" >&2; return 1; }
+
+  awk '/^### Restoring a database backup/{sec=1} sec && /^```bash$/{on=1; next} on && /^```$/{exit} on' \
+    "${SCRIPT_DIR}/../docs/operator-deploy.md" |
+    sed -e "s|^DATA_DIR=.*|DATA_DIR=${sb}/data|" -e "s|^TX=.*|TX=${dir##*/}|" \
+      -e "s|^STATE_DIR=.*|STATE_DIR=${sb}/state|" -e '/^scripts\/deploy.sh --status$/d' > "${sb}/restore.sh"
+  assert_contains "$(cat "${sb}/restore.sh")" 'ao.db ao.db-wal ao.db-shm' "docs remove the sidecar files"
+  env PATH="${sb}/bin:${PATH}" HOME="${sb}/home" FAKE_LOG_DIR="${sb}/logs" bash "${sb}/restore.sh" >/dev/null
+
+  [[ ! -e "${sb}/data/ao.db-wal" && ! -e "${sb}/data/ao.db-shm" ]] || { echo "stale sidecars remain" >&2; return 1; }
+  assert_eq "$(db_query "${sb}/data/ao.db" 'PRAGMA integrity_check')" "ok" "restored database intact"
+  assert_eq "$(db_query "${sb}/data/ao.db" 'SELECT COUNT(*) FROM a')" "0" "restored to the backup point"
+  assert_eq "$(ls "${sb}/data"/before-restore-*/ | tr '\n' ' ')" "ao.db ao.db-shm ao.db-wal " "old files preserved"
+  cmp "${sb}/old-ao" "${sb}/home/orchestrator-eval/bin/ao"
+}
+
+run_test "no DB backup without a schema change" test_no_db_backup_without_schema_change
+run_test "migration backs up the database before switching" test_migration_backs_up_before_switching
+run_test "schema code change backs up the database" test_schema_code_change_backs_up
+run_test "unknown revision backs up the database" test_unknown_revision_backs_up
+run_test "DB backup failures leave the service alone" test_db_backup_failures_leave_service_alone
+run_test "data dir comes from the running daemon" test_data_dir_comes_from_running_daemon
+run_test "DB backup is consistent under concurrent writes" test_backup_is_consistent_under_concurrent_writes
+run_test "DB backup retention keeps 3 verified and touches nothing else" test_db_backup_retention
+run_test "documented restore drill" test_documented_restore_drill
 run_test "plan and check without service mutations" test_plan_and_check_no_service_mutations
 run_test "combined upgrade order, noop, and manual rollback" test_combined_upgrade_order_and_noop_rollback
 run_test "component-only upgrades" test_component_only_upgrades
