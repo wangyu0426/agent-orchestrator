@@ -46,6 +46,7 @@ in [gemini-cli.md](gemini-cli.md).
 | [automatic-review-round-budgets.md](automatic-review-round-budgets.md) | Per-PR automatic verdict limits, configuration precedence, owner authorization, and upgrade baseline. |
 | [worker-quota-failover.md](worker-quota-failover.md) | Daemon-wide worker quota routing, Quotum configuration, and session recovery. |
 | [codex-efficiency.md](codex-efficiency.md) | Local Codex token and duration comparison by model, reasoning effort, role, and project. |
+| [token-usage-contract.md](token-usage-contract.md) | Harness-neutral native token usage data contract, limitations, and before/after comparison method. |
 | [merged-session-archive-recovery.md](merged-session-archive-recovery.md) | Safe diagnostics and post-reboot smoke checks for merged session ownership reconciliation. |
 | [appimage-runtime-leak.md](appimage-runtime-leak.md) | Linux `ao start` AppImage runtime leak (#165): root cause, fix, regression tests, and safe operator diagnostics/recovery. |
 | [local-ci-storage.md](local-ci-storage.md) | Local CI (`@redwoodjs/agent-ci` / `run-local-ci`) storage ownership, workspace cleanup, cache/diagnostic retention, and historical remediation (#157). |
