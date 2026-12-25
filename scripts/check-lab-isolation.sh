@@ -29,7 +29,7 @@ grep_ok() {
 	fi
 }
 
-matches="$(grep_ok -lE "\"$lab/" -- '*.go' ':!*_test.go' ':!internal/lab/')"
+matches="$(grep_ok -lE "[\"\`]$lab/" -- '*.go' ':!*_test.go' ':!internal/lab/')"
 if [[ -n "$matches" ]]; then
 	echo "lab isolation: non-test files import internal/lab:" >&2
 	echo "$matches" >&2
@@ -45,7 +45,13 @@ for goos in linux darwin windows; do
 			status=1
 			continue
 		fi
-		if deps="$(grep -F "$lab/" <<<"$all" || true)" && [[ -n "$deps" ]]; then
+		rc=0
+		deps="$(grep -F "$lab/" <<<"$all")" || rc=$?
+		if ((rc > 1)); then
+			echo "lab isolation: grep failed (exit $rc) filtering $target ($goos); cannot verify" >&2
+			exit 2
+		fi
+		if [[ -n "$deps" ]]; then
 			echo "lab isolation: $target ($goos) depends on:" >&2
 			echo "$deps" >&2
 			echo "$hint" >&2
