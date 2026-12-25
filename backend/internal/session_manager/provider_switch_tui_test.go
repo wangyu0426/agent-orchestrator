@@ -59,7 +59,7 @@ func (s *launchOptionsFakeStore) SetSessionLaunchOptions(_ context.Context, _ do
 }
 
 func (s *launchOptionsFakeStore) UpdateSessionWithLaunchOptions(ctx context.Context, rec domain.SessionRecord, options domain.AgentLaunchOptions) error {
-	if err := s.UpdateSession(ctx, rec); err != nil {
+	if err := s.OverwriteSession(ctx, rec); err != nil {
 		return err
 	}
 	s.options = options

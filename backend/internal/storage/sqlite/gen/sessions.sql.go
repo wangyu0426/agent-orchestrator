@@ -648,6 +648,23 @@ func (q *Queries) GetSessionNumFloor(ctx context.Context, idPrefix string) (int6
 	return max_num, err
 }
 
+const getSessionWriteState = `-- name: GetSessionWriteState :one
+SELECT revision, is_terminated FROM sessions WHERE id = ?1
+`
+
+type GetSessionWriteStateRow struct {
+	Revision     int64
+	IsTerminated bool
+}
+
+// Read revisions with SELECT: the trigger that bumps them runs after the UPDATE.
+func (q *Queries) GetSessionWriteState(ctx context.Context, id domain.SessionID) (GetSessionWriteStateRow, error) {
+	row := q.db.QueryRowContext(ctx, getSessionWriteState, id)
+	var i GetSessionWriteStateRow
+	err := row.Scan(&i.Revision, &i.IsTerminated)
+	return i, err
+}
+
 const insertSession = `-- name: InsertSession :exec
 INSERT INTO sessions (
     id, project_id, num, issue_id, kind, harness, reviewer_harness, reviewer_agent_config, auto_review_enabled, display_name,
@@ -1466,6 +1483,25 @@ func (q *Queries) ListVersionRefreshTerminalCandidates(ctx context.Context, idle
 		return nil, err
 	}
 	return items, nil
+}
+
+const markAutomationLaunchCompleted = `-- name: MarkAutomationLaunchCompleted :execrows
+UPDATE sessions SET automation_launch_completed = 1, updated_at = ?1
+WHERE id = ?2 AND automation_run_id IS NOT NULL AND automation_launch_completed = 0
+`
+
+type MarkAutomationLaunchCompletedParams struct {
+	UpdatedAt time.Time
+	ID        domain.SessionID
+}
+
+// Narrow: the automation's agent is already running and reporting activity.
+func (q *Queries) MarkAutomationLaunchCompleted(ctx context.Context, arg MarkAutomationLaunchCompletedParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, markAutomationLaunchCompleted, arg.UpdatedAt, arg.ID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
 }
 
 const markHarnessSessionsStale = `-- name: MarkHarnessSessionsStale :execrows
@@ -2341,7 +2377,7 @@ func (q *Queries) UpdateBrowserCapabilityVerifier(ctx context.Context, arg Updat
 	return result.RowsAffected()
 }
 
-const updateSession = `-- name: UpdateSession :exec
+const updateSession = `-- name: UpdateSession :execrows
 UPDATE sessions SET
     issue_id = ?, kind = ?, harness = ?, reviewer_harness = ?, reviewer_agent_config = ?, auto_review_enabled = ?,
     activity_state = ?, activity_last_at = ?, first_signal_at = ?, is_terminated = ?,
@@ -2356,7 +2392,8 @@ UPDATE sessions SET
     provider_conversation_id = ?, controller_generation = ?, model = ?, effort = ?, updated_at = ?,
     is_pinned = ?, pinned_at = ?, auto_inject_review = ?, auto_inject_ci = ?,
     automation_launch_completed = ?
-WHERE id = ?
+WHERE id = ? AND revision = ?50
+    AND (is_terminated = 0 OR CAST(?51 AS INTEGER) <> 0)
 `
 
 type UpdateSessionParams struct {
@@ -2409,12 +2446,17 @@ type UpdateSessionParams struct {
 	AutoInjectCI                     bool
 	AutomationLaunchCompleted        bool
 	ID                               domain.SessionID
+	ExpectedRevision                 int64
+	AllowTerminated                  int64
 }
 
-// The title has narrow writers only, and a renamed task's temporary branch is
-// never written back, so a write from an older read cannot undo either.
-func (q *Queries) UpdateSession(ctx context.Context, arg UpdateSessionParams) error {
-	_, err := q.db.ExecContext(ctx, updateSession,
+// The only whole-row session write. It lands only on the revision the record
+// was read at, so a stale snapshot cannot undo another writer's fact, and it
+// revives a terminated session only for an explicit launch. The title has
+// narrow writers only, and a renamed task's temporary branch is never written
+// back.
+func (q *Queries) UpdateSession(ctx context.Context, arg UpdateSessionParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, updateSession,
 		arg.IssueID,
 		arg.Kind,
 		arg.Harness,
@@ -2464,8 +2506,13 @@ func (q *Queries) UpdateSession(ctx context.Context, arg UpdateSessionParams) er
 		arg.AutoInjectCI,
 		arg.AutomationLaunchCompleted,
 		arg.ID,
+		arg.ExpectedRevision,
+		arg.AllowTerminated,
 	)
-	return err
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
 }
 
 const updateSessionArtifactOutput = `-- name: UpdateSessionArtifactOutput :execrows

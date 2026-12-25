@@ -131,7 +131,20 @@ func (f *fakeStore) ListSessions(_ context.Context, project domain.ProjectID) ([
 	return out, nil
 }
 
-func (f *fakeStore) UpdateSession(_ context.Context, rec domain.SessionRecord) error {
+func (f *fakeStore) UpdateSession(ctx context.Context, rec domain.SessionRecord) error {
+	existing, ok := f.sessions[rec.ID]
+	switch {
+	case !ok:
+		return ports.ErrSessionNotFound
+	case existing.Revision != rec.Revision:
+		return ports.ErrSessionRevisionConflict
+	case existing.IsTerminated && !rec.IsTerminated:
+		return ports.ErrSessionTerminated
+	}
+	return f.OverwriteSession(ctx, rec)
+}
+
+func (f *fakeStore) OverwriteSession(_ context.Context, rec domain.SessionRecord) error {
 	rec.Revision = f.sessions[rec.ID].Revision + 1
 	f.sessions[rec.ID] = rec
 	return nil

@@ -245,18 +245,18 @@ func (m *Manager) cleanupTaskPreparation(ctx context.Context, prep *taskPreparat
 	prep.workspace = ports.WorkspaceInfo{}
 	prep.workspaceProject = nil
 	if prep.promoted {
-		rec, ok, err := m.store.GetSession(ctx, prep.record.ID)
+		err := m.mutateSession(ctx, prep.record.ID, "clear prepared workspace", func(rec *domain.SessionRecord) bool {
+			rec.Metadata.WorkspacePath = ""
+			rec.Metadata.WorkspaceRepoPath = ""
+			return true
+		})
+		if errors.Is(err, ports.ErrSessionNotFound) {
+			return nil
+		}
 		if err != nil {
 			return err
 		}
-		if ok {
-			rec.Metadata.WorkspacePath = ""
-			rec.Metadata.WorkspaceRepoPath = ""
-			if err := m.store.UpdateSession(ctx, rec); err != nil {
-				return err
-			}
-			m.rollbackSpawnSeedRow(ctx, prep.record.ID)
-		}
+		m.rollbackSpawnSeedRow(ctx, prep.record.ID)
 	} else {
 		if _, err := m.store.DeleteTaskPreparation(ctx, prep.record.ID); err != nil {
 			return err

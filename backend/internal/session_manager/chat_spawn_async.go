@@ -700,14 +700,13 @@ func (m *Manager) cancelAsyncChatSpawn(ctx context.Context, id domain.SessionID)
 func (m *Manager) clearProvisionedWorkspace(ctx context.Context, id domain.SessionID, workspacePath string) {
 	cleanupCtx, cancel := spawnRollbackContext(ctx)
 	defer cancel()
-	rec, ok, err := m.store.GetSession(cleanupCtx, id)
-	if err != nil || !ok || rec.Metadata.WorkspacePath != workspacePath {
-		return
-	}
-	rec.Metadata.Branch = ""
-	rec.Metadata.WorkspacePath = ""
-	rec.Metadata.WorkspaceRepoPath = ""
-	if err := m.store.UpdateSession(cleanupCtx, rec); err != nil {
-		m.logger.Warn("spawn: clear removed workspace", "sessionID", id, "error", err)
-	}
+	m.logCleanupWrite("spawn: clear removed workspace", id, m.mutateSession(cleanupCtx, id, "clear removed workspace", func(rec *domain.SessionRecord) bool {
+		if rec.Metadata.WorkspacePath != workspacePath {
+			return false
+		}
+		rec.Metadata.Branch = ""
+		rec.Metadata.WorkspacePath = ""
+		rec.Metadata.WorkspaceRepoPath = ""
+		return true
+	}))
 }

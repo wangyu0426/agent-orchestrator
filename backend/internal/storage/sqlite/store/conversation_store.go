@@ -604,7 +604,7 @@ func (s *Store) CommitProviderSwitch(ctx context.Context, rec domain.SessionReco
 		} else if sessionRows != 1 {
 			return fmt.Errorf("move session controller: live chat session %s not found", rec.ID)
 		}
-		if err := q.UpdateSession(ctx, recordToUpdate(rec)); err != nil {
+		if err := overwriteSessionRow(ctx, q, rec); err != nil {
 			return fmt.Errorf("update switched session: %w", err)
 		}
 		if err := q.UpdateConversationTurnSettings(ctx, gen.UpdateConversationTurnSettingsParams{
@@ -824,7 +824,7 @@ func (s *Store) commitChatSpawn(
 				return fmt.Errorf("project native provider history: %w", err)
 			}
 		}
-		if err := updateSessionRow(ctx, q, rec); err != nil {
+		if err := overwriteSessionRow(ctx, q, rec); err != nil {
 			return fmt.Errorf("commit Chat session owner: %w", err)
 		}
 		return nil

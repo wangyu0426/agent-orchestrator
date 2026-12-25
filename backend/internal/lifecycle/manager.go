@@ -18,12 +18,16 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 	"github.com/aoagents/agent-orchestrator/backend/internal/reqid"
 	"github.com/aoagents/agent-orchestrator/backend/internal/sessionguard"
+	"github.com/aoagents/agent-orchestrator/backend/internal/sessionwrite"
 	"github.com/aoagents/agent-orchestrator/backend/internal/structuredreview"
 )
 
 type sessionStore interface {
 	GetSession(ctx context.Context, id domain.SessionID) (domain.SessionRecord, bool, error)
+	// UpdateSession writes rec only on the revision it was read at; see
+	// ports.ErrSessionRevisionConflict.
 	UpdateSession(ctx context.Context, rec domain.SessionRecord) error
+	OverwriteSession(ctx context.Context, rec domain.SessionRecord) error
 	GetProject(ctx context.Context, id string) (domain.ProjectRecord, bool, error)
 	// UpdateSessionFromActivitySignal is a narrow, owner-generation-fenced
 	// write. It returns false when a concurrent lifecycle/controller boundary
@@ -434,28 +438,54 @@ func (m *Manager) finishLaunchLocked(id domain.SessionID, launchID string) {
 	close(pending.ready)
 }
 
+// mutate applies fn to the session's current row. m.mu orders lifecycle's own
+// writes only; other packages write sessions without it, so a write that loses
+// to one of them runs fn again on the row that won. fn must therefore derive
+// everything it reports to its caller from cur on each run.
 func (m *Manager) mutate(ctx context.Context, id domain.SessionID, fn func(domain.SessionRecord, time.Time) (domain.SessionRecord, bool)) error {
+	var (
+		prev, next domain.SessionRecord
+		now        time.Time
+		wrote      bool
+	)
 	m.mu.Lock()
-	rec, ok, err := m.store.GetSession(ctx, id)
-	if err != nil || !ok {
-		m.mu.Unlock()
-		return err
-	}
-	now := m.clock()
-	next, changed := fn(rec, now)
-	if !changed {
-		m.mu.Unlock()
+	err := sessionwrite.Retry(ctx, id, "lifecycle write", func() error {
+		rec, ok, err := m.store.GetSession(ctx, id)
+		if err != nil || !ok {
+			return err
+		}
+		now = m.clock()
+		var changed bool
+		if next, changed = fn(rec, now); !changed {
+			return nil
+		}
+		prev = rec
+		next.UpdatedAt = now
+		if err := m.store.UpdateSession(ctx, next); err != nil {
+			return err
+		}
+		wrote = true
 		return nil
-	}
-	next.UpdatedAt = now
-	if err := m.store.UpdateSession(ctx, next); err != nil {
-		m.mu.Unlock()
-		return err
+	})
+	if wrote {
+		// Only a write that landed ends the launch's tool state. Reaper-driven
+		// death (crash/SIGKILL) never fires a session-end hook, so this is the
+		// last chance to release it; a leaked entry would otherwise persist for
+		// the daemon's life.
+		if next.Activity.State == domain.ActivityExited {
+			delete(m.flights, id)
+		}
+		if next.IsTerminated {
+			delete(m.steps, id)
+		}
 	}
 	m.mu.Unlock()
+	if err != nil || !wrote {
+		return err
+	}
 	// Notification side effects run outside the reducer lock, like the activity
 	// path does: a slow notification store must never stall lifecycle writes.
-	m.resolveNotifications(ctx, needsInputResolutions(rec, next, now)...)
+	m.resolveNotifications(ctx, needsInputResolutions(prev, next, now)...)
 	return nil
 }
 
@@ -492,6 +522,7 @@ func (m *Manager) ApplyRuntimeObservation(ctx context.Context, id domain.Session
 		shouldTerminate     bool
 	)
 	if err := m.mutate(ctx, id, func(cur domain.SessionRecord, now time.Time) (domain.SessionRecord, bool) {
+		shouldTerminate = false
 		if cur.IsTerminated || !matchesLaunch(cur) {
 			return cur, false
 		}
@@ -502,7 +533,6 @@ func (m *Manager) ApplyRuntimeObservation(ctx context.Context, id domain.Session
 			}
 			next := cur
 			next.Activity = domain.Activity{State: domain.ActivityExited, LastActivityAt: timeOr(f.ObservedAt, now)}
-			delete(m.flights, id)
 			return next, true
 		}
 		// AO destroyed this launch's terminal on purpose and kept the session
@@ -530,6 +560,7 @@ func (m *Manager) ApplyRuntimeObservation(ctx context.Context, id domain.Session
 	terminated := false
 	var beforeEnd domain.SessionRecord
 	err := m.mutate(ctx, id, func(cur domain.SessionRecord, now time.Time) (domain.SessionRecord, bool) {
+		terminated = false
 		if cur.IsTerminated || cur.Revision != terminationRevision ||
 			cur.Metadata.RuntimeLaunchID != terminationLaunch || !matchesLaunch(cur) ||
 			!runtimeClearlyDead(f, cur.Activity, now, m.window) || m.sessionMutationInProgress(id) {
@@ -538,13 +569,6 @@ func (m *Manager) ApplyRuntimeObservation(ctx context.Context, id domain.Session
 		next := cur
 		next.IsTerminated = true
 		next.Activity = domain.Activity{State: domain.ActivityExited, LastActivityAt: timeOr(f.ObservedAt, now)}
-		// Reaper-driven death (crash/SIGKILL) never fires a session-end hook,
-		// so this is the last chance to release the session's tool-flight
-		// state; a leaked entry would otherwise persist for the daemon's life
-		// (later observations return early on cur.IsTerminated). Runs under
-		// m.mu — mutate holds it across this callback.
-		delete(m.flights, id)
-		delete(m.steps, id)
 		terminated = true
 		beforeEnd = cur
 		return next, true
@@ -1649,7 +1673,7 @@ func (m *Manager) markSpawned(
 		}
 		rec.UpdatedAt = now
 		if boundary == nil {
-			if err := m.store.UpdateSession(ctx, rec); err != nil {
+			if err := m.store.OverwriteSession(ctx, rec); err != nil {
 				return nil, err
 			}
 		} else if prepare == nil {
@@ -1872,12 +1896,11 @@ func (m *Manager) MarkTerminated(ctx context.Context, id domain.SessionID) error
 				outcome = terminationLaunchChanged
 				return cur, false
 			case cur.Revision != sessionRevision:
+				outcome = terminationChanged
 				return cur, false
 			default:
 				cur.IsTerminated = true
 				cur.Activity = domain.Activity{State: domain.ActivityExited, LastActivityAt: now}
-				delete(m.flights, id) // runs under m.mu (mutate holds it)
-				delete(m.steps, id)
 				outcome = terminationApplied
 				return cur, true
 			}

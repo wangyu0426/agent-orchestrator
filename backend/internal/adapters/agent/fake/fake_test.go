@@ -217,7 +217,20 @@ func (s *lifecycleStore) GetSession(_ context.Context, id domain.SessionID) (dom
 	return r, ok, nil
 }
 
-func (s *lifecycleStore) UpdateSession(_ context.Context, rec domain.SessionRecord) error {
+func (s *lifecycleStore) UpdateSession(ctx context.Context, rec domain.SessionRecord) error {
+	existing, ok := s.sessions[rec.ID]
+	switch {
+	case !ok:
+		return ports.ErrSessionNotFound
+	case existing.Revision != rec.Revision:
+		return ports.ErrSessionRevisionConflict
+	case existing.IsTerminated && !rec.IsTerminated:
+		return ports.ErrSessionTerminated
+	}
+	return s.OverwriteSession(ctx, rec)
+}
+
+func (s *lifecycleStore) OverwriteSession(_ context.Context, rec domain.SessionRecord) error {
 	rec.Revision = s.sessions[rec.ID].Revision + 1
 	s.sessions[rec.ID] = rec
 	return nil

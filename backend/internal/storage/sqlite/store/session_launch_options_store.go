@@ -36,7 +36,7 @@ func (s *Store) UpdateSessionWithLaunchOptions(ctx context.Context, rec domain.S
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 	return s.inTx(ctx, "update session with launch options", func(q *gen.Queries) error {
-		if err := q.UpdateSession(ctx, recordToUpdate(rec)); err != nil {
+		if err := overwriteSessionRow(ctx, q, rec); err != nil {
 			return err
 		}
 		return q.SetSessionLaunchOptions(ctx, gen.SetSessionLaunchOptionsParams{LaunchOptions: encodeLaunchOptions(options), ID: rec.ID})

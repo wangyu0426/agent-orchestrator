@@ -143,6 +143,7 @@ func (f *fakeStore) GetSessionByClientRequestID(_ context.Context, id string) (d
 func (f *fakeStore) CommitClientRequestSession(_ context.Context, id domain.SessionID) error {
 	rec := f.sessions[id]
 	rec.ClientRequestCommitted = true
+	rec.Revision++
 	f.sessions[id] = rec
 	return nil
 }
@@ -152,11 +153,62 @@ func (f *fakeStore) RenameSessionIfDisplayName(_ context.Context, id domain.Sess
 		return false, nil
 	}
 	rec.DisplayName, rec.UpdatedAt = name, at
+	rec.Revision++
 	f.sessions[id] = rec
 	return true, nil
 }
 
-func (f *fakeStore) UpdateSession(_ context.Context, rec domain.SessionRecord) error {
+// UpdateSession refuses what the real store refuses: a missing row, a record
+// read before another write, and an ordinary write reviving a dead session.
+func (f *fakeStore) UpdateSession(ctx context.Context, rec domain.SessionRecord) error {
+	if f.updateSessionErr != nil {
+		return f.updateSessionErr
+	}
+	existing, ok := f.sessions[rec.ID]
+	switch {
+	case !ok:
+		return ports.ErrSessionNotFound
+	case existing.Revision != rec.Revision:
+		return ports.ErrSessionRevisionConflict
+	case existing.IsTerminated && !rec.IsTerminated:
+		return ports.ErrSessionTerminated
+	}
+	return f.OverwriteSession(ctx, rec)
+}
+
+func (f *fakeStore) MarkAutomationLaunchCompleted(_ context.Context, id domain.SessionID, now time.Time) (bool, error) {
+	if f.updateSessionErr != nil {
+		return false, f.updateSessionErr
+	}
+	rec, ok := f.sessions[id]
+	if !ok || rec.AutomationRunID == nil || rec.AutomationLaunchCompleted {
+		return false, nil
+	}
+	rec.AutomationLaunchCompleted, rec.UpdatedAt = true, now
+	rec.Revision++
+	f.sessions[id] = rec
+	return true, nil
+}
+
+func (f *fakeStore) AdoptSessionImport(_ context.Context, id domain.SessionID) error {
+	if f.updateSessionErr != nil {
+		return f.updateSessionErr
+	}
+	rec, ok := f.sessions[id]
+	if !ok {
+		return ports.ErrSessionNotFound
+	}
+	if source := rec.Metadata.ImportSource; source != nil && !source.Adopted {
+		adopted := *source
+		adopted.Adopted = true
+		rec.Metadata.ImportSource = &adopted
+		rec.Revision++
+		f.sessions[id] = rec
+	}
+	return nil
+}
+
+func (f *fakeStore) OverwriteSession(_ context.Context, rec domain.SessionRecord) error {
 	if f.updateSessionErr != nil {
 		return f.updateSessionErr
 	}
@@ -176,6 +228,7 @@ func (f *fakeStore) UpdateSession(_ context.Context, rec domain.SessionRecord) e
 		if existing.TemporaryBranch != "" && rec.Metadata.Branch == existing.TemporaryBranch {
 			rec.Metadata.Branch = existing.Metadata.Branch
 		}
+		rec.Revision = existing.Revision + 1
 	}
 	f.sessions[rec.ID] = rec
 	return nil
@@ -206,6 +259,7 @@ func (f *fakeStore) UpdateSessionArtifactOutput(_ context.Context, id domain.Ses
 	}
 	rec.Metadata.ArtifactDir = artifactDir
 	rec.OutputType = outputType
+	rec.Revision++
 	f.sessions[id] = rec
 	return true, nil
 }
@@ -215,6 +269,7 @@ func (f *fakeStore) SetSessionRuntimeReleased(_ context.Context, id domain.Sessi
 		return false, nil
 	}
 	rec.Metadata.RuntimeReleasedLaunchID = launchID
+	rec.Revision++
 	f.sessions[id] = rec
 	return true, nil
 }
@@ -224,6 +279,7 @@ func (f *fakeStore) SetSessionControllerReleased(_ context.Context, id domain.Se
 		return false, nil
 	}
 	rec.Metadata.ControllerReleasedGeneration = generation
+	rec.Revision++
 	f.sessions[id] = rec
 	return true, nil
 }
@@ -236,6 +292,7 @@ func (f *fakeStore) SetSessionRuntimeTreeReleased(_ context.Context, id domain.S
 		return false, nil
 	}
 	rec.Metadata.RuntimeTreeReleasedLaunchID = launchID
+	rec.Revision++
 	f.sessions[id] = rec
 	return true, nil
 }
@@ -248,6 +305,7 @@ func (f *fakeStore) UpdateSessionModel(_ context.Context, id domain.SessionID, m
 		return false, nil
 	}
 	rec.Metadata.Model = model
+	rec.Revision++
 	f.sessions[id] = rec
 	return true, nil
 }
@@ -263,6 +321,7 @@ func (f *fakeStore) SetSessionProvisionedWorkspace(_ context.Context, id domain.
 	rec.Metadata.WorkspacePath = workspacePath
 	rec.Metadata.WorkspaceRepoPath = workspaceRepoPath
 	rec.UpdatedAt = now
+	rec.Revision++
 	f.sessions[id] = rec
 	return true, nil
 }
@@ -277,6 +336,7 @@ func (f *fakeStore) SetSessionTaskBranch(_ context.Context, id domain.SessionID,
 	}
 	rec.Metadata.Branch, rec.BranchNaming = branch, false
 	rec.UpdatedAt = now
+	rec.Revision++
 	f.sessions[id] = rec
 	for i, row := range f.worktrees[id] {
 		if repoBranch, ok := repoBranches[row.RepoName]; ok {
@@ -309,6 +369,7 @@ func (f *fakeStore) SetTaskPreparationBase(_ context.Context, id domain.SessionI
 	}
 	rec.Metadata.DiffBaseSHA = baseSHA
 	rec.Metadata.DiffBaseRef = baseRef
+	rec.Revision++
 	f.sessions[id] = rec
 	return true, nil
 }
@@ -321,6 +382,7 @@ func (f *fakeStore) SetSessionProvisionState(_ context.Context, id domain.Sessio
 	rec.ProvisionState = state
 	rec.ProvisionError = message
 	rec.UpdatedAt = now
+	rec.Revision++
 	f.sessions[id] = rec
 	return true, nil
 }
@@ -332,6 +394,7 @@ func (f *fakeStore) SetSessionProvisionSteps(_ context.Context, id domain.Sessio
 	}
 	rec.ProvisionSteps = append([]domain.SessionProvisionStep(nil), steps...)
 	rec.UpdatedAt = now
+	rec.Revision++
 	f.sessions[id] = rec
 	return nil
 }
@@ -350,6 +413,7 @@ func (f *fakeStore) PromoteTaskPreparation(_ context.Context, id domain.SessionI
 	rec.Metadata.Branch = current.Metadata.Branch
 	rec.Metadata.WorkspacePath = current.Metadata.WorkspacePath
 	rec.Metadata.WorkspaceRepoPath = current.Metadata.WorkspaceRepoPath
+	rec.Revision++
 	f.sessions[id] = rec
 	return true, nil
 }
@@ -376,6 +440,7 @@ func (f *fakeStore) UpdateBrowserCapabilityVerifier(_ context.Context, id domain
 		return false, nil
 	}
 	rec.Metadata.BrowserCapabilityVerifier = verifier
+	rec.Revision++
 	f.sessions[id] = rec
 	return true, nil
 }
@@ -391,6 +456,7 @@ func (f *fakeStore) RecordSessionLatestUserPrompt(_ context.Context, id domain.S
 	rec.Metadata.ConversationCheckpointGeneration = ""
 	rec.Metadata.ConversationCheckpointNativeID = ""
 	rec.UpdatedAt = updatedAt
+	rec.Revision++
 	f.sessions[id] = rec
 	return true, nil
 }
@@ -12833,6 +12899,7 @@ func (f *fakeStore) SetSessionImportWorkspace(_ context.Context, id domain.Sessi
 	rec.Metadata.Branch, rec.Metadata.WorkspacePath, rec.Metadata.WorkspaceRepoPath = workspace.Branch, workspace.WorkspacePath, workspace.WorkspaceRepoPath
 	rec.Metadata.DiffBaseSHA, rec.Metadata.DiffBaseRef = workspace.DiffBaseSHA, workspace.DiffBaseRef
 	rec.UpdatedAt = now
+	rec.Revision++
 	f.sessions[id] = rec
 	return true, nil
 }

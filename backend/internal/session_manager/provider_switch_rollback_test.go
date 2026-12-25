@@ -19,11 +19,11 @@ func (s *contextRespectingStore) GetSession(ctx context.Context, id domain.Sessi
 	}
 	return s.fakeStore.GetSession(ctx, id)
 }
-func (s *contextRespectingStore) UpdateSession(ctx context.Context, rec domain.SessionRecord) error {
+func (s *contextRespectingStore) OverwriteSession(ctx context.Context, rec domain.SessionRecord) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return s.fakeStore.UpdateSession(ctx, rec)
+	return s.fakeStore.OverwriteSession(ctx, rec)
 }
 
 type editDuringStartRuntime struct {

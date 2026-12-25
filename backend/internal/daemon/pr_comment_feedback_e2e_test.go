@@ -28,6 +28,7 @@ import (
 	scmobserve "github.com/aoagents/agent-orchestrator/backend/internal/observe/scm"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite"
+	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite/sqlitetest"
 )
 
 type fakeFeedbackMessenger struct {
@@ -504,9 +505,7 @@ func TestPRCommentFeedback_Pagination_Edit_Supersession_Delete_And_BackoffRecove
 
 	// 2. Worker resumes (ActivityIdle), but messenger fails 4 times (> old 3-attempt cap).
 	rec.Activity = domain.Activity{State: domain.ActivityIdle, LastActivityAt: now}
-	if err := st.UpdateSession(context.Background(), rec); err != nil {
-		t.Fatalf("UpdateSession: %v", err)
-	}
+	sqlitetest.PutSession(t, st, rec)
 	messenger.err = errors.New("temporary delivery failure")
 	delays := []time.Duration{30 * time.Second, time.Minute, 2 * time.Minute, 4 * time.Minute}
 	for _, d := range delays {
@@ -759,9 +758,7 @@ func TestPRCommentFeedback_DisableRollbackSuppressesDeferredDelivery(t *testing.
 		t.Fatalf("UpsertProject untrust: %v", err)
 	}
 	rec.Activity = domain.Activity{State: domain.ActivityIdle, LastActivityAt: now}
-	if err := st.UpdateSession(context.Background(), rec); err != nil {
-		t.Fatalf("UpdateSession: %v", err)
-	}
+	sqlitetest.PutSession(t, st, rec)
 	if err := lcm.ApplyPRObservation(context.Background(), rec.ID, ports.PRObservation{
 		Fetched: true,
 		URL:     prURL,
@@ -876,9 +873,7 @@ func TestPRCommentFeedback_DisableAutoInjectReviewDuringFetchFailureSuppressesDe
 	mockSrv.setFailCommentRequests(true)
 	rec.AutoInjectReview = false
 	rec.Activity = domain.Activity{State: domain.ActivityIdle, LastActivityAt: now}
-	if err := st.UpdateSession(context.Background(), rec); err != nil {
-		t.Fatalf("UpdateSession: %v", err)
-	}
+	sqlitetest.PutSession(t, st, rec)
 
 	now = now.Add(time.Minute)
 	if err := obs.Poll(context.Background()); err != nil {
@@ -891,9 +886,7 @@ func TestPRCommentFeedback_DisableAutoInjectReviewDuringFetchFailureSuppressesDe
 	// 3. Re-enable session AutoInjectReview while comment fetch still fails:
 	// once a fresh open-state PR observation arrives (past DefaultPRMaxAge), durable retry delivers.
 	rec.AutoInjectReview = true
-	if err := st.UpdateSession(context.Background(), rec); err != nil {
-		t.Fatalf("UpdateSession re-enable: %v", err)
-	}
+	sqlitetest.PutSession(t, st, rec)
 	now = now.Add(6 * time.Minute)
 	obs.RequestSessionRefresh(rec.ID)
 	if err := obs.Poll(context.Background()); err != nil {

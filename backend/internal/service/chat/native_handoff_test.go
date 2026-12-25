@@ -13,6 +13,7 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/lifecycle"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 	chatsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/chat"
+	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite/sqlitetest"
 )
 
 // Provider I/O is outside the transaction; publication must recheck the source
@@ -36,9 +37,7 @@ func TestNativeChatHandoffAtomicPublication(t *testing.T) {
 			ctx := context.Background()
 			f := seedHistoricalProviderFixture(t)
 			f.source.IsTerminated = true
-			if err := f.store.UpdateSession(ctx, f.source); err != nil {
-				t.Fatal(err)
-			}
+			sqlitetest.PutSession(t, f.store, f.source)
 			f.target.IsTerminated = false
 			f.target.Harness = domain.HarnessQwen
 			f.target.CreatedAt = f.source.CreatedAt.Add(time.Hour)
@@ -103,9 +102,7 @@ func TestNativeChatHandoffAtomicPublication(t *testing.T) {
 				case "controller_changed":
 					rec := f.target
 					rec.Metadata.ControllerGeneration = "competing-generation"
-					if err := f.store.UpdateSession(ctx, rec); err != nil {
-						t.Fatal(err)
-					}
+					sqlitetest.PutSession(t, f.store, rec)
 				case "history_changed":
 					err := f.store.UpsertActivity(ctx, conversation.ID, "", domain.ConversationActivity{
 						ID: "concurrent-history", ProviderItemID: "concurrent-history", Kind: domain.ActivityKindSystem, Status: domain.ActivityStatusCompleted,
@@ -121,9 +118,7 @@ func TestNativeChatHandoffAtomicPublication(t *testing.T) {
 				case "predecessor_revived":
 					rec := f.source
 					rec.IsTerminated = false
-					if err := f.store.UpdateSession(ctx, rec); err != nil {
-						t.Fatal(err)
-					}
+					sqlitetest.PutSession(t, f.store, rec)
 				case "competing_orchestrator":
 					rec := f.target
 					rec.CreatedAt = time.Now()

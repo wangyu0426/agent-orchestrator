@@ -10,6 +10,7 @@ import (
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/service/sessionsearch"
 	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite"
+	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite/sqlitetest"
 )
 
 // A restart must not re-index the world. The cursor rows are durable, so a new
@@ -167,9 +168,7 @@ func TestRestoringAnOlderDatabaseDropsTheSessionsItDoesNotHave(t *testing.T) {
 	appendUserMessage(t, store, later, "conv-later", "msg-later", "turn-later", "zzlater was created after the backup")
 	appendUserMessage(t, store, kept, "conv-kept", "msg-2", "turn-2", "zzafterword was added after the backup")
 	doomed.IsTerminated = true
-	if err := store.UpdateSession(ctx, doomed); err != nil {
-		t.Fatalf("archive the session to delete: %v", err)
-	}
+	sqlitetest.PutSession(t, store, doomed)
 	if deleted, err := store.DeleteTerminatedSession(ctx, doomed.ID); err != nil || !deleted {
 		t.Fatalf("delete = %v, %v", deleted, err)
 	}

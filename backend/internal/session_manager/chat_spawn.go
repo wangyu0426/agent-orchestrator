@@ -378,7 +378,7 @@ func (m *Manager) launchChatController(ctx context.Context, in chatSpawn) (domai
 					m.clearProvisionedWorkspace(ctx, id, in.workspace.Path)
 				}
 			} else {
-				m.markSpawnFailedTerminatedAfterFailure(ctx, id, false)
+				m.markSpawnFailedTerminatedAfterFailure(ctx, in.record, false)
 			}
 			if completionErr != nil {
 				return domain.SessionRecord{}, wrapSpawnStage(id, ErrSpawnCommit, completionErr)
@@ -407,7 +407,7 @@ func (m *Manager) launchChatController(ctx context.Context, in chatSpawn) (domai
 		if _, err := m.chat.StartChatTurn(ctx, id, in.prompt); err != nil {
 			controllerStopped := m.stopChatAfterSpawnFailure(ctx, id)
 			m.rollbackPreparedSpawnWorkspaceAfterFailure(ctx, in.record, in.workspace, in.workspaceProject, controllerStopped)
-			m.markSpawnFailedTerminatedAfterFailure(ctx, id, false)
+			m.markSpawnFailedTerminatedAfterFailure(ctx, in.record, false)
 			return domain.SessionRecord{}, wrapSpawnStage(id, ErrSpawnDeliverPrompt, agentlaunch.RedactError(err, in.project.Config.Env))
 		}
 	}

@@ -132,7 +132,7 @@ func (m *Manager) SwitchTUIProvider(ctx context.Context, id domain.SessionID, re
 		if launchStore != nil {
 			restoreErr = launchStore.UpdateSessionWithLaunchOptions(ctx, source, sourceLaunch)
 		} else {
-			restoreErr = m.store.UpdateSession(ctx, source)
+			restoreErr = m.store.OverwriteSession(ctx, source)
 		}
 		if restoreErr == nil {
 			_, restoreErr = m.relaunchSessionWithPolicy(ctx, "restore source provider", source, project, ws, nil, false, false, domain.SessionInterfaceTransitionHistoryStrict)
@@ -140,7 +140,7 @@ func (m *Manager) SwitchTUIProvider(ctx context.Context, id domain.SessionID, re
 		if restoreErr != nil {
 			// No agent runs now, so the session must not read as idle.
 			source.Activity = domain.Activity{State: domain.ActivityExited, LastActivityAt: m.clock()}
-			_ = m.store.UpdateSession(ctx, source)
+			_ = m.store.OverwriteSession(ctx, source)
 			return &domain.ProviderSwitchError{
 				Kind:   domain.ProviderSwitchRefusalRecoveryRequired,
 				Detail: fmt.Sprintf("%s and source restoration also failed: %v; %v", what, cause, restoreErr),
@@ -162,7 +162,7 @@ func (m *Manager) SwitchTUIProvider(ctx context.Context, id domain.SessionID, re
 	// relaunch before then (the daemon stopped) hands over again instead of
 	// replaying the task. Both move with ownership in one write.
 	targetLaunch.HandoffNote = request.HandoffNote
-	publish := func() error { return m.store.UpdateSession(ctx, targetRecord) }
+	publish := func() error { return m.store.OverwriteSession(ctx, targetRecord) }
 	if launchStore != nil {
 		publish = func() error { return launchStore.UpdateSessionWithLaunchOptions(ctx, targetRecord, targetLaunch) }
 	}

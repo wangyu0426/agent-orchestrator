@@ -327,7 +327,7 @@ func TestReleasedArchivedSessionsCarryWhenTheyWereArchived(t *testing.T) {
 	restored := terminalSession(t, s, "ret", 0)
 	upsertFacts(t, s, domain.SessionCleanupRecord{SessionID: restored.ID, WorkspaceDisposition: domain.DispositionRemoved})
 	restored.IsTerminated = false
-	mustNoError(t, s.UpdateSession(ctx, restored))
+	sqlitetest.PutSession(t, s, restored)
 	if terminatedAt(restored.ID).Valid {
 		t.Fatal("restoring did not clear terminated_at")
 	}

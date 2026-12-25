@@ -1,0 +1,99 @@
+package sessionmanager
+
+import (
+	"context"
+	"errors"
+	"testing"
+
+	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
+)
+
+// busyStore loses every revision race: something else writes the session
+// between each read and write.
+type busyStore struct {
+	*fakeStore
+	writes int
+}
+
+func (s *busyStore) UpdateSession(ctx context.Context, rec domain.SessionRecord) error {
+	s.writes++
+	current := s.sessions[rec.ID]
+	current.Revision++
+	s.sessions[rec.ID] = current
+	return s.fakeStore.UpdateSession(ctx, rec)
+}
+
+func TestMutateSessionReportsExhaustedRetriesAndMissingRows(t *testing.T) {
+	st := &busyStore{fakeStore: newFakeStore()}
+	st.sessions["mer-1"] = mkLive("mer-1")
+	m := &Manager{store: st}
+	rename := func(rec *domain.SessionRecord) bool { rec.Metadata.Model = "changed"; return true }
+
+	err := m.mutateSession(context.Background(), "mer-1", "test write", rename)
+	if !errors.Is(err, ports.ErrSessionRevisionConflict) || st.writes != 4 {
+		t.Fatalf("err = %v after %d writes, want a conflict after 4", err, st.writes)
+	}
+	if st.sessions["mer-1"].Metadata.Model == "changed" {
+		t.Fatal("a write that lost its race landed")
+	}
+	err = m.mutateSession(context.Background(), "mer-404", "test write", rename)
+	if !errors.Is(err, ports.ErrSessionNotFound) || errors.Is(err, ports.ErrSessionRevisionConflict) {
+		t.Fatalf("missing session = %v", err)
+	}
+}
+
+// The cleanup of a failed launch runs late: by then the user may have
+// restored the session. Its workspace, handles and liveness are not touched.
+func TestFailedLaunchCleanupLeavesANewerLaunchAlone(t *testing.T) {
+	st := newFakeStore()
+	failed := mkLive("mer-1")
+	failed.Metadata.RuntimeLaunchID = "failed-launch"
+	newer := failed
+	newer.Metadata.RuntimeLaunchID, newer.Metadata.RuntimeHandleID = "newer-launch", "newer-handle"
+	st.sessions["mer-1"] = newer
+	lcm := &fakeLCM{store: st}
+	m := New(Deps{Runtime: &fakeRuntime{}, Agents: singleAgent{agent: &recordingAgent{}}, Workspace: &fakeWorkspace{}, Store: st,
+		Messenger: &fakeMessenger{}, Lifecycle: lcm})
+
+	ctx := context.Background()
+	m.preserveFailedSpawnWorkspace(ctx, failed, ports.WorkspaceInfo{Path: "/old", Branch: "old"}, true)
+	m.markSpawnFailedTerminatedAfterFailure(ctx, failed, true)
+	if got := st.sessions["mer-1"]; got.IsTerminated || got.Metadata != newer.Metadata {
+		t.Fatalf("newer launch was changed: %+v", got)
+	}
+
+	// The same cleanup does land on the launch that failed.
+	st.sessions["mer-1"] = failed
+	m.markSpawnFailedTerminatedAfterFailure(ctx, failed, true)
+	if got := st.sessions["mer-1"]; !got.IsTerminated || got.Metadata.WorkspacePath != "" || got.Metadata.RuntimeHandleID != "" {
+		t.Fatalf("failed launch was not cleaned up: %+v", got)
+	}
+}
+
+func TestRecordAutomationLaunchRefusesASessionItNoLongerOwns(t *testing.T) {
+	launch := domain.SessionMetadata{RuntimeLaunchID: "launch-1", RuntimeHandleID: "handle-1", WorkspacePath: "/ws"}
+	for name, edit := range map[string]func(*domain.SessionRecord){
+		"ended":          func(rec *domain.SessionRecord) { rec.IsTerminated = true },
+		"launched again": func(rec *domain.SessionRecord) { rec.Metadata.RuntimeLaunchID = "launch-2" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			m, st, id := newRaceManager(t, edit)
+			before, _, _ := st.GetSession(context.Background(), id)
+			if err := m.recordAutomationLaunch(context.Background(), id, launch); err == nil {
+				t.Fatal("the launch was recorded")
+			}
+			if after, _, _ := st.GetSession(context.Background(), id); after.Revision != before.Revision {
+				t.Fatalf("session was written: %+v", after)
+			}
+		})
+	}
+	m, st, id := newRaceManager(t, func(*domain.SessionRecord) {})
+	st.signalBetween(t, id)
+	if err := m.recordAutomationLaunch(context.Background(), id, launch); err != nil {
+		t.Fatal(err)
+	}
+	if got, _, _ := st.GetSession(context.Background(), id); got.Metadata.RuntimeLaunchID != "launch-1" || got.Activity.State != domain.ActivityActive {
+		t.Fatalf("launch=%q activity=%q", got.Metadata.RuntimeLaunchID, got.Activity.State)
+	}
+}

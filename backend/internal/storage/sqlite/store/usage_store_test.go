@@ -250,7 +250,7 @@ func TestCurrentPiNativeIdentityWithoutBindingKeepsDiscoveryPending(t *testing.T
 	}
 
 	session.Metadata.AgentSessionIDLaunchID = "launch-stale"
-	mustNoError(t, s.UpdateSession(context.Background(), session))
+	sqlitetest.PutSession(t, s, session)
 	pending, err = s.HasPendingUsageDiscovery(context.Background())
 	mustNoError(t, err)
 	if pending {

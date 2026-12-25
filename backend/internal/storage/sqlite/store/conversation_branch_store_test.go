@@ -11,6 +11,7 @@ import (
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite"
+	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite/sqlitetest"
 	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite/store"
 )
 
@@ -391,9 +392,7 @@ func TestActivateConversationBranchRollsBackWhenSessionCannotMove(t *testing.T) 
 		t.Fatalf("CreateConversationBranch: %v", err)
 	}
 	session.IsTerminated = true
-	if err := s.UpdateSession(ctx, session); err != nil {
-		t.Fatalf("terminate session: %v", err)
-	}
+	sqlitetest.PutSession(t, s, session)
 	if err := s.ActivateConversationBranch(ctx, session.ID, conversation.ID, branch.ID, "thread-child", "generation-child", testNow); err == nil {
 		t.Fatal("ActivateConversationBranch succeeded for a terminated session")
 	}

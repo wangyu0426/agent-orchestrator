@@ -119,9 +119,7 @@ func TestE2E_ConcurrentPollerLiveDelivery(t *testing.T) {
 		} else {
 			r.Activity.State = domain.ActivityIdle
 		}
-		if err := s.UpdateSession(ctx, r); err != nil {
-			t.Fatal(err)
-		}
+		sqlitetest.PutSession(t, s, r)
 	}
 	want := n // session_created + n-1 activity updates; first write is unchanged
 

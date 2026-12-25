@@ -8,6 +8,7 @@ import (
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
+	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite/sqlitetest"
 )
 
 func TestSessionInteractionValidatesStoredSenderAndPreservesHumanFacts(t *testing.T) {
@@ -86,9 +87,7 @@ func TestSessionInteractionValidatesStoredSenderAndPreservesHumanFacts(t *testin
 			if err := st.RecordSessionInteraction(ctx, id, sender, at.Add(-time.Minute)); err != nil {
 				t.Fatal(err)
 			}
-			if err := st.UpdateSession(ctx, target); err != nil {
-				t.Fatal(err)
-			}
+			sqlitetest.PutSession(t, st, target)
 			got, _, _ = st.GetSession(ctx, id)
 			if tc.counts && !got.Metadata.LatestInteractionAt.Equal(at) {
 				t.Fatalf("stale write clobbered interaction: %v", got.Metadata.LatestInteractionAt)

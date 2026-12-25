@@ -10,6 +10,7 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/service/sessionsearch"
 	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite"
+	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite/sqlitetest"
 )
 
 // The tests in this file each pin a bug the real-data end-to-end run found.
@@ -359,9 +360,7 @@ func TestADeletedSessionLeavesTheIndex(t *testing.T) {
 	}
 
 	session.IsTerminated = true
-	if err := f.store.UpdateSession(ctx, session); err != nil {
-		t.Fatalf("archive: %v", err)
-	}
+	sqlitetest.PutSession(t, f.store, session)
 	if deleted, err := f.store.DeleteTerminatedSession(ctx, session.ID); err != nil || !deleted {
 		t.Fatalf("delete = %v, %v", deleted, err)
 	}
