@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite/sqlitetest"
 )
 
 func TestChangeLogRetentionPrunesByAge(t *testing.T) {
@@ -27,14 +28,10 @@ func TestChangeLogRetentionPrunesByAge(t *testing.T) {
 	}
 	rec.Activity.State = domain.ActivityIdle
 	rec.UpdatedAt = old.Add(time.Second)
-	if err := s.UpdateSession(ctx, rec); err != nil {
-		t.Fatal(err)
-	}
+	sqlitetest.PutSession(t, s, rec)
 	rec.Activity.State = domain.ActivityActive
 	rec.UpdatedAt = now
-	if err := s.UpdateSession(ctx, rec); err != nil {
-		t.Fatal(err)
-	}
+	sqlitetest.PutSession(t, s, rec)
 
 	removed, err := s.PruneChangeLogBefore(ctx, now.Add(-7*24*time.Hour), 100)
 	if err != nil {
@@ -75,9 +72,7 @@ func TestChangeLogRetentionPrunesToMaxRowsInBatches(t *testing.T) {
 			rec.Activity.State = domain.ActivityActive
 		}
 		rec.UpdatedAt = now.Add(time.Duration(i+1) * time.Second)
-		if err := s.UpdateSession(ctx, rec); err != nil {
-			t.Fatal(err)
-		}
+		sqlitetest.PutSession(t, s, rec)
 	}
 
 	removed, err := s.PruneChangeLogToMaxRows(ctx, 3, 2)

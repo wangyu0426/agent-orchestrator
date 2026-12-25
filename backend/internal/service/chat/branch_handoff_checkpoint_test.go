@@ -47,7 +47,11 @@ func TestOriginalBranchTUIRoundtripDoesNotInheritEditedBranchCheckpoint(t *testi
 		}
 	}
 	commitMode(domain.SessionModeChat, domain.SessionModeTUI, "thread-fresh")
-	if err := lcm.MarkSpawned(ctx, testSession, domain.SessionMetadata{
+	rec, found, err := h.st.GetSession(ctx, testSession)
+	if err != nil || !found {
+		t.Fatalf("read session before launch: found=%v err=%v", found, err)
+	}
+	if err := lcm.MarkSpawned(ctx, testSession, rec.ControllerOwner(), domain.SessionMetadata{
 		RuntimeLaunchID: "edited-terminal", RuntimeHandleID: "edited-terminal-handle",
 		AgentSessionID: "thread-fresh", AgentSessionIDLaunchID: "edited-terminal",
 		ProviderConversationID: "thread-fresh",

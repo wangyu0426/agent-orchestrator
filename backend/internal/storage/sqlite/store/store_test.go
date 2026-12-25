@@ -360,9 +360,10 @@ func TestUpdateSessionPreservesConcurrentProvisionState(t *testing.T) {
 				t.Fatalf("published provision state: session=%+v ok=%v err=%v", published, ok, err)
 			}
 			stale.Metadata.Model = "lifecycle update"
-			if err := s.UpdateSession(ctx, stale); err != nil {
-				t.Fatal(err)
+			if err := s.UpdateSession(ctx, stale); !errors.Is(err, ports.ErrSessionRevisionConflict) {
+				t.Fatalf("stale write = %v, want a conflict", err)
 			}
+			sqlitetest.PutSession(t, s, stale)
 			got, ok, err := s.GetSession(ctx, created.ID)
 			if err != nil || !ok {
 				t.Fatalf("get updated session: %v, %v", ok, err)
@@ -1348,7 +1349,12 @@ func TestSessionUpdateActivityAndTermination(t *testing.T) {
 
 	got.IsTerminated = false
 	got.Activity.State = domain.ActivityActive
-	_ = s.UpdateSession(ctx, got)
+	if err := s.UpdateSession(ctx, got); !errors.Is(err, ports.ErrSessionTerminated) {
+		t.Fatalf("ordinary write revived a terminated session: %v", err)
+	}
+	if err := s.LaunchSession(ctx, got); err != nil {
+		t.Fatal(err)
+	}
 	again, _, _ := s.GetSession(ctx, r.ID)
 	if again.IsTerminated || again.Activity.State != domain.ActivityActive {
 		t.Fatalf("activity/termination should update, got %+v", again)
@@ -2784,9 +2790,10 @@ func TestUpdateSessionDoesNotOverwriteArtifactOutputColumns(t *testing.T) {
 		t.Fatalf("narrow write: %v, %v", applied, err)
 	}
 	stale.Metadata.Model = "stale full-row write"
-	if err := s.UpdateSession(ctx, stale); err != nil {
-		t.Fatal(err)
+	if err := s.UpdateSession(ctx, stale); !errors.Is(err, ports.ErrSessionRevisionConflict) {
+		t.Fatalf("stale write = %v, want a conflict", err)
 	}
+	sqlitetest.PutSession(t, s, stale)
 	got, ok, err := s.GetSession(ctx, created.ID)
 	if err != nil || !ok {
 		t.Fatalf("get session: %v, %v", ok, err)

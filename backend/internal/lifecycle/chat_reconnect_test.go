@@ -66,7 +66,7 @@ func TestColdChatSpawnStillResetsActivity(t *testing.T) {
 	rec.Mode = domain.SessionModeChat
 	rec.Metadata.ProviderConversationID = "same-native-history"
 	st.sessions[rec.ID] = rec
-	if err := m.MarkSpawned(ctx, rec.ID, rec.Metadata); err != nil {
+	if err := m.MarkSpawned(ctx, rec.ID, rec.ControllerOwner(), rec.Metadata); err != nil {
 		t.Fatal(err)
 	}
 	if st.sessions[rec.ID].Activity.State != domain.ActivityIdle {

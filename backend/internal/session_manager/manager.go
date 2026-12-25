@@ -244,14 +244,19 @@ type lifecycleRecorder interface {
 	PrepareLaunch(id domain.SessionID, launchID string) error
 	CancelLaunch(id domain.SessionID, launchID string)
 	ReleaseLaunch(id domain.SessionID, launchID string)
-	MarkSpawned(ctx context.Context, id domain.SessionID, metadata domain.SessionMetadata) error
+	// MarkSpawned and MarkChatSpawned take the session's owner as captured before
+	// the launch started anything, and refuse a session another launch has taken.
+	MarkSpawned(ctx context.Context, id domain.SessionID, from domain.SessionControllerOwner, metadata domain.SessionMetadata) error
 	MarkChatReconnected(ctx context.Context, id domain.SessionID, metadata domain.SessionMetadata) error
-	MarkChatSpawned(ctx context.Context, id domain.SessionID, metadata domain.SessionMetadata, boundary domain.ConversationBranch) error
+	MarkChatSpawned(ctx context.Context, id domain.SessionID, from domain.SessionControllerOwner, metadata domain.SessionMetadata, boundary domain.ConversationBranch) error
 	CommitControllerEpoch(ctx context.Context, id domain.SessionID, source, target domain.SessionMode, nativeConversationID string, startFresh bool) (bool, error)
 	CommitControllerEpochArchivedChat(ctx context.Context, id domain.SessionID, source, target domain.SessionMode, nativeConversationID string, startFresh bool) (bool, error)
 	RestoreControllerEpoch(ctx context.Context, id domain.SessionID, source, target domain.SessionMode, nativeConversationID string, startFresh bool) (bool, error)
 	ApplyActivitySignal(ctx context.Context, id domain.SessionID, signal ports.ActivitySignal) error
 	MarkTerminated(ctx context.Context, id domain.SessionID) error
+	// MarkTerminatedIf ends the session only while owned accepts its row;
+	// otherwise it returns ports.ErrSessionLaunchSuperseded.
+	MarkTerminatedIf(ctx context.Context, id domain.SessionID, owned func(domain.SessionRecord) bool) error
 }
 
 // ShellTerminalCloser gates a session's scoped shell terminals around every
@@ -375,7 +380,11 @@ type Store interface {
 	CreateClientRequestSession(ctx context.Context, rec domain.SessionRecord) (domain.SessionRecord, bool, error)
 	GetSessionByClientRequestID(ctx context.Context, id string) (domain.SessionRecord, bool, error)
 	CommitClientRequestSession(ctx context.Context, id domain.SessionID) error
+	// UpdateSession writes rec only on the revision it was read at, so its
+	// caller must handle ports.ErrSessionRevisionConflict; see mutateSession.
 	UpdateSession(ctx context.Context, rec domain.SessionRecord) error
+	MarkAutomationLaunchCompleted(ctx context.Context, id domain.SessionID, now time.Time) (bool, error)
+	AdoptSessionImport(ctx context.Context, id domain.SessionID) error
 	UpdateSessionModel(ctx context.Context, id domain.SessionID, model string) (bool, error)
 	RenameSessionIfDisplayName(ctx context.Context, id domain.SessionID, currentDisplayName, displayName string, updatedAt time.Time) (bool, error)
 	// UpdateSessionArtifactOutput is the only write that changes artifact_dir
@@ -1444,7 +1453,7 @@ func (m *Manager) Spawn(ctx context.Context, cfg ports.SpawnConfig) (result doma
 				m.discardClaimedTaskPreparation(cleanupCtx, prep)
 				cancel()
 			} else {
-				m.rollbackSpawnSeedRow(ctx, id)
+				m.rollbackSpawnSeedRow(ctx, domain.SessionRecord{ID: id})
 			}
 			return domain.SessionRecord{}, 0, 0, wrapSpawnStage(id, ErrSpawnAgentAccount, err)
 		}
@@ -1465,7 +1474,7 @@ func (m *Manager) Spawn(ctx context.Context, cfg ports.SpawnConfig) (result doma
 				m.cleanupAttachments(cleanupCtx, id)
 				cancel()
 			} else {
-				m.rollbackSpawnSeedRow(ctx, id)
+				m.rollbackSpawnSeedRow(ctx, domain.SessionRecord{ID: id})
 			}
 			return domain.SessionRecord{}, 0, 0, wrapSpawnStage(id, ErrSpawnArtifactDir, err)
 		}
@@ -1474,7 +1483,7 @@ func (m *Manager) Spawn(ctx context.Context, cfg ports.SpawnConfig) (result doma
 		rec.Metadata.ArtifactDir = artifactDir
 		if _, err := m.store.UpdateSessionArtifactOutput(ctx, id, artifactDir, rec.OutputType); err != nil {
 			m.cleanupArtifactDir(id)
-			m.rollbackSpawnSeedRow(ctx, id)
+			m.rollbackSpawnSeedRow(ctx, domain.SessionRecord{ID: id})
 			return domain.SessionRecord{}, 0, 0, wrapSpawnStage(id, ErrSpawnArtifactDir, err)
 		}
 	}
@@ -1486,7 +1495,7 @@ func (m *Manager) Spawn(ctx context.Context, cfg ports.SpawnConfig) (result doma
 			m.discardClaimedTaskPreparation(cleanupCtx, prep)
 			cancel()
 		} else {
-			m.rollbackSpawnSeedRow(ctx, id)
+			m.rollbackSpawnSeedRow(ctx, domain.SessionRecord{ID: id})
 		}
 		return domain.SessionRecord{}, 0, 0, wrapSpawnStage(id, ErrSpawnPrompt, err)
 	}
@@ -1500,7 +1509,7 @@ func (m *Manager) Spawn(ctx context.Context, cfg ports.SpawnConfig) (result doma
 			m.discardClaimedTaskPreparation(cleanupCtx, prep)
 			cancel()
 		} else {
-			m.rollbackSpawnSeedRowAfterFailure(ctx, id)
+			m.rollbackSpawnSeedRowAfterFailure(ctx, domain.SessionRecord{ID: id})
 		}
 		return domain.SessionRecord{}, 0, 0, wrapSpawnStage(id, ErrSpawnSystemPrompt, err)
 	}
@@ -1650,7 +1659,7 @@ func (m *Manager) Spawn(ctx context.Context, cfg ports.SpawnConfig) (result doma
 			m.rollbackSeedSpawnWorkspace(ctx, rec, ws, workspaceProject, prep != nil, false)
 		} else {
 			// No worktree exists, so the seed row can be discarded.
-			m.rollbackSpawnSeedRowAfterFailure(ctx, id)
+			m.rollbackSpawnSeedRowAfterFailure(ctx, rec)
 			m.cleanupArtifactDir(id)
 		}
 		return domain.SessionRecord{}, 0, 0, wrapSpawnStage(id, ErrWorkspaceCreate, err)
@@ -1854,6 +1863,9 @@ func (m *Manager) Spawn(ctx context.Context, cfg ports.SpawnConfig) (result doma
 		return domain.SessionRecord{}, 0, 0, fmt.Errorf("spawn %s: %w", id, err)
 	}
 	defer releaseCodexAdmission()
+	from := rec.ControllerOwner()
+	// From here a rollback cleans up after this launch and no other.
+	rec.Metadata.RuntimeLaunchID = launchID
 	started := BeginSpawnStep(ctx, SpawnStepAgentStart)
 	handle, err := m.runtime.Create(ctx, ports.RuntimeConfig{
 		SessionID:     id,
@@ -1895,26 +1907,24 @@ func (m *Manager) Spawn(ctx context.Context, cfg ports.SpawnConfig) (result doma
 		metadata.DiffBaseSHA, metadata.DiffBaseRef = resolveSpawnDiffBase(ctx, ws.Path, ws.BaseRef)
 	}
 	if cfg.AutomationRunID != nil {
-		rec.Metadata = metadata
-		rec.UpdatedAt = m.clock()
-		if err := m.store.UpdateSession(ctx, rec); err != nil {
+		if err := m.recordAutomationLaunch(ctx, id, metadata); err != nil {
 			runtimeDestroyed := m.destroySpawnRuntimeAfterFailure(ctx, handle)
 			workspaceDestroyed := m.rollbackPreparedSpawnWorkspaceAfterFailure(ctx, rec, ws, workspaceProject, runtimeDestroyed)
-			m.markSpawnFailedTerminatedAfterFailure(ctx, id, runtimeDestroyed && workspaceDestroyed)
+			m.markSpawnFailedTerminatedAfterFailure(ctx, rec, runtimeDestroyed && workspaceDestroyed)
 			return domain.SessionRecord{}, 0, 0, wrapSpawnStage(id, ErrSpawnCommit, err)
 		}
 	}
-	if err := m.lcm.MarkSpawned(ctx, id, metadata); err != nil {
+	if err := m.lcm.MarkSpawned(ctx, id, from, metadata); err != nil {
 		runtimeDestroyed := m.destroySpawnRuntimeAfterFailure(ctx, handle)
 		m.rollbackPreparedSpawnWorkspaceAfterFailure(ctx, rec, ws, workspaceProject, runtimeDestroyed)
-		m.markSpawnFailedTerminatedAfterFailure(ctx, id, false)
+		m.markSpawnFailedTerminatedAfterFailure(ctx, rec, false)
 		return domain.SessionRecord{}, 0, 0, wrapSpawnStage(id, ErrSpawnCommit, err)
 	}
 	if delivery == ports.PromptDeliveryAfterStart {
 		if err := m.deliverAfterStartPrompt(ctx, agent, launchCfg, handle, id, afterStartPrompt); err != nil {
 			runtimeDestroyed := m.destroySpawnRuntimeAfterFailure(ctx, handle)
 			workspaceDestroyed := m.rollbackPreparedSpawnWorkspaceAfterFailure(ctx, rec, ws, workspaceProject, runtimeDestroyed)
-			m.markSpawnFailedTerminatedAfterFailure(ctx, id, runtimeDestroyed && workspaceDestroyed)
+			m.markSpawnFailedTerminatedAfterFailure(ctx, rec, runtimeDestroyed && workspaceDestroyed)
 			return domain.SessionRecord{}, 0, 0, wrapSpawnStage(id, ErrSpawnDeliverPrompt, err)
 		}
 	}
@@ -1948,9 +1958,38 @@ func (m *Manager) markAutomationLaunchCompleted(ctx context.Context, id domain.S
 	if rec.AutomationRunID == nil || rec.AutomationLaunchCompleted {
 		return nil
 	}
-	rec.AutomationLaunchCompleted = true
-	rec.UpdatedAt = m.clock()
-	return m.store.UpdateSession(ctx, rec)
+	// The agent is running and reporting activity, so this writes its one fact.
+	_, err = m.store.MarkAutomationLaunchCompleted(ctx, id, m.clock())
+	return err
+}
+
+// recordAutomationLaunch saves a scheduled run's launch facts before it is
+// marked live. It refuses a session that ended, or that another launch took
+// over, while this one started; the caller then rolls this launch back.
+func (m *Manager) recordAutomationLaunch(ctx context.Context, id domain.SessionID, launch domain.SessionMetadata) error {
+	lost := false
+	err := m.mutateSession(ctx, id, "record automation launch", func(rec *domain.SessionRecord) bool {
+		if lost = rec.IsTerminated || launchSuperseded(*rec, domain.SessionRecord{Metadata: launch}); lost {
+			return false
+		}
+		md := &rec.Metadata
+		md.Branch, md.WorkspacePath, md.WorkspaceRepoPath = launch.Branch, launch.WorkspacePath, launch.WorkspaceRepoPath
+		md.DiffBaseSHA, md.DiffBaseRef = launch.DiffBaseSHA, launch.DiffBaseRef
+		md.RuntimeHandleID, md.RuntimeLaunchID = launch.RuntimeHandleID, launch.RuntimeLaunchID
+		md.BrowserCapabilityVerifier = launch.BrowserCapabilityVerifier
+		md.Prompt, md.Model, md.Effort = launch.Prompt, launch.Model, launch.Effort
+		// The agent may already have reported its own session and a newer prompt.
+		if launch.AgentSessionID != "" {
+			md.AgentSessionID = launch.AgentSessionID
+		}
+		md.SeedLatestUserPrompt(launch.LatestUserPrompt, launch.LatestUserPromptAt)
+		rec.UpdatedAt = m.clock()
+		return true
+	})
+	if err == nil && lost {
+		return fmt.Errorf("automation session %s ended or was launched again while starting", id)
+	}
+	return err
 }
 
 func replayClientRequest(rec domain.SessionRecord, hash string) (domain.SessionRecord, error) {
@@ -2686,10 +2725,10 @@ func (m *Manager) destroySpawnRuntimeAfterFailure(ctx context.Context, handle po
 	return m.runtime.Destroy(cleanupCtx, handle) == nil
 }
 
-func (m *Manager) rollbackSpawnSeedRowAfterFailure(ctx context.Context, id domain.SessionID) {
+func (m *Manager) rollbackSpawnSeedRowAfterFailure(ctx context.Context, failed domain.SessionRecord) {
 	cleanupCtx, cancel := spawnRollbackContext(ctx)
 	defer cancel()
-	m.rollbackSpawnSeedRow(cleanupCtx, id)
+	m.rollbackSpawnSeedRow(cleanupCtx, failed)
 }
 
 func (m *Manager) rollbackPreparedSpawnWorkspaceAfterFailure(ctx context.Context, rec domain.SessionRecord, ws ports.WorkspaceInfo, workspaceProject *ports.WorkspaceProjectInfo, runtimeDestroyed bool) bool {
@@ -2708,19 +2747,30 @@ func (m *Manager) rollbackPreparedSpawnWorkspaceAfterFailure(ctx context.Context
 		return true
 	}
 	cleanupCtx, cancel = spawnRollbackContext(ctx)
-	m.preserveFailedSpawnWorkspace(cleanupCtx, rec.ID, ws, runtimeDestroyed)
+	m.preserveFailedSpawnWorkspace(cleanupCtx, rec, ws, runtimeDestroyed)
 	cancel()
 	return false
 }
 
-func (m *Manager) markSpawnFailedTerminatedAfterFailure(ctx context.Context, id domain.SessionID, withoutWorkspace bool) {
+// markSpawnFailedTerminatedAfterFailure best-effort parks an orphaned spawn as
+// terminated, unless a newer launch has the session. A phantom half-spawned row
+// is worse than a terminal one; we only delete the row when nothing observable
+// has landed yet (seed state) via rollbackSpawn or rollbackSpawnSeedRow.
+func (m *Manager) markSpawnFailedTerminatedAfterFailure(ctx context.Context, failed domain.SessionRecord, withoutWorkspace bool) {
 	cleanupCtx, cancel := spawnRollbackContext(ctx)
 	defer cancel()
-	if withoutWorkspace {
-		m.markSpawnFailedTerminatedWithoutWorkspace(cleanupCtx, id)
+	err := m.markLaunchTerminated(cleanupCtx, failed)
+	if errors.Is(err, ports.ErrSessionLaunchSuperseded) {
+		m.logger.Warn("spawn rollback: a newer launch owns the session", "sessionID", failed.ID, "error", err)
 		return
 	}
-	m.markSpawnFailedTerminated(cleanupCtx, id)
+	if err != nil {
+		m.logger.Error("spawn rollback: failed to mark session terminated", "sessionID", failed.ID, "error", err)
+	}
+	m.cleanupSystemPromptDir(failed.ID)
+	if withoutWorkspace {
+		m.clearDestroyedLaunch(cleanupCtx, failed)
+	}
 }
 
 func (m *Manager) rollbackSeedSpawnWorkspace(ctx context.Context, rec domain.SessionRecord, ws ports.WorkspaceInfo, workspaceProject *ports.WorkspaceProjectInfo, prepared, published bool) {
@@ -2748,39 +2798,36 @@ func (m *Manager) rollbackSeedSpawnWorkspaceWithExitEvidence(ctx context.Context
 		if published {
 			m.clearProvisionedWorkspace(ctx, rec.ID, ws.Path)
 		} else {
-			m.rollbackSpawnSeedRowAfterFailure(ctx, rec.ID)
+			m.rollbackSpawnSeedRowAfterFailure(ctx, rec)
 			m.cleanupArtifactDir(rec.ID)
 		}
 		return
 	}
 	cleanupCtx, cancel = spawnRollbackContext(ctx)
-	m.preserveFailedSpawnWorkspace(cleanupCtx, rec.ID, ws, processExitConfirmed)
+	m.preserveFailedSpawnWorkspace(cleanupCtx, rec, ws, processExitConfirmed)
 	cancel()
 	if published {
 		return
 	}
-	m.markSpawnFailedTerminatedAfterFailure(ctx, rec.ID, false)
+	m.markSpawnFailedTerminatedAfterFailure(ctx, rec, false)
 }
 
-func (m *Manager) preserveFailedSpawnWorkspace(ctx context.Context, id domain.SessionID, ws ports.WorkspaceInfo, runtimeDestroyed bool) {
-	rec, ok, err := m.store.GetSession(ctx, id)
+func (m *Manager) preserveFailedSpawnWorkspace(ctx context.Context, failed domain.SessionRecord, ws ports.WorkspaceInfo, runtimeDestroyed bool) {
+	err := m.mutateSession(ctx, failed.ID, "record preserved workspace", func(rec *domain.SessionRecord) bool {
+		if launchSuperseded(*rec, failed) {
+			return false
+		}
+		rec.Metadata.Branch = ws.Branch
+		rec.Metadata.WorkspacePath = ws.Path
+		rec.Metadata.WorkspaceRepoPath = ws.RepoPath
+		if runtimeDestroyed {
+			rec.Metadata.RuntimeHandleID = ""
+			rec.Metadata.RuntimeLaunchID = ""
+		}
+		return true
+	})
 	if err != nil {
-		m.logger.Warn("spawn rollback: failed to load session for preserved workspace", "sessionID", id, "workspacePath", ws.Path, "error", err)
-		return
-	}
-	if !ok {
-		m.logger.Warn("spawn rollback: session missing for preserved workspace", "sessionID", id, "workspacePath", ws.Path)
-		return
-	}
-	rec.Metadata.Branch = ws.Branch
-	rec.Metadata.WorkspacePath = ws.Path
-	rec.Metadata.WorkspaceRepoPath = ws.RepoPath
-	if runtimeDestroyed {
-		rec.Metadata.RuntimeHandleID = ""
-		rec.Metadata.RuntimeLaunchID = ""
-	}
-	if err := m.store.UpdateSession(ctx, rec); err != nil {
-		m.logger.Warn("spawn rollback: failed to record preserved workspace", "sessionID", id, "workspacePath", ws.Path, "error", err)
+		m.logger.Warn("spawn rollback: failed to record preserved workspace", "sessionID", failed.ID, "workspacePath", ws.Path, "error", err)
 	}
 }
 
@@ -3022,30 +3069,20 @@ func sessionPrefix(project domain.ProjectRecord) string {
 	return project.ID[:12]
 }
 
-// markSpawnFailedTerminated best-effort parks an orphaned spawn as terminated.
-// A phantom half-spawned row is worse than a terminal one; we only delete the
-// row when nothing observable has landed yet (seed state) via rollbackSpawn or
-// rollbackSpawnSeedRow.
-func (m *Manager) markSpawnFailedTerminated(ctx context.Context, id domain.SessionID) {
-	_ = m.markTerminated(ctx, id)
-	m.cleanupSystemPromptDir(id)
-}
-
-// markSpawnFailedTerminatedWithoutWorkspace parks a spawn failure after the
-// runtime row had become observable, but clears launch handles for resources
-// that were destroyed during rollback. This keeps later restore/cleanup paths
-// from treating a removed worktree as reusable state.
-func (m *Manager) markSpawnFailedTerminatedWithoutWorkspace(ctx context.Context, id domain.SessionID) {
-	m.markSpawnFailedTerminated(ctx, id)
-	rec, ok, err := m.store.GetSession(ctx, id)
-	if err != nil || !ok {
-		return
-	}
-	rec.Metadata.Branch = ""
-	rec.Metadata.WorkspacePath = ""
-	rec.Metadata.RuntimeHandleID = ""
-	rec.Metadata.AgentSessionID = ""
-	_ = m.store.UpdateSession(ctx, rec)
+// clearDestroyedLaunch clears a failed launch's handles for resources that were
+// destroyed during rollback. This keeps later restore/cleanup paths from
+// treating a removed worktree as reusable state.
+func (m *Manager) clearDestroyedLaunch(ctx context.Context, failed domain.SessionRecord) {
+	m.logCleanupWrite("spawn rollback: clear destroyed launch", failed.ID, m.mutateSession(ctx, failed.ID, "clear destroyed launch", func(rec *domain.SessionRecord) bool {
+		if launchSuperseded(*rec, failed) {
+			return false
+		}
+		rec.Metadata.Branch = ""
+		rec.Metadata.WorkspacePath = ""
+		rec.Metadata.RuntimeHandleID = ""
+		rec.Metadata.AgentSessionID = ""
+		return true
+	}))
 }
 
 // rollbackSpawnSeedRow best-effort removes the row of a spawn that failed
@@ -3053,13 +3090,13 @@ func (m *Manager) markSpawnFailedTerminatedWithoutWorkspace(ctx context.Context,
 // don't accumulate terminated rows in session lists. DeleteSession only removes
 // rows still in seed state; if the row has progressed or the delete itself
 // fails, fall back to parking it terminated so a phantom row never looks live.
-func (m *Manager) rollbackSpawnSeedRow(ctx context.Context, id domain.SessionID) {
-	if deleted, err := m.store.DeleteSession(ctx, id); err == nil && deleted {
-		m.cleanupSystemPromptDir(id)
-		m.cleanupAttachments(ctx, id)
+func (m *Manager) rollbackSpawnSeedRow(ctx context.Context, failed domain.SessionRecord) {
+	if deleted, err := m.store.DeleteSession(ctx, failed.ID); err == nil && deleted {
+		m.cleanupSystemPromptDir(failed.ID)
+		m.cleanupAttachments(ctx, failed.ID)
 		return
 	}
-	m.markSpawnFailedTerminated(ctx, id)
+	m.markSpawnFailedTerminatedAfterFailure(ctx, failed, false)
 }
 
 // rollbackSpawn deletes a session row when it is still in seed state — used
@@ -3698,17 +3735,19 @@ func (m *Manager) RestoreWithMode(ctx context.Context, id domain.SessionID) (res
 		// terminated, so that runtime is gone; keeping the ids would make every
 		// later open refuse with "agent not exited".
 		if meta.RuntimeHandleID != "" {
-			stale, err := m.getRecord(ctx, id)
-			if err == nil {
-				stale.Metadata.RuntimeHandleID = ""
-				err = m.store.UpdateSession(ctx, stale)
-			}
+			err := m.mutateSession(ctx, id, "clear stale runtime", func(rec *domain.SessionRecord) bool {
+				if rec.Metadata.RuntimeHandleID != meta.RuntimeHandleID {
+					return false
+				}
+				rec.Metadata.RuntimeHandleID = ""
+				return true
+			})
 			if err != nil {
 				return RestoreResult{}, fmt.Errorf("restore %s: %w", id, err)
 			}
 		}
 		meta.RuntimeHandleID, meta.RuntimeLaunchID = "", ""
-		if err := m.lcm.MarkSpawned(ctx, id, meta); err != nil {
+		if err := m.lcm.MarkSpawned(ctx, id, rec.ControllerOwner(), meta); err != nil {
 			return RestoreResult{}, fmt.Errorf("restore %s: %w", id, err)
 		}
 		current, err := m.getRecord(ctx, id)
@@ -4625,6 +4664,7 @@ func (m *Manager) relaunchSessionWithPolicyAndGeneration(ctx context.Context, op
 		return RestoreResult{}, relaunchFailed("controller admission", fmt.Errorf("%s %s: %w", operation, rec.ID, err))
 	}
 	defer releaseCodexAdmission()
+	from := rec.ControllerOwner()
 	runtimeCfg := ports.RuntimeConfig{
 		SessionID:     rec.ID,
 		WorkspacePath: launchPath,
@@ -4699,7 +4739,7 @@ func (m *Manager) relaunchSessionWithPolicyAndGeneration(ctx context.Context, op
 	if initialization == nil && (bindNativeIdentity || (requireNativeHistory && !forceFresh)) && strings.TrimSpace(metadata.AgentSessionID) != "" {
 		metadata.AgentSessionIDLaunchID = launchID
 	}
-	if err := m.lcm.MarkSpawned(ctx, rec.ID, metadata); err != nil {
+	if err := m.lcm.MarkSpawned(ctx, rec.ID, from, metadata); err != nil {
 		m.destroySpawnRuntimeAfterFailure(ctx, handle)
 		m.cleanupSystemPromptDir(rec.ID)
 		return RestoreResult{}, relaunchFailed("record launch", fmt.Errorf("%s %s: completed: %w", operation, rec.ID, err))
@@ -4722,7 +4762,9 @@ func (m *Manager) relaunchSessionWithPolicyAndGeneration(ctx context.Context, op
 			// must not be ended here.
 			if !switching {
 				cleanupCtx, cancel := spawnRollbackContext(ctx)
-				_ = m.markTerminated(cleanupCtx, rec.ID)
+				if termErr := m.markLaunchTerminated(cleanupCtx, terminalLaunch(rec.ID, launchID)); termErr != nil {
+					err = errors.Join(err, fmt.Errorf("mark terminated: %w", termErr))
+				}
 				cancel()
 			}
 			m.cleanupSystemPromptDir(rec.ID)
@@ -4732,20 +4774,18 @@ func (m *Manager) relaunchSessionWithPolicyAndGeneration(ctx context.Context, op
 	if savedNote {
 		m.clearHandoffNote(ctx, rec.ID)
 	}
-	updated, err := m.getRecord(ctx, rec.ID)
-	if err != nil {
-		return RestoreResult{}, err
-	}
 	if rec.NeedsImportResume() {
 		// Terminal providers redraw native history themselves. There is no Chat
 		// replay boundary, and adoption follows successful native initialization.
-		adopted := *updated.Metadata.ImportSource
-		adopted.Adopted = true
-		updated.Metadata.ImportSource = &adopted
-		if err := m.store.UpdateSession(ctx, updated); err != nil {
+		// The agent is already reporting activity, so this writes its one fact.
+		if err := m.store.AdoptSessionImport(ctx, rec.ID); err != nil {
 			m.destroySpawnRuntimeAfterFailure(ctx, handle)
 			return RestoreResult{}, relaunchFailed("adopt import", err)
 		}
+	}
+	updated, err := m.getRecord(ctx, rec.ID)
+	if err != nil {
+		return RestoreResult{}, err
 	}
 	return RestoreResult{Session: updated, Mode: mode}, nil
 }
@@ -4937,7 +4977,7 @@ func (m *Manager) reconcileLive(ctx context.Context, rec domain.SessionRecord) e
 		// as an ordinary in-request spawn failure — remove the seed row instead
 		// of leaving a non-terminated phantom that can never launch sitting in
 		// the sidebar forever.
-		m.rollbackSpawnSeedRow(ctx, rec.ID)
+		m.rollbackSpawnSeedRow(ctx, rec)
 		return nil
 	}
 	isChat := domain.NormalizeSessionMode(rec.Mode) == domain.SessionModeChat
@@ -7680,6 +7720,18 @@ func (m *Manager) markTerminated(ctx context.Context, id domain.SessionID) error
 		return err
 	}
 	m.revokeGitHubBrokerSession(id)
+	return nil
+}
+
+// markLaunchTerminated is markTerminated for the cleanup of a failed launch. A
+// newer launch keeps the session, and its GitHub access.
+func (m *Manager) markLaunchTerminated(ctx context.Context, failed domain.SessionRecord) error {
+	if err := m.lcm.MarkTerminatedIf(ctx, failed.ID, func(current domain.SessionRecord) bool {
+		return !launchSuperseded(current, failed)
+	}); err != nil {
+		return err
+	}
+	m.revokeGitHubBrokerSession(failed.ID)
 	return nil
 }
 

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite/gen"
 )
 
@@ -177,6 +178,7 @@ func (s *Store) createSessionLocked(ctx context.Context, q *gen.Queries, rec dom
 		}
 		return domain.SessionRecord{}, false, fmt.Errorf("insert session %s: %w", rec.ID, err)
 	}
+	rec.Revision = 0 // the column default: no insert trigger touches the row
 	return rec, true, nil
 }
 
@@ -448,28 +450,125 @@ WHERE session_id = ?
 	return rows > 0, nil
 }
 
-// UpdateSession writes the general mutable state of an existing session. The
-// provisioning state is owned by SetSessionProvisionState so stale lifecycle
-// snapshots cannot overwrite asynchronous start progress.
+// UpdateSession writes the general mutable state of an existing session, only
+// on the revision rec was read at. It returns ports.ErrSessionRevisionConflict
+// when another writer got there first, ports.ErrSessionNotFound for a missing
+// row, and ports.ErrSessionTerminated for a write that would revive a
+// terminated session. The caller re-reads before trying again: rec.Revision is
+// spent once a write lands. The provisioning state is owned by
+// SetSessionProvisionState.
 func (s *Store) UpdateSession(ctx context.Context, rec domain.SessionRecord) error {
+	return s.updateSession(ctx, rec, rec.IsTerminated)
+}
+
+// LaunchSession is UpdateSession for an explicit spawn, restore or relaunch,
+// the only writes that may bring a terminated session back.
+func (s *Store) LaunchSession(ctx context.Context, rec domain.SessionRecord) error {
+	return s.updateSession(ctx, rec, true)
+}
+
+func (s *Store) updateSession(ctx context.Context, rec domain.SessionRecord, allowTerminated bool) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 	if source := rec.Metadata.ImportSource; source == nil || !source.Adopted {
-		return s.qw.UpdateSession(ctx, recordToUpdate(rec))
+		return updateSessionRow(ctx, s.qw, rec, rec.Revision, allowTerminated)
 	}
-	return s.inTx(ctx, "update session", func(q *gen.Queries) error { return updateSessionRow(ctx, q, rec) })
+	return s.inTx(ctx, "update session", func(q *gen.Queries) error {
+		return updateSessionRow(ctx, q, rec, rec.Revision, allowTerminated)
+	})
 }
 
-// updateSessionRow writes the general session state plus, once, an import's
-// adoption. Other import facts change only through SetSessionImportWorkspace.
-func updateSessionRow(ctx context.Context, q *gen.Queries, rec domain.SessionRecord) error {
-	if err := q.UpdateSession(ctx, recordToUpdate(rec)); err != nil {
+// updateSessionRow writes the general session state at expectedRevision plus,
+// once, an import's adoption. Other import facts change only through
+// SetSessionImportWorkspace.
+func updateSessionRow(ctx context.Context, q *gen.Queries, rec domain.SessionRecord, expectedRevision int64, allowTerminated bool) error {
+	params := recordToUpdate(rec)
+	params.ExpectedRevision = expectedRevision
+	if allowTerminated {
+		params.AllowTerminated = 1
+	}
+	rows, err := q.UpdateSession(ctx, params)
+	if err != nil {
 		return err
+	}
+	if rows == 0 {
+		if err := checkSessionRevision(ctx, q, rec.ID, expectedRevision); err != nil {
+			return err
+		}
+		return fmt.Errorf("update session %s: %w", rec.ID, ports.ErrSessionTerminated)
 	}
 	if source := rec.Metadata.ImportSource; source != nil && source.Adopted {
 		return q.AdoptSessionImport(ctx, gen.AdoptSessionImportParams{ID: rec.ID, ImportSource: marshalImportSource(source)})
 	}
 	return nil
+}
+
+// checkSessionRevision reports whether the session still is at expected.
+func checkSessionRevision(ctx context.Context, q *gen.Queries, id domain.SessionID, expected int64) error {
+	state, err := q.GetSessionWriteState(ctx, id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("%w: %s", ports.ErrSessionNotFound, id)
+	}
+	if err != nil {
+		return fmt.Errorf("read revision of session %s: %w", id, err)
+	}
+	if state.Revision != expected {
+		return fmt.Errorf("%w: %s is at revision %d, not %d", ports.ErrSessionRevisionConflict, id, state.Revision, expected)
+	}
+	return nil
+}
+
+// claimSessionRow admits rec to a transaction that writes the session more
+// than once. Call it before the first of those writes: it checks rec.Revision
+// there, because each write advances the revision and a check at the last one
+// would always fail. The returned publish then writes rec over the
+// transaction's own changes; no other writer can come between the two.
+func claimSessionRow(ctx context.Context, q *gen.Queries, rec domain.SessionRecord, allowTerminated bool) (publish func() error, err error) {
+	if err := checkSessionRevision(ctx, q, rec.ID, rec.Revision); err != nil {
+		return nil, err
+	}
+	return func() error {
+		state, err := q.GetSessionWriteState(ctx, rec.ID)
+		if err != nil {
+			return fmt.Errorf("read revision of session %s: %w", rec.ID, err)
+		}
+		return updateSessionRow(ctx, q, rec, state.Revision, allowTerminated)
+	}, nil
+}
+
+// MarkAutomationLaunchCompleted records that an automation's agent started,
+// changing nothing else: the agent is already reporting activity. It reports
+// whether the row changed.
+func (s *Store) MarkAutomationLaunchCompleted(ctx context.Context, id domain.SessionID, now time.Time) (bool, error) {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	rows, err := s.qw.MarkAutomationLaunchCompleted(ctx, gen.MarkAutomationLaunchCompletedParams{ID: id, UpdatedAt: now})
+	if err != nil {
+		return false, fmt.Errorf("mark automation launch completed for %s: %w", id, err)
+	}
+	return rows > 0, nil
+}
+
+// AdoptSessionImport records that an imported session now runs its own native
+// conversation, changing nothing else.
+func (s *Store) AdoptSessionImport(ctx context.Context, id domain.SessionID) error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	return s.inTx(ctx, "adopt session import", func(q *gen.Queries) error {
+		raw, err := q.GetSessionImportSource(ctx, id)
+		if errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("%w: %s", ports.ErrSessionNotFound, id)
+		}
+		if err != nil {
+			return err
+		}
+		source := unmarshalImportSource(raw)
+		if source == nil || source.Adopted {
+			return nil
+		}
+		source.Adopted = true
+		return q.AdoptSessionImport(ctx, gen.AdoptSessionImportParams{ID: id, ImportSource: marshalImportSource(source)})
+	})
 }
 
 // SetSessionHibernated changes only the durable sleep marker if the caller's

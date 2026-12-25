@@ -555,7 +555,7 @@ func TestCollectorRegistersChatUsageWhenLifecycleMarksControllerSpawned(t *testi
 	manager := lifecycle.New(store, nil)
 	manager.SetUsageFinalizer(collector)
 
-	mustNoError(t, manager.MarkSpawned(context.Background(), session.ID, domain.SessionMetadata{
+	mustNoError(t, manager.MarkSpawned(context.Background(), session.ID, session.ControllerOwner(), domain.SessionMetadata{
 		ProviderConversationID: "native-chat",
 	}))
 	bindings, err := store.ListUsageBindingsForSession(context.Background(), session.ID)

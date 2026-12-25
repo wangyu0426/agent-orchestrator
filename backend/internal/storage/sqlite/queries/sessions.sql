@@ -40,9 +40,12 @@ SELECT id, client_request_hash, client_request_committed FROM sessions WHERE cli
 -- name: CommitClientRequestSession :execrows
 UPDATE sessions SET client_request_committed = 1 WHERE id = ? AND client_request_id <> '';
 
--- name: UpdateSession :exec
--- The title has narrow writers only, and a renamed task's temporary branch is
--- never written back, so a write from an older read cannot undo either.
+-- name: UpdateSession :execrows
+-- The only whole-row session write. It lands only on the revision the record
+-- was read at, so a stale snapshot cannot undo another writer's fact, and it
+-- revives a terminated session only for an explicit launch. The title has
+-- narrow writers only, and a renamed task's temporary branch is never written
+-- back.
 UPDATE sessions SET
     issue_id = ?, kind = ?, harness = ?, reviewer_harness = ?, reviewer_agent_config = ?, auto_review_enabled = ?,
     activity_state = ?, activity_last_at = ?, first_signal_at = ?, is_terminated = ?,
@@ -57,7 +60,17 @@ UPDATE sessions SET
     provider_conversation_id = ?, controller_generation = ?, model = ?, effort = ?, updated_at = ?,
     is_pinned = ?, pinned_at = ?, auto_inject_review = ?, auto_inject_ci = ?,
     automation_launch_completed = ?
-WHERE id = ?;
+WHERE id = ? AND revision = sqlc.arg(expected_revision)
+    AND (is_terminated = 0 OR CAST(sqlc.arg(allow_terminated) AS INTEGER) <> 0);
+
+-- name: GetSessionWriteState :one
+-- Read revisions with SELECT: the trigger that bumps them runs after the UPDATE.
+SELECT revision, is_terminated FROM sessions WHERE id = sqlc.arg(id);
+
+-- name: MarkAutomationLaunchCompleted :execrows
+-- Narrow: the automation's agent is already running and reporting activity.
+UPDATE sessions SET automation_launch_completed = 1, updated_at = sqlc.arg(updated_at)
+WHERE id = sqlc.arg(id) AND automation_run_id IS NOT NULL AND automation_launch_completed = 0;
 
 -- name: UpdateSessionModel :execrows
 UPDATE sessions

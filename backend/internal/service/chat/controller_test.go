@@ -1125,7 +1125,7 @@ func TestFreshProjectStartPersistsNewProviderScopeForSubsequentResume(t *testing
 			if result.ProviderBoundary == nil {
 				return chatsvc.ControllerCommit{}, errors.New("fresh provider boundary was not reserved")
 			}
-			if err := lifecycleManager.MarkChatSpawned(ctx, targetSession.ID, domain.SessionMetadata{
+			if err := lifecycleManager.MarkChatSpawned(ctx, targetSession.ID, targetSession.ControllerOwner(), domain.SessionMetadata{
 				ProviderConversationID: result.ProviderConversationID,
 				ControllerGeneration:   result.ControllerGeneration,
 			}, *result.ProviderBoundary); err != nil {
@@ -7370,8 +7370,12 @@ func TestReservedBoundaryAdoptsSuccessorHandleWithoutRewritingHistory(t *testing
 	t.Cleanup(func() { _ = svc.Stop(context.Background(), testSession) })
 	lifecycleManager := lifecycle.New(st, nil)
 
+	owner, found, err := st.GetSession(ctx, testSession)
+	if err != nil || !found {
+		t.Fatalf("read session before launch: found=%v err=%v", found, err)
+	}
 	var boundaryBranch domain.ConversationBranch
-	_, err := svc.Start(ctx, chatsvc.StartConfig{
+	_, err = svc.Start(ctx, chatsvc.StartConfig{
 		SessionID: testSession, ProjectID: testProject, Kind: domain.KindOrchestrator,
 		Harness: domain.HarnessCodex, WorkspacePath: t.TempDir(),
 		ProviderConversationID: successor,
@@ -7382,7 +7386,7 @@ func TestReservedBoundaryAdoptsSuccessorHandleWithoutRewritingHistory(t *testing
 				return chatsvc.ControllerCommit{}, errors.New("successor boundary was not reserved")
 			}
 			boundaryBranch = *result.ProviderBoundary
-			if err := lifecycleManager.MarkChatSpawned(ctx, testSession, domain.SessionMetadata{
+			if err := lifecycleManager.MarkChatSpawned(ctx, testSession, owner.ControllerOwner(), domain.SessionMetadata{
 				ProviderConversationID: result.ProviderConversationID,
 				ControllerGeneration:   result.ControllerGeneration,
 			}, boundaryBranch); err != nil {

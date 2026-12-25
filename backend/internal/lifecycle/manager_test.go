@@ -131,7 +131,21 @@ func (f *fakeStore) ListSessions(_ context.Context, project domain.ProjectID) ([
 	return out, nil
 }
 
-func (f *fakeStore) UpdateSession(_ context.Context, rec domain.SessionRecord) error {
+func (f *fakeStore) UpdateSession(ctx context.Context, rec domain.SessionRecord) error {
+	if f.sessions[rec.ID].IsTerminated && !rec.IsTerminated {
+		return ports.ErrSessionTerminated
+	}
+	return f.LaunchSession(ctx, rec)
+}
+
+func (f *fakeStore) LaunchSession(_ context.Context, rec domain.SessionRecord) error {
+	existing, ok := f.sessions[rec.ID]
+	if !ok {
+		return ports.ErrSessionNotFound
+	}
+	if existing.Revision != rec.Revision {
+		return ports.ErrSessionRevisionConflict
+	}
 	rec.Revision = f.sessions[rec.ID].Revision + 1
 	f.sessions[rec.ID] = rec
 	return nil
@@ -503,7 +517,7 @@ func TestRuntimeObservation_DoesNotTerminateNewRuntimeGenerationAfterFinalizatio
 	st.sessions[rec.ID] = rec
 	finalizer := &fakeUsageFinalizer{store: st}
 	finalizer.onFinalize = func(id domain.SessionID, _ string, _ int64) error {
-		return m.MarkSpawned(ctx, id, domain.SessionMetadata{RuntimeLaunchID: "launch-new"})
+		return m.MarkSpawned(ctx, id, st.sessions[id].ControllerOwner(), domain.SessionMetadata{RuntimeLaunchID: "launch-new"})
 	}
 	m.SetUsageFinalizer(finalizer)
 
@@ -1301,7 +1315,7 @@ func TestActivity_NewLaunchSignalWaitsForMarkSpawned(t *testing.T) {
 	case <-time.After(25 * time.Millisecond):
 	}
 
-	if err := m.MarkSpawned(ctx, "mer-1", domain.SessionMetadata{
+	if err := m.MarkSpawned(ctx, "mer-1", st.sessions["mer-1"].ControllerOwner(), domain.SessionMetadata{
 		RuntimeHandleID: "tmux-mer-1",
 		RuntimeLaunchID: "launch-new",
 	}); err != nil {
@@ -2035,7 +2049,7 @@ func TestMarkSpawnedReactivatesUsageAfterLifecycleTransition(t *testing.T) {
 	usage := &fakeUsageLifecycle{fakeUsageFinalizer: fakeUsageFinalizer{store: st}}
 	m.SetUsageFinalizer(usage)
 
-	if err := m.MarkSpawned(ctx, "mer-1", domain.SessionMetadata{RuntimeLaunchID: "launch-new"}); err != nil {
+	if err := m.MarkSpawned(ctx, "mer-1", st.sessions["mer-1"].ControllerOwner(), domain.SessionMetadata{RuntimeLaunchID: "launch-new"}); err != nil {
 		t.Fatal(err)
 	}
 	if got := st.sessions["mer-1"].CleanupGeneration; got != 8 {
@@ -2108,7 +2122,7 @@ func TestMarkTerminatedDoesNotTerminateNewRuntimeGeneration(t *testing.T) {
 	st.sessions[rec.ID] = rec
 	finalizer := &fakeUsageFinalizer{store: st}
 	finalizer.onFinalize = func(id domain.SessionID, _ string, _ int64) error {
-		return m.MarkSpawned(ctx, id, domain.SessionMetadata{RuntimeLaunchID: "launch-new"})
+		return m.MarkSpawned(ctx, id, st.sessions[id].ControllerOwner(), domain.SessionMetadata{RuntimeLaunchID: "launch-new"})
 	}
 	m.SetUsageFinalizer(finalizer)
 
@@ -2166,7 +2180,7 @@ func TestMarkSpawnedStoresRuntimeMetadata(t *testing.T) {
 		AgentSessionID:    "agent",
 		Prompt:            "prompt",
 	}
-	if err := m.MarkSpawned(ctx, "mer-1", metadata); err != nil {
+	if err := m.MarkSpawned(ctx, "mer-1", st.sessions["mer-1"].ControllerOwner(), metadata); err != nil {
 		t.Fatal(err)
 	}
 	got := st.sessions["mer-1"]
@@ -2184,7 +2198,7 @@ func TestMarkSpawnedPersistsAndPreservesDiffBase(t *testing.T) {
 
 	wantSHA := "0123456789abcdef"
 	wantRef := "refs/remotes/origin/main"
-	if err := m.MarkSpawned(ctx, "mer-1", domain.SessionMetadata{
+	if err := m.MarkSpawned(ctx, "mer-1", st.sessions["mer-1"].ControllerOwner(), domain.SessionMetadata{
 		WorkspacePath: "/ws",
 		DiffBaseSHA:   wantSHA,
 		DiffBaseRef:   wantRef,
@@ -2198,7 +2212,7 @@ func TestMarkSpawnedPersistsAndPreservesDiffBase(t *testing.T) {
 
 	// Restore does not recompute the base. Empty incoming values must preserve
 	// the durable comparison metadata recorded by the initial spawn.
-	if err := m.MarkSpawned(ctx, "mer-1", domain.SessionMetadata{
+	if err := m.MarkSpawned(ctx, "mer-1", st.sessions["mer-1"].ControllerOwner(), domain.SessionMetadata{
 		WorkspacePath:   "/ws",
 		RuntimeHandleID: "h2",
 	}); err != nil {
@@ -2322,7 +2336,7 @@ func TestCommitControllerEpochAllowsExplicitFreshHandoff(t *testing.T) {
 func TestMarkSpawned_StampsUTCActivity(t *testing.T) {
 	m, st, _ := newManager()
 	st.sessions["mer-1"] = domain.SessionRecord{ID: "mer-1", ProjectID: "mer", IsTerminated: true}
-	if err := m.MarkSpawned(ctx, "mer-1", domain.SessionMetadata{RuntimeHandleID: "h1"}); err != nil {
+	if err := m.MarkSpawned(ctx, "mer-1", st.sessions["mer-1"].ControllerOwner(), domain.SessionMetadata{RuntimeHandleID: "h1"}); err != nil {
 		t.Fatal(err)
 	}
 	if loc := st.sessions["mer-1"].Activity.LastActivityAt.Location(); loc != time.UTC {
@@ -4079,7 +4093,7 @@ func TestMarkSpawnedClearsFirstSignalAndLeavesResumeIdentityUnverified(t *testin
 	rec.Metadata.AgentSessionID = "native-1"
 	rec.Metadata.AgentSessionIDLaunchID = "launch-old"
 	st.sessions["mer-1"] = rec
-	if err := m.MarkSpawned(ctx, "mer-1", domain.SessionMetadata{RuntimeLaunchID: "launch-new"}); err != nil {
+	if err := m.MarkSpawned(ctx, "mer-1", st.sessions["mer-1"].ControllerOwner(), domain.SessionMetadata{RuntimeLaunchID: "launch-new"}); err != nil {
 		t.Fatal(err)
 	}
 	got := st.sessions["mer-1"]
@@ -4983,7 +4997,7 @@ func TestMarkSpawnedPersistsChatControllerFacts(t *testing.T) {
 	}
 	m := New(st, nil)
 
-	if err := m.MarkSpawned(ctx, "mer-1", domain.SessionMetadata{
+	if err := m.MarkSpawned(ctx, "mer-1", st.sessions["mer-1"].ControllerOwner(), domain.SessionMetadata{
 		WorkspacePath:            "/ws",
 		ProviderConversationID:   "thread-abc",
 		ControllerGeneration:     "gen-1",
@@ -5013,7 +5027,7 @@ func TestMarkSpawnedPersistsChatControllerFacts(t *testing.T) {
 
 	// A relaunch rotates the generation: the new value must replace the old, or
 	// events from the superseded controller could not be told apart.
-	if err := m.MarkSpawned(ctx, "mer-1", domain.SessionMetadata{
+	if err := m.MarkSpawned(ctx, "mer-1", st.sessions["mer-1"].ControllerOwner(), domain.SessionMetadata{
 		WorkspacePath:          "/ws",
 		ProviderConversationID: "thread-abc",
 		ControllerGeneration:   "gen-2",
@@ -5037,7 +5051,7 @@ func TestMarkSpawnedPersistsResolvedModelAndEffort(t *testing.T) {
 	st.sessions["mer-1"] = domain.SessionRecord{ID: "mer-1", ProjectID: "mer"}
 	m := New(st, nil)
 
-	if err := m.MarkSpawned(ctx, "mer-1", domain.SessionMetadata{
+	if err := m.MarkSpawned(ctx, "mer-1", st.sessions["mer-1"].ControllerOwner(), domain.SessionMetadata{
 		WorkspacePath: "/ws",
 		Model:         "sonnet",
 		Effort:        "high",
@@ -5060,7 +5074,7 @@ func TestMarkSpawnedPersistsResolvedModelAndEffort(t *testing.T) {
 
 	// Merged rather than assigned: a relaunch that resolves no explicit model
 	// must leave the recorded one alone instead of blanking it.
-	if err := m.MarkSpawned(ctx, "mer-1", domain.SessionMetadata{WorkspacePath: "/ws"}); err != nil {
+	if err := m.MarkSpawned(ctx, "mer-1", st.sessions["mer-1"].ControllerOwner(), domain.SessionMetadata{WorkspacePath: "/ws"}); err != nil {
 		t.Fatalf("second MarkSpawned: %v", err)
 	}
 	got, _, _ = st.GetSession(ctx, "mer-1")
@@ -5093,7 +5107,7 @@ func TestMarkChatSpawnedKeepsPreviousOwnerWhenAtomicBoundaryCommitFails(t *testi
 		ProviderScopeID: "fresh-provider-boundary", CreatedAt: time.Unix(2, 0),
 	}
 
-	err := m.MarkChatSpawned(ctx, previous.ID, domain.SessionMetadata{
+	err := m.MarkChatSpawned(ctx, previous.ID, st.sessions[previous.ID].ControllerOwner(), domain.SessionMetadata{
 		ProviderConversationID: "thread-fresh",
 		ControllerGeneration:   "generation-fresh",
 	}, boundary)
@@ -5129,7 +5143,7 @@ func TestMarkChatSpawnedCommitsReservedBoundaryWithLifecycleOwner(t *testing.T) 
 
 	adopted := source
 	adopted.Adopted = true
-	if err := m.MarkChatSpawned(ctx, "mer-1", domain.SessionMetadata{
+	if err := m.MarkChatSpawned(ctx, "mer-1", st.sessions["mer-1"].ControllerOwner(), domain.SessionMetadata{
 		ProviderConversationID: "thread-fresh",
 		ControllerGeneration:   "generation-fresh",
 		ImportSource:           &adopted,
@@ -5146,7 +5160,7 @@ func TestMarkChatSpawnedCommitsReservedBoundaryWithLifecycleOwner(t *testing.T) 
 		got.NeedsImportResume() || source.Adopted {
 		t.Fatalf("committed Chat owner = %+v", got)
 	}
-	if err := m.MarkSpawned(ctx, "mer-1", domain.SessionMetadata{WorkspacePath: "/workspace"}); err != nil {
+	if err := m.MarkSpawned(ctx, "mer-1", st.sessions["mer-1"].ControllerOwner(), domain.SessionMetadata{WorkspacePath: "/workspace"}); err != nil {
 		t.Fatal(err)
 	}
 	if got := st.sessions["mer-1"]; got.Metadata.ImportSource == nil || got.NeedsImportResume() {

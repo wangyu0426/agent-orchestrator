@@ -10,6 +10,7 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 	chatsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/chat"
+	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite/sqlitetest"
 )
 
 func TestReaddedProjectOrchestratorOwnsFreshProviderBoundary(t *testing.T) {
@@ -39,9 +40,7 @@ func TestReaddedProjectOrchestratorOwnsFreshProviderBoundary(t *testing.T) {
 					t.Fatal(err)
 				}
 				old.IsTerminated = true
-				if err := st.UpdateSession(ctx, old); err != nil {
-					t.Fatal(err)
-				}
+				sqlitetest.PutSession(t, st, old)
 				if archived, err := st.ArchiveProject(ctx, string(testProject), now); err != nil || !archived {
 					t.Fatalf("remove project: archived=%t err=%v", archived, err)
 				}
@@ -75,6 +74,9 @@ func TestReaddedProjectOrchestratorOwnsFreshProviderBoundary(t *testing.T) {
 					ControllerReady: func(result chatsvc.StartResult) (chatsvc.ControllerCommit, error) {
 						if result.ProviderBoundary == nil {
 							return chatsvc.ControllerCommit{}, fmt.Errorf("new orchestrator did not reserve its own provider branch")
+						}
+						if fresh, _, err = st.GetSession(ctx, fresh.ID); err != nil {
+							return chatsvc.ControllerCommit{}, err
 						}
 						fresh.ProvisionState = domain.SessionProvisionReady
 						fresh.Metadata.ProviderConversationID = result.ProviderConversationID

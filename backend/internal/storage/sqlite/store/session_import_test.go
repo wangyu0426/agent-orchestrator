@@ -3,12 +3,14 @@ package store_test
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite/sqlitetest"
 )
 
@@ -188,9 +190,10 @@ func TestImportFactsSurviveOlderSessionWrites(t *testing.T) {
 	if ok, err := s.SetSessionImportWorkspace(ctx, created.ID, created.Metadata.ImportSource, &transferred, importWorkspace, time.Now()); err != nil || !ok {
 		t.Fatalf("transfer: %v %v", ok, err)
 	}
-	if err := s.UpdateSession(ctx, older); err != nil {
-		t.Fatal(err)
+	if err := s.UpdateSession(ctx, older); !errors.Is(err, ports.ErrSessionRevisionConflict) {
+		t.Fatalf("stale write = %v, want a conflict", err)
 	}
+	sqlitetest.PutSession(t, s, older)
 	got, _, _ := s.GetSession(ctx, created.ID)
 	if got.Metadata.LatestUserPrompt != older.Metadata.LatestUserPrompt || !got.Metadata.ImportSource.Transferred {
 		t.Fatalf("older snapshot undid the transfer: %+v", got.Metadata.ImportSource)
@@ -201,9 +204,10 @@ func TestImportFactsSurviveOlderSessionWrites(t *testing.T) {
 	if err := s.UpdateSession(ctx, adopted); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.UpdateSession(ctx, older); err != nil {
-		t.Fatal(err)
+	if err := s.UpdateSession(ctx, older); !errors.Is(err, ports.ErrSessionRevisionConflict) {
+		t.Fatalf("stale write = %v, want a conflict", err)
 	}
+	sqlitetest.PutSession(t, s, older)
 	got, _, _ = s.GetSession(ctx, created.ID)
 	if source := got.Metadata.ImportSource; !source.Adopted || source.HistoryThrough != 7 || !source.Transferred {
 		t.Fatalf("older snapshot undid adoption: %+v", source)

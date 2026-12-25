@@ -18,12 +18,18 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 	"github.com/aoagents/agent-orchestrator/backend/internal/reqid"
 	"github.com/aoagents/agent-orchestrator/backend/internal/sessionguard"
+	"github.com/aoagents/agent-orchestrator/backend/internal/sessionwrite"
 	"github.com/aoagents/agent-orchestrator/backend/internal/structuredreview"
 )
 
 type sessionStore interface {
 	GetSession(ctx context.Context, id domain.SessionID) (domain.SessionRecord, bool, error)
+	// UpdateSession writes rec only on the revision it was read at; see
+	// ports.ErrSessionRevisionConflict.
 	UpdateSession(ctx context.Context, rec domain.SessionRecord) error
+	// LaunchSession is UpdateSession for the launch of a session, which may
+	// bring a terminated one back.
+	LaunchSession(ctx context.Context, rec domain.SessionRecord) error
 	GetProject(ctx context.Context, id string) (domain.ProjectRecord, bool, error)
 	// UpdateSessionFromActivitySignal is a narrow, owner-generation-fenced
 	// write. It returns false when a concurrent lifecycle/controller boundary
@@ -434,28 +440,54 @@ func (m *Manager) finishLaunchLocked(id domain.SessionID, launchID string) {
 	close(pending.ready)
 }
 
+// mutate applies fn to the session's current row. m.mu orders lifecycle's own
+// writes only; other packages write sessions without it, so a write that loses
+// to one of them runs fn again on the row that won. fn must therefore derive
+// everything it reports to its caller from cur on each run.
 func (m *Manager) mutate(ctx context.Context, id domain.SessionID, fn func(domain.SessionRecord, time.Time) (domain.SessionRecord, bool)) error {
+	var (
+		prev, next domain.SessionRecord
+		now        time.Time
+		wrote      bool
+	)
 	m.mu.Lock()
-	rec, ok, err := m.store.GetSession(ctx, id)
-	if err != nil || !ok {
-		m.mu.Unlock()
-		return err
-	}
-	now := m.clock()
-	next, changed := fn(rec, now)
-	if !changed {
-		m.mu.Unlock()
+	err := sessionwrite.Retry(ctx, id, "lifecycle write", func() error {
+		rec, ok, err := m.store.GetSession(ctx, id)
+		if err != nil || !ok {
+			return err
+		}
+		now = m.clock()
+		var changed bool
+		if next, changed = fn(rec, now); !changed {
+			return nil
+		}
+		prev = rec
+		next.UpdatedAt = now
+		if err := m.store.UpdateSession(ctx, next); err != nil {
+			return err
+		}
+		wrote = true
 		return nil
-	}
-	next.UpdatedAt = now
-	if err := m.store.UpdateSession(ctx, next); err != nil {
-		m.mu.Unlock()
-		return err
+	})
+	if wrote {
+		// Only a write that landed ends the launch's tool state. Reaper-driven
+		// death (crash/SIGKILL) never fires a session-end hook, so this is the
+		// last chance to release it; a leaked entry would otherwise persist for
+		// the daemon's life.
+		if next.Activity.State == domain.ActivityExited {
+			delete(m.flights, id)
+		}
+		if next.IsTerminated {
+			delete(m.steps, id)
+		}
 	}
 	m.mu.Unlock()
+	if err != nil || !wrote {
+		return err
+	}
 	// Notification side effects run outside the reducer lock, like the activity
 	// path does: a slow notification store must never stall lifecycle writes.
-	m.resolveNotifications(ctx, needsInputResolutions(rec, next, now)...)
+	m.resolveNotifications(ctx, needsInputResolutions(prev, next, now)...)
 	return nil
 }
 
@@ -492,6 +524,7 @@ func (m *Manager) ApplyRuntimeObservation(ctx context.Context, id domain.Session
 		shouldTerminate     bool
 	)
 	if err := m.mutate(ctx, id, func(cur domain.SessionRecord, now time.Time) (domain.SessionRecord, bool) {
+		shouldTerminate = false
 		if cur.IsTerminated || !matchesLaunch(cur) {
 			return cur, false
 		}
@@ -502,7 +535,6 @@ func (m *Manager) ApplyRuntimeObservation(ctx context.Context, id domain.Session
 			}
 			next := cur
 			next.Activity = domain.Activity{State: domain.ActivityExited, LastActivityAt: timeOr(f.ObservedAt, now)}
-			delete(m.flights, id)
 			return next, true
 		}
 		// AO destroyed this launch's terminal on purpose and kept the session
@@ -530,6 +562,7 @@ func (m *Manager) ApplyRuntimeObservation(ctx context.Context, id domain.Session
 	terminated := false
 	var beforeEnd domain.SessionRecord
 	err := m.mutate(ctx, id, func(cur domain.SessionRecord, now time.Time) (domain.SessionRecord, bool) {
+		terminated = false
 		if cur.IsTerminated || cur.Revision != terminationRevision ||
 			cur.Metadata.RuntimeLaunchID != terminationLaunch || !matchesLaunch(cur) ||
 			!runtimeClearlyDead(f, cur.Activity, now, m.window) || m.sessionMutationInProgress(id) {
@@ -538,13 +571,6 @@ func (m *Manager) ApplyRuntimeObservation(ctx context.Context, id domain.Session
 		next := cur
 		next.IsTerminated = true
 		next.Activity = domain.Activity{State: domain.ActivityExited, LastActivityAt: timeOr(f.ObservedAt, now)}
-		// Reaper-driven death (crash/SIGKILL) never fires a session-end hook,
-		// so this is the last chance to release the session's tool-flight
-		// state; a leaked entry would otherwise persist for the daemon's life
-		// (later observations return early on cur.IsTerminated). Runs under
-		// m.mu — mutate holds it across this callback.
-		delete(m.flights, id)
-		delete(m.steps, id)
 		terminated = true
 		beforeEnd = cur
 		return next, true
@@ -1563,8 +1589,12 @@ func (m *Manager) MarkChatReconnected(ctx context.Context, id domain.SessionID, 
 }
 
 // MarkSpawned marks a newly spawned or restored session live and stores runtime/workspace handles.
-func (m *Manager) MarkSpawned(ctx context.Context, id domain.SessionID, metadata domain.SessionMetadata) error {
-	return m.markSpawned(ctx, id, metadata, nil, nil, nil)
+// from is the session's owner as the launch found it, captured before anything
+// external started. If another launch has taken the session since, MarkSpawned
+// returns ports.ErrSessionLaunchSuperseded, or ports.ErrSessionTerminated if the
+// session ended, and the caller rolls its launch back.
+func (m *Manager) MarkSpawned(ctx context.Context, id domain.SessionID, from domain.SessionControllerOwner, metadata domain.SessionMetadata) error {
+	return m.markSpawned(ctx, id, from, metadata, nil, nil, nil)
 }
 
 // MarkChatSpawned atomically marks a Chat controller live and publishes the
@@ -1572,6 +1602,7 @@ func (m *Manager) MarkSpawned(ctx context.Context, id domain.SessionID, metadata
 func (m *Manager) MarkChatSpawned(
 	ctx context.Context,
 	id domain.SessionID,
+	from domain.SessionControllerOwner,
 	metadata domain.SessionMetadata,
 	boundary domain.ConversationBranch,
 ) error {
@@ -1581,7 +1612,7 @@ func (m *Manager) MarkChatSpawned(
 		strings.TrimSpace(metadata.ControllerGeneration) == "" {
 		return fmt.Errorf("lifecycle: Chat provider boundary for %q has incomplete or mismatched ownership", id)
 	}
-	return m.markSpawned(ctx, id, metadata, &boundary, nil, nil)
+	return m.markSpawned(ctx, id, from, metadata, &boundary, nil, nil)
 }
 
 // MarkChatSpawnedPrepared publishes native history together with its reserved
@@ -1591,6 +1622,7 @@ func (m *Manager) MarkChatSpawned(
 func (m *Manager) MarkChatSpawnedPrepared(
 	ctx context.Context,
 	id domain.SessionID,
+	from domain.SessionControllerOwner,
 	metadata domain.SessionMetadata,
 	boundary domain.ConversationBranch,
 	handoff *domain.ChatProviderHandoff,
@@ -1605,12 +1637,13 @@ func (m *Manager) MarkChatSpawnedPrepared(
 		strings.TrimSpace(metadata.ControllerGeneration) == "" {
 		return fmt.Errorf("lifecycle: Chat provider boundary for %q has incomplete or mismatched ownership", id)
 	}
-	return m.markSpawned(ctx, id, metadata, &boundary, handoff, prepare)
+	return m.markSpawned(ctx, id, from, metadata, &boundary, handoff, prepare)
 }
 
 func (m *Manager) markSpawned(
 	ctx context.Context,
 	id domain.SessionID,
+	from domain.SessionControllerOwner,
 	metadata domain.SessionMetadata,
 	boundary *domain.ConversationBranch,
 	handoff *domain.ChatProviderHandoff,
@@ -1621,53 +1654,70 @@ func (m *Manager) markSpawned(
 		m.mu.Lock()
 		defer m.mu.Unlock()
 		defer m.finishLaunchLocked(id, launchID)
-		rec, ok, err := m.store.GetSession(ctx, id)
-		if err != nil {
+		// Writers outside m.mu can still touch the row. One that changed only
+		// unrelated facts is merged by starting over from its result; one that
+		// ended the session or took it over, at any time since the launch began,
+		// fails this launch, and the caller rolls it back.
+		var rec domain.SessionRecord
+		if err := sessionwrite.Retry(ctx, id, "mark session spawned", func() error {
+			current, ok, err := m.store.GetSession(ctx, id)
+			if err != nil {
+				return err
+			}
+			if !ok {
+				return fmt.Errorf("lifecycle: MarkSpawned for unknown session %q", id)
+			}
+			if current.IsTerminated && !from.IsTerminated {
+				return fmt.Errorf("lifecycle: MarkSpawned for session %q: %w", id, ports.ErrSessionTerminated)
+			}
+			if !current.LaunchMayTake(from, metadata) {
+				return fmt.Errorf("lifecycle: MarkSpawned for session %q: %w", id, ports.ErrSessionLaunchSuperseded)
+			}
+			rec = current
+			now := m.clock()
+			if rec.IsTerminated {
+				rec.CleanupGeneration++
+			}
+			rec.IsTerminated = false
+			rec.Activity = domain.Activity{State: domain.ActivityIdle, LastActivityAt: now}
+			// Each spawn/restore must re-prove its hook pipeline: clear the receipt so
+			// a relaunch with broken hooks degrades to no_signal instead of inheriting
+			// a stale "signals worked once" fact.
+			rec.FirstSignalAt = time.Time{}
+			rec.Metadata = mergeMetadata(rec.Metadata, metadata)
+			if domain.NormalizeSessionMode(rec.Mode) == domain.SessionModeChat &&
+				strings.TrimSpace(metadata.ControllerGeneration) != "" {
+				// A committed Chat controller is the sole session owner. Clear any
+				// terminal identity retained by an older handoff/recovery build so it
+				// cannot confuse runtime observation or a later daemon restart.
+				rec.Metadata.RuntimeHandleID = ""
+				rec.Metadata.RuntimeLaunchID = ""
+			}
+			rec.UpdatedAt = now
+			if boundary == nil {
+				if err := m.store.LaunchSession(ctx, rec); err != nil {
+					return err
+				}
+			} else if prepare == nil {
+				writer, ok := m.store.(chatSpawnStore)
+				if !ok {
+					return errors.New("lifecycle: atomic Chat spawn persistence is unavailable")
+				}
+				if err := writer.CommitChatSpawn(ctx, rec, *boundary); err != nil {
+					return err
+				}
+			} else {
+				writer, ok := m.store.(preparedChatSpawnStore)
+				if !ok {
+					return errors.New("lifecycle: atomic Chat provider-history persistence is unavailable")
+				}
+				if err := writer.CommitChatSpawnPrepared(ctx, rec, *boundary, handoff, prepare); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
 			return nil, err
-		}
-		if !ok {
-			return nil, fmt.Errorf("lifecycle: MarkSpawned for unknown session %q", id)
-		}
-		now := m.clock()
-		if rec.IsTerminated {
-			rec.CleanupGeneration++
-		}
-		rec.IsTerminated = false
-		rec.Activity = domain.Activity{State: domain.ActivityIdle, LastActivityAt: now}
-		// Each spawn/restore must re-prove its hook pipeline: clear the receipt so
-		// a relaunch with broken hooks degrades to no_signal instead of inheriting
-		// a stale "signals worked once" fact.
-		rec.FirstSignalAt = time.Time{}
-		rec.Metadata = mergeMetadata(rec.Metadata, metadata)
-		if domain.NormalizeSessionMode(rec.Mode) == domain.SessionModeChat &&
-			strings.TrimSpace(metadata.ControllerGeneration) != "" {
-			// A committed Chat controller is the sole session owner. Clear any
-			// terminal identity retained by an older handoff/recovery build so it
-			// cannot confuse runtime observation or a later daemon restart.
-			rec.Metadata.RuntimeHandleID = ""
-			rec.Metadata.RuntimeLaunchID = ""
-		}
-		rec.UpdatedAt = now
-		if boundary == nil {
-			if err := m.store.UpdateSession(ctx, rec); err != nil {
-				return nil, err
-			}
-		} else if prepare == nil {
-			writer, ok := m.store.(chatSpawnStore)
-			if !ok {
-				return nil, errors.New("lifecycle: atomic Chat spawn persistence is unavailable")
-			}
-			if err := writer.CommitChatSpawn(ctx, rec, *boundary); err != nil {
-				return nil, err
-			}
-		} else {
-			writer, ok := m.store.(preparedChatSpawnStore)
-			if !ok {
-				return nil, errors.New("lifecycle: atomic Chat provider-history persistence is unavailable")
-			}
-			if err := writer.CommitChatSpawnPrepared(ctx, rec, *boundary, handoff, prepare); err != nil {
-				return nil, err
-			}
 		}
 		if rec.Harness == domain.HarnessKimi {
 			// A successful spawn commits a new provider process generation. Its
@@ -1836,6 +1886,14 @@ func (m *Manager) changeControllerEpoch(
 // session's Docker containers via the optional ContainerReaper (#2652) as its one
 // built-in external side effect.
 func (m *Manager) MarkTerminated(ctx context.Context, id domain.SessionID) error {
+	return m.MarkTerminatedIf(ctx, id, func(domain.SessionRecord) bool { return true })
+}
+
+// MarkTerminatedIf is MarkTerminated for the cleanup of a failed launch. owned
+// reports whether that launch still has the session. The write lands only on
+// the row owned accepted; once it refuses, however late a newer launch took
+// over, nothing changes and the error is ports.ErrSessionLaunchSuperseded.
+func (m *Manager) MarkTerminatedIf(ctx context.Context, id domain.SessionID, owned func(domain.SessionRecord) bool) error {
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -1844,12 +1902,15 @@ func (m *Manager) MarkTerminated(ctx context.Context, id domain.SessionID) error
 		if err != nil || !ok {
 			return err
 		}
+		launchID := rec.Metadata.RuntimeLaunchID
+		if !owned(rec) {
+			return fmt.Errorf("%w: %s", ports.ErrSessionLaunchSuperseded, id)
+		}
 		if rec.IsTerminated {
 			m.reapSessionContainers(ctx, id)
 			return nil
 		}
 
-		launchID := rec.Metadata.RuntimeLaunchID
 		sessionRevision := rec.Revision
 		m.mu.Lock()
 		finalizer := m.usageFinalizer
@@ -1862,8 +1923,9 @@ func (m *Manager) MarkTerminated(ctx context.Context, id domain.SessionID) error
 			terminationAlreadyApplied
 			terminationLaunchChanged
 		)
-		outcome := terminationChanged
+		outcome, current := terminationChanged, rec
 		err = m.mutate(ctx, id, func(cur domain.SessionRecord, now time.Time) (domain.SessionRecord, bool) {
+			current = cur
 			switch {
 			case cur.IsTerminated:
 				outcome = terminationAlreadyApplied
@@ -1872,12 +1934,11 @@ func (m *Manager) MarkTerminated(ctx context.Context, id domain.SessionID) error
 				outcome = terminationLaunchChanged
 				return cur, false
 			case cur.Revision != sessionRevision:
+				outcome = terminationChanged
 				return cur, false
 			default:
 				cur.IsTerminated = true
 				cur.Activity = domain.Activity{State: domain.ActivityExited, LastActivityAt: now}
-				delete(m.flights, id) // runs under m.mu (mutate holds it)
-				delete(m.steps, id)
 				outcome = terminationApplied
 				return cur, true
 			}
@@ -1890,6 +1951,9 @@ func (m *Manager) MarkTerminated(ctx context.Context, id domain.SessionID) error
 			m.reapSessionContainers(ctx, id)
 			return nil
 		case terminationLaunchChanged:
+			if !owned(current) {
+				return fmt.Errorf("%w: %s", ports.ErrSessionLaunchSuperseded, id)
+			}
 			return fmt.Errorf("lifecycle: runtime launch changed while terminating session %q", id)
 		default:
 			// A same-launch session write changed revision after usage was
@@ -2000,17 +2064,13 @@ func mergeMetadata(base, in domain.SessionMetadata) domain.SessionMetadata {
 	set(&base.AgentSessionID, in.AgentSessionID)
 	set(&base.AgentSessionIDLaunchID, in.AgentSessionIDLaunchID)
 	set(&base.Prompt, in.Prompt)
-	set(&base.LatestUserPrompt, in.LatestUserPrompt)
-	if !in.LatestUserPromptAt.IsZero() {
-		base.LatestUserPromptAt = in.LatestUserPromptAt
-	}
-	if !in.LatestAssistantUpdateAt.IsZero() {
-		base.LatestAssistantUpdateAt = in.LatestAssistantUpdateAt
+	base.SeedLatestUserPrompt(in.LatestUserPrompt, in.LatestUserPromptAt)
+	if base.LatestAssistantUpdate == "" && base.LatestAssistantUpdateAt.IsZero() {
+		base.LatestAssistantUpdate, base.LatestAssistantUpdateAt = in.LatestAssistantUpdate, in.LatestAssistantUpdateAt
 	}
 	if !in.NativeIdentityObservedAt.IsZero() {
 		base.NativeIdentityObservedAt = in.NativeIdentityObservedAt
 	}
-	set(&base.LatestAssistantUpdate, in.LatestAssistantUpdate)
 	set(&base.NativeTranscriptPath, in.NativeTranscriptPath)
 	set(&base.Model, in.Model)
 	set(&base.Effort, in.Effort)

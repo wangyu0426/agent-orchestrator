@@ -143,6 +143,7 @@ func (f *fakeStore) GetSessionByClientRequestID(_ context.Context, id string) (d
 func (f *fakeStore) CommitClientRequestSession(_ context.Context, id domain.SessionID) error {
 	rec := f.sessions[id]
 	rec.ClientRequestCommitted = true
+	rec.Revision++
 	f.sessions[id] = rec
 	return nil
 }
@@ -152,34 +153,78 @@ func (f *fakeStore) RenameSessionIfDisplayName(_ context.Context, id domain.Sess
 		return false, nil
 	}
 	rec.DisplayName, rec.UpdatedAt = name, at
+	rec.Revision++
 	f.sessions[id] = rec
 	return true, nil
 }
 
+// UpdateSession refuses what the real store refuses: a missing row, a record
+// read before another write, and an ordinary write reviving a dead session.
 func (f *fakeStore) UpdateSession(_ context.Context, rec domain.SessionRecord) error {
 	if f.updateSessionErr != nil {
 		return f.updateSessionErr
+	}
+	existing, ok := f.sessions[rec.ID]
+	switch {
+	case !ok:
+		return ports.ErrSessionNotFound
+	case existing.Revision != rec.Revision:
+		return ports.ErrSessionRevisionConflict
+	case existing.IsTerminated && !rec.IsTerminated:
+		return ports.ErrSessionTerminated
 	}
 	// Like the real store, a full-row update never writes the title,
 	// artifact_dir, session_output_type, runtime_released_launch_id, controller_released_generation,
 	// runtime_tree_released_launch_id or branch
 	// naming facts; only their narrow writes do. Nor does it put back a
 	// renamed task's temporary branch.
-	if existing, ok := f.sessions[rec.ID]; ok {
-		rec.DisplayName = existing.DisplayName
-		rec.Metadata.ArtifactDir = existing.Metadata.ArtifactDir
-		rec.OutputType = existing.OutputType
-		rec.Metadata.RuntimeReleasedLaunchID = existing.Metadata.RuntimeReleasedLaunchID
-		rec.Metadata.ControllerReleasedGeneration = existing.Metadata.ControllerReleasedGeneration
-		rec.Metadata.RuntimeTreeReleasedLaunchID = existing.Metadata.RuntimeTreeReleasedLaunchID
-		rec.BranchNaming, rec.TemporaryBranch = existing.BranchNaming, existing.TemporaryBranch
-		if existing.TemporaryBranch != "" && rec.Metadata.Branch == existing.TemporaryBranch {
-			rec.Metadata.Branch = existing.Metadata.Branch
-		}
+	rec.DisplayName = existing.DisplayName
+	rec.Metadata.ArtifactDir = existing.Metadata.ArtifactDir
+	rec.OutputType = existing.OutputType
+	rec.Metadata.RuntimeReleasedLaunchID = existing.Metadata.RuntimeReleasedLaunchID
+	rec.Metadata.ControllerReleasedGeneration = existing.Metadata.ControllerReleasedGeneration
+	rec.Metadata.RuntimeTreeReleasedLaunchID = existing.Metadata.RuntimeTreeReleasedLaunchID
+	rec.BranchNaming, rec.TemporaryBranch = existing.BranchNaming, existing.TemporaryBranch
+	if existing.TemporaryBranch != "" && rec.Metadata.Branch == existing.TemporaryBranch {
+		rec.Metadata.Branch = existing.Metadata.Branch
 	}
+	rec.Revision = existing.Revision + 1
 	f.sessions[rec.ID] = rec
 	return nil
 }
+
+func (f *fakeStore) MarkAutomationLaunchCompleted(_ context.Context, id domain.SessionID, now time.Time) (bool, error) {
+	if f.updateSessionErr != nil {
+		return false, f.updateSessionErr
+	}
+	rec, ok := f.sessions[id]
+	if !ok || rec.AutomationRunID == nil || rec.AutomationLaunchCompleted {
+		return false, nil
+	}
+	rec.AutomationLaunchCompleted, rec.UpdatedAt = true, now
+	rec.Revision++
+	f.sessions[id] = rec
+	return true, nil
+}
+
+func (f *fakeStore) AdoptSessionImport(_ context.Context, id domain.SessionID) error {
+	if f.updateSessionErr != nil {
+		return f.updateSessionErr
+	}
+	rec, ok := f.sessions[id]
+	if !ok {
+		return ports.ErrSessionNotFound
+	}
+	if source := rec.Metadata.ImportSource; source != nil && !source.Adopted {
+		adopted := *source
+		adopted.Adopted = true
+		rec.Metadata.ImportSource = &adopted
+		rec.Revision++
+		f.sessions[id] = rec
+	}
+	return nil
+}
+
 func (f *fakeStore) SetSessionHibernated(_ context.Context, id domain.SessionID, revision int64, at *time.Time) (bool, error) {
 	rec, ok := f.sessions[id]
 	if !ok || rec.Revision != revision || rec.IsTerminated {
@@ -206,6 +251,7 @@ func (f *fakeStore) UpdateSessionArtifactOutput(_ context.Context, id domain.Ses
 	}
 	rec.Metadata.ArtifactDir = artifactDir
 	rec.OutputType = outputType
+	rec.Revision++
 	f.sessions[id] = rec
 	return true, nil
 }
@@ -215,6 +261,7 @@ func (f *fakeStore) SetSessionRuntimeReleased(_ context.Context, id domain.Sessi
 		return false, nil
 	}
 	rec.Metadata.RuntimeReleasedLaunchID = launchID
+	rec.Revision++
 	f.sessions[id] = rec
 	return true, nil
 }
@@ -224,6 +271,7 @@ func (f *fakeStore) SetSessionControllerReleased(_ context.Context, id domain.Se
 		return false, nil
 	}
 	rec.Metadata.ControllerReleasedGeneration = generation
+	rec.Revision++
 	f.sessions[id] = rec
 	return true, nil
 }
@@ -236,6 +284,7 @@ func (f *fakeStore) SetSessionRuntimeTreeReleased(_ context.Context, id domain.S
 		return false, nil
 	}
 	rec.Metadata.RuntimeTreeReleasedLaunchID = launchID
+	rec.Revision++
 	f.sessions[id] = rec
 	return true, nil
 }
@@ -248,6 +297,7 @@ func (f *fakeStore) UpdateSessionModel(_ context.Context, id domain.SessionID, m
 		return false, nil
 	}
 	rec.Metadata.Model = model
+	rec.Revision++
 	f.sessions[id] = rec
 	return true, nil
 }
@@ -263,6 +313,7 @@ func (f *fakeStore) SetSessionProvisionedWorkspace(_ context.Context, id domain.
 	rec.Metadata.WorkspacePath = workspacePath
 	rec.Metadata.WorkspaceRepoPath = workspaceRepoPath
 	rec.UpdatedAt = now
+	rec.Revision++
 	f.sessions[id] = rec
 	return true, nil
 }
@@ -277,6 +328,7 @@ func (f *fakeStore) SetSessionTaskBranch(_ context.Context, id domain.SessionID,
 	}
 	rec.Metadata.Branch, rec.BranchNaming = branch, false
 	rec.UpdatedAt = now
+	rec.Revision++
 	f.sessions[id] = rec
 	for i, row := range f.worktrees[id] {
 		if repoBranch, ok := repoBranches[row.RepoName]; ok {
@@ -309,6 +361,7 @@ func (f *fakeStore) SetTaskPreparationBase(_ context.Context, id domain.SessionI
 	}
 	rec.Metadata.DiffBaseSHA = baseSHA
 	rec.Metadata.DiffBaseRef = baseRef
+	rec.Revision++
 	f.sessions[id] = rec
 	return true, nil
 }
@@ -321,6 +374,7 @@ func (f *fakeStore) SetSessionProvisionState(_ context.Context, id domain.Sessio
 	rec.ProvisionState = state
 	rec.ProvisionError = message
 	rec.UpdatedAt = now
+	rec.Revision++
 	f.sessions[id] = rec
 	return true, nil
 }
@@ -332,6 +386,7 @@ func (f *fakeStore) SetSessionProvisionSteps(_ context.Context, id domain.Sessio
 	}
 	rec.ProvisionSteps = append([]domain.SessionProvisionStep(nil), steps...)
 	rec.UpdatedAt = now
+	rec.Revision++
 	f.sessions[id] = rec
 	return nil
 }
@@ -350,6 +405,7 @@ func (f *fakeStore) PromoteTaskPreparation(_ context.Context, id domain.SessionI
 	rec.Metadata.Branch = current.Metadata.Branch
 	rec.Metadata.WorkspacePath = current.Metadata.WorkspacePath
 	rec.Metadata.WorkspaceRepoPath = current.Metadata.WorkspaceRepoPath
+	rec.Revision++
 	f.sessions[id] = rec
 	return true, nil
 }
@@ -376,6 +432,7 @@ func (f *fakeStore) UpdateBrowserCapabilityVerifier(_ context.Context, id domain
 		return false, nil
 	}
 	rec.Metadata.BrowserCapabilityVerifier = verifier
+	rec.Revision++
 	f.sessions[id] = rec
 	return true, nil
 }
@@ -391,6 +448,7 @@ func (f *fakeStore) RecordSessionLatestUserPrompt(_ context.Context, id domain.S
 	rec.Metadata.ConversationCheckpointGeneration = ""
 	rec.Metadata.ConversationCheckpointNativeID = ""
 	rec.UpdatedAt = updatedAt
+	rec.Revision++
 	f.sessions[id] = rec
 	return true, nil
 }
@@ -511,9 +569,12 @@ func (l *fakeLCM) CancelLaunch(id domain.SessionID, launchID string) {
 func (l *fakeLCM) ReleaseLaunch(id domain.SessionID, launchID string) {
 	l.cancelled = append(l.cancelled, string(id)+":"+launchID)
 }
-func (l *fakeLCM) MarkSpawned(_ context.Context, id domain.SessionID, metadata domain.SessionMetadata) error {
-	l.completed++
+func (l *fakeLCM) MarkSpawned(_ context.Context, id domain.SessionID, from domain.SessionControllerOwner, metadata domain.SessionMetadata) error {
 	rec := l.store.sessions[id]
+	if !rec.LaunchMayTake(from, metadata) {
+		return ports.ErrSessionLaunchSuperseded
+	}
+	l.completed++
 	rec.IsTerminated = false
 	rec.Activity = domain.Activity{State: domain.ActivityIdle, LastActivityAt: time.Now()}
 	rec.FirstSignalAt = time.Now()
@@ -524,6 +585,7 @@ func (l *fakeLCM) MarkSpawned(_ context.Context, id domain.SessionID, metadata d
 	if domain.NormalizeSessionMode(rec.Mode) == domain.SessionModeChat && metadata.ControllerGeneration != "" {
 		rec.Metadata.RuntimeHandleID, rec.Metadata.RuntimeLaunchID = "", ""
 	}
+	rec.Revision++
 	l.store.sessions[id] = rec
 	return nil
 }
@@ -534,6 +596,7 @@ func (l *fakeLCM) MarkChatReconnected(_ context.Context, id domain.SessionID, me
 	if rec.AutomationRunID != nil {
 		rec.AutomationLaunchCompleted = true
 	}
+	rec.Revision++
 	l.store.sessions[id] = rec
 	return nil
 }
@@ -541,11 +604,12 @@ func (l *fakeLCM) MarkChatReconnected(_ context.Context, id domain.SessionID, me
 func (l *fakeLCM) MarkChatSpawned(
 	ctx context.Context,
 	id domain.SessionID,
+	from domain.SessionControllerOwner,
 	metadata domain.SessionMetadata,
 	boundary domain.ConversationBranch,
 ) error {
 	l.chatBoundaries = append(l.chatBoundaries, boundary)
-	return l.MarkSpawned(ctx, id, metadata)
+	return l.MarkSpawned(ctx, id, from, metadata)
 }
 
 // Production Lifecycle Manager merges launch handles into the existing row;
@@ -587,6 +651,7 @@ func (l *fakeLCM) ApplyActivitySignal(_ context.Context, id domain.SessionID, si
 		return nil
 	}
 	rec.Activity = domain.Activity{State: signal.State, LastActivityAt: time.Now()}
+	rec.Revision++
 	l.store.sessions[id] = rec
 	return nil
 }
@@ -660,8 +725,16 @@ func (l *fakeLCM) changeControllerEpoch(
 		rec.Metadata.ConversationCheckpointUnsettled = false
 	}
 	rec.Activity = domain.Activity{State: domain.ActivityIdle, LastActivityAt: time.Now()}
+	rec.Revision++
 	l.store.sessions[id] = rec
 	return true, nil
+}
+
+func (l *fakeLCM) MarkTerminatedIf(ctx context.Context, id domain.SessionID, owned func(domain.SessionRecord) bool) error {
+	if !owned(l.store.sessions[id]) {
+		return ports.ErrSessionLaunchSuperseded
+	}
+	return l.MarkTerminated(ctx, id)
 }
 
 // MarkTerminated mirrors the real lifecycle.Manager, which refuses to write on
@@ -678,6 +751,7 @@ func (l *fakeLCM) MarkTerminated(ctx context.Context, id domain.SessionID) error
 	rec := l.store.sessions[id]
 	rec.IsTerminated = true
 	rec.Activity = domain.Activity{State: domain.ActivityExited, LastActivityAt: time.Now()}
+	rec.Revision++
 	l.store.sessions[id] = rec
 	return nil
 }
@@ -2702,7 +2776,7 @@ func TestResumeAgent_RefusesTUIWhoseLaunchedAgentIsStillAlive(t *testing.T) {
 		t.Fatalf("refused resume activity = %v, want %v", got.Activity.State, domain.ActivityIdle)
 	}
 	want := before
-	want.Activity = got.Activity
+	want.Activity, want.Revision = got.Activity, got.Revision
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("refused resume mutated session beyond activity reconciliation: got %+v, want %+v", got, want)
 	}
@@ -12833,6 +12907,7 @@ func (f *fakeStore) SetSessionImportWorkspace(_ context.Context, id domain.Sessi
 	rec.Metadata.Branch, rec.Metadata.WorkspacePath, rec.Metadata.WorkspaceRepoPath = workspace.Branch, workspace.WorkspacePath, workspace.WorkspaceRepoPath
 	rec.Metadata.DiffBaseSHA, rec.Metadata.DiffBaseRef = workspace.DiffBaseSHA, workspace.DiffBaseRef
 	rec.UpdatedAt = now
+	rec.Revision++
 	f.sessions[id] = rec
 	return true, nil
 }

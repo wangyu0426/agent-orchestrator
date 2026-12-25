@@ -11,6 +11,19 @@ import (
 // ErrSessionNotFound reports an observation for an unknown session id.
 var ErrSessionNotFound = errors.New("session not found")
 
+// ErrSessionRevisionConflict means a session write lost to another writer: the
+// row moved past the revision the writer read. Re-read, check that the write
+// still applies, and only then try again.
+var ErrSessionRevisionConflict = errors.New("session changed since it was read")
+
+// ErrSessionTerminated refuses an ordinary write that would revive a
+// terminated session. Only an explicit spawn, restore or relaunch may.
+var ErrSessionTerminated = errors.New("session is terminated")
+
+// ErrSessionLaunchSuperseded means a launch tried to record itself on, or clean
+// up after itself on, a session that a newer launch now owns. Nothing was changed.
+var ErrSessionLaunchSuperseded = errors.New("a newer launch owns the session")
+
 // ErrActivityProjectionContention means no signal projection committed after
 // retrying concurrent session writes. The same hook payload may be retried.
 var ErrActivityProjectionContention = errors.New("activity projection contention")

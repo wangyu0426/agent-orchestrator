@@ -3,11 +3,13 @@ package store_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"slices"
 	"testing"
 	"time"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 )
 
 func TestListChatHibernationCandidatesFiltersInSQL(t *testing.T) {
@@ -87,6 +89,10 @@ func TestSessionHibernationMarkerUsesRevisionAndSurvivesOrdinaryUpdate(t *testin
 	if err != nil || !ok || waking.HibernatedAt == nil || !waking.HibernatedAt.Equal(when) {
 		t.Fatalf("hibernated session = %+v, %v, %v", waking.HibernatedAt, ok, err)
 	}
+	if err := s.UpdateSession(ctx, current); !errors.Is(err, ports.ErrSessionRevisionConflict) {
+		t.Fatalf("write from before the sleep = %v, want a conflict", err)
+	}
+	current = waking
 	current.DisplayName = "another update"
 	if err := s.UpdateSession(ctx, current); err != nil {
 		t.Fatal(err)

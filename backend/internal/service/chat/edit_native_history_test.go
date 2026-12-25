@@ -12,6 +12,7 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/lifecycle"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 	chatsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/chat"
+	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite/sqlitetest"
 	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite/store"
 )
 
@@ -95,9 +96,7 @@ func TestEditedFirstMessageResumesNativeHistoryAfterTerminalHooks(t *testing.T) 
 					// turn provenance. Their age must still gate the replay.
 					rec.Metadata.LatestUserPromptAt = h.clock.Add(time.Minute)
 					rec.Metadata.LatestAssistantUpdateAt = h.clock.Add(time.Minute)
-					if err := h.st.UpdateSession(ctx, rec); err != nil {
-						t.Fatal(err)
-					}
+					sqlitetest.PutSession(t, h.st, rec)
 				}
 			}
 			provider := &nativeHistoryConversation{fakeConversation: newFakeConversation(), events: []ports.ChatEvent{

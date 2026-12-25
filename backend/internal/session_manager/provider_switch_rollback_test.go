@@ -38,6 +38,7 @@ func (r *editDuringStartRuntime) Create(ctx context.Context, cfg ports.RuntimeCo
 		rec := r.store.sessions[cfg.SessionID]
 		rec.DisplayName, rec.IsPinned = "renamed while target starts", true
 		rec.Metadata.PreviewURL, rec.Metadata.PreviewRevision = "http://localhost:4321", 42
+		rec.Revision++
 		r.store.sessions[rec.ID] = rec
 		<-ctx.Done()
 		return ports.RuntimeHandle{}, ctx.Err()
