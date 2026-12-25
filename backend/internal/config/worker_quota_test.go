@@ -71,3 +71,11 @@ func TestWorkerQuotaConfigIsOptIn(t *testing.T) {
 		})
 	}
 }
+
+func TestLastResortRequiresWorkerQuotaPolicy(t *testing.T) {
+	t.Setenv("AO_WORKER_QUOTA_FAILOVER", "")
+	t.Setenv("AO_WORKER_QUOTA_LAST_RESORT", `{"routes":[{"harness":"opencode","model":"x-free"}],"projects":["p"]}`)
+	if _, err := loadRoleQuotas(); err == nil {
+		t.Fatal("last-resort config without a worker quota policy was accepted")
+	}
+}

@@ -195,7 +195,11 @@ func (m *Manager) selectWorkerQuota(ctx context.Context, cfg *ports.SpawnConfig,
 		}
 		assessment := workerquota.Assess(routeWindows, now, cfg.RequireFreshQuota)
 		decisionWindows[route] = assessment.Windows
-		exhaustedRoutes[route] = assessment.Decision == workerquota.DecisionQuotaExhausted
+		if assessment.Decision == workerquota.DecisionQuotaExhausted {
+			// Confirmed exhaustion only opens the last-resort gate for a route
+			// that is otherwise launchable; unready routes keep it closed.
+			exhaustedRoutes[route] = policy.LastResort != nil && m.quotaTargetReady(ctx, route, project.Config, *cfg).ready
+		}
 		if assessment.Decision != workerquota.DecisionAllowed {
 			blocked = true
 			reserved = reserved || assessment.Decision == workerquota.DecisionQuotaReserved

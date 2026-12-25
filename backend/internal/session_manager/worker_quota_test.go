@@ -443,6 +443,21 @@ func TestWorkerQuotaLastResortOnlyWhenAgyAndCodexConfirmedExhausted(t *testing.T
 		t.Fatal("codex recovered: free route selected")
 	}
 
+	// An exhausted but unready (unauthenticated) route keeps the gate closed.
+	source[codex] = window(true)
+	manager.agentReadiness = quotaTestReadiness{byHarness: map[domain.AgentHarness]domain.AgentReadinessSnapshot{
+		codex.Harness: {
+			ID: string(codex.Harness), Installation: domain.AgentInstallationObservation{State: domain.AgentInstallationInstalled},
+			Authentication: domain.AgentAuthenticationObservation{State: domain.AgentAuthenticationUnauthorized, Freshness: domain.AgentReadinessFresh},
+		},
+	}}
+	cfg, p = spawn(), project()
+	_, _ = manager.selectWorkerQuotaTarget(t.Context(), &cfg, &p)
+	if cfg.Harness == free.Harness {
+		t.Fatal("unready exhausted route opened the last-resort gate")
+	}
+	manager.agentReadiness = quotaTestReadiness{}
+
 	// Without LastResort configured, default routing defers as before.
 	source[codex] = window(true)
 	manager.workerQuota.LastResort = nil

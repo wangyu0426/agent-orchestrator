@@ -49,11 +49,11 @@ func loadRoleQuotas() (workerquota.RolePolicies, error) {
 	); err != nil {
 		return workerquota.RolePolicies{}, err
 	}
-	if !policies.AnyEnabled() {
-		return policies, nil
-	}
 	if err := loadLastResort(policies.Worker); err != nil {
 		return workerquota.RolePolicies{}, err
+	}
+	if !policies.AnyEnabled() {
+		return policies, nil
 	}
 	if base := os.Getenv("AO_QUOTUM_URL"); base != "" {
 		var bindings map[domain.AgentHarness]workerquota.Binding
