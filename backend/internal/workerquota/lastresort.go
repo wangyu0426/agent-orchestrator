@@ -124,8 +124,8 @@ func (c *RouteCooldowns) Block(t Target, resetAt, now time.Time) {
 	if !until.After(now) {
 		until = now.Add(DefaultLastResortCooldown)
 	}
-	if max := now.Add(MaxLastResortCooldown); until.After(max) {
-		until = max
+	if limit := now.Add(MaxLastResortCooldown); until.After(limit) {
+		until = limit
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
