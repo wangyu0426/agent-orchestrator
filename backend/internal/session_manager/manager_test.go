@@ -160,7 +160,7 @@ func (f *fakeStore) RenameSessionIfDisplayName(_ context.Context, id domain.Sess
 
 // UpdateSession refuses what the real store refuses: a missing row, a record
 // read before another write, and an ordinary write reviving a dead session.
-func (f *fakeStore) UpdateSession(ctx context.Context, rec domain.SessionRecord) error {
+func (f *fakeStore) UpdateSession(_ context.Context, rec domain.SessionRecord) error {
 	if f.updateSessionErr != nil {
 		return f.updateSessionErr
 	}
@@ -173,7 +173,24 @@ func (f *fakeStore) UpdateSession(ctx context.Context, rec domain.SessionRecord)
 	case existing.IsTerminated && !rec.IsTerminated:
 		return ports.ErrSessionTerminated
 	}
-	return f.OverwriteSession(ctx, rec)
+	// Like the real store, a full-row update never writes the title,
+	// artifact_dir, session_output_type, runtime_released_launch_id, controller_released_generation,
+	// runtime_tree_released_launch_id or branch
+	// naming facts; only their narrow writes do. Nor does it put back a
+	// renamed task's temporary branch.
+	rec.DisplayName = existing.DisplayName
+	rec.Metadata.ArtifactDir = existing.Metadata.ArtifactDir
+	rec.OutputType = existing.OutputType
+	rec.Metadata.RuntimeReleasedLaunchID = existing.Metadata.RuntimeReleasedLaunchID
+	rec.Metadata.ControllerReleasedGeneration = existing.Metadata.ControllerReleasedGeneration
+	rec.Metadata.RuntimeTreeReleasedLaunchID = existing.Metadata.RuntimeTreeReleasedLaunchID
+	rec.BranchNaming, rec.TemporaryBranch = existing.BranchNaming, existing.TemporaryBranch
+	if existing.TemporaryBranch != "" && rec.Metadata.Branch == existing.TemporaryBranch {
+		rec.Metadata.Branch = existing.Metadata.Branch
+	}
+	rec.Revision = existing.Revision + 1
+	f.sessions[rec.ID] = rec
+	return nil
 }
 
 func (f *fakeStore) MarkAutomationLaunchCompleted(_ context.Context, id domain.SessionID, now time.Time) (bool, error) {
@@ -208,31 +225,6 @@ func (f *fakeStore) AdoptSessionImport(_ context.Context, id domain.SessionID) e
 	return nil
 }
 
-func (f *fakeStore) OverwriteSession(_ context.Context, rec domain.SessionRecord) error {
-	if f.updateSessionErr != nil {
-		return f.updateSessionErr
-	}
-	// Like the real store, a full-row update never writes the title,
-	// artifact_dir, session_output_type, runtime_released_launch_id, controller_released_generation,
-	// runtime_tree_released_launch_id or branch
-	// naming facts; only their narrow writes do. Nor does it put back a
-	// renamed task's temporary branch.
-	if existing, ok := f.sessions[rec.ID]; ok {
-		rec.DisplayName = existing.DisplayName
-		rec.Metadata.ArtifactDir = existing.Metadata.ArtifactDir
-		rec.OutputType = existing.OutputType
-		rec.Metadata.RuntimeReleasedLaunchID = existing.Metadata.RuntimeReleasedLaunchID
-		rec.Metadata.ControllerReleasedGeneration = existing.Metadata.ControllerReleasedGeneration
-		rec.Metadata.RuntimeTreeReleasedLaunchID = existing.Metadata.RuntimeTreeReleasedLaunchID
-		rec.BranchNaming, rec.TemporaryBranch = existing.BranchNaming, existing.TemporaryBranch
-		if existing.TemporaryBranch != "" && rec.Metadata.Branch == existing.TemporaryBranch {
-			rec.Metadata.Branch = existing.Metadata.Branch
-		}
-		rec.Revision = existing.Revision + 1
-	}
-	f.sessions[rec.ID] = rec
-	return nil
-}
 func (f *fakeStore) SetSessionHibernated(_ context.Context, id domain.SessionID, revision int64, at *time.Time) (bool, error) {
 	rec, ok := f.sessions[id]
 	if !ok || rec.Revision != revision || rec.IsTerminated {
@@ -590,6 +582,7 @@ func (l *fakeLCM) MarkSpawned(_ context.Context, id domain.SessionID, metadata d
 	if domain.NormalizeSessionMode(rec.Mode) == domain.SessionModeChat && metadata.ControllerGeneration != "" {
 		rec.Metadata.RuntimeHandleID, rec.Metadata.RuntimeLaunchID = "", ""
 	}
+	rec.Revision++
 	l.store.sessions[id] = rec
 	return nil
 }
@@ -600,6 +593,7 @@ func (l *fakeLCM) MarkChatReconnected(_ context.Context, id domain.SessionID, me
 	if rec.AutomationRunID != nil {
 		rec.AutomationLaunchCompleted = true
 	}
+	rec.Revision++
 	l.store.sessions[id] = rec
 	return nil
 }
@@ -653,6 +647,7 @@ func (l *fakeLCM) ApplyActivitySignal(_ context.Context, id domain.SessionID, si
 		return nil
 	}
 	rec.Activity = domain.Activity{State: signal.State, LastActivityAt: time.Now()}
+	rec.Revision++
 	l.store.sessions[id] = rec
 	return nil
 }
@@ -726,6 +721,7 @@ func (l *fakeLCM) changeControllerEpoch(
 		rec.Metadata.ConversationCheckpointUnsettled = false
 	}
 	rec.Activity = domain.Activity{State: domain.ActivityIdle, LastActivityAt: time.Now()}
+	rec.Revision++
 	l.store.sessions[id] = rec
 	return true, nil
 }
@@ -751,6 +747,7 @@ func (l *fakeLCM) MarkTerminated(ctx context.Context, id domain.SessionID) error
 	rec := l.store.sessions[id]
 	rec.IsTerminated = true
 	rec.Activity = domain.Activity{State: domain.ActivityExited, LastActivityAt: time.Now()}
+	rec.Revision++
 	l.store.sessions[id] = rec
 	return nil
 }
@@ -2775,7 +2772,7 @@ func TestResumeAgent_RefusesTUIWhoseLaunchedAgentIsStillAlive(t *testing.T) {
 		t.Fatalf("refused resume activity = %v, want %v", got.Activity.State, domain.ActivityIdle)
 	}
 	want := before
-	want.Activity = got.Activity
+	want.Activity, want.Revision = got.Activity, got.Revision
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("refused resume mutated session beyond activity reconciliation: got %+v, want %+v", got, want)
 	}

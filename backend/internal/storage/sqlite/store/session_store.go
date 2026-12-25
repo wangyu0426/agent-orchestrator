@@ -536,25 +536,6 @@ func claimSessionRow(ctx context.Context, q *gen.Queries, rec domain.SessionReco
 	}, nil
 }
 
-// OverwriteSession writes rec over whatever the row holds now. Only the
-// terminal provider switch, still being moved to UpdateSession, may call it (#343).
-func (s *Store) OverwriteSession(ctx context.Context, rec domain.SessionRecord) error {
-	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
-	return s.inTx(ctx, "overwrite session", func(q *gen.Queries) error { return overwriteSessionRow(ctx, q, rec) })
-}
-
-func overwriteSessionRow(ctx context.Context, q *gen.Queries, rec domain.SessionRecord) error {
-	state, err := q.GetSessionWriteState(ctx, rec.ID)
-	if errors.Is(err, sql.ErrNoRows) {
-		return fmt.Errorf("%w: %s", ports.ErrSessionNotFound, rec.ID)
-	}
-	if err != nil {
-		return err
-	}
-	return updateSessionRow(ctx, q, rec, state.Revision, true)
-}
-
 // MarkAutomationLaunchCompleted records that an automation's agent started,
 // changing nothing else: the agent is already reporting activity. It reports
 // whether the row changed.

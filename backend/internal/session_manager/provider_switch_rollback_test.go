@@ -19,11 +19,11 @@ func (s *contextRespectingStore) GetSession(ctx context.Context, id domain.Sessi
 	}
 	return s.fakeStore.GetSession(ctx, id)
 }
-func (s *contextRespectingStore) OverwriteSession(ctx context.Context, rec domain.SessionRecord) error {
+func (s *contextRespectingStore) UpdateSession(ctx context.Context, rec domain.SessionRecord) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return s.fakeStore.OverwriteSession(ctx, rec)
+	return s.fakeStore.UpdateSession(ctx, rec)
 }
 
 type editDuringStartRuntime struct {
@@ -38,6 +38,7 @@ func (r *editDuringStartRuntime) Create(ctx context.Context, cfg ports.RuntimeCo
 		rec := r.store.sessions[cfg.SessionID]
 		rec.DisplayName, rec.IsPinned = "renamed while target starts", true
 		rec.Metadata.PreviewURL, rec.Metadata.PreviewRevision = "http://localhost:4321", 42
+		rec.Revision++
 		r.store.sessions[rec.ID] = rec
 		<-ctx.Done()
 		return ports.RuntimeHandle{}, ctx.Err()
