@@ -2,8 +2,6 @@ package controllers
 
 import (
 	"context"
-	"crypto/sha256"
-	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,10 +13,8 @@ import (
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/caller"
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
-	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/apierr"
 	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/apispec"
 	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/envelope"
-	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/requestscope"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 	reviewcore "github.com/aoagents/agent-orchestrator/backend/internal/review"
 	"github.com/aoagents/agent-orchestrator/backend/internal/reviewauthority"
@@ -181,19 +177,11 @@ func (c *ReviewsController) authorizeRoundBudget(w http.ResponseWriter, r *http.
 		apispec.NotImplemented(w, r, http.MethodPut, "/api/v1/sessions/{sessionId}/reviews/round-budget")
 		return
 	}
-	if requestscope.IsLAN(r.Context()) {
-		envelope.WriteError(w, r, apierr.Forbidden("LOOPBACK_ONLY", "automatic review round overrides are loopback-only"))
-		return
-	}
-	if caller.From(r.Context()) != "" {
-		envelope.WriteError(w, r, apierr.Forbidden("REVIEW_ROUND_OWNER_REQUIRED", "automatic review round overrides require an owner shell"))
-		return
-	}
-	token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
-	digest := sha256.Sum256([]byte(token))
-	if !ok || token == "" || c.ReviewOwnerDigest == ([32]byte{}) ||
-		subtle.ConstantTimeCompare(digest[:], c.ReviewOwnerDigest[:]) != 1 {
-		envelope.WriteError(w, r, apierr.Forbidden("REVIEW_ROUND_OWNER_REQUIRED", "automatic review round overrides require the configured owner capability"))
+	if !(ownerCapability{
+		digest: c.ReviewOwnerDigest,
+		code:   "REVIEW_ROUND_OWNER_REQUIRED",
+		scope:  "automatic review round overrides",
+	}).authorize(w, r) {
 		return
 	}
 	authorizer, ok := c.Svc.(interface {
