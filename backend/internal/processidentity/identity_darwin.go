@@ -21,7 +21,8 @@ func BootTime() (time.Time, error) {
 	if boot.Sec <= 0 {
 		return time.Time{}, errors.New("kernel reports no boot time")
 	}
-	return time.Unix(boot.Unix()), nil
+	sec, nsec := boot.Unix()
+	return time.Unix(sec, nsec), nil
 }
 
 func processStartTime(pid int) (string, error) {
