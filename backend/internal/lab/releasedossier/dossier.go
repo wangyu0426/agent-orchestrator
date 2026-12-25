@@ -9,7 +9,7 @@ import (
 	"slices"
 	"sort"
 
-	"github.com/aoagents/agent-orchestrator/backend/internal/soakqual"
+	"github.com/aoagents/agent-orchestrator/backend/internal/lab/soakqual"
 )
 
 var (

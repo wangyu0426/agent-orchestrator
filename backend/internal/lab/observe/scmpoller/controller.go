@@ -7,7 +7,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/aoagents/agent-orchestrator/backend/internal/observe/scmjobs"
+	"github.com/aoagents/agent-orchestrator/backend/internal/lab/observe/scmjobs"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 )
 

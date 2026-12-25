@@ -5,7 +5,7 @@ import (
 	"testing"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
-	"github.com/aoagents/agent-orchestrator/backend/internal/reviewfeedback"
+	"github.com/aoagents/agent-orchestrator/backend/internal/lab/reviewfeedback"
 )
 
 func TestReviewFeedbackCrashAfterPublishBeforeReceiptResumes(t *testing.T) {

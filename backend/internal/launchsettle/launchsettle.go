@@ -9,6 +9,8 @@
 // removes a checkout, never starts or signals a host, never changes the model
 // or provider, and never re-sends a prompt. Every ambiguity holds or freezes;
 // unknown means hold. A frozen launch keeps its workspace for manual repair.
+//
+//ao:lifecycle dormant
 package launchsettle
 
 import (

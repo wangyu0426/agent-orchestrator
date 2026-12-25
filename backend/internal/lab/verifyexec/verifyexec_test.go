@@ -15,8 +15,8 @@ import (
 	"time"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/drainbarrier"
-	"github.com/aoagents/agent-orchestrator/backend/internal/execevents"
-	"github.com/aoagents/agent-orchestrator/backend/internal/switchexec"
+	"github.com/aoagents/agent-orchestrator/backend/internal/lab/execevents"
+	"github.com/aoagents/agent-orchestrator/backend/internal/lab/switchexec"
 )
 
 func sum(s string) string { h := sha256.Sum256([]byte(s)); return hex.EncodeToString(h[:]) }

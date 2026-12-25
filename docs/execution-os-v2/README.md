@@ -25,6 +25,27 @@ The [audit of main at 01151e32](audit.md) found that a normal replacement alread
 
 These are effort ranges, not elapsed dates. Budget roughly one to two weeks per ordinary card with more time on cross-process changes. Re-estimate after LAB and the first mixed-version adoption drill. The first useful checkpoint is a tested compatibility matrix and an explicit deny list. The first production candidate requires the entire safety and acceptance path.
 
+## Freeze status: what is live, dormant or lab
+
+**V2 is frozen (owner decision, 2026-12-25).** The cards below are merged, but V2 is not wired into the daemon or CLI and no further wiring is planned for now. Each part is in exactly one state:
+
+- **live**: reachable from the running daemon or CLI.
+- **dormant**: in production code and compiled in, but not activated. Marked `//ao:lifecycle dormant` in source (one line in the package doc comment or at the top of the file). `grep -rn '^//ao:lifecycle' backend` lists them.
+- **lab**: under `backend/internal/lab/`. Built and tested in CI, never imported by production code. `scripts/check-lab-isolation.sh` (the `lab-isolation` job in `go.yml`) fails if a non-test file outside `lab/` imports it or if the `cmd/ao` or backend root dependency closure contains a lab package on linux, darwin or windows. Test-only imports are allowed (`observe/scm` to `scmjobs`, `persistenthost` and `conpty` to `compatwire`, `sqlite/store` to `reviewfeedback`).
+
+| Part | State | Location |
+| --- | --- | --- |
+| Boot epoch fence | dormant | `internal/bootepoch`, `store/boot_epoch_store.go` |
+| Command intent outbox | dormant | `internal/cmdoutbox`, `store/command_intent_store.go` |
+| Launch claim and settlement | dormant | `internal/launchclaim`, `internal/launchsettle`, `store/launch_claim_store.go`, `store/launch_settlement_store.go` |
+| Pending reaction | dormant | `internal/reactpending`, `store/pr_pending_reaction_store.go` |
+| Task ledger store | dormant | `store/task_ledger_store.go` |
+| Drain barrier | dormant | `internal/drainbarrier`, `store/drain_barrier_store.go`, `store/drain_admission.go`. Admission checkpoints are wired, but nothing activates the bridge. |
+| Drain operator service | dormant | `internal/service/drainops` (kept in place: it is the drain barrier's operator end) |
+| Build plan, compatibility wire, backup plan, switch and verify executors, execution events, SCM poll jobs and poller, chat adoption, PTY owner, release guard, review feedback, execution lab, crash campaign, rehearsal, skew matrix, soak qualification, release dossier | lab | `internal/lab/...` |
+
+Do not activate the drain bridge before P1-2 is fixed. Wiring any of this is a separate, owner-approved change that moves the package out of `lab/` first.
+
 ## Review map
 
 | Question | Evidence or proposal |

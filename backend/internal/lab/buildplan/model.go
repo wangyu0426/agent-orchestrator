@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"regexp"
 
-	"github.com/aoagents/agent-orchestrator/backend/internal/compatwire"
+	"github.com/aoagents/agent-orchestrator/backend/internal/lab/compatwire"
 )
 
 // SchemaVersion is the only plan and release-set format this package reads.

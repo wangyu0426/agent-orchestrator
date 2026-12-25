@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/aoagents/agent-orchestrator/backend/internal/soakqual"
+	"github.com/aoagents/agent-orchestrator/backend/internal/lab/soakqual"
 )
 
 func goodRun(tuple string) soakqual.Run {

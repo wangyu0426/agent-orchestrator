@@ -30,7 +30,7 @@ func baseFiles() map[string]string {
 		"backend/internal/storage/sqlite/migrations/001.sql":       "create table a(x);",
 		"backend/internal/adapters/chatdriver/persistenthost/h.go": imp("internal/shared"),
 		"backend/internal/adapters/runtime/ptyexec/p.go":           "package ptyexec\n",
-		"backend/internal/observe/scmjobs/s.go":                    "package scmjobs\n",
+		"backend/internal/lab/observe/scmjobs/s.go":                "package scmjobs\n",
 		"backend/internal/unrelated/u.go":                          "package unrelated\n",
 		"backend/internal/skills/skills.go":                        "package skills\n\nimport \"embed\"\n\n//go:embed assets/*.md\nvar FS embed.FS\n",
 		"backend/internal/skills/assets/a.md":                      "a",
@@ -115,7 +115,7 @@ func TestAffectedScopes(t *testing.T) {
 	}{
 		{"gateway only", map[string]string{"operator-gateway/gateway.py": "print(2)\n"}, []Unit{UnitGateway}},
 		{"host only", map[string]string{"backend/internal/adapters/runtime/ptyexec/p.go": "package ptyexec\n\nvar X = 1\n"}, []Unit{UnitHost}},
-		{"poller only", map[string]string{"backend/internal/observe/scmjobs/s.go": "package scmjobs\n\nvar X = 1\n"}, []Unit{UnitPoller}},
+		{"poller only", map[string]string{"backend/internal/lab/observe/scmjobs/s.go": "package scmjobs\n\nvar X = 1\n"}, []Unit{UnitPoller}},
 		{"shared dependency", map[string]string{"backend/internal/shared/s.go": "package shared\n\nvar X = 1\n"}, []Unit{UnitCLI, UnitDaemon, UnitDesktop, UnitHost}},
 		{"embedded migration", map[string]string{"backend/internal/storage/sqlite/migrations/002.sql": "x"}, []Unit{UnitCLI, UnitDaemon, UnitDesktop}},
 		{"generated schema", map[string]string{"backend/internal/httpd/apispec/openapi.yaml": "openapi: 4\n"}, []Unit{UnitCLI, UnitDaemon, UnitDesktop}},
@@ -147,7 +147,7 @@ func TestAffectedScopes(t *testing.T) {
 func TestNewImportMakesUnitAffected(t *testing.T) {
 	// The poller starts importing shared: both trees' closures are consulted.
 	target := edited(map[string]string{
-		"backend/internal/observe/scmjobs/s.go": "package scmjobs\n\nimport _ \"" + modulePath + "/internal/shared\"\n",
+		"backend/internal/lab/observe/scmjobs/s.go": "package scmjobs\n\nimport _ \"" + modulePath + "/internal/shared\"\n",
 	})
 	p, err := NewPlan(request(target))
 	if err != nil {
@@ -626,7 +626,7 @@ func TestGitSource(t *testing.T) {
 
 func TestUnitAbsentFromInstalledSourceIsRebuilt(t *testing.T) {
 	old := baseFiles()
-	delete(old, "backend/internal/observe/scmjobs/s.go")
+	delete(old, "backend/internal/lab/observe/scmjobs/s.go")
 	r := request(edited(nil))
 	r.Source = MapSource{baseSHA: old, targetSHA: edited(nil)}
 	p, err := NewPlan(r)
@@ -639,14 +639,14 @@ func TestUnitAbsentFromInstalledSourceIsRebuilt(t *testing.T) {
 }
 
 func TestEveryPlatformSourceIsCompared(t *testing.T) {
-	r := request(edited(map[string]string{"backend/internal/observe/scmjobs/s.go": "package scmjobs\n\nvar X = 1\n"}))
+	r := request(edited(map[string]string{"backend/internal/lab/observe/scmjobs/s.go": "package scmjobs\n\nvar X = 1\n"}))
 	// Poller on a second platform was installed from an older revision whose
 	// scmjobs differs; the lexicographically first platform matches base.
 	oldPoller := art(UnitPoller, oldSHA, "old-poller-2")
 	oldPoller.Platform = "darwin-arm64"
 	r.Inventory.Entries = append(r.Inventory.Entries, oldPoller)
 	r.Platforms = []string{"linux-x64", "darwin-arm64"}
-	r.Source = MapSource{baseSHA: baseFiles(), oldSHA: edited(map[string]string{"backend/internal/observe/scmjobs/s.go": "package scmjobs\n\nvar X = 1\n"}), targetSHA: edited(map[string]string{"backend/internal/observe/scmjobs/s.go": "package scmjobs\n\nvar X = 1\n", "operator-gateway/gateway.py": "2"})}
+	r.Source = MapSource{baseSHA: baseFiles(), oldSHA: edited(map[string]string{"backend/internal/lab/observe/scmjobs/s.go": "package scmjobs\n\nvar X = 1\n"}), targetSHA: edited(map[string]string{"backend/internal/lab/observe/scmjobs/s.go": "package scmjobs\n\nvar X = 1\n", "operator-gateway/gateway.py": "2"})}
 	p, err := NewPlan(r)
 	if err != nil {
 		t.Fatal(err)

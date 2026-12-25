@@ -43,7 +43,7 @@ func DefaultUnitDefs() []UnitDef {
 		{Unit: UnitDaemon, GoRoots: []string{"backend", "backend/cmd/ao"}, Paths: []string{"backend/internal/httpd/apispec/openapi.yaml"}},
 		{Unit: UnitCLI, GoRoots: []string{"backend/cmd/ao"}, Paths: []string{"backend/internal/httpd/apispec/openapi.yaml"}},
 		{Unit: UnitHost, GoRoots: []string{"backend/internal/adapters/chatdriver/persistenthost", "backend/internal/adapters/runtime/ptyexec"}},
-		{Unit: UnitPoller, GoRoots: []string{"backend/internal/observe/scmjobs"}},
+		{Unit: UnitPoller, GoRoots: []string{"backend/internal/lab/observe/scmjobs"}},
 		{Unit: UnitGateway, Paths: []string{"operator-gateway/"}},
 		{Unit: UnitDesktop, Paths: []string{"frontend/", "desktop-version-floor.json", "backend/internal/httpd/apispec/openapi.yaml"}, DependsOn: []Unit{UnitDaemon}},
 	}

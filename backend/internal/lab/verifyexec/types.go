@@ -5,8 +5,8 @@ import (
 	"errors"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/drainbarrier"
-	"github.com/aoagents/agent-orchestrator/backend/internal/execevents"
-	"github.com/aoagents/agent-orchestrator/backend/internal/switchexec"
+	"github.com/aoagents/agent-orchestrator/backend/internal/lab/execevents"
+	"github.com/aoagents/agent-orchestrator/backend/internal/lab/switchexec"
 )
 
 var (

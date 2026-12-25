@@ -9,7 +9,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/aoagents/agent-orchestrator/backend/internal/observe/scmjobs"
+	"github.com/aoagents/agent-orchestrator/backend/internal/lab/observe/scmjobs"
 )
 
 // Client is an scmjobs.Executor that sends jobs to a poller process. It is
