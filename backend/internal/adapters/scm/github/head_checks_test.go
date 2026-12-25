@@ -5,6 +5,8 @@ import (
 	"net/http"
 	"testing"
 	"time"
+
+	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 )
 
 func TestHeadChecks_ReadsSuitesStatusesAndWhenChecksCouldStart(t *testing.T) {
@@ -52,5 +54,23 @@ func TestHeadChecks_UsesTheCommitDateWithoutSuites(t *testing.T) {
 	}
 	if got.Suites != 0 || got.Started != 0 || got.Statuses != 1 || !got.Since.Equal(committed) {
 		t.Fatalf("got = %#v", got)
+	}
+}
+
+func TestActionsJobIDComesFromDetailsURL(t *testing.T) {
+	cases := []struct {
+		url, want string
+		ok        bool
+	}{
+		{"https://github.com/o/r/actions/runs/46491669977/job/9001", "9001", true},
+		{"https://github.com/o/r/runs/123", "", false},
+		{"https://ci.example.com/build/1", "", false},
+		{"", "", false},
+	}
+	for _, c := range cases {
+		got, ok := actionsJobID(ports.SCMCheckObservation{ProviderID: "777", URL: c.url})
+		if got != c.want || ok != c.ok {
+			t.Errorf("actionsJobID(%q) = %q,%v want %q,%v", c.url, got, ok, c.want, c.ok)
+		}
 	}
 }

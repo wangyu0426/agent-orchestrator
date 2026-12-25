@@ -167,7 +167,10 @@ func Classify(ev Evidence) Verdict {
 			if len(ev.Steps) == 0 && ev.JobConclusion == "failure" {
 				return Verdict{ClassUnknown, "job failed with no step evidence"}
 			}
-			return Verdict{ClassInfra, "job " + ev.JobConclusion + " before any step executed"}
+			// A cancellation or timeout before any step can be a manual or
+			// policy cancel; without a runner error or supersession marker the
+			// cause is unproven, so it stays unknown (a human decides).
+			return Verdict{ClassUnknown, "job " + ev.JobConclusion + " before any step executed, but no runner error or supersession evidence"}
 		}
 		if ev.JobConclusion == "cancelled" {
 			return Verdict{ClassUnknown, "job cancelled after steps ran; cancellation source unknown"}
@@ -246,6 +249,9 @@ func Reserve(p Policy, prev *Incident, key Incident, jobID, reason string, rerun
 		return prefix + " (retries " + itoa(inc.Attempts) + "/" + itoa(p.MaxAttempts) + "): " + reason
 	}
 	switch {
+	case inc.RerunJobID == jobID && jobID != "" && inc.State == StateBlocked:
+		// A known denial (or earlier escalation) for this job stays blocked.
+		return ActionBlock, inc
 	case inc.RerunJobID == jobID && jobID != "":
 		if now.Sub(inc.LastAttempt) >= p.StaleAfter {
 			inc.State = StateBlocked

@@ -19,15 +19,18 @@ func TestClassify(t *testing.T) {
 		ev   Evidence
 		want Class
 	}{
-		{"111-style cancellation, no user step executed", Evidence{Fetched: true, JobStatus: "completed", JobConclusion: "cancelled",
-			Steps: steps("Set up job", "cancelled", "Run tests", "skipped", "Complete job", "skipped")}, ClassInfra},
-		{"cancelled with zero steps", Evidence{Fetched: true, JobStatus: "completed", JobConclusion: "cancelled"}, ClassInfra},
+		{"111-style cancellation with runner error, no user step executed", Evidence{Fetched: true, JobStatus: "completed", JobConclusion: "cancelled",
+			Steps:       steps("Set up job", "cancelled", "Run tests", "skipped", "Complete job", "skipped"),
+			Annotations: []string{"The hosted runner encountered an error"}}, ClassInfra},
+		{"cancelled before any step with no runner evidence may be manual", Evidence{Fetched: true, JobStatus: "completed", JobConclusion: "cancelled",
+			Steps: steps("Set up job", "cancelled", "Run tests", "skipped")}, ClassUnknown},
+		{"cancelled with zero steps and no evidence", Evidence{Fetched: true, JobStatus: "completed", JobConclusion: "cancelled"}, ClassUnknown},
 		{"test assertion failure", Evidence{Fetched: true, JobStatus: "completed", JobConclusion: "failure",
 			Steps: steps("Set up job", "success", "Run tests", "failure", "Complete job", "success")}, ClassCode},
 		{"timeout during test execution", Evidence{Fetched: true, JobStatus: "completed", JobConclusion: "timed_out",
 			Steps: steps("Set up job", "success", "Run tests", "cancelled")}, ClassCode},
-		{"timeout before any step ran", Evidence{Fetched: true, JobStatus: "completed", JobConclusion: "timed_out",
-			Steps: steps("Set up job", "skipped")}, ClassInfra},
+		{"timeout before any step ran, no runner evidence", Evidence{Fetched: true, JobStatus: "completed", JobConclusion: "timed_out",
+			Steps: steps("Set up job", "skipped")}, ClassUnknown},
 		{"superseded by concurrency", Evidence{Fetched: true, JobStatus: "completed", JobConclusion: "cancelled",
 			Annotations: []string{"Canceling since a higher priority waiting request for 'ci-1' exists"}}, ClassSuperseded},
 		{"runner shutdown annotation", Evidence{Fetched: true, JobStatus: "completed", JobConclusion: "failure",
@@ -88,5 +91,16 @@ func TestReserveUnsupportedAndStale(t *testing.T) {
 	_, inc := Reserve(DefaultPolicy, nil, key, "1", "r", true, now)
 	if act, _ := Reserve(DefaultPolicy, &inc, key, "1", "r", true, now.Add(time.Hour)); act != ActionBlock {
 		t.Fatalf("stale rerun should escalate, got %s", act)
+	}
+}
+
+func TestReserveKeepsKnownDenialBlocked(t *testing.T) {
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	key := Incident{PRURL: "pr", HeadSHA: "h", CheckName: "go"}
+	_, inc := Reserve(DefaultPolicy, nil, key, "1", "r", true, now)
+	inc.State, inc.Reason = StateBlocked, "rerun denied"
+	act, got := Reserve(DefaultPolicy, &inc, key, "1", "r", true, now.Add(time.Minute))
+	if act != ActionBlock || got.State != StateBlocked || got.Reason != "rerun denied" {
+		t.Fatalf("denial lost: %s %+v", act, got)
 	}
 }

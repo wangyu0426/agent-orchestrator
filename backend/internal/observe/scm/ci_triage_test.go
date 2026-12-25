@@ -89,7 +89,7 @@ func chk(name, id string) ports.SCMCheckObservation {
 }
 
 var (
-	infraEv = cifailure.Evidence{Fetched: true, JobStatus: "completed", JobConclusion: "cancelled", Steps: []cifailure.Step{{Name: "Set up job", Status: "completed", Conclusion: "cancelled", Started: true}}}
+	infraEv = cifailure.Evidence{Fetched: true, JobStatus: "completed", JobConclusion: "cancelled", Steps: []cifailure.Step{{Name: "Set up job", Status: "completed", Conclusion: "cancelled", Started: true}}, Annotations: []string{"The hosted runner encountered an error"}}
 	codeEv  = cifailure.Evidence{Fetched: true, JobStatus: "completed", JobConclusion: "failure", Steps: []cifailure.Step{{Name: "go test", Status: "completed", Conclusion: "failure", Started: true}}}
 )
 

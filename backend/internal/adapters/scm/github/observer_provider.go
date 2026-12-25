@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -1165,11 +1166,10 @@ func latestCommitOID(pr map[string]any) string {
 // check-run annotations so the CI triage policy can tell what ran. A check with
 // no Actions job id (a commit status, say) carries no evidence.
 func (p *Provider) FetchCheckEvidence(ctx context.Context, repo ports.SCMRepo, check ports.SCMCheckObservation) (cifailure.Evidence, error) {
-	jobID, err := strconv.ParseInt(check.ProviderID, 10, 64)
-	if err != nil || jobID <= 0 {
-		return cifailure.Evidence{}, fmt.Errorf("github scm: check %q has no Actions job id: %w", check.Name, ports.ErrSCMUnsupported)
+	id, ok := actionsJobID(check)
+	if !ok {
+		return cifailure.Evidence{}, fmt.Errorf("github scm: check %q is not an Actions job: %w", check.Name, ports.ErrSCMUnsupported)
 	}
-	id := strconv.FormatInt(jobID, 10)
 	resp, err := p.client.doREST(ctx, http.MethodGet, repoPath(repo.Owner, repo.Name, "actions", "jobs", id), nil, nil)
 	if errors.Is(err, ErrAuthFailed) {
 		return cifailure.Evidence{}, fmt.Errorf("%w: %w", ports.ErrSCMForbidden, err)
@@ -1223,13 +1223,27 @@ func decodeJobEvidence(body []byte) (cifailure.Evidence, error) {
 // never creates a commit. A 403 maps to ports.ErrSCMForbidden so the caller can
 // surface a needs-human state instead of retrying.
 func (p *Provider) RerunCheck(ctx context.Context, repo ports.SCMRepo, check ports.SCMCheckObservation) error {
-	jobID, err := strconv.ParseInt(check.ProviderID, 10, 64)
-	if err != nil || jobID <= 0 {
-		return fmt.Errorf("github scm: check %q has no Actions job id: %w", check.Name, ports.ErrSCMUnsupported)
+	id, ok := actionsJobID(check)
+	if !ok {
+		return fmt.Errorf("github scm: check %q is not an Actions job: %w", check.Name, ports.ErrSCMUnsupported)
 	}
-	_, err = p.client.doREST(ctx, http.MethodPost, repoPath(repo.Owner, repo.Name, "actions", "jobs", strconv.FormatInt(jobID, 10), "rerun"), nil, struct{}{})
+	_, err := p.client.doREST(ctx, http.MethodPost, repoPath(repo.Owner, repo.Name, "actions", "jobs", id, "rerun"), nil, struct{}{})
 	if errors.Is(err, ErrAuthFailed) {
 		return fmt.Errorf("%w: %w", ports.ErrSCMForbidden, err)
 	}
 	return err
+}
+
+var actionsJobURL = regexp.MustCompile(`/actions/runs/\d+/job/(\d+)`)
+
+// actionsJobID returns the Actions job id for a check. The check's details URL
+// is the authority (a GraphQL CheckRun databaseId is only a check-run id, and
+// non-Actions checks have no job at all); a check without an Actions job URL is
+// unsupported and keeps the legacy worker flow.
+func actionsJobID(check ports.SCMCheckObservation) (string, bool) {
+	m := actionsJobURL.FindStringSubmatch(check.URL)
+	if m == nil {
+		return "", false
+	}
+	return m[1], true
 }
