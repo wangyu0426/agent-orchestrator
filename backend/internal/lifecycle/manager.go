@@ -1882,20 +1882,14 @@ func (m *Manager) changeControllerEpoch(
 // session's Docker containers via the optional ContainerReaper (#2652) as its one
 // built-in external side effect.
 func (m *Manager) MarkTerminated(ctx context.Context, id domain.SessionID) error {
-	return m.markTerminated(ctx, id, func(string) bool { return true })
+	return m.MarkTerminatedIf(ctx, id, func(domain.SessionRecord) bool { return true })
 }
 
-// MarkLaunchTerminated is MarkTerminated for the cleanup of a failed launch. It
-// returns ports.ErrSessionLaunchSuperseded and changes nothing once a different
-// launch owns the session, however late that launch took over. A session with
-// no launch recorded is still the failed one's.
-func (m *Manager) MarkLaunchTerminated(ctx context.Context, id domain.SessionID, launchID string) error {
-	return m.markTerminated(ctx, id, func(current string) bool { return current == "" || current == launchID })
-}
-
-// markTerminated ends the session if owned accepts the launch it runs. The
-// write below lands only on that same launch.
-func (m *Manager) markTerminated(ctx context.Context, id domain.SessionID, owned func(launchID string) bool) error {
+// MarkTerminatedIf is MarkTerminated for the cleanup of a failed launch. owned
+// reports whether that launch still has the session. The write lands only on
+// the row owned accepted; once it refuses, however late a newer launch took
+// over, nothing changes and the error is ports.ErrSessionLaunchSuperseded.
+func (m *Manager) MarkTerminatedIf(ctx context.Context, id domain.SessionID, owned func(domain.SessionRecord) bool) error {
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -1905,8 +1899,8 @@ func (m *Manager) markTerminated(ctx context.Context, id domain.SessionID, owned
 			return err
 		}
 		launchID := rec.Metadata.RuntimeLaunchID
-		if !owned(launchID) {
-			return fmt.Errorf("%w: %s runs launch %s", ports.ErrSessionLaunchSuperseded, id, launchID)
+		if !owned(rec) {
+			return fmt.Errorf("%w: %s", ports.ErrSessionLaunchSuperseded, id)
 		}
 		if rec.IsTerminated {
 			m.reapSessionContainers(ctx, id)
@@ -1925,9 +1919,9 @@ func (m *Manager) markTerminated(ctx context.Context, id domain.SessionID, owned
 			terminationAlreadyApplied
 			terminationLaunchChanged
 		)
-		outcome, currentLaunch := terminationChanged, launchID
+		outcome, current := terminationChanged, rec
 		err = m.mutate(ctx, id, func(cur domain.SessionRecord, now time.Time) (domain.SessionRecord, bool) {
-			currentLaunch = cur.Metadata.RuntimeLaunchID
+			current = cur
 			switch {
 			case cur.IsTerminated:
 				outcome = terminationAlreadyApplied
@@ -1953,8 +1947,8 @@ func (m *Manager) markTerminated(ctx context.Context, id domain.SessionID, owned
 			m.reapSessionContainers(ctx, id)
 			return nil
 		case terminationLaunchChanged:
-			if !owned(currentLaunch) {
-				return fmt.Errorf("%w: %s runs launch %s", ports.ErrSessionLaunchSuperseded, id, currentLaunch)
+			if !owned(current) {
+				return fmt.Errorf("%w: %s", ports.ErrSessionLaunchSuperseded, id)
 			}
 			return fmt.Errorf("lifecycle: runtime launch changed while terminating session %q", id)
 		default:

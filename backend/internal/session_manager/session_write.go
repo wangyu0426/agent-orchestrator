@@ -40,9 +40,40 @@ func (m *Manager) logCleanupWrite(operation string, id domain.SessionID, err err
 }
 
 // launchSuperseded reports whether current runs a launch other than the one
-// failed describes. The cleanup of a failed launch must leave that row alone:
-// its handles, workspace and liveness belong to the newer launch.
+// failed describes: another terminal launch, or another Chat controller. The
+// cleanup of a failed launch must leave that row alone: its handles, workspace
+// and liveness belong to the newer launch.
 func launchSuperseded(current, failed domain.SessionRecord) bool {
-	launch := current.Metadata.RuntimeLaunchID
-	return launch != "" && launch != failed.Metadata.RuntimeLaunchID
+	launch, generation := current.Metadata.RuntimeLaunchID, current.Metadata.ControllerGeneration
+	return launch != "" && launch != failed.Metadata.RuntimeLaunchID ||
+		generation != "" && generation != failed.Metadata.ControllerGeneration
+}
+
+// terminalLaunch names a terminal launch for its own cleanup.
+func terminalLaunch(id domain.SessionID, launchID string) domain.SessionRecord {
+	return domain.SessionRecord{ID: id, Metadata: domain.SessionMetadata{RuntimeLaunchID: launchID}}
+}
+
+// failedChatLaunch names a Chat launch for its own cleanup. before is the
+// session as the launch found it, and started the generation its controller
+// reported, or "" if the start failed earlier. Call it as soon as the launch
+// fails: stopping and removing things takes time, and any generation that shows
+// up during it belongs to a newer controller.
+func (m *Manager) failedChatLaunch(ctx context.Context, before domain.SessionRecord, started string) domain.SessionRecord {
+	readCtx, cancel := spawnRollbackContext(ctx)
+	defer cancel()
+	current, err := m.getRecord(readCtx, before.ID)
+	if err != nil {
+		m.logger.Warn("spawn rollback: read failed chat launch", "sessionID", before.ID, "error", err)
+	}
+	failed := before
+	switch {
+	case started != "" && (err != nil || current.Metadata.ControllerGeneration != before.Metadata.ControllerGeneration):
+		failed.Metadata.ControllerGeneration = started
+	case started == "" && err == nil:
+		// A start can claim its generation and fail before reporting it.
+		failed.Metadata.ControllerGeneration = current.Metadata.ControllerGeneration
+	}
+	// Otherwise the launch never got the row, which keeps its old generation.
+	return failed
 }
