@@ -9,14 +9,17 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/aoagents/agent-orchestrator/backend/internal/cifailure"
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 )
@@ -1157,4 +1160,98 @@ func latestCommitOID(pr map[string]any) string {
 		}
 	}
 	return ""
+}
+
+// FetchCheckEvidence reads the Actions job (status, conclusion, steps) and its
+// check-run annotations so the CI triage policy can tell what ran. A check with
+// no Actions job id (a commit status, say) carries no evidence.
+func (p *Provider) FetchCheckEvidence(ctx context.Context, repo ports.SCMRepo, check ports.SCMCheckObservation) (cifailure.Evidence, error) {
+	id, ok := actionsJobID(check)
+	if !ok {
+		return cifailure.Evidence{}, fmt.Errorf("github scm: check %q is not an Actions job: %w", check.Name, ports.ErrSCMUnsupported)
+	}
+	resp, err := p.client.doREST(ctx, http.MethodGet, repoPath(repo.Owner, repo.Name, "actions", "jobs", id), nil, nil)
+	if errors.Is(err, ErrAuthFailed) {
+		return cifailure.Evidence{}, fmt.Errorf("%w: %w", ports.ErrSCMForbidden, err)
+	}
+	if err != nil {
+		return cifailure.Evidence{}, err
+	}
+	ev, err := decodeJobEvidence(resp.Body)
+	if err != nil {
+		return cifailure.Evidence{}, err
+	}
+	// Annotations carry the runner's own reason (shutdown signal, lost
+	// communication, concurrency cancellation). A failed read is not fatal:
+	// steps alone can still classify.
+	// The annotations route takes the check-run id (ProviderID), which can differ
+	// from the Actions job id used above.
+	annotations := func() (RESTResponse, error) {
+		if _, err := strconv.ParseInt(check.ProviderID, 10, 64); err != nil {
+			return RESTResponse{}, err
+		}
+		return p.client.doREST(ctx, http.MethodGet, repoPath(repo.Owner, repo.Name, "check-runs", check.ProviderID, "annotations"), nil, nil)
+	}
+	if ann, err := annotations(); err == nil {
+		var list []struct {
+			Message string `json:"message"`
+			Title   string `json:"title"`
+		}
+		if json.Unmarshal(ann.Body, &list) == nil {
+			for _, a := range list {
+				ev.Annotations = append(ev.Annotations, strings.TrimSpace(a.Title+" "+a.Message))
+			}
+		}
+	}
+	return ev, nil
+}
+
+func decodeJobEvidence(body []byte) (cifailure.Evidence, error) {
+	var job struct {
+		Status     string `json:"status"`
+		Conclusion string `json:"conclusion"`
+		Steps      []struct {
+			Name       string  `json:"name"`
+			Status     string  `json:"status"`
+			Conclusion string  `json:"conclusion"`
+			StartedAt  *string `json:"started_at"`
+		} `json:"steps"`
+	}
+	if err := json.Unmarshal(body, &job); err != nil {
+		return cifailure.Evidence{}, fmt.Errorf("github scm: decode job: %w", err)
+	}
+	ev := cifailure.Evidence{Fetched: true, JobStatus: job.Status, JobConclusion: job.Conclusion}
+	for _, s := range job.Steps {
+		ev.Steps = append(ev.Steps, cifailure.Step{Name: s.Name, Status: s.Status, Conclusion: s.Conclusion, Started: s.StartedAt != nil && *s.StartedAt != ""})
+	}
+	return ev, nil
+}
+
+// RerunCheck asks Actions to rerun one job and the jobs that depend on it. It
+// never creates a commit. A 403 maps to ports.ErrSCMForbidden so the caller can
+// surface a needs-human state instead of retrying.
+func (p *Provider) RerunCheck(ctx context.Context, repo ports.SCMRepo, check ports.SCMCheckObservation) error {
+	id, ok := actionsJobID(check)
+	if !ok {
+		return fmt.Errorf("github scm: check %q is not an Actions job: %w", check.Name, ports.ErrSCMUnsupported)
+	}
+	_, err := p.client.doREST(ctx, http.MethodPost, repoPath(repo.Owner, repo.Name, "actions", "jobs", id, "rerun"), nil, struct{}{})
+	if errors.Is(err, ErrAuthFailed) {
+		return fmt.Errorf("%w: %w", ports.ErrSCMForbidden, err)
+	}
+	return err
+}
+
+var actionsJobURL = regexp.MustCompile(`/actions/runs/\d+/job/(\d+)`)
+
+// actionsJobID returns the Actions job id for a check. The check's details URL
+// is the authority (a GraphQL CheckRun databaseId is only a check-run id, and
+// non-Actions checks have no job at all); a check without an Actions job URL is
+// unsupported and keeps the legacy worker flow.
+func actionsJobID(check ports.SCMCheckObservation) (string, bool) {
+	m := actionsJobURL.FindStringSubmatch(check.URL)
+	if m == nil {
+		return "", false
+	}
+	return m[1], true
 }

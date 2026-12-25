@@ -718,6 +718,7 @@ func (o *Observer) Poll(ctx context.Context) (pollErr error) {
 		}
 		local := subj.known
 		o.enrichFailureLogs(ctx, &obs, local)
+		o.triageFailures(ctx, &obs, local)
 		observations[key] = obs
 	}
 

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/aoagents/agent-orchestrator/backend/internal/cifailure"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 
 	scmobserve "github.com/aoagents/agent-orchestrator/backend/internal/observe/scm"
@@ -196,6 +197,34 @@ func (m *Provider) FetchFailedCheckLogTail(ctx context.Context, repo ports.SCMRe
 		return "", err
 	}
 	return p.FetchFailedCheckLogTail(ctx, repo, check)
+}
+
+// FetchCheckEvidence delegates to the sub-provider matching repo.Provider when
+// it can read CI job evidence.
+func (m *Provider) FetchCheckEvidence(ctx context.Context, repo ports.SCMRepo, check ports.SCMCheckObservation) (cifailure.Evidence, error) {
+	p, err := m.resolve(repo.Provider)
+	if err != nil {
+		return cifailure.Evidence{}, err
+	}
+	r, ok := p.(ports.SCMCheckEvidenceReader)
+	if !ok {
+		return cifailure.Evidence{}, fmt.Errorf("%w: check evidence for provider %q", ports.ErrSCMUnsupported, repo.Provider)
+	}
+	return r.FetchCheckEvidence(ctx, repo, check)
+}
+
+// RerunCheck delegates to the sub-provider matching repo.Provider when it can
+// rerun a CI job.
+func (m *Provider) RerunCheck(ctx context.Context, repo ports.SCMRepo, check ports.SCMCheckObservation) error {
+	p, err := m.resolve(repo.Provider)
+	if err != nil {
+		return err
+	}
+	r, ok := p.(ports.SCMCheckRerunner)
+	if !ok {
+		return fmt.Errorf("%w: rerun check for provider %q", ports.ErrSCMUnsupported, repo.Provider)
+	}
+	return r.RerunCheck(ctx, repo, check)
 }
 
 type conversationCommentFetcher interface {

@@ -5,6 +5,8 @@ import (
 	"net/http"
 	"testing"
 	"time"
+
+	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 )
 
 func TestHeadChecks_ReadsSuitesStatusesAndWhenChecksCouldStart(t *testing.T) {
@@ -52,5 +54,48 @@ func TestHeadChecks_UsesTheCommitDateWithoutSuites(t *testing.T) {
 	}
 	if got.Suites != 0 || got.Started != 0 || got.Statuses != 1 || !got.Since.Equal(committed) {
 		t.Fatalf("got = %#v", got)
+	}
+}
+
+func TestActionsJobIDComesFromDetailsURL(t *testing.T) {
+	cases := []struct {
+		url, want string
+		ok        bool
+	}{
+		{"https://github.com/o/r/actions/runs/46491669977/job/9001", "9001", true},
+		{"https://github.com/o/r/runs/123", "", false},
+		{"https://ci.example.com/build/1", "", false},
+		{"", "", false},
+	}
+	for _, c := range cases {
+		got, ok := actionsJobID(ports.SCMCheckObservation{ProviderID: "777", URL: c.url})
+		if got != c.want || ok != c.ok {
+			t.Errorf("actionsJobID(%q) = %q,%v want %q,%v", c.url, got, ok, c.want, c.ok)
+		}
+	}
+}
+
+// The job route takes the Actions job id from the details URL; annotations take
+// the check-run id. They differ, and each must reach its own endpoint.
+func TestFetchCheckEvidenceUsesJobIDForJobAndCheckRunIDForAnnotations(t *testing.T) {
+	f := newFakeGH(t)
+	f.on(http.MethodGet, "/repos/octocat/hello/actions/jobs/9001", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"status": "completed", "conclusion": "failure", "steps": []map[string]any{
+			{"name": "Build", "status": "completed", "conclusion": "cancelled", "started_at": "2026-01-01T00:00:00Z"},
+		}})
+	})
+	f.on(http.MethodGet, "/repos/octocat/hello/check-runs/777/annotations", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode([]map[string]any{{"title": "", "message": "The runner has received a shutdown signal."}})
+	})
+	check := ports.SCMCheckObservation{Name: "go", ProviderID: "777", URL: "https://github.com/octocat/hello/actions/runs/5/job/9001"}
+	ev, err := newProviderForTest(t, f).FetchCheckEvidence(ctx(), stackRepo, check)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ev.Annotations) != 1 || ev.Annotations[0] != "The runner has received a shutdown signal." {
+		t.Fatalf("annotations = %q", ev.Annotations)
+	}
+	if f.callsTo(http.MethodGet, "/repos/octocat/hello/check-runs/9001/annotations") != 0 {
+		t.Fatal("annotations requested with the job id")
 	}
 }

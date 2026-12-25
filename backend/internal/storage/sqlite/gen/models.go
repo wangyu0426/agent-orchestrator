@@ -249,6 +249,22 @@ type BootRecoveryScope struct {
 	UpdatedAt time.Time
 }
 
+type CIInfraIncident struct {
+	PRURL         string
+	HeadSha       string
+	CheckName     string
+	State         string
+	Class         string
+	Reason        string
+	JobID         string
+	RerunJobID    string
+	Attempts      int64
+	LastAttemptAt sql.NullTime
+	NextRetryAt   sql.NullTime
+	RunURL        string
+	UpdatedAt     time.Time
+}
+
 type ChangeLog struct {
 	Seq       int64
 	ProjectID *domain.ProjectID

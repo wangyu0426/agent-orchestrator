@@ -73,6 +73,22 @@ type PullRequestFailingCheck struct {
 	Status     PRCheckStatus `json:"status"`
 	Conclusion string        `json:"conclusion"`
 	URL        string        `json:"url,omitempty"`
+	// Triage is set when AO judged the failure to be CI infrastructure rather
+	// than code, so the worker was not woken for it.
+	Triage *PullRequestCheckTriage `json:"triage,omitempty"`
+}
+
+// PullRequestCheckTriage explains a CI-infrastructure verdict on one failing
+// check. State is "retrying" (AO reran the job, bounded), "blocked" (a human is
+// needed: retry unavailable, denied, exhausted, or evidence insufficient) or
+// "superseded" (a newer run replaced it). The block clears when fresh CI
+// evidence for the head arrives.
+type PullRequestCheckTriage struct {
+	State    string `json:"state"`
+	Reason   string `json:"reason"`
+	Attempts int    `json:"attempts"`
+	// RunURL links the affected CI run/job.
+	RunURL string `json:"runUrl,omitempty"`
 }
 
 // PullRequestCheckEntry is one CI check on the PR's head commit.
