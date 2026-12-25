@@ -1184,7 +1184,15 @@ func (p *Provider) FetchCheckEvidence(ctx context.Context, repo ports.SCMRepo, c
 	// Annotations carry the runner's own reason (shutdown signal, lost
 	// communication, concurrency cancellation). A failed read is not fatal:
 	// steps alone can still classify.
-	if ann, err := p.client.doREST(ctx, http.MethodGet, repoPath(repo.Owner, repo.Name, "check-runs", id, "annotations"), nil, nil); err == nil {
+	// The annotations route takes the check-run id (ProviderID), which can differ
+	// from the Actions job id used above.
+	annotations := func() (RESTResponse, error) {
+		if _, err := strconv.ParseInt(check.ProviderID, 10, 64); err != nil {
+			return RESTResponse{}, err
+		}
+		return p.client.doREST(ctx, http.MethodGet, repoPath(repo.Owner, repo.Name, "check-runs", check.ProviderID, "annotations"), nil, nil)
+	}
+	if ann, err := annotations(); err == nil {
 		var list []struct {
 			Message string `json:"message"`
 			Title   string `json:"title"`
