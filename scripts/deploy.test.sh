@@ -50,7 +50,9 @@ assert_not_contains() {
 # fake binaries (systemctl, go, gh, curl), and installed gateway 1.3.0.
 make_sandbox() {
   local sb
-  sb="$(mktemp -d "${TMPDIR:-/tmp}/ao-deploy-test-XXXXXX")"
+  # Under /tmp, not TMPDIR: deploy.sh refuses a build base with writable
+  # ancestors, which an inherited TMPDIR may have.
+  sb="$(mktemp -d /tmp/ao-deploy-test-XXXXXX)"
   mkdir -p "${sb}/bin" "${sb}/home/orchestrator-eval/bin" "${sb}/home/.local/lib/ao-operator-gateway/releases/1.3.0" \
     "${sb}/home/.ao/deploy" "${sb}/build-tmp" "${sb}/state" "${sb}/logs"
 
@@ -713,6 +715,22 @@ test_build_tmp_base_permissions() {
   out="$(umask 002 && AO_BUILD_TMP_BASE="${sb}/nested/base" run_deploy "${sb}" --check 2>&1)" || return 1
   assert_eq "$(stat -c %a "${sb}/nested")" "700" "created parent is private" || return 1
   assert_eq "$(stat -c %a "${sb}/nested/base")" "700" "created base is private" || return 1
+
+  # A writable, non-sticky ancestor would let another user swap the base, also
+  # when it is only reached through a symlink.
+  mkdir -p "${sb}/shared/base"
+  chmod 775 "${sb}/shared/base"
+  chmod 777 "${sb}/shared"
+  ln -s "${sb}/shared/base" "${sb}/link"
+  local unsafe
+  for unsafe in "${sb}/shared/base" "${sb}/link"; do
+    code=0
+    out="$(AO_BUILD_TMP_BASE="${unsafe}" run_deploy "${sb}" --check 2>&1)" || code=$?
+    assert_eq "${code}" "1" "writable ancestor refused: ${unsafe}" || return 1
+    assert_contains "${out}" "writable ancestor: ${sb}/shared" "names the unsafe ancestor" || return 1
+  done
+  assert_eq "$(stat -c %a "${sb}/shared/base")" "775" "refused base left alone" || return 1
+  assert_eq "$(ls -A "${sb}/shared/base")" "" "nothing created under refused base" || return 1
 
   # A shared directory is refused and left alone.
   local tmp_mode

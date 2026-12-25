@@ -309,6 +309,24 @@ acquire_lock() {
   fi
 }
 
+# Anyone who can write to an ancestor can rename the base and substitute their
+# own. Same rule as the daemon's codex directory check: each ancestor belongs to
+# this user or root, and is group/world-writable only if root-owned and sticky.
+require_safe_ancestors() {
+  local dir="$1" info owner mode
+  while [[ "${dir}" != "/" ]]; do
+    dir="$(dirname -- "${dir}")"
+    info="$(stat -c '%u %a' -- "${dir}")" || die "cannot inspect build temp ancestor: ${dir}"
+    read -r owner mode <<<"${info}"
+    if [[ "${owner}" != "${EUID}" && "${owner}" != "0" ]]; then
+      die "build temp base has an ancestor owned by another user: ${dir} (set AO_BUILD_TMP_BASE to a private path)"
+    fi
+    if (( 8#${mode} & 8#022 )) && ! { [[ "${owner}" == "0" ]] && (( 8#${mode} & 8#1000 )); }; then
+      die "build temp base has a writable ancestor: ${dir} (chmod go-w it, or set AO_BUILD_TMP_BASE to a private path)"
+    fi
+  done
+}
+
 setup_build_tmp() {
   [[ -n "${CFG_BUILD_TMP_BASE}" ]] || die "AO_BUILD_TMP_BASE must not be empty"
   case "${CFG_BUILD_TMP_BASE}" in
@@ -324,6 +342,13 @@ setup_build_tmp() {
     report_space_error "cannot create build temp base directory" "${CFG_BUILD_TMP_BASE}" "${err_out}"
     exit 1
   fi
+
+  # Work on the physical path from here on, so that retargeting a symlink
+  # cannot redirect later writes or cleanup.
+  if ! CFG_BUILD_TMP_BASE="$(cd -P -- "${CFG_BUILD_TMP_BASE}" && pwd -P)"; then
+    die "cannot resolve build temp base directory"
+  fi
+  require_safe_ancestors "${CFG_BUILD_TMP_BASE}"
 
   # A pre-existing base may be group-writable. Tighten it, but never a directory
   # that is someone else's or shared (sticky, e.g. /tmp when deploying as root).
