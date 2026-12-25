@@ -61,7 +61,12 @@ for goos in linux darwin windows; do
 done
 
 markers="$(grep_ok -nE '^//ao:lifecycle' -- '*.go')"
-bad="$(grep -vE '//ao:lifecycle dormant$' <<<"$markers" || true)"
+rc=0
+bad="$(grep -vE '//ao:lifecycle dormant$' <<<"$markers")" || rc=$?
+if ((rc > 1)); then
+	echo "lab isolation: grep failed (exit $rc) validating lifecycle markers; cannot verify" >&2
+	exit 2
+fi
 if [[ -n "$bad" ]]; then
 	echo "lab isolation: malformed lifecycle marker (want '//ao:lifecycle dormant'):" >&2
 	echo "$bad" >&2
