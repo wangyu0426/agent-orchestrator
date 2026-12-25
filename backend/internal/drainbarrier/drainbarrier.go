@@ -6,13 +6,18 @@
 // and destructive cleanup), and is cleared only against its own plan and the
 // owner request recorded with it.
 //
-// It ships unwired and inactive: until the bridge is explicitly activated at a
-// known-safe point no admission path consults a barrier. It never stops,
+// It ships inactive. The admission checkpoints are wired (see
+// daemon/drain_admission_wiring.go and the session manager), but nothing in
+// the daemon activates the bridge: there is no activation entry. Until the
+// bridge is explicitly activated at a known-safe point no admission path
+// consults a barrier. It never stops,
 // switches, signals or kills anything. Existing computation, observation,
 // receipts and cancellation continue under a barrier; only new creation, retry
 // and transfer are held. Unknown barrier state holds. Idle alone is not
 // quiescence: every admission source must acknowledge the barrier and every
 // in-scope item must be settled or in a documented adoptable state.
+//
+//ao:lifecycle dormant
 package drainbarrier
 
 import (

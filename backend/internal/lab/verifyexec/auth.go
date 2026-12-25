@@ -5,7 +5,7 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/aoagents/agent-orchestrator/backend/internal/switchexec"
+	"github.com/aoagents/agent-orchestrator/backend/internal/lab/switchexec"
 )
 
 // Action names the consequential operation an authorization covers.

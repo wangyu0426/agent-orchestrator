@@ -9,7 +9,7 @@ import (
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/adapters/chatdriver/persistenthost"
 	"github.com/aoagents/agent-orchestrator/backend/internal/bootepoch"
-	"github.com/aoagents/agent-orchestrator/backend/internal/chatadopt"
+	"github.com/aoagents/agent-orchestrator/backend/internal/lab/chatadopt"
 )
 
 type store struct {

@@ -2,7 +2,7 @@
 
 [Decision brief](README.md) · [Design, ADR V2-4](design.md#adr-v2-4--record-intent-before-acting-and-reconcile-uncertainty) · [Delivery graph](delivery.md)
 
-**Status: defined and tested, not in use.** `backend/internal/compatwire` implements this contract, and no running component imports it. Nothing sends these frames. The Chat host's JSON-line control protocol and the PTY host's framed protocol are unchanged and remain the only protocols in use. There is no listener, method routing, storage or public API here.
+**Status: defined and tested, not in use.** `backend/internal/lab/compatwire` implements this contract, and no running component imports it. Nothing sends these frames. The Chat host's JSON-line control protocol and the PTY host's framed protocol are unchanged and remain the only protocols in use. There is no listener, method routing, storage or public API here.
 
 This is a private protocol between AO processes on one machine. The transport must authenticate the peer before the first frame. The protocol then checks that the peer is who the transport said it was. It does not authenticate anyone itself.
 
@@ -101,7 +101,7 @@ Every outcome except `accepted` and `applied` carries a `code`. A code this buil
 
 ## Conformance vectors
 
-`backend/internal/compatwire/testdata/conformance/` holds JSON vectors for canonical JSON, frames, negotiation, requests and replies. Each vector has a name, inputs, and either the expected result or the error code. The request and reply vectors run in the session negotiated by the first negotiation vector.
+`backend/internal/lab/compatwire/testdata/conformance/` holds JSON vectors for canonical JSON, frames, negotiation, requests and replies. Each vector has a name, inputs, and either the expected result or the error code. The request and reply vectors run in the session negotiated by the first negotiation vector.
 
 The generations `N-1`, `N` and `N+1` in the vectors are synthetic. They test the negotiation rules. They do not certify any AO release pair, host or provider.
 

@@ -10,7 +10,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/aoagents/agent-orchestrator/backend/internal/observe/scmjobs"
+	"github.com/aoagents/agent-orchestrator/backend/internal/lab/observe/scmjobs"
 )
 
 // ErrSourceInUse is returned by Listen when a live poller already answers on

@@ -6,7 +6,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/aoagents/agent-orchestrator/backend/internal/observe/scmjobs"
+	"github.com/aoagents/agent-orchestrator/backend/internal/lab/observe/scmjobs"
 )
 
 // The baseline is the embedded executor on the same fake reader; the

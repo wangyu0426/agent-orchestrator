@@ -7,6 +7,8 @@
 // The pending reaction ships disabled and unwired: no observer or lifecycle
 // path appends to or consumes it yet, and pending scans stay off until
 // historical facts are reconciled against durable signatures.
+//
+//ao:lifecycle dormant
 package reactpending
 
 import (
