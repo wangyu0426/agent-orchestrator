@@ -55,25 +55,21 @@ func terminalLaunch(id domain.SessionID, launchID string) domain.SessionRecord {
 }
 
 // failedChatLaunch names a Chat launch for its own cleanup. before is the
-// session as the launch found it, and started the generation its controller
-// reported, or "" if the start failed earlier. Call it as soon as the launch
-// fails: stopping and removing things takes time, and any generation that shows
-// up during it belongs to a newer controller.
-func (m *Manager) failedChatLaunch(ctx context.Context, before domain.SessionRecord, started string) domain.SessionRecord {
+// session as the launch found it, and generation the one chosen for this launch
+// before it started. The row never supplies a generation as the launch's own:
+// a different one there may already belong to a newer controller. Call it once
+// the start has returned, so the launch can no longer claim the row.
+func (m *Manager) failedChatLaunch(ctx context.Context, before domain.SessionRecord, generation string) domain.SessionRecord {
 	readCtx, cancel := spawnRollbackContext(ctx)
 	defer cancel()
 	current, err := m.getRecord(readCtx, before.ID)
 	if err != nil {
 		m.logger.Warn("spawn rollback: read failed chat launch", "sessionID", before.ID, "error", err)
+	} else if current.Metadata.ControllerGeneration == before.Metadata.ControllerGeneration {
+		// The launch never claimed the row, which is still as it found it.
+		return before
 	}
 	failed := before
-	switch {
-	case started != "" && (err != nil || current.Metadata.ControllerGeneration != before.Metadata.ControllerGeneration):
-		failed.Metadata.ControllerGeneration = started
-	case started == "" && err == nil:
-		// A start can claim its generation and fail before reporting it.
-		failed.Metadata.ControllerGeneration = current.Metadata.ControllerGeneration
-	}
-	// Otherwise the launch never got the row, which keeps its old generation.
+	failed.Metadata.ControllerGeneration = generation
 	return failed
 }
