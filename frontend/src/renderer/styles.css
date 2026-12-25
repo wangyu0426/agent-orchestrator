@@ -5687,25 +5687,6 @@ html[data-shell-linux] body > .files-popout-overlay {
 	}
 }
 
-/* Keep the URL field useful in the narrow inspector. The selected profile name
-   remains available through the button tooltip, accessible label, and native
-   menu; only its inline label collapses at constrained toolbar widths. */
-@container browser-toolbar (max-width: 34rem) {
-	.browser-profile-button {
-		width: var(--size-control-md);
-		max-width: var(--size-control-md);
-		flex-shrink: 0;
-		justify-content: center;
-		gap: 0;
-		padding-inline: 0;
-	}
-
-	.browser-profile-button__label,
-	.browser-profile-button__chevron {
-		display: none;
-	}
-}
-
 .browser-panel {
 	container-name: browser-panel;
 	container-type: inline-size;
