@@ -588,11 +588,17 @@ func (s *Store) CreateAndActivateConversationBranch(
 
 // CommitProviderSwitch atomically publishes the fresh provider branch and the
 // target harness/controller metadata. Provider startup happens before this
-// method; until it commits, the old branch remains the durable owner.
+// method; until it commits, the old branch remains the durable owner. rec must
+// be the session as last read: a write since then returns
+// ports.ErrSessionRevisionConflict and changes nothing.
 func (s *Store) CommitProviderSwitch(ctx context.Context, rec domain.SessionRecord, branch domain.ConversationBranch, generation string, settings domain.ConversationSettings, activity domain.ConversationActivity) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 	return s.inTx(ctx, "commit provider switch", func(q *gen.Queries) error {
+		publish, err := claimSessionRow(ctx, q, rec, false)
+		if err != nil {
+			return err
+		}
 		if err := insertAndActivateConversationBranchTx(ctx, q, branch, rec.UpdatedAt); err != nil {
 			return err
 		}
@@ -604,7 +610,7 @@ func (s *Store) CommitProviderSwitch(ctx context.Context, rec domain.SessionReco
 		} else if sessionRows != 1 {
 			return fmt.Errorf("move session controller: live chat session %s not found", rec.ID)
 		}
-		if err := overwriteSessionRow(ctx, q, rec); err != nil {
+		if err := publish(); err != nil {
 			return fmt.Errorf("update switched session: %w", err)
 		}
 		if err := q.UpdateConversationTurnSettings(ctx, gen.UpdateConversationTurnSettingsParams{
@@ -688,7 +694,8 @@ func insertAndActivateConversationBranchTx(ctx context.Context, q *gen.Queries, 
 // lifecycle-owned session record in one transaction. It is intentionally
 // separate from CreateAndActivateConversationBranch: ordinary ControllerReady
 // must not commit MarkSpawned first and leave the previous provider branch
-// active if the boundary write fails.
+// active if the boundary write fails. Like CommitProviderSwitch it takes the
+// session as last read, and it may bring back a terminated one.
 func (s *Store) CommitChatSpawn(
 	ctx context.Context,
 	rec domain.SessionRecord,
@@ -732,6 +739,10 @@ func (s *Store) commitChatSpawn(
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 	return s.inTx(ctx, "commit Chat spawn", func(q *gen.Queries) error {
+		publish, err := claimSessionRow(ctx, q, rec, true)
+		if err != nil {
+			return err
+		}
 		owner, err := q.GetSession(ctx, rec.ID)
 		if err != nil {
 			return fmt.Errorf("select Chat session %s: %w", rec.ID, err)
@@ -824,7 +835,7 @@ func (s *Store) commitChatSpawn(
 				return fmt.Errorf("project native provider history: %w", err)
 			}
 		}
-		if err := overwriteSessionRow(ctx, q, rec); err != nil {
+		if err := publish(); err != nil {
 			return fmt.Errorf("commit Chat session owner: %w", err)
 		}
 		return nil

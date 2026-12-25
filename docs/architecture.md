@@ -820,7 +820,8 @@ flowchart LR
 
 ### Lifecycle manager responsibilities
 
-The `lifecycle.Manager` is the **canonical write path** for all session lifecycle facts:
+The `lifecycle.Manager` reduces observations to session lifecycle facts. It is not the only
+writer of the `sessions` row; see [Who writes session facts](#who-writes-session-facts).
 
 ```mermaid
 flowchart TD
@@ -858,6 +859,45 @@ flowchart TD
     Nudge -->|route| Agent[Agent Adapter]
 
 ```
+
+### Who writes session facts
+
+Several components write the `sessions` row, and no lock covers them all: the lifecycle
+manager's mutex orders only its own writes.
+
+| Facts | Writer |
+|---|---|
+| Activity, first signal, native identity, conversation checkpoint | `lifecycle.Manager`, from agent signals and runtime observations |
+| Runtime or Chat controller that owns the session | `lifecycle.Manager` (`MarkSpawned`, `MarkChatSpawned`); the Chat service when it switches providers |
+| Harness, model, and launch choices of a terminal provider switch | `session_manager` |
+| `is_terminated` | `lifecycle.Manager`; `session_manager` when a spawn fails |
+| Workspace and branch, provisioning, automation launch | `session_manager` |
+| Title, pin, preview, merge and injection settings | The session service, one column at a time |
+
+A session's `revision` column goes up with every update of its row. Three rules keep one
+writer from undoing another's fact:
+
+1. **Prefer a narrow write.** An `UPDATE` of only the columns you own cannot lose another
+   writer's fact.
+2. **A whole-row write lands only on the revision it was read at.** `Store.UpdateSession`
+   returns `ports.ErrSessionRevisionConflict` when the row has moved on, and
+   `ports.ErrSessionNotFound` when there is no row. A transaction that writes the row more
+   than once checks the revision before its first write. There is no unconditional
+   whole-row write, and a store test fails if one is added.
+3. **An ordinary write never revives a session.** `UpdateSession` refuses to write a
+   terminated session as live (`ports.ErrSessionTerminated`). Only an explicit spawn,
+   restore, or relaunch may, through `Store.LaunchSession` or `Store.CommitChatSpawn`.
+
+What a writer does about a conflict depends on what it writes:
+
+| Write | On a conflict |
+|---|---|
+| One or two facts | Read again, check that the change still applies, and retry with `sessionwrite.Retry` |
+| Ownership transfer: provider switch, spawn commit | Read again and check that the transfer still owns the session. If not, stop and roll back |
+| Termination or failure cleanup | Retry, writing only its own facts, and never over a newer launch |
+
+`sessionwrite.Retry` gives up after a few attempts, logs it, and returns an error that still
+matches `ErrSessionRevisionConflict`. Callers must not discard it.
 
 ### Session state machine
 

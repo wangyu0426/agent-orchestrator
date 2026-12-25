@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite"
 	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite/sqlitetest"
 	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite/store"
@@ -1307,5 +1308,52 @@ func TestRepairIncompleteProjectEditDoesNotTransferProviderOwnerToReboundSession
 	if err != nil || gotConversation.ActiveBranchID != conversation.ActiveBranchID {
 		t.Fatalf("active branch after repair = %q, want source %q, err=%v",
 			gotConversation.ActiveBranchID, conversation.ActiveBranchID, err)
+	}
+}
+
+// A transfer writes the session several times in its own transaction, so the
+// record is checked before the first of them. One read before another write
+// changes nothing at all, not even the branch.
+func TestOwnershipTransferFromAnOlderReadChangesNothing(t *testing.T) {
+	ctx := context.Background()
+	for name, commit := range map[string]func(*sqlite.Store, domain.SessionRecord, domain.ConversationBranch) error{
+		"chat spawn": func(s *sqlite.Store, rec domain.SessionRecord, branch domain.ConversationBranch) error {
+			return s.CommitChatSpawn(ctx, rec, branch)
+		},
+		"provider switch": func(s *sqlite.Store, rec domain.SessionRecord, branch domain.ConversationBranch) error {
+			return s.CommitProviderSwitch(ctx, rec, branch, rec.Metadata.ControllerGeneration, domain.ConversationSettings{}, domain.ConversationActivity{
+				ID: "switch-marker", Kind: domain.ActivityKindSystem, Status: domain.ActivityStatusCompleted, Summary: "Switched provider",
+			})
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, session, conversation := seededChatConversation(t)
+			signalActivity(t, s, session.ID, "from the signal")
+			at := testNow.Add(time.Minute)
+			boundary := domain.ConversationBranch{ID: "new-owner", ConversationID: conversation.ID, SessionID: session.ID,
+				ProviderConversationID: "thread-new", ParentBranchID: conversation.ActiveBranchID,
+				ForkAfterSequence: conversation.LatestSequence, ProviderScopeID: "new-owner", CreatedAt: at}
+			transfer := func(rec domain.SessionRecord) error {
+				rec.Metadata.ProviderConversationID, rec.Metadata.ControllerGeneration, rec.UpdatedAt = "thread-new", "generation-new", at
+				return commit(s, rec, boundary)
+			}
+			if err := transfer(session); !errors.Is(err, ports.ErrSessionRevisionConflict) {
+				t.Fatalf("transfer from an older read = %v, want a conflict", err)
+			}
+			current, _, err := s.GetSession(ctx, session.ID)
+			if err != nil || current.Metadata.LatestUserPrompt != "from the signal" || current.Metadata.ProviderConversationID == "thread-new" {
+				t.Fatalf("refused transfer changed the session: %+v err=%v", current.Metadata, err)
+			}
+			if _, err := s.ConversationBranch(ctx, conversation.ID, boundary.ID); !errors.Is(err, domain.ErrNoConversationBranch) {
+				t.Fatalf("refused transfer left its branch: %v", err)
+			}
+			if err := transfer(current); err != nil {
+				t.Fatalf("transfer from a current read: %v", err)
+			}
+			got, _, err := s.GetSession(ctx, session.ID)
+			if err != nil || got.Metadata.LatestUserPrompt != "from the signal" || got.Metadata.ProviderConversationID != "thread-new" {
+				t.Fatalf("transfer: %+v err=%v", got.Metadata, err)
+			}
+		})
 	}
 }

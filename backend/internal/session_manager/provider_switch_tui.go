@@ -10,6 +10,7 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 	"github.com/aoagents/agent-orchestrator/backend/internal/providerkeys"
+	"github.com/aoagents/agent-orchestrator/backend/internal/sessionwrite"
 )
 
 // SwitchTUIProvider replaces one terminal provider with another in the same AO
@@ -93,25 +94,42 @@ func (m *Manager) SwitchTUIProvider(ctx context.Context, id domain.SessionID, re
 	// write failing half way would leave the session with no provider at all.
 	ctx, cancelSwitch := context.WithTimeout(context.WithoutCancel(ctx), tuiSwitchAfterStopLimit)
 	defer cancelSwitch()
-	// The rows written from here are whole. A rename, pin or preview change made
-	// while the source stopped is the user's, so it is kept.
-	keepUserEdits := func(ctx context.Context, rec *domain.SessionRecord) {
-		if current, found, err := m.store.GetSession(ctx, id); err == nil && found {
-			rec.DisplayName, rec.IsPinned, rec.PinnedAt = current.DisplayName, current.IsPinned, current.PinnedAt
-			rec.Metadata.PreviewURL, rec.Metadata.PreviewRevision = current.Metadata.PreviewURL, current.Metadata.PreviewRevision
-		}
+	launchStore, _ := m.store.(launchOptionsStore)
+	// writeOwner moves the session's provider with its launch choices in one
+	// write: a stop between two would leave one provider owning the session with
+	// the other's choices or handoff. Each attempt starts from the row as it is
+	// now, so what the user or the source wrote meanwhile stays, and move refuses
+	// a session this switch no longer owns.
+	writeOwner := func(ctx context.Context, operation string, options domain.AgentLaunchOptions, move func(*domain.SessionRecord) error) (written domain.SessionRecord, err error) {
+		err = sessionwrite.Retry(ctx, id, operation, func() error {
+			current, err := m.getRecord(ctx, id)
+			if err != nil {
+				return err
+			}
+			if current.IsTerminated || domain.NormalizeSessionMode(current.Mode) != domain.SessionModeTUI {
+				return errSwitchOwnerLost
+			}
+			if err := move(&current); err != nil {
+				return err
+			}
+			current.UpdatedAt = m.clock()
+			written = current
+			if launchStore != nil {
+				return launchStore.UpdateSessionWithLaunchOptions(ctx, current, options)
+			}
+			return m.store.UpdateSession(ctx, current)
+		})
+		return written, err
 	}
-	keepUserEdits(ctx, &rec)
-
+	// The source may have recorded more of its last turn while it stopped.
 	source := rec
-	source.Metadata.RuntimeHandleID, source.Metadata.RuntimeLaunchID, source.Metadata.AgentSessionIDLaunchID = "", "", ""
-	source.Activity = domain.Activity{State: domain.ActivityIdle, LastActivityAt: m.clock()}
-	source.UpdatedAt = m.clock()
+	if current, err := m.getRecord(ctx, id); err == nil && ownsLaunch(current, rec) {
+		source = current
+	}
 
 	// Any failure from here brings the source back on its old native thread, so
 	// the user is never left with a blank terminal. The target's launch choices
 	// are saved before it starts, and the source's put back if it is restored.
-	launchStore, _ := m.store.(launchOptionsStore)
 	sourceLaunch := m.sessionLaunchOptions(ctx, id)
 	// The picker shows Codex's fast mode off unless it was turned on, so that is how it starts.
 	targetLaunch := domain.AgentLaunchOptions{
@@ -122,25 +140,35 @@ func (m *Manager) SwitchTUIProvider(ctx context.Context, id domain.SessionID, re
 		// A target that used up the switch's time still leaves the restore its own.
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*interfaceTransitionStepLimit)
 		defer cancel()
-		// So does one made while the target was starting.
-		source := source
-		keepUserEdits(ctx, &source)
-		// Ownership and the source's launch choices go back in one write, as they
-		// moved: a stop between two writes would leave the target owning the
-		// session with neither its handoff nor the source's native identity.
-		var restoreErr error
-		if launchStore != nil {
-			restoreErr = launchStore.UpdateSessionWithLaunchOptions(ctx, source, sourceLaunch)
-		} else {
-			restoreErr = m.store.OverwriteSession(ctx, source)
-		}
+		restored, restoreErr := writeOwner(ctx, "restore source provider", sourceLaunch, func(current *domain.SessionRecord) error {
+			// Every launch under the target's name is this switch's own. Under the
+			// source's name only the stopped launch is: the target was never
+			// published.
+			if current.Harness != target && !ownsLaunch(*current, rec) {
+				return errSwitchOwnerLost
+			}
+			putBackProvider(current, source)
+			releaseTerminalLaunch(current, domain.ActivityIdle, m.clock())
+			return nil
+		})
 		if restoreErr == nil {
-			_, restoreErr = m.relaunchSessionWithPolicy(ctx, "restore source provider", source, project, ws, nil, false, false, domain.SessionInterfaceTransitionHistoryStrict)
+			_, restoreErr = m.relaunchSessionWithPolicy(ctx, "restore source provider", restored, project, ws, nil, false, false, domain.SessionInterfaceTransitionHistoryStrict)
 		}
 		if restoreErr != nil {
-			// No agent runs now, so the session must not read as idle.
-			source.Activity = domain.Activity{State: domain.ActivityExited, LastActivityAt: m.clock()}
-			_ = m.store.OverwriteSession(ctx, source)
+			if !errors.Is(restoreErr, errSwitchOwnerLost) {
+				// No agent runs now, so the session must not read as idle. The
+				// restore may have used up its own time; this write still has to land.
+				exitCtx, cancel := spawnRollbackContext(ctx)
+				defer cancel()
+				restoreErr = errors.Join(restoreErr, m.mutateSession(exitCtx, id, "record failed provider switch", func(rec *domain.SessionRecord) bool {
+					if rec.IsTerminated {
+						return false
+					}
+					releaseTerminalLaunch(rec, domain.ActivityExited, m.clock())
+					rec.UpdatedAt = m.clock()
+					return true
+				}))
+			}
 			return &domain.ProviderSwitchError{
 				Kind:   domain.ProviderSwitchRefusalRecoveryRequired,
 				Detail: fmt.Sprintf("%s and source restoration also failed: %v; %v", what, cause, restoreErr),
@@ -150,23 +178,24 @@ func (m *Manager) SwitchTUIProvider(ctx context.Context, id domain.SessionID, re
 		return &domain.ProviderSwitchError{Kind: domain.ProviderSwitchRefusalUnavailable, Detail: what + ": " + cause.Error(), Cause: cause}
 	}
 
-	targetRecord := source
-	targetRecord.Harness = target
-	md := &targetRecord.Metadata
-	md.AgentSessionID, md.NativeTranscriptPath, md.NativeIdentityObservedAt = "", "", time.Time{}
-	md.Model, md.Effort, md.LatestUserPrompt, md.LatestAssistantUpdate = request.Model, request.Effort, "", ""
-	md.ConversationCheckpointState, md.ConversationCheckpointGeneration = domain.ConversationCheckpointEmpty, ""
-	md.ConversationCheckpointNativeID, md.ConversationCheckpointTurnID, md.ConversationCheckpointUnsettled = "", "", false
-	targetRecord.UpdatedAt = m.clock()
 	// The note stays saved with the target's choices until it has started, so a
 	// relaunch before then (the daemon stopped) hands over again instead of
 	// replaying the task. Both move with ownership in one write.
 	targetLaunch.HandoffNote = request.HandoffNote
-	publish := func() error { return m.store.OverwriteSession(ctx, targetRecord) }
-	if launchStore != nil {
-		publish = func() error { return launchStore.UpdateSessionWithLaunchOptions(ctx, targetRecord, targetLaunch) }
-	}
-	if err := publish(); err != nil {
+	targetRecord, err := writeOwner(ctx, "publish target provider", targetLaunch, func(current *domain.SessionRecord) error {
+		if !ownsLaunch(*current, rec) {
+			return errSwitchOwnerLost
+		}
+		current.Harness = target
+		releaseTerminalLaunch(current, domain.ActivityIdle, m.clock())
+		md := &current.Metadata
+		md.AgentSessionID, md.NativeTranscriptPath, md.NativeIdentityObservedAt = "", "", time.Time{}
+		md.Model, md.Effort, md.LatestUserPrompt, md.LatestAssistantUpdate = request.Model, request.Effort, "", ""
+		md.ConversationCheckpointState, md.ConversationCheckpointGeneration = domain.ConversationCheckpointEmpty, ""
+		md.ConversationCheckpointNativeID, md.ConversationCheckpointTurnID, md.ConversationCheckpointUnsettled = "", "", false
+		return nil
+	})
+	if err != nil {
 		return restoreSource(err, "could not publish target provider ownership")
 	}
 
@@ -189,6 +218,40 @@ func (m *Manager) SwitchTUIProvider(ctx context.Context, id domain.SessionID, re
 	m.adoptTUISwitchSettings(ctx, id, request)
 	m.clearHandoffNote(ctx, id)
 	return nil
+}
+
+// errSwitchOwnerLost means the session ended or another launch took it over
+// while a terminal switch was under way. The switch then writes nothing more.
+var errSwitchOwnerLost = errors.New("the session ended or was started again during the switch")
+
+// ownsLaunch reports whether current still names the provider and launch that
+// before did, or that provider with no launch at all.
+func ownsLaunch(current, before domain.SessionRecord) bool {
+	launch := current.Metadata.RuntimeLaunchID
+	return !current.IsTerminated && current.Harness == before.Harness &&
+		(launch == "" || launch == before.Metadata.RuntimeLaunchID)
+}
+
+// releaseTerminalLaunch leaves the session with no terminal launch.
+func releaseTerminalLaunch(rec *domain.SessionRecord, state domain.ActivityState, at time.Time) {
+	rec.Metadata.RuntimeHandleID, rec.Metadata.RuntimeLaunchID, rec.Metadata.AgentSessionIDLaunchID = "", "", ""
+	rec.Activity = domain.Activity{State: state, LastActivityAt: at}
+}
+
+// putBackProvider gives rec the provider facts of before the switch: which
+// agent owns it, its native thread, and what that thread last said. Everything
+// else on rec stays, including edits the user made during the switch.
+func putBackProvider(rec *domain.SessionRecord, before domain.SessionRecord) {
+	rec.Harness, rec.FirstSignalAt = before.Harness, before.FirstSignalAt
+	md, was := &rec.Metadata, before.Metadata
+	md.AgentSessionID, md.NativeTranscriptPath, md.NativeIdentityObservedAt = was.AgentSessionID, was.NativeTranscriptPath, was.NativeIdentityObservedAt
+	md.ProviderConversationID, md.ControllerGeneration = was.ProviderConversationID, was.ControllerGeneration
+	md.Model, md.Effort, md.Prompt = was.Model, was.Effort, was.Prompt
+	md.LatestUserPrompt, md.LatestUserPromptAt = was.LatestUserPrompt, was.LatestUserPromptAt
+	md.LatestAssistantUpdate, md.LatestAssistantUpdateAt = was.LatestAssistantUpdate, was.LatestAssistantUpdateAt
+	md.ConversationCheckpointState, md.ConversationCheckpointGeneration = was.ConversationCheckpointState, was.ConversationCheckpointGeneration
+	md.ConversationCheckpointNativeID, md.ConversationCheckpointTurnID = was.ConversationCheckpointNativeID, was.ConversationCheckpointTurnID
+	md.ConversationCheckpointUnsettled, md.NativeCheckpointEvidence = was.ConversationCheckpointUnsettled, was.NativeCheckpointEvidence
 }
 
 // clearHandoffNote drops a switch target's saved note once the target has a

@@ -503,9 +503,7 @@ func updateSessionRow(ctx context.Context, q *gen.Queries, rec domain.SessionRec
 	return nil
 }
 
-// checkSessionRevision reports whether the session still is at expected. A
-// transaction that writes the session more than once calls it first, before
-// its own writes advance the revision.
+// checkSessionRevision reports whether the session still is at expected.
 func checkSessionRevision(ctx context.Context, q *gen.Queries, id domain.SessionID, expected int64) error {
 	state, err := q.GetSessionWriteState(ctx, id)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -520,23 +518,22 @@ func checkSessionRevision(ctx context.Context, q *gen.Queries, id domain.Session
 	return nil
 }
 
-// OverwriteSession writes rec over whatever the row holds now. Only the
-// ownership transfers still being moved to UpdateSession may call it (#343).
-func (s *Store) OverwriteSession(ctx context.Context, rec domain.SessionRecord) error {
-	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
-	return s.inTx(ctx, "overwrite session", func(q *gen.Queries) error { return overwriteSessionRow(ctx, q, rec) })
-}
-
-func overwriteSessionRow(ctx context.Context, q *gen.Queries, rec domain.SessionRecord) error {
-	state, err := q.GetSessionWriteState(ctx, rec.ID)
-	if errors.Is(err, sql.ErrNoRows) {
-		return fmt.Errorf("%w: %s", ports.ErrSessionNotFound, rec.ID)
+// claimSessionRow admits rec to a transaction that writes the session more
+// than once. Call it before the first of those writes: it checks rec.Revision
+// there, because each write advances the revision and a check at the last one
+// would always fail. The returned publish then writes rec over the
+// transaction's own changes; no other writer can come between the two.
+func claimSessionRow(ctx context.Context, q *gen.Queries, rec domain.SessionRecord, allowTerminated bool) (publish func() error, err error) {
+	if err := checkSessionRevision(ctx, q, rec.ID, rec.Revision); err != nil {
+		return nil, err
 	}
-	if err != nil {
-		return err
-	}
-	return updateSessionRow(ctx, q, rec, state.Revision, true)
+	return func() error {
+		state, err := q.GetSessionWriteState(ctx, rec.ID)
+		if err != nil {
+			return fmt.Errorf("read revision of session %s: %w", rec.ID, err)
+		}
+		return updateSessionRow(ctx, q, rec, state.Revision, allowTerminated)
+	}, nil
 }
 
 // MarkAutomationLaunchCompleted records that an automation's agent started,

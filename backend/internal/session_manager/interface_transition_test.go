@@ -48,6 +48,10 @@ type transitionLifecycleStore struct {
 	*transitionStore
 }
 
+func (s *transitionLifecycleStore) LaunchSession(ctx context.Context, rec domain.SessionRecord) error {
+	return s.UpdateSession(ctx, rec)
+}
+
 func (s *transitionLifecycleStore) GetPR(context.Context, string) (domain.PullRequest, bool, error) {
 	return domain.PullRequest{}, false, nil
 }

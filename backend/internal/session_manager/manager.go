@@ -378,7 +378,6 @@ type Store interface {
 	// UpdateSession writes rec only on the revision it was read at, so its
 	// caller must handle ports.ErrSessionRevisionConflict; see mutateSession.
 	UpdateSession(ctx context.Context, rec domain.SessionRecord) error
-	OverwriteSession(ctx context.Context, rec domain.SessionRecord) error
 	MarkAutomationLaunchCompleted(ctx context.Context, id domain.SessionID, now time.Time) (bool, error)
 	AdoptSessionImport(ctx context.Context, id domain.SessionID) error
 	UpdateSessionModel(ctx context.Context, id domain.SessionID, model string) (bool, error)
