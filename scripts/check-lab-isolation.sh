@@ -19,7 +19,18 @@ lab='github.com/aoagents/agent-orchestrator/backend/internal/lab'
 status=0
 hint='internal/lab is frozen Execution OS V2 code (docs/execution-os-v2/README.md). Production code must not depend on it. Wiring a lab package means moving it out of internal/lab in a separate, owner-approved change.'
 
-if matches="$(git grep -lE "\"$lab/" -- '*.go' ':!*_test.go' ':!internal/lab/' || true)" && [[ -n "$matches" ]]; then
+# grep_ok runs git grep, accepting only exit 0 (match) and 1 (no match).
+grep_ok() {
+	local rc=0
+	git grep "$@" || rc=$?
+	if ((rc > 1)); then
+		echo "lab isolation: git grep failed (exit $rc); cannot verify" >&2
+		exit 2
+	fi
+}
+
+matches="$(grep_ok -lE "\"$lab/" -- '*.go' ':!*_test.go' ':!internal/lab/')"
+if [[ -n "$matches" ]]; then
 	echo "lab isolation: non-test files import internal/lab:" >&2
 	echo "$matches" >&2
 	echo "$hint" >&2
@@ -43,7 +54,9 @@ for goos in linux darwin windows; do
 	done
 done
 
-if bad="$(git grep -nE '^//ao:lifecycle' -- '*.go' | grep -vE '//ao:lifecycle dormant$' || true)" && [[ -n "$bad" ]]; then
+markers="$(grep_ok -nE '^//ao:lifecycle' -- '*.go')"
+bad="$(grep -vE '//ao:lifecycle dormant$' <<<"$markers" || true)"
+if [[ -n "$bad" ]]; then
 	echo "lab isolation: malformed lifecycle marker (want '//ao:lifecycle dormant'):" >&2
 	echo "$bad" >&2
 	status=1
