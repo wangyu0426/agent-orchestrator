@@ -2,6 +2,7 @@ package controllers_test
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -126,34 +127,47 @@ func (f *dependencyGraphPlannerFake) RemoveRoot(_ context.Context, project domai
 	}, nil
 }
 
-func TestProjectsRemoveRootEndpoint(t *testing.T) {
-	planner := &dependencyGraphPlannerFake{}
+const ownerTestToken = "test-operator-token-not-a-real-secret"
+
+// ownerGraphRouter serves the owner routes and sends the operator token with
+// every request.
+func ownerGraphRouter(svc controllers.DependencyGraphOwnerService) http.Handler {
 	router := chi.NewRouter()
-	(&controllers.ProjectsController{DependencyGraphPlans: planner}).Register(router)
+	(&controllers.OwnerDependencyGraphController{Svc: svc, Entry: controllers.OwnerEntry{
+		Credential: func() ([32]byte, error) { return sha256.Sum256([]byte(ownerTestToken)), nil },
+	}}).Register(router)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.Header.Set("Authorization", "Bearer "+ownerTestToken)
+		router.ServeHTTP(w, r)
+	})
+}
+
+func TestOwnerRemoveRootEndpoint(t *testing.T) {
+	planner := &dependencyGraphPlannerFake{}
+	router := ownerGraphRouter(planner)
 
 	ok := httptest.NewRecorder()
-	router.ServeHTTP(ok, httptest.NewRequest(http.MethodDelete, "/projects/demo/dependency-graph/roots/177", nil))
+	router.ServeHTTP(ok, httptest.NewRequest(http.MethodDelete, "/owner/projects/demo/dependency-graph/roots/177", nil))
 	if ok.Code != http.StatusOK || planner.project != "demo" || planner.registerRoot != 177 {
 		t.Fatalf("remove status=%d project=%q root=%d body=%s", ok.Code, planner.project, planner.registerRoot, ok.Body.String())
 	}
 	for _, root := range []string{"0", "-1", "01", "abc"} {
 		rec := httptest.NewRecorder()
-		router.ServeHTTP(rec, httptest.NewRequest(http.MethodDelete, "/projects/demo/dependency-graph/roots/"+root, nil))
+		router.ServeHTTP(rec, httptest.NewRequest(http.MethodDelete, "/owner/projects/demo/dependency-graph/roots/"+root, nil))
 		if rec.Code != http.StatusBadRequest {
 			t.Fatalf("root=%s status=%d, want 400", root, rec.Code)
 		}
 	}
 }
 
-func TestProjectsRegisterRootEndpointIsStrict(t *testing.T) {
+func TestOwnerRegisterRootEndpointIsStrict(t *testing.T) {
 	planner := &dependencyGraphPlannerFake{}
-	router := chi.NewRouter()
-	(&controllers.ProjectsController{DependencyGraphPlans: planner}).Register(router)
+	router := ownerGraphRouter(planner)
 	hash := strings.Repeat("a", 64)
 	prev := strings.Repeat("b", 64)
 
 	ok := httptest.NewRecorder()
-	router.ServeHTTP(ok, httptest.NewRequest(http.MethodPost, "/projects/demo/dependency-graph/roots/737/register", strings.NewReader(`{"expectedManifestHash":"`+hash+`","expectedPreviousApprovedManifestHash":"`+prev+`","dryRun":true}`)))
+	router.ServeHTTP(ok, httptest.NewRequest(http.MethodPost, "/owner/projects/demo/dependency-graph/roots/737/register", strings.NewReader(`{"expectedManifestHash":"`+hash+`","expectedPreviousApprovedManifestHash":"`+prev+`","dryRun":true}`)))
 	if ok.Code != http.StatusOK || planner.project != "demo" || planner.registerRoot != 737 || planner.register.ExpectedManifestHash != hash || planner.register.ExpectedPreviousApprovedManifestHash == nil || *planner.register.ExpectedPreviousApprovedManifestHash != prev || !planner.register.DryRun {
 		t.Fatalf("register status=%d project=%q root=%d req=%#v body=%s", ok.Code, planner.project, planner.registerRoot, planner.register, ok.Body.String())
 	}
@@ -169,7 +183,7 @@ func TestProjectsRegisterRootEndpointIsStrict(t *testing.T) {
 		`{"expectedManifestHash":"` + hash + `"} {}`,
 	} {
 		rec := httptest.NewRecorder()
-		router.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/projects/demo/dependency-graph/roots/737/register", strings.NewReader(body)))
+		router.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/owner/projects/demo/dependency-graph/roots/737/register", strings.NewReader(body)))
 		if rec.Code != http.StatusBadRequest {
 			t.Fatalf("body=%s status=%d, want 400", body, rec.Code)
 		}
@@ -177,7 +191,7 @@ func TestProjectsRegisterRootEndpointIsStrict(t *testing.T) {
 
 	for _, root := range []string{"0", "-1", "01", "abc"} {
 		rec := httptest.NewRecorder()
-		router.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/projects/demo/dependency-graph/roots/"+root+"/register", strings.NewReader(`{"expectedManifestHash":"`+hash+`"}`)))
+		router.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/owner/projects/demo/dependency-graph/roots/"+root+"/register", strings.NewReader(`{"expectedManifestHash":"`+hash+`"}`)))
 		if rec.Code != http.StatusBadRequest {
 			t.Fatalf("root=%s status=%d, want 400", root, rec.Code)
 		}
@@ -188,6 +202,7 @@ func TestProjectsManifestApprovalEndpointsAreProjectScopedAndStrict(t *testing.T
 	planner := &dependencyGraphPlannerFake{}
 	router := chi.NewRouter()
 	(&controllers.ProjectsController{DependencyGraphPlans: planner}).Register(router)
+	owner := ownerGraphRouter(planner)
 	preview := httptest.NewRecorder()
 	router.ServeHTTP(preview, httptest.NewRequest(http.MethodPost, "/projects/demo/dependency-graph/manifest-approval/preview", strings.NewReader(`{"root":100}`)))
 	if preview.Code != http.StatusOK || planner.project != "demo" || planner.approval.Root != 100 {
@@ -195,12 +210,12 @@ func TestProjectsManifestApprovalEndpointsAreProjectScopedAndStrict(t *testing.T
 	}
 	hash := strings.Repeat("b", 64)
 	approve := httptest.NewRecorder()
-	router.ServeHTTP(approve, httptest.NewRequest(http.MethodPost, "/projects/demo/dependency-graph/manifest-approval", strings.NewReader(`{"root":100,"manifestHash":"`+hash+`","approvedIdentity":"alice","approvalToken":"token"}`)))
+	owner.ServeHTTP(approve, httptest.NewRequest(http.MethodPost, "/owner/projects/demo/dependency-graph/manifest-approval", strings.NewReader(`{"root":100,"manifestHash":"`+hash+`","approvedIdentity":"alice","approvalToken":"token"}`)))
 	if approve.Code != http.StatusOK || planner.approval.ManifestHash != hash || planner.approval.ApprovedIdentity != "alice" {
 		t.Fatalf("approve status=%d request=%#v body=%s", approve.Code, planner.approval, approve.Body.String())
 	}
 	unknown := httptest.NewRecorder()
-	router.ServeHTTP(unknown, httptest.NewRequest(http.MethodPost, "/projects/demo/dependency-graph/manifest-approval", strings.NewReader(`{"root":100,"arbitrary":true}`)))
+	owner.ServeHTTP(unknown, httptest.NewRequest(http.MethodPost, "/owner/projects/demo/dependency-graph/manifest-approval", strings.NewReader(`{"root":100,"arbitrary":true}`)))
 	if unknown.Code != http.StatusBadRequest {
 		t.Fatalf("unknown field status=%d body=%s", unknown.Code, unknown.Body.String())
 	}
@@ -213,6 +228,7 @@ func TestProjectsDependencyGraphPreviewAndApplyAreProjectScoped(t *testing.T) {
 	}
 	router := chi.NewRouter()
 	(&controllers.ProjectsController{DependencyGraphPlans: planner}).Register(router)
+	owner := ownerGraphRouter(planner)
 
 	planBody := `{"rootKey":"root","releaseAssignee":"alice","nodes":[{"key":"root","issue":"#100"}]}`
 	preview := httptest.NewRecorder()
@@ -227,7 +243,7 @@ func TestProjectsDependencyGraphPreviewAndApplyAreProjectScoped(t *testing.T) {
 
 	applyBody := `{"plan":{"rootKey":"root","releaseAssignee":"alice","nodes":[{"key":"root","issue":"#100"}]},"approvedProjectId":"demo","approvedIdentity":"alice","approvedPlanHash":"hash","approvalToken":"token","idempotencyKey":"dag-key-00000001"}`
 	apply := httptest.NewRecorder()
-	router.ServeHTTP(apply, httptest.NewRequest(http.MethodPost, "/projects/demo/dependency-graph/apply", strings.NewReader(applyBody)))
+	owner.ServeHTTP(apply, httptest.NewRequest(http.MethodPost, "/owner/projects/demo/dependency-graph/apply", strings.NewReader(applyBody)))
 	if apply.Code != http.StatusAccepted || planner.project != "demo" || planner.apply.ApprovedPlanHash != "hash" || planner.apply.IdempotencyKey != "dag-key-00000001" {
 		t.Fatalf("apply status=%d project=%q request=%#v body=%s", apply.Code, planner.project, planner.apply, apply.Body.String())
 	}
@@ -237,6 +253,7 @@ func TestProjectsDependencyGraphOperationInspectionAndRecoveryAreExact(t *testin
 	planner := &dependencyGraphPlannerFake{operation: domain.TrackerDependencyGraphOperation{ID: "op-1", ProjectID: "demo", State: "quarantined"}}
 	router := chi.NewRouter()
 	(&controllers.ProjectsController{DependencyGraphPlans: planner}).Register(router)
+	owner := ownerGraphRouter(planner)
 
 	byKey := httptest.NewRecorder()
 	router.ServeHTTP(byKey, httptest.NewRequest(http.MethodGet, "/projects/demo/dependency-graph/operations/by-key/dag-key-00000001", nil))
@@ -251,7 +268,7 @@ func TestProjectsDependencyGraphOperationInspectionAndRecoveryAreExact(t *testin
 	}
 
 	recoveryResponse := httptest.NewRecorder()
-	router.ServeHTTP(recoveryResponse, httptest.NewRequest(http.MethodPost, "/projects/demo/dependency-graph/operations/op-1/recover", strings.NewReader(`{"action":"confirm_no_writes","confirmNoWrites":true,"expectedPlanHash":"hash","idempotencyKey":"dag-key-00000001","reason":"verified no issue or edge writes"}`)))
+	owner.ServeHTTP(recoveryResponse, httptest.NewRequest(http.MethodPost, "/owner/projects/demo/dependency-graph/operations/op-1/recover", strings.NewReader(`{"action":"confirm_no_writes","confirmNoWrites":true,"expectedPlanHash":"hash","idempotencyKey":"dag-key-00000001","reason":"verified no issue or edge writes"}`)))
 	if recoveryResponse.Code != http.StatusOK || planner.project != "demo" || planner.operationID != "op-1" || planner.recovery.Action != domain.TrackerDependencyGraphRecoveryConfirmNoWrites || !planner.recovery.ConfirmNoWrites {
 		t.Fatalf("recover status=%d project=%q id=%q request=%#v body=%s", recoveryResponse.Code, planner.project, planner.operationID, planner.recovery, recoveryResponse.Body.String())
 	}

@@ -1,5 +1,5 @@
 [Unit]
-Description=AO operator gateway (read-only plus merge and root-register routes)
+Description=AO operator gateway (read-only plus trusted operator write routes)
 After=network.target
 
 [Service]

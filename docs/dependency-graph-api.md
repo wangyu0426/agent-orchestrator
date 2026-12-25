@@ -125,7 +125,8 @@ root's frozen manifest.
   `manifest_invalid` and `lastCycle.manifests[]` shows the observed `hash`
   next to the `approvedHash`. Independent approved roots keep progressing.
 - The owner approves a revision with `POST .../dependency-graph/manifest-approval/preview`
-  and `POST .../manifest-approval` (`ao project dependency-graph approve-manifest`).
+  and then the owner route `POST /api/v1/owner/projects/{id}/dependency-graph/manifest-approval`
+  (`ao project dependency-graph approve-manifest`; see [Owner writes](#owner-writes)).
   The preview is read-only and returns the exact manifest, its hash, the
   currently approved hash and a short-lived token signed over (project, planner
   identity, root, previous hash, new hash). The approval re-reads the root body
@@ -142,7 +143,9 @@ root's frozen manifest.
   approved revision of an existing root. Generic project writes (create,
   `PUT /projects/{id}`, `PUT /projects/{id}/config`) cannot set or change
   `approvedManifestHash`: each root keeps its stored value and a root new to the
-  config starts unapproved.
+  config starts unapproved. They cannot remove a registered root either: an
+  omitted, partial or empty `dependencyRoots` keeps every stored root. Use
+  `ao project dependency-graph remove-root`.
 - Appending to a published manifest has no plan workflow yet (#173); it is a
   human edit of the body followed by `approve-manifest`.
 
@@ -375,8 +378,9 @@ from sessions. Do not treat `READY` as a unique next-release choice; multiple
 issues may be ready and AO's existing resolver/intake policy remains
 authoritative.
 
-The repository-managed read-only operator gateway includes exactly
-`GET /api/v1/projects/{id}/dependency-graph` as one bounded GET path pattern.
+The repository-managed operator gateway includes exactly
+`GET /api/v1/projects/{id}/dependency-graph` as one bounded GET path pattern,
+plus the token-protected [owner writes](#owner-writes).
 It does not widen access to other project routes. See
 [`operator-gateway/README.md`](../operator-gateway/README.md) for the complete
 method/path contract, route approval process, deployment boundary, and smoke
@@ -386,6 +390,52 @@ loopback API remains local, and the opt-in LAN API remains bearer-authenticated.
 The CLI offers the same read as `ao project dependency-graph <id>`;
 `--json` prints the typed response. The route is also in the generated OpenAPI
 contract and TypeScript client.
+
+## Owner writes
+
+Five operations change what AO may release. Each one runs only on an owner route:
+
+| Operation | Daemon route | Gateway route |
+| --- | --- | --- |
+| Register or update a root | `POST /api/v1/owner/projects/{id}/dependency-graph/roots/{root}/register` | `POST /api/v1/projects/{id}/dependency-graph/roots/{root}/register` |
+| Remove a root | `DELETE /api/v1/owner/projects/{id}/dependency-graph/roots/{root}` | `DELETE /api/v1/projects/{id}/dependency-graph/roots/{root}` |
+| Approve a manifest revision | `POST /api/v1/owner/projects/{id}/dependency-graph/manifest-approval` | `POST /api/v1/projects/{id}/dependency-graph/manifest-approval` |
+| Apply a plan | `POST /api/v1/owner/projects/{id}/dependency-graph/apply` | `POST /api/v1/projects/{id}/dependency-graph/apply` |
+| Recover an operation | `POST /api/v1/owner/projects/{id}/dependency-graph/operations/{operationID}/recover` | `POST /api/v1/projects/{id}/dependency-graph/operations/{operationID}/recover` |
+
+People and tools call the gateway. It checks the operator bearer token, the
+route's kill switch and the body, writes an audit record, and forwards the token
+to the daemon's owner route, which checks it again against the hash in the
+gateway's `merge.json`. The daemon reads that file on every request, so rotation
+needs no restart. All refusals are `403`:
+
+- `OWNER_ROUTE_REQUIRED`: the same path without `/owner` on the daemon. It
+  refuses every caller, the token holder included.
+- `OWNER_CREDENTIAL_UNCONFIGURED`: no valid token hash is configured.
+- `OWNER_CREDENTIAL_REQUIRED`: the token is missing or wrong.
+- `LOOPBACK_ONLY`: the request came through the LAN listener, which never
+  serves owner routes (its own block list normally answers `404` first).
+
+`X-AO-Caller-Session` plays no part: sending, omitting or forging it changes
+nothing. The graph read, operation reads, plan preview and manifest approval
+preview stay on the shared routes for agents. The approval token a preview
+returns binds one exact change; it does not authorize the caller.
+
+This separates owners from the routes that agents are given. It is not a sandbox:
+a process running as the same OS user can edit the gateway's config file or read
+the daemon's database directly.
+
+The CLI commands `approve-manifest` (with approval arguments), `apply`, `recover`
+and `remove-root` call the gateway at `AO_OPERATOR_GATEWAY_URL` (default
+`http://127.0.0.1:3311`; any other host must be HTTPS) with the token from
+`AO_OPERATOR_TOKEN`. They refuse to run inside an agent session. For example,
+in a shell that does not record the token:
+
+```bash
+read -rs AO_OPERATOR_TOKEN && export AO_OPERATOR_TOKEN
+ao project dependency-graph remove-root <project-id> --root 100
+unset AO_OPERATOR_TOKEN
+```
 
 ## Declarative preview and publication
 
@@ -453,7 +503,7 @@ The hash covers the normalized plan, project,
 repository, identity, completion policy, base, configured roots, and existing
 issue facts used by preview. Any changed fact requires a new preview.
 
-`POST /api/v1/projects/{id}/dependency-graph/apply` accepts that same plan and
+`POST /api/v1/owner/projects/{id}/dependency-graph/apply` accepts that same plan and
 requires `approvedProjectId`, `approvedIdentity`, `approvedPlanHash`,
 `approvalToken`, and the exact 16-128 character `idempotencyKey` returned by
 preview. Apply verifies the token and the fresh preview hash before creating a durable operation. A
@@ -508,7 +558,7 @@ The operation record shows attempted issue creates, attempted edges, known
 issue numbers, the last error, and any prior recovery audit. A terminal
 operation is never resumed by another `apply` with its old key.
 
-`POST /api/v1/projects/{id}/dependency-graph/operations/{operationID}/recover`
+`POST /api/v1/owner/projects/{id}/dependency-graph/operations/{operationID}/recover`
 requires the operation's exact `expectedPlanHash` and `idempotencyKey`, plus a
 nonempty audit `reason`. Choose one explicit action:
 
@@ -550,16 +600,18 @@ ao project dependency-graph recover <project-id> --operation-id <operation-id> \
 ## Planner gateway contract
 
 This contract lets Muse or another authorized planner use AO without receiving
-GitHub credentials or becoming a second scheduler. A gateway must enforce
-three separate, project-scoped scopes:
+GitHub credentials or becoming a second scheduler. It is a contract for such a
+planner gateway, not a description of the operator gateway in this repository,
+which exposes no preview route and has one operator token rather than scopes. A
+planner gateway must enforce three separate, project-scoped scopes:
 
 | Scope | Permitted method and path | Gateway behavior |
 | --- | --- | --- |
 | `dependency-graph:read` | `GET /api/v1/projects/{id}/dependency-graph` | Read-only dashboard data; never infer a release from sessions. |
 | `dependency-graph:preview` | `POST /api/v1/projects/{id}/dependency-graph/preview` | Submit a bounded declarative plan; record the returned project, identity, hash, snapshot digest, and expiry. |
-| `dependency-graph:apply` | `POST /api/v1/projects/{id}/dependency-graph/apply` | Require a separate explicit approval for the exact preview hash and project, bind it to the authenticated planner identity, and supply one idempotency key. |
+| `dependency-graph:apply` | `POST /api/v1/owner/projects/{id}/dependency-graph/apply` | Present the operator token. Require a separate explicit approval for the exact preview hash and project, bind it to the authenticated planner identity, and supply one idempotency key. |
 
-The gateway must not widen the current read-only route allowlist. Preview and
+It must not widen the operator gateway's read-only route allowlist. Preview and
 apply must be separately enabled for each authorized planner and project. The
 gateway authenticates and authorizes its caller itself, binds that principal
 to the preview identity, and forwards only these two exact POST paths to the
@@ -577,7 +629,7 @@ Example approval sequence:
 2. An authorized human or policy explicitly approves that exact project and
    hash before expiry. The gateway records approver, planner identity, time,
    and the decision. A changed plan or expired preview requires a new approval.
-3. The gateway calls `POST .../apply` with the same plan and the exact returned
+3. The gateway calls the owner `apply` route with the same plan and the exact returned
    token/hash/identity/project/idempotency key.
 4. The gateway returns AO's operation ID and state. If state is `applying`, it
    retries only the same body and key. If state is `needs_repair`, it stops

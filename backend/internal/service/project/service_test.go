@@ -1147,41 +1147,71 @@ func TestManager_ProjectSettingsPreservePublishedRootsFromStaleConfig(t *testing
 	}
 }
 
-func TestManager_SetConfigCanAddAndExplicitlyClearDependencyRoots(t *testing.T) {
+// Removing a root is an owner operation, so no generic project write may do it,
+// whatever shape its dependencyRoots field has.
+func TestManager_GenericConfigWritesCannotRemoveDependencyRoots(t *testing.T) {
 	ctx := context.Background()
-	store, err := sqlitetest.Open(t.TempDir())
-	if err != nil {
-		t.Fatalf("open store: %v", err)
-	}
-	t.Cleanup(func() { _ = store.Close() })
-	config := domain.ProjectConfig{
+	approved := strings.Repeat("a", 64)
+	base := domain.ProjectConfig{
 		DefaultBranch: "auto",
 		TrackerIntake: domain.TrackerIntakeConfig{
 			Enabled: true, Provider: domain.TrackerProviderGitHub, Repo: "acme/demo", Assignee: "*",
 			NoPRCompletionPolicy: domain.TrackerNoPRCompletionClosedCompleted,
 		},
 	}
-	if err := store.UpsertProject(ctx, domain.ProjectRecord{
-		ID: "demo", Path: "/tmp/demo", RepoOriginURL: "https://github.com/acme/demo.git",
-		DisplayName: "Demo", RegisteredAt: time.Now().UTC(), Config: config,
-	}); err != nil {
-		t.Fatalf("seed project: %v", err)
+	registered := []domain.TrackerDependencyRoot{
+		{Issue: 100, ReleaseAssignee: "alice", ApprovedManifestHash: approved},
+		{Issue: 200, ReleaseAssignee: "alice"},
 	}
-	manager := project.New(store)
-	config.TrackerIntake.DependencyRoots = []domain.TrackerDependencyRoot{{Issue: 100, ReleaseAssignee: "alice"}}
-	if _, err := manager.SetConfig(ctx, "demo", project.SetConfigInput{Config: config}); err != nil {
-		t.Fatalf("add dependency root through project config: %v", err)
+	writes := map[string]func(project.Manager, domain.ProjectConfig) error{
+		"SetConfig": func(manager project.Manager, config domain.ProjectConfig) error {
+			_, err := manager.SetConfig(ctx, "demo", project.SetConfigInput{Config: config})
+			return err
+		},
+		"UpdateSettings": func(manager project.Manager, config domain.ProjectConfig) error {
+			_, err := manager.UpdateSettings(ctx, "demo", project.UpdateSettingsInput{DisplayName: "Demo", Config: config})
+			return err
+		},
 	}
-	config.TrackerIntake.DependencyRoots = []domain.TrackerDependencyRoot{}
-	if _, err := manager.SetConfig(ctx, "demo", project.SetConfigInput{Config: config}); err != nil {
-		t.Fatalf("clear dependency roots: %v", err)
+	requests := map[string][]domain.TrackerDependencyRoot{
+		"omitted":        nil,
+		"explicit empty": {},
+		"subset":         {{Issue: 200, ReleaseAssignee: "alice"}},
 	}
-	stored, found, err := store.GetProject(ctx, "demo")
-	if err != nil || !found {
-		t.Fatalf("read project after clearing roots: found=%v err=%v", found, err)
-	}
-	if len(stored.Config.TrackerIntake.DependencyRoots) != 0 {
-		t.Fatalf("dependency roots after explicit clear = %#v", stored.Config.TrackerIntake.DependencyRoots)
+	for writeName, write := range writes {
+		for requestName, roots := range requests {
+			t.Run(writeName+"/"+requestName, func(t *testing.T) {
+				store, err := sqlitetest.Open(t.TempDir())
+				if err != nil {
+					t.Fatalf("open store: %v", err)
+				}
+				t.Cleanup(func() { _ = store.Close() })
+				seeded := base
+				seeded.TrackerIntake.DependencyRoots = registered
+				if err := store.UpsertProject(ctx, domain.ProjectRecord{
+					ID: "demo", Path: "/tmp/demo", RepoOriginURL: "https://github.com/acme/demo.git",
+					DisplayName: "Demo", RegisteredAt: time.Now().UTC(), Config: seeded,
+				}); err != nil {
+					t.Fatalf("seed project: %v", err)
+				}
+				requested := base
+				requested.DefaultBranch = "develop"
+				requested.TrackerIntake.DependencyRoots = roots
+				if err := write(project.New(store), requested); err != nil {
+					t.Fatalf("save settings: %v", err)
+				}
+				stored, found, err := store.GetProject(ctx, "demo")
+				if err != nil || !found {
+					t.Fatalf("read project: found=%v err=%v", found, err)
+				}
+				if got := stored.Config.TrackerIntake.DependencyRoots; !reflect.DeepEqual(got, registered) {
+					t.Fatalf("roots = %#v, want %#v", got, registered)
+				}
+				if stored.Config.DefaultBranch != "develop" {
+					t.Fatalf("default branch = %q, want the saved setting", stored.Config.DefaultBranch)
+				}
+			})
+		}
 	}
 }
 

@@ -71,7 +71,7 @@ ao project get <project-id> --json
 
 `set-config` flags preserve other modeled fields; repeatable list/map flags replace the entire corresponding collection (`--env`, `--reviewer`, `--symlink`, `--post-create`, `--pre-remove`). `--config-json` replaces the **entire** object; `--clear` removes all project configuration. Unknown JSON keys can be silently ignored. Never pass a one-field object to `--config-json` expecting a patch.
 
-For fields without flags, use Project Settings or the documented daemon API, or an owner-reviewed full replacement based on a fresh complete saved config. Preserve unmodified fields, particularly `trackerIntake.dependencyRoots` and every `approvedManifestHash`. Check the current CLI's modeled keys before round-tripping. A read failure/degraded project is not an empty config. Do not proceed with a blind replacement. Serialize edits with the operator; a read-modify-write is not a compare-and-swap.
+For fields without flags, use Project Settings or the documented daemon API, or an owner-reviewed full replacement based on a fresh complete saved config. Preserve unmodified fields. Config writes always keep registered `trackerIntake.dependencyRoots` and every `approvedManifestHash`; removing a root is a separate owner command. A write that would leave a kept root invalid, such as `--clear` while a root needs the intake assignee, is rejected. Check the current CLI's modeled keys before round-tripping. A read failure/degraded project is not an empty config. Do not proceed with a blind replacement. Serialize edits with the operator; a read-modify-write is not a compare-and-swap.
 
 | Configuration group | Keys (saved project JSON) |
 | --- | --- |
@@ -168,7 +168,7 @@ ao project dependency-graph <project-id> --json
 ao project dependency-graph approve-manifest <project-id> --root 100
 ```
 
-The second command without approval arguments is read-only. Only the owner can submit the exact hash, previous hash, authenticated identity and short-lived token. Never share the token or copy it into a ticket. After approval, inspect the next scheduler observation and actual release/assignment evidence; do not assume a fixed cycle time or manually assign blocked tasks. See the [DAG command contract](../backend/internal/skillassets/using-ao/commands/dependency-dag.md), [graph API](dependency-graph-api.md) and [migration runbook](dependency-manifest-cutover.md).
+The second command without approval arguments is read-only. Only the owner can submit the exact hash, previous hash, authenticated identity and short-lived token. Submitting it, like `apply`, `recover` and `remove-root`, goes through the operator gateway and needs `AO_OPERATOR_TOKEN` in a trusted operator shell (`AO_OPERATOR_GATEWAY_URL` overrides the default `http://127.0.0.1:3311`); see [Owner writes](dependency-graph-api.md#owner-writes). Never share either token or copy it into a ticket. After approval, inspect the next scheduler observation and actual release/assignment evidence; do not assume a fixed cycle time or manually assign blocked tasks. See the [DAG command contract](../backend/internal/skillassets/using-ao/commands/dependency-dag.md), [graph API](dependency-graph-api.md) and [migration runbook](dependency-manifest-cutover.md).
 
 ## 8. Agent operating procedure
 
