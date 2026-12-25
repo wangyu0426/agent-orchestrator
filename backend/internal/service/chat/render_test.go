@@ -388,18 +388,29 @@ func TestPublishRenderStopsWaitingForAMeasureAtTheTimeout(t *testing.T) {
 	restore := chatsvc.SetRenderMeasureTimeout(50 * time.Millisecond)
 	t.Cleanup(restore)
 	h, _ := steerHarness(t)
-	var deadline time.Time
-	started := time.Now()
+	// The deadline is measured from when the measure is entered, not from
+	// before publishing: the render pipeline's own setup time is unbounded
+	// under CI load and is not part of the measure timeout. The deadline was
+	// set before the measure was called, so the remaining time can never
+	// exceed the configured timeout.
+	var deadline, entered time.Time
+	var hasDeadline bool
 	_, row := publishMeasured(t, h, func(ctx context.Context, _ domain.SessionID, _ map[string]any) (any, error) {
-		deadline, _ = ctx.Deadline()
+		entered = time.Now()
+		deadline, hasDeadline = ctx.Deadline()
+		// Returns only because the context ends; no wall-clock bound is
+		// asserted on how fast, so a slow runner cannot flake this.
 		<-ctx.Done()
+		if !errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			t.Errorf("measure ctx err = %v, want deadline exceeded", ctx.Err())
+		}
 		return nil, ctx.Err()
 	})
-	if elapsed := time.Since(started); elapsed > 5*time.Second {
-		t.Fatalf("publish and measure took %v", elapsed)
+	if !hasDeadline {
+		t.Fatal("measure context has no deadline")
 	}
-	if deadline.IsZero() || deadline.Sub(started) > time.Second {
-		t.Fatalf("measure deadline %v after the start, want the 50ms timeout", deadline.Sub(started))
+	if remaining := deadline.Sub(entered); remaining > 50*time.Millisecond {
+		t.Fatalf("measure deadline %v after entering the measure, want at most the 50ms timeout", remaining)
 	}
 	if strings.Contains(string(row.Detail), "heights") {
 		t.Fatalf("detail = %s, want no heights", row.Detail)

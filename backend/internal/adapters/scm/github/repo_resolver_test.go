@@ -105,16 +105,31 @@ func TestRepoResolverNotFound(t *testing.T) {
 func TestRepoResolverCallerDeadlineDoesNotCancelLookup(t *testing.T) {
 	f := newFakeGH(t)
 	release := make(chan struct{})
+	entered := make(chan struct{}, 1)
 	f.on(http.MethodGet, "/repos/acme/widgets", func(w http.ResponseWriter, _ *http.Request) {
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
 		<-release
 		_ = json.NewEncoder(w).Encode(map[string]any{"id": 7, "full_name": "acme/widgets"})
 	})
 	r := NewRepoResolver(newProviderForTest(t, f))
 
-	short, cancel := context.WithTimeout(ctx(), 10*time.Millisecond)
+	// The caller's deadline has already passed, so the outcome does not depend
+	// on scheduling. The handler blocks until released, so the caller can only
+	// return through its own deadline while the lookup is still in flight.
+	expired, cancel := context.WithDeadline(ctx(), time.Now().Add(-time.Second))
 	defer cancel()
-	if _, err := r.ResolveGitHubRepository(short, "acme", "widgets"); !errors.Is(err, context.DeadlineExceeded) {
+	if _, err := r.ResolveGitHubRepository(expired, "acme", "widgets"); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("err = %v, want deadline exceeded", err)
+	}
+	// The detached lookup must still reach the server after the caller left,
+	// and must not have been cancelled by the caller's deadline.
+	select {
+	case <-entered:
+	case <-time.After(30 * time.Second):
+		t.Fatal("the detached lookup never reached the server")
 	}
 	close(release)
 	got, err := r.ResolveGitHubRepository(ctx(), "acme", "widgets")
