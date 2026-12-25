@@ -64,7 +64,7 @@ func (m *Manager) PrepareTaskWorkspace(ctx context.Context, project domain.Proje
 	branch := DefaultSpawnBranch(rec.ID, domain.KindWorker, sessionPrefix(project), project.Kind.WithDefault(), m.dataDir)
 	rec.Metadata.Branch = branch
 	if err := m.store.UpdateSession(ctx, rec); err != nil {
-		m.rollbackSpawnSeedRowAfterFailure(ctx, rec.ID)
+		m.rollbackSpawnSeedRowAfterFailure(ctx, rec)
 		m.taskPreparationsMu.Unlock()
 		return "", fmt.Errorf("prepare task workspace: reserve branch: %w", err)
 	}
@@ -256,7 +256,7 @@ func (m *Manager) cleanupTaskPreparation(ctx context.Context, prep *taskPreparat
 		if err != nil {
 			return err
 		}
-		m.rollbackSpawnSeedRow(ctx, prep.record.ID)
+		m.rollbackSpawnSeedRow(ctx, prep.record)
 	} else {
 		if _, err := m.store.DeleteTaskPreparation(ctx, prep.record.ID); err != nil {
 			return err

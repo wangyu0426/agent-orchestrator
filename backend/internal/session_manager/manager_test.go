@@ -726,8 +726,8 @@ func (l *fakeLCM) changeControllerEpoch(
 	return true, nil
 }
 
-func (l *fakeLCM) MarkLaunchTerminated(ctx context.Context, id domain.SessionID, launchID string) error {
-	if current := l.store.sessions[id].Metadata.RuntimeLaunchID; current != "" && current != launchID {
+func (l *fakeLCM) MarkTerminatedIf(ctx context.Context, id domain.SessionID, owned func(domain.SessionRecord) bool) error {
+	if !owned(l.store.sessions[id]) {
 		return ports.ErrSessionLaunchSuperseded
 	}
 	return l.MarkTerminated(ctx, id)

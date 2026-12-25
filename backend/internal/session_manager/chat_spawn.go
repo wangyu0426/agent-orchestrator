@@ -302,6 +302,7 @@ func (m *Manager) launchChatController(ctx context.Context, in chatSpawn) (domai
 	var (
 		controllerCommitted bool
 		completionErr       error
+		startedGeneration   string
 	)
 	_, err = m.chat.StartChat(ctx, ChatStart{
 		SessionID:               id,
@@ -336,6 +337,7 @@ func (m *Manager) launchChatController(ctx context.Context, in chatSpawn) (domai
 			return launchEnv, nil
 		},
 		ControllerReady: func(started ChatStarted) (ChatControllerCommit, error) {
+			startedGeneration = started.ControllerGeneration
 			metadata := domain.SessionMetadata{
 				Permissions:       in.record.Metadata.Permissions,
 				Sandbox:           in.record.Metadata.Sandbox,
@@ -370,6 +372,7 @@ func (m *Manager) launchChatController(ctx context.Context, in chatSpawn) (domai
 		},
 	})
 	if err != nil {
+		in.record = m.failedChatLaunch(ctx, in.record, startedGeneration)
 		if completionErr != nil || controllerCommitted {
 			controllerStopped := m.stopChatAfterSpawnFailure(ctx, id)
 			workspaceDestroyed := m.rollbackPreparedSpawnWorkspaceAfterFailure(ctx, in.record, in.workspace, in.workspaceProject, controllerStopped)
@@ -405,6 +408,7 @@ func (m *Manager) launchChatController(ctx context.Context, in chatSpawn) (domai
 	// provider either accepts the turn or reports why.
 	if in.prompt != "" && !in.promptQueued {
 		if _, err := m.chat.StartChatTurn(ctx, id, in.prompt); err != nil {
+			in.record = m.failedChatLaunch(ctx, in.record, startedGeneration)
 			controllerStopped := m.stopChatAfterSpawnFailure(ctx, id)
 			m.rollbackPreparedSpawnWorkspaceAfterFailure(ctx, in.record, in.workspace, in.workspaceProject, controllerStopped)
 			m.markSpawnFailedTerminatedAfterFailure(ctx, in.record, false)

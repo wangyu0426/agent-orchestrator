@@ -34,7 +34,7 @@ func (m *Manager) checkSessionHealth(ctx context.Context, rec domain.SessionReco
 	// Their client request IDs must remain retryable after a daemon crash.
 	if rec.Metadata.WorkspacePath == "" ||
 		(rec.Metadata.Branch == "" && projectKindForSession(project, rec.ProjectID) != domain.ProjectKindScratch) {
-		m.rollbackSpawnSeedRow(ctx, rec.ID)
+		m.rollbackSpawnSeedRow(ctx, rec)
 		return nil
 	}
 	if domain.NormalizeSessionMode(rec.Mode) == domain.SessionModeChat {

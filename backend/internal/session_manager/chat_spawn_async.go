@@ -47,7 +47,7 @@ func (m *Manager) beginAsyncChatSpawn(ctx context.Context, in asyncChatSpawn) (d
 			return // the session and its existing queue already belong to the user
 		}
 		if in.preparation == nil {
-			m.rollbackSpawnSeedRowAfterFailure(ctx, id)
+			m.rollbackSpawnSeedRowAfterFailure(ctx, domain.SessionRecord{ID: id})
 			return
 		}
 		cleanupCtx, cancel := spawnRollbackContext(ctx)
