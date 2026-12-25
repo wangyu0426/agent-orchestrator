@@ -34,7 +34,7 @@ in [gemini-cli.md](gemini-cli.md).
 | [dependency-graph-api.md](dependency-graph-api.md) | Project-scoped resolver graph API, snapshot freshness, bounds, and dashboard gateway contract. |
 | [dependency-manifest-cutover.md](dependency-manifest-cutover.md) | Operator runbook for moving dependency roots from native GitHub relationships to the root `ao-dag` manifest: migration audit, cutover, rollback, request-cost evidence and the live BVT checklist. |
 | [roadmap-api.md](roadmap-api.md) | Versioned roadmap read model: graph snapshot plus per-issue stage evidence, schema, and examples. |
-| [operator-gateway/README.md](../operator-gateway/README.md) | Read-only operator gateway route contract, tests, versioned deployment, rollback, and HTTPS smoke. |
+| [operator-gateway/README.md](../operator-gateway/README.md) | Operator gateway route contract (read-only routes plus token-protected owner writes), tests, versioned deployment, rollback, and HTTPS smoke. |
 | [scm-observer.md](scm-observer.md)                     | SCM subsystem: polling pipeline, durable-state invariants, PR identity model, and the rename/transfer design.         |
 | [github-review-identities.md](github-review-identities.md) | Separate Worker and Reviewer GitHub Apps, native review events, permissions, ruleset effects, migration, and rollback. |
 | [review-assessments.md](review-assessments.md) | Typed run-bound assessments, full-only strict admission and qualification, atomic submission, evidence holds, and rollout fences. |

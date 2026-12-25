@@ -6,7 +6,7 @@ Manage projects: register repos, inspect, configure per-project settings, and re
 
 - Start with `ao version`, `ao status --json`, `ao doctor --json`, `ao project ls --json`, `ao project get <id> --json` and `ao project set-config --help`. Resolve the instance and exact project; inspect DAG state separately if configured.
 - Distinguish daemon startup environment, saved project config, per-session overrides and owner-approved root manifests. Project settings cannot grant daemon-controlled credentials or workflow-write authority. An AO-wide quota primary can override project defaults for automatic workers.
-- Prefer narrow field flags; list/map flags replace their collections. `--config-json` replaces everything and may silently ignore unknown keys. Never build a replacement from a partial or degraded read; preserve unrelated fields, especially `trackerIntake.dependencyRoots` and each `approvedManifestHash`. Coordinate with the owner to avoid concurrent edits.
+- Prefer narrow field flags; list/map flags replace their collections. `--config-json` replaces everything and may silently ignore unknown keys. Never build a replacement from a partial or degraded read; preserve unrelated fields. A config write can add a dependency root but never remove one or change its `approvedManifestHash`; an omitted or empty `dependencyRoots` keeps the registered roots. Coordinate with the owner to avoid concurrent edits.
 - Explain the exact proposed diff, scope, restart/dispatch impact and rollback. Only perform requested changes; owner authorization is required for credential/security changes, intake/root changes, full replacement/clear, restarts and destructive operations. Do not submit manifest approvals or review-budget owner capabilities yourself.
 - Re-read after a write and compare unaffected fields. Verify effective behavior and report actual evidence or gaps. Never edit SQLite directly or print secrets. Configuration inspection does not authorize spawning sessions, assigning issues, restarting services or merging PRs.
 
@@ -106,7 +106,7 @@ ao project get agent-orchestrator
 
 ### ao project dependency-graph
 
-Read a project's dependency scheduler status and last graph snapshot, including each root's manifest revision and parse errors; `preview` and `apply` publish a new pipeline. The scheduling graph is the `ao-dag/v1` manifest in each configured root issue body; native sub-issues, blocked-by links and prose are not scheduling inputs. Read [dependency-dag.md](dependency-dag.md) for the exact format, bounds, owner-approval rules, workflow and fail-closed behavior before planning issues for such a project or touching a root.
+Read a project's dependency scheduler status and last graph snapshot, including each root's manifest revision and parse errors; `preview` validates a new pipeline and the owner's `apply` publishes it. The scheduling graph is the `ao-dag/v1` manifest in each configured root issue body; native sub-issues, blocked-by links and prose are not scheduling inputs. Read [dependency-dag.md](dependency-dag.md) for the exact format, bounds, owner-approval rules, workflow and fail-closed behavior before planning issues for such a project or touching a root.
 
 **Syntax:**
 ```
@@ -116,7 +116,9 @@ ao project dependency-graph apply <id> --plan-file <path> --approved-identity <l
   --approved-plan-hash <hash> --approval-token <token> --idempotency-key <key>
 ```
 
-Apply returns a `manifestBlock`; the operator adds it to the root issue body and reruns apply with the same key.
+Apply returns a `manifestBlock`; the owner adds it to the root issue body and reruns apply with the same key.
+
+`apply`, `recover`, `remove-root` and `approve-manifest` with approval arguments are **owner-only**. They go through the operator gateway (`AO_OPERATOR_GATEWAY_URL`, default `http://127.0.0.1:3311`) with the token in `AO_OPERATOR_TOKEN`, and refuse to run in an agent session. `preview`, `operation` and `approve-manifest` without approval arguments are reads that agents may use.
 
 ---
 
@@ -134,7 +136,7 @@ ao project dependency-graph operation <id> --idempotency-key <key>
 
 ### ao project dependency-graph recover
 
-Explicitly terminate one stranded publication. Inspect it first. Use `--confirm-no-writes` only after verifying that GitHub has no issue or edge writes from the operation. Use `--quarantine` for ambiguous or partial provider changes; affected issue IDs and unresolved create markers stay fenced. Neither action deletes GitHub issues or edges.
+Owner-only. Explicitly terminate one stranded publication. Inspect it first. Use `--confirm-no-writes` only after verifying that GitHub has no issue or edge writes from the operation. Use `--quarantine` for ambiguous or partial provider changes; affected issue IDs and unresolved create markers stay fenced. Neither action deletes GitHub issues or edges.
 
 **Syntax:**
 ```
