@@ -1091,6 +1091,10 @@ func TestCommitChatSpawnMovesOnlyUndispatchedIntakeToProviderBoundary(t *testing
 	}
 	appendTurn(session.ID, "", "turn-intake", "opening brief")
 
+	session, _, err := s.GetSession(ctx, session.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
 	committedAt := testNow.Add(time.Minute)
 	session.ProvisionState = domain.SessionProvisionReady
 	session.Metadata.ProviderConversationID = "thread-fresh"
