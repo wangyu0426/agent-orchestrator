@@ -309,6 +309,24 @@ acquire_lock() {
   fi
 }
 
+# Anyone who can write to an ancestor can rename the base and substitute their
+# own. Same rule as the daemon's codex directory check: each ancestor belongs to
+# this user or root, and is group/world-writable only if root-owned and sticky.
+require_safe_ancestors() {
+  local dir="$1" info owner mode
+  while [[ "${dir}" != "/" ]]; do
+    dir="$(dirname -- "${dir}")"
+    info="$(stat -c '%u %a' -- "${dir}")" || die "cannot inspect build temp ancestor: ${dir}"
+    read -r owner mode <<<"${info}"
+    if [[ "${owner}" != "${EUID}" && "${owner}" != "0" ]]; then
+      die "build temp base has an ancestor owned by another user: ${dir} (set AO_BUILD_TMP_BASE to a private path)"
+    fi
+    if (( 8#${mode} & 8#022 )) && ! { [[ "${owner}" == "0" ]] && (( 8#${mode} & 8#1000 )); }; then
+      die "build temp base has a writable ancestor: ${dir} (chmod go-w it, or set AO_BUILD_TMP_BASE to a private path)"
+    fi
+  done
+}
+
 setup_build_tmp() {
   [[ -n "${CFG_BUILD_TMP_BASE}" ]] || die "AO_BUILD_TMP_BASE must not be empty"
   case "${CFG_BUILD_TMP_BASE}" in
@@ -318,9 +336,33 @@ setup_build_tmp() {
   esac
 
   local err_out=""
-  if ! err_out="$(mkdir -p "${CFG_BUILD_TMP_BASE}" 2>&1)"; then
+  # umask 077: directories created here must not be group/world-writable, or
+  # tests that check TMPDIR's ancestors fail under a host umask such as 002.
+  if ! err_out="$( (umask 077 && mkdir -p "${CFG_BUILD_TMP_BASE}") 2>&1)"; then
     report_space_error "cannot create build temp base directory" "${CFG_BUILD_TMP_BASE}" "${err_out}"
     exit 1
+  fi
+
+  # Work on the physical path from here on, so that retargeting a symlink
+  # cannot redirect later writes or cleanup.
+  if ! CFG_BUILD_TMP_BASE="$(cd -P -- "${CFG_BUILD_TMP_BASE}" && pwd -P)"; then
+    die "cannot resolve build temp base directory"
+  fi
+  [[ ! "${CFG_BUILD_TMP_BASE}" -ef / ]] || die "build temp base directory must not be the filesystem root (set AO_BUILD_TMP_BASE to a private directory)"
+  require_safe_ancestors "${CFG_BUILD_TMP_BASE}"
+
+  # A pre-existing base may be group-writable. Tighten it, but never a directory
+  # that is someone else's or shared (sticky, e.g. /tmp when deploying as root).
+  if [[ ! -O "${CFG_BUILD_TMP_BASE}" || -k "${CFG_BUILD_TMP_BASE}" ]]; then
+    die "build temp base directory must be a private directory owned by $(id -un): ${CFG_BUILD_TMP_BASE} (set AO_BUILD_TMP_BASE to such a path)"
+  fi
+  # Root owns the system directories, so ownership does not show that a base is
+  # ours to change: as root, require 0700 rather than altering an existing mode.
+  if [[ "$(id -u)" == "0" ]]; then
+    [[ "$(stat -c %a -- "${CFG_BUILD_TMP_BASE}")" == "700" ]] ||
+      die "as root, an existing build temp base must already be mode 0700: ${CFG_BUILD_TMP_BASE} (chmod 700 it if it is dedicated to builds, or set AO_BUILD_TMP_BASE to a new path)"
+  elif ! err_out="$(chmod 700 "${CFG_BUILD_TMP_BASE}" 2>&1)"; then
+    die "cannot set mode 700 on build temp base directory: ${CFG_BUILD_TMP_BASE} (${err_out})"
   fi
 
   if ! RUN_TMP_DIR="$(mktemp -d "${CFG_BUILD_TMP_BASE}/ao-deploy-XXXXXX" 2>&1)"; then

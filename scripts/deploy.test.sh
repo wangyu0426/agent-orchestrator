@@ -50,7 +50,9 @@ assert_not_contains() {
 # fake binaries (systemctl, go, gh, curl), and installed gateway 1.3.0.
 make_sandbox() {
   local sb
-  sb="$(mktemp -d "${TMPDIR:-/tmp}/ao-deploy-test-XXXXXX")"
+  # Under /tmp, not TMPDIR: deploy.sh refuses a build base with writable
+  # ancestors, which an inherited TMPDIR may have.
+  sb="$(mktemp -d /tmp/ao-deploy-test-XXXXXX)"
   mkdir -p "${sb}/bin" "${sb}/home/orchestrator-eval/bin" "${sb}/home/.local/lib/ao-operator-gateway/releases/1.3.0" \
     "${sb}/home/.ao/deploy" "${sb}/build-tmp" "${sb}/state" "${sb}/logs"
 
@@ -695,6 +697,69 @@ test_build_tmp_isolation_and_quota() {
   assert_contains "${out}" "Refusing to fall back to /tmp" "refuses /tmp fallback"
   [[ ! -s "${sb}/logs/actions.log" ]] || { echo "quota failure touched services" >&2; return 1; }
   [[ -f "${custom_base}/sibling-keep/sentinel" ]] || { echo "sibling sentinel deleted on failure" >&2; return 1; }
+}
+
+test_build_tmp_base_permissions() {
+  local sb="$1" out code
+  # A no-op check never creates build temp storage, so give it a backend delta.
+  printf 'package main\n// v2\n' > "${sb}/repo/backend/cmd/ao/helper.go"
+  git -C "${sb}/repo" commit -am "backend change" >/dev/null
+  git -C "${sb}/repo" push origin main >/dev/null 2>&1
+
+  # A group-writable base left by an earlier run under umask 002 is tightened.
+  chmod 775 "${sb}/build-tmp"
+  out="$(run_deploy "${sb}" --check 2>&1)" || return 1
+  assert_eq "$(stat -c %a "${sb}/build-tmp")" "700" "pre-existing base dir tightened" || return 1
+
+  # Missing parents are created private too.
+  out="$(umask 002 && AO_BUILD_TMP_BASE="${sb}/nested/base" run_deploy "${sb}" --check 2>&1)" || return 1
+  assert_eq "$(stat -c %a "${sb}/nested")" "700" "created parent is private" || return 1
+  assert_eq "$(stat -c %a "${sb}/nested/base")" "700" "created base is private" || return 1
+
+  # A writable, non-sticky ancestor would let another user swap the base, also
+  # when it is only reached through a symlink.
+  mkdir -p "${sb}/shared/base"
+  chmod 775 "${sb}/shared/base"
+  chmod 777 "${sb}/shared"
+  ln -s "${sb}/shared/base" "${sb}/link"
+  local unsafe
+  for unsafe in "${sb}/shared/base" "${sb}/link"; do
+    code=0
+    out="$(AO_BUILD_TMP_BASE="${unsafe}" run_deploy "${sb}" --check 2>&1)" || code=$?
+    assert_eq "${code}" "1" "writable ancestor refused: ${unsafe}" || return 1
+    assert_contains "${out}" "writable ancestor: ${sb}/shared" "names the unsafe ancestor" || return 1
+  done
+  assert_eq "$(stat -c %a "${sb}/shared/base")" "775" "refused base left alone" || return 1
+  assert_eq "$(ls -A "${sb}/shared/base")" "" "nothing created under refused base" || return 1
+
+  # The filesystem root is never a base.
+  code=0
+  out="$(AO_BUILD_TMP_BASE=/ run_deploy "${sb}" --check 2>&1)" || code=$?
+  assert_eq "${code}" "1" "filesystem root refused" || return 1
+  assert_contains "${out}" "must not be the filesystem root" "explains the root refusal" || return 1
+
+  # As root, system directories such as /var pass the ownership check, so an
+  # existing base's mode is never changed. A fake id simulates the root deploy.
+  printf '#!/bin/sh\n[ "$*" = -u ] && { echo 0; exit; }\nexec %s "$@"\n' "$(command -v id)" > "${sb}/bin/id"
+  chmod 755 "${sb}/bin/id"
+  mkdir "${sb}/system"
+  chmod 755 "${sb}/system"
+  code=0
+  out="$(AO_BUILD_TMP_BASE="${sb}/system" run_deploy "${sb}" --check 2>&1)" || code=$?
+  assert_eq "${code}" "1" "root refuses a non-private existing base" || return 1
+  assert_contains "${out}" "must already be mode 0700" "explains the mode refusal" || return 1
+  assert_eq "$(stat -c %a "${sb}/system")" "755" "existing mode unchanged as root" || return 1
+  out="$(AO_BUILD_TMP_BASE="${sb}/root-new" run_deploy "${sb}" --check 2>&1)" || return 1
+  rm "${sb}/bin/id"
+
+  # A shared directory is refused and left alone.
+  local tmp_mode
+  tmp_mode="$(stat -c %a /tmp)"
+  code=0
+  out="$(AO_BUILD_TMP_BASE=/tmp run_deploy "${sb}" --check 2>&1)" || code=$?
+  assert_eq "${code}" "1" "shared base dir refused" || return 1
+  assert_contains "${out}" "must be a private directory owned by" "explains the refusal" || return 1
+  assert_eq "$(stat -c %a /tmp)" "${tmp_mode}" "shared dir mode unchanged"
 }
 
 test_migration_flag_blocks_rollback() {
@@ -1347,6 +1412,7 @@ run_test "CI refusal on missing, pending, and failing checks" test_ci_refusal
 run_test "lock contention" test_lock_contention
 run_test "failed second switch and auth drift automatic rollback" test_failed_second_switch_and_health_rollback
 run_test "build temp storage isolation, override, cleanup, and quota failure" test_build_tmp_isolation_and_quota
+run_test "build temp base dir is made private or refused" test_build_tmp_base_permissions
 run_test "migration flag blocks unsafe rollback" test_migration_flag_blocks_rollback
 run_test "stale tracking ref resolves just-fetched tip" test_stale_tracking_ref_resolves_fetched_tip
 run_test "unknown prior revision fails closed on rollback" test_unknown_prior_revision_blocks_rollback
