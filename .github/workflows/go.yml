@@ -25,10 +25,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/setup-go-cached
-          with:
+        with:
           name: lab-isolation
       - name: Production code must not depend on internal/lab
-          run: scripts/check-lab-isolation.sh
+        run: scripts/check-lab-isolation.sh
   backend-core:
     runs-on: ubuntu-latest
     timeout-minutes: 20
