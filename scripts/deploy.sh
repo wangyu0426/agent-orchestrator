@@ -318,9 +318,20 @@ setup_build_tmp() {
   esac
 
   local err_out=""
-  if ! err_out="$(mkdir -p "${CFG_BUILD_TMP_BASE}" 2>&1)"; then
+  # umask 077: directories created here must not be group/world-writable, or
+  # tests that check TMPDIR's ancestors fail under a host umask such as 002.
+  if ! err_out="$( (umask 077 && mkdir -p "${CFG_BUILD_TMP_BASE}") 2>&1)"; then
     report_space_error "cannot create build temp base directory" "${CFG_BUILD_TMP_BASE}" "${err_out}"
     exit 1
+  fi
+
+  # A pre-existing base may be group-writable. Tighten it, but never a directory
+  # that is someone else's or shared (sticky, e.g. /tmp when deploying as root).
+  if [[ ! -O "${CFG_BUILD_TMP_BASE}" || -k "${CFG_BUILD_TMP_BASE}" ]]; then
+    die "build temp base directory must be a private directory owned by $(id -un): ${CFG_BUILD_TMP_BASE} (set AO_BUILD_TMP_BASE to such a path)"
+  fi
+  if ! err_out="$(chmod 700 "${CFG_BUILD_TMP_BASE}" 2>&1)"; then
+    die "cannot set mode 700 on build temp base directory: ${CFG_BUILD_TMP_BASE} (${err_out})"
   fi
 
   if ! RUN_TMP_DIR="$(mktemp -d "${CFG_BUILD_TMP_BASE}/ao-deploy-XXXXXX" 2>&1)"; then

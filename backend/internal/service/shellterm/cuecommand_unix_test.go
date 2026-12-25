@@ -335,7 +335,7 @@ func TestCueCommandCanBeRecalledFromInteractiveHistory(t *testing.T) {
 		t.Run(shell, func(t *testing.T) {
 			path, err := exec.LookPath(shell)
 			if err != nil {
-				t.Fatal(err)
+				t.Skipf("%s unavailable: %v", shell, err)
 			}
 			home := t.TempDir()
 			t.Setenv("HOME", home)

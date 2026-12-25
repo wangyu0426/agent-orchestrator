@@ -697,6 +697,33 @@ test_build_tmp_isolation_and_quota() {
   [[ -f "${custom_base}/sibling-keep/sentinel" ]] || { echo "sibling sentinel deleted on failure" >&2; return 1; }
 }
 
+test_build_tmp_base_permissions() {
+  local sb="$1" out code
+  # A no-op check never creates build temp storage, so give it a backend delta.
+  printf 'package main\n// v2\n' > "${sb}/repo/backend/cmd/ao/helper.go"
+  git -C "${sb}/repo" commit -am "backend change" >/dev/null
+  git -C "${sb}/repo" push origin main >/dev/null 2>&1
+
+  # A group-writable base left by an earlier run under umask 002 is tightened.
+  chmod 775 "${sb}/build-tmp"
+  out="$(run_deploy "${sb}" --check 2>&1)" || return 1
+  assert_eq "$(stat -c %a "${sb}/build-tmp")" "700" "pre-existing base dir tightened" || return 1
+
+  # Missing parents are created private too.
+  out="$(umask 002 && AO_BUILD_TMP_BASE="${sb}/nested/base" run_deploy "${sb}" --check 2>&1)" || return 1
+  assert_eq "$(stat -c %a "${sb}/nested")" "700" "created parent is private" || return 1
+  assert_eq "$(stat -c %a "${sb}/nested/base")" "700" "created base is private" || return 1
+
+  # A shared directory is refused and left alone.
+  local tmp_mode
+  tmp_mode="$(stat -c %a /tmp)"
+  code=0
+  out="$(AO_BUILD_TMP_BASE=/tmp run_deploy "${sb}" --check 2>&1)" || code=$?
+  assert_eq "${code}" "1" "shared base dir refused" || return 1
+  assert_contains "${out}" "must be a private directory owned by" "explains the refusal" || return 1
+  assert_eq "$(stat -c %a /tmp)" "${tmp_mode}" "shared dir mode unchanged"
+}
+
 test_migration_flag_blocks_rollback() {
   local sb="$1"
   printf 'CREATE TABLE t(id INT);\n' > "${sb}/repo/backend/internal/storage/sqlite/migrations/20261221000000000_test.sql"
@@ -1347,6 +1374,7 @@ run_test "CI refusal on missing, pending, and failing checks" test_ci_refusal
 run_test "lock contention" test_lock_contention
 run_test "failed second switch and auth drift automatic rollback" test_failed_second_switch_and_health_rollback
 run_test "build temp storage isolation, override, cleanup, and quota failure" test_build_tmp_isolation_and_quota
+run_test "build temp base dir is made private or refused" test_build_tmp_base_permissions
 run_test "migration flag blocks unsafe rollback" test_migration_flag_blocks_rollback
 run_test "stale tracking ref resolves just-fetched tip" test_stale_tracking_ref_resolves_fetched_tip
 run_test "unknown prior revision fails closed on rollback" test_unknown_prior_revision_blocks_rollback

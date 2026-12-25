@@ -75,7 +75,9 @@ global `df` reported free space.
 
 For both `--check` and `--apply`:
 
-1. `scripts/deploy.sh` creates a private (`0700`), unique per-run directory via
+1. `scripts/deploy.sh` sets the base directory to `0700`. It stops with an
+   error if the base is owned by another user or is a shared (sticky) directory
+   such as `/tmp` itself. It then creates a private (`0700`), unique per-run directory via
    `mktemp -d "$AO_BUILD_TMP_BASE/ao-deploy-XXXXXX"` (default base:
    `$HOME/ao-build-tmp`).
 2. It verifies writability before creating the worktree or switching services
