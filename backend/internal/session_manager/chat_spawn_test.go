@@ -1520,8 +1520,8 @@ func TestChatSpawnStartsControllerAndNoRuntime(t *testing.T) {
 	if rec.Metadata.ProviderConversationID != "thread-1" {
 		t.Errorf("provider conversation id = %q", rec.Metadata.ProviderConversationID)
 	}
-	if rec.Metadata.ControllerGeneration != "gen-1" {
-		t.Errorf("controller generation = %q", rec.Metadata.ControllerGeneration)
+	if got, chosen := rec.Metadata.ControllerGeneration, launcher.started[0].ControllerGeneration; got == "" || got != chosen {
+		t.Errorf("controller generation = %q, want the one the spawn chose, %q", got, chosen)
 	}
 	// A chat session has no agent pane; leaving these empty is what stops the
 	// reaper probing for a terminal that never existed.

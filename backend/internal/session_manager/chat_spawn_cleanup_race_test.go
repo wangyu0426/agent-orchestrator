@@ -9,35 +9,39 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 )
 
-// replacedWhileStopping lets a newer controller take the session while the
-// failed one is being stopped, the slow part of the cleanup.
-type replacedWhileStopping struct {
+// replacedLauncher lets a newer controller take the session, either before the
+// failed start returns or while the failed controller is being stopped.
+type replacedLauncher struct {
 	*recordingLauncher
-	store     *fakeStore
-	claim     string // the generation a start claims before it reports anything
-	readyErr  error
-	replacing string
+	store            *fakeStore
+	claims           bool // claim the row before reporting anything, as Chat does
+	readyErr         error
+	replacedStarting string
+	replacedStopping string
 }
 
-func (l *replacedWhileStopping) StartChat(ctx context.Context, cfg ChatStart) (ChatStarted, error) {
-	if l.claim != "" {
-		l.setGeneration(cfg.SessionID, l.claim)
+func (l *replacedLauncher) StartChat(ctx context.Context, cfg ChatStart) (ChatStarted, error) {
+	if l.claims {
+		l.setGeneration(cfg.SessionID, cfg.ControllerGeneration)
 	}
 	started, err := l.recordingLauncher.StartChat(ctx, cfg)
 	if err == nil {
 		err = l.readyErr
 	}
+	if l.replacedStarting != "" {
+		l.setGeneration(cfg.SessionID, l.replacedStarting)
+	}
 	return started, err
 }
 
-func (l *replacedWhileStopping) StopChat(ctx context.Context, id domain.SessionID) error {
-	if l.replacing != "" {
-		l.setGeneration(id, l.replacing)
+func (l *replacedLauncher) StopChat(ctx context.Context, id domain.SessionID) error {
+	if l.replacedStopping != "" {
+		l.setGeneration(id, l.replacedStopping)
 	}
 	return l.recordingLauncher.StopChat(ctx, id)
 }
 
-func (l *replacedWhileStopping) setGeneration(id domain.SessionID, generation string) {
+func (l *replacedLauncher) setGeneration(id domain.SessionID, generation string) {
 	rec := l.store.sessions[id]
 	rec.Metadata.ControllerGeneration = generation
 	rec.Revision++
@@ -48,16 +52,19 @@ func TestFailedChatSpawnEndsOnlyItsOwnController(t *testing.T) {
 	failure := errors.New("provider failed")
 	for _, tc := range []struct {
 		name     string
-		launcher replacedWhileStopping
+		launcher replacedLauncher
 		inner    recordingLauncher
 		ended    bool
 	}{
 		{name: "first turn failed", inner: recordingLauncher{turnErr: failure}, ended: true},
-		{name: "first turn failed, then replaced", inner: recordingLauncher{turnErr: failure}, launcher: replacedWhileStopping{replacing: "newer"}},
-		{name: "start failed after commit", launcher: replacedWhileStopping{readyErr: failure}, ended: true},
-		{name: "start failed after commit, then replaced", launcher: replacedWhileStopping{readyErr: failure, replacing: "newer"}},
+		{name: "first turn failed, then replaced", inner: recordingLauncher{turnErr: failure}, launcher: replacedLauncher{replacedStopping: "newer"}},
+		{name: "start failed after commit", launcher: replacedLauncher{readyErr: failure}, ended: true},
+		{name: "start failed after commit, then replaced", launcher: replacedLauncher{readyErr: failure, replacedStopping: "newer"}},
 		// The session must not stay live because its claim was never reported.
-		{name: "start failed after claiming", inner: recordingLauncher{startErr: failure}, launcher: replacedWhileStopping{claim: "gen-1"}, ended: true},
+		{name: "start failed after claiming", inner: recordingLauncher{startErr: failure}, launcher: replacedLauncher{claims: true}, ended: true},
+		{name: "start failed after claiming, already replaced", inner: recordingLauncher{startErr: failure}, launcher: replacedLauncher{claims: true, replacedStarting: "newer"}},
+		{name: "start failed before claiming", inner: recordingLauncher{startErr: failure}, ended: true},
+		{name: "start failed before claiming, already replaced", inner: recordingLauncher{startErr: failure}, launcher: replacedLauncher{replacedStarting: "newer"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			launcher := tc.launcher
@@ -85,11 +92,10 @@ func TestFailedChatSpawnEndsOnlyItsOwnController(t *testing.T) {
 }
 
 func TestFailedChatLaunchNamesItsOwnGeneration(t *testing.T) {
-	for _, tc := range []struct{ name, row, started, want string }{
-		{"commit refused, row untouched", "previous", "own", "previous"},
-		{"claimed and reported", "own", "own", "own"},
-		{"replaced before the read", "newer", "own", "own"},
-		{"claimed, never reported", "own", "", "own"},
+	for _, tc := range []struct{ name, row, want string }{
+		{"claimed", "own", "own"},
+		{"never claimed", "previous", "previous"},
+		{"replaced before the read", "newer", "own"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			m, st, _ := newChatManager(&recordingLauncher{})
@@ -97,7 +103,7 @@ func TestFailedChatLaunchNamesItsOwnGeneration(t *testing.T) {
 			current := before
 			current.Metadata.ControllerGeneration = tc.row
 			st.sessions[current.ID] = current
-			if got := m.failedChatLaunch(context.Background(), before, tc.started).Metadata.ControllerGeneration; got != tc.want {
+			if got := m.failedChatLaunch(context.Background(), before, "own").Metadata.ControllerGeneration; got != tc.want {
 				t.Fatalf("generation = %q, want %q", got, tc.want)
 			}
 		})
