@@ -27,7 +27,9 @@ type sessionStore interface {
 	// UpdateSession writes rec only on the revision it was read at; see
 	// ports.ErrSessionRevisionConflict.
 	UpdateSession(ctx context.Context, rec domain.SessionRecord) error
-	OverwriteSession(ctx context.Context, rec domain.SessionRecord) error
+	// LaunchSession is UpdateSession for the launch of a session, which may
+	// bring a terminated one back.
+	LaunchSession(ctx context.Context, rec domain.SessionRecord) error
 	GetProject(ctx context.Context, id string) (domain.ProjectRecord, bool, error)
 	// UpdateSessionFromActivitySignal is a narrow, owner-generation-fenced
 	// write. It returns false when a concurrent lifecycle/controller boundary
@@ -1645,53 +1647,73 @@ func (m *Manager) markSpawned(
 		m.mu.Lock()
 		defer m.mu.Unlock()
 		defer m.finishLaunchLocked(id, launchID)
-		rec, ok, err := m.store.GetSession(ctx, id)
-		if err != nil {
+		// Writers outside m.mu can still touch the row. One that changed only
+		// unrelated facts is merged by starting over from its result; one that
+		// ended the session or took it over fails this launch, and the caller
+		// rolls it back.
+		var (
+			rec   domain.SessionRecord
+			owner *domain.SessionControllerOwner
+		)
+		if err := sessionwrite.Retry(ctx, id, "mark session spawned", func() error {
+			current, ok, err := m.store.GetSession(ctx, id)
+			if err != nil {
+				return err
+			}
+			if !ok {
+				return fmt.Errorf("lifecycle: MarkSpawned for unknown session %q", id)
+			}
+			if owner == nil {
+				before := current.ControllerOwner()
+				owner = &before
+			} else if current.ControllerOwner() != *owner {
+				return fmt.Errorf("lifecycle: session %q changed owner while its launch was being recorded", id)
+			}
+			rec = current
+			now := m.clock()
+			if rec.IsTerminated {
+				rec.CleanupGeneration++
+			}
+			rec.IsTerminated = false
+			rec.Activity = domain.Activity{State: domain.ActivityIdle, LastActivityAt: now}
+			// Each spawn/restore must re-prove its hook pipeline: clear the receipt so
+			// a relaunch with broken hooks degrades to no_signal instead of inheriting
+			// a stale "signals worked once" fact.
+			rec.FirstSignalAt = time.Time{}
+			rec.Metadata = mergeMetadata(rec.Metadata, metadata)
+			if domain.NormalizeSessionMode(rec.Mode) == domain.SessionModeChat &&
+				strings.TrimSpace(metadata.ControllerGeneration) != "" {
+				// A committed Chat controller is the sole session owner. Clear any
+				// terminal identity retained by an older handoff/recovery build so it
+				// cannot confuse runtime observation or a later daemon restart.
+				rec.Metadata.RuntimeHandleID = ""
+				rec.Metadata.RuntimeLaunchID = ""
+			}
+			rec.UpdatedAt = now
+			if boundary == nil {
+				if err := m.store.LaunchSession(ctx, rec); err != nil {
+					return err
+				}
+			} else if prepare == nil {
+				writer, ok := m.store.(chatSpawnStore)
+				if !ok {
+					return errors.New("lifecycle: atomic Chat spawn persistence is unavailable")
+				}
+				if err := writer.CommitChatSpawn(ctx, rec, *boundary); err != nil {
+					return err
+				}
+			} else {
+				writer, ok := m.store.(preparedChatSpawnStore)
+				if !ok {
+					return errors.New("lifecycle: atomic Chat provider-history persistence is unavailable")
+				}
+				if err := writer.CommitChatSpawnPrepared(ctx, rec, *boundary, handoff, prepare); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
 			return nil, err
-		}
-		if !ok {
-			return nil, fmt.Errorf("lifecycle: MarkSpawned for unknown session %q", id)
-		}
-		now := m.clock()
-		if rec.IsTerminated {
-			rec.CleanupGeneration++
-		}
-		rec.IsTerminated = false
-		rec.Activity = domain.Activity{State: domain.ActivityIdle, LastActivityAt: now}
-		// Each spawn/restore must re-prove its hook pipeline: clear the receipt so
-		// a relaunch with broken hooks degrades to no_signal instead of inheriting
-		// a stale "signals worked once" fact.
-		rec.FirstSignalAt = time.Time{}
-		rec.Metadata = mergeMetadata(rec.Metadata, metadata)
-		if domain.NormalizeSessionMode(rec.Mode) == domain.SessionModeChat &&
-			strings.TrimSpace(metadata.ControllerGeneration) != "" {
-			// A committed Chat controller is the sole session owner. Clear any
-			// terminal identity retained by an older handoff/recovery build so it
-			// cannot confuse runtime observation or a later daemon restart.
-			rec.Metadata.RuntimeHandleID = ""
-			rec.Metadata.RuntimeLaunchID = ""
-		}
-		rec.UpdatedAt = now
-		if boundary == nil {
-			if err := m.store.OverwriteSession(ctx, rec); err != nil {
-				return nil, err
-			}
-		} else if prepare == nil {
-			writer, ok := m.store.(chatSpawnStore)
-			if !ok {
-				return nil, errors.New("lifecycle: atomic Chat spawn persistence is unavailable")
-			}
-			if err := writer.CommitChatSpawn(ctx, rec, *boundary); err != nil {
-				return nil, err
-			}
-		} else {
-			writer, ok := m.store.(preparedChatSpawnStore)
-			if !ok {
-				return nil, errors.New("lifecycle: atomic Chat provider-history persistence is unavailable")
-			}
-			if err := writer.CommitChatSpawnPrepared(ctx, rec, *boundary, handoff, prepare); err != nil {
-				return nil, err
-			}
 		}
 		if rec.Harness == domain.HarnessKimi {
 			// A successful spawn commits a new provider process generation. Its

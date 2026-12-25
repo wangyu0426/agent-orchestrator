@@ -12,6 +12,7 @@ import (
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
+	"github.com/aoagents/agent-orchestrator/backend/internal/sessionwrite"
 )
 
 // TerminalProviderSwitcher is late-bound during daemon construction.
@@ -381,22 +382,6 @@ func (s *Service) switchProvider(ctx context.Context, id domain.SessionID, reque
 	targetCfg.Model, targetCfg.Effort = request.Model, request.Effort
 	targetCfg.Permissions = permissions
 	targetCfg.ControllerReady = func(started StartResult) (ControllerCommit, error) {
-		// The target's launch wrote its browser credential to the session, and the
-		// user may have renamed or pinned it meanwhile, so the row is read again.
-		targetRecord, err := s.requireChatSession(operationCtx, id)
-		if err != nil {
-			return ControllerCommit{}, err
-		}
-		targetRecord.Harness = request.TargetHarness
-		// The source's native session belongs to the source.
-		targetRecord.Metadata.AgentSessionID = ""
-		targetRecord.Metadata.NativeTranscriptPath = ""
-		targetRecord.Metadata.NativeIdentityObservedAt = time.Time{}
-		targetRecord.Activity = domain.Activity{State: domain.ActivityIdle, LastActivityAt: s.now()}
-		targetRecord.Metadata.ProviderConversationID = started.ProviderConversationID
-		targetRecord.Metadata.ControllerGeneration = started.ControllerGeneration
-		targetRecord.Metadata.Model, targetRecord.Metadata.Effort = request.Model, request.Effort
-		targetRecord.UpdatedAt = s.now()
 		marker := providerSwitchActivityDetail{
 			Event: "provider_switch", SourceHarness: source.harness,
 			TargetHarness: request.TargetHarness, BranchID: started.ProviderBoundary.ID,
@@ -417,7 +402,30 @@ func (s *Service) switchProvider(ctx context.Context, id domain.SessionID, reque
 		}
 		// The target's settings are saved with the switch, so the source never
 		// resumes with them, whether the target fails or the daemon dies first.
-		if err := s.store.CommitProviderSwitch(operationCtx, targetRecord, *started.ProviderBoundary, started.ControllerGeneration, started.Conversation.Settings, switchActivity); err != nil {
+		if err := sessionwrite.Retry(operationCtx, id, "commit provider switch", func() error {
+			// The target's launch wrote its browser credential to the session, and the
+			// user may have renamed or pinned it meanwhile, so the row is read again.
+			targetRecord, err := s.requireChatSession(operationCtx, id)
+			if err != nil {
+				return err
+			}
+			// The stopped source must still own the session. If it ended or moved on,
+			// failing here restores the source, or leaves the new owner in place.
+			if targetRecord.ControllerOwner() != startCfg.ExpectedControllerOwner {
+				return errors.New("session changed owner during the provider switch")
+			}
+			targetRecord.Harness = request.TargetHarness
+			// The source's native session belongs to the source.
+			targetRecord.Metadata.AgentSessionID = ""
+			targetRecord.Metadata.NativeTranscriptPath = ""
+			targetRecord.Metadata.NativeIdentityObservedAt = time.Time{}
+			targetRecord.Activity = domain.Activity{State: domain.ActivityIdle, LastActivityAt: s.now()}
+			targetRecord.Metadata.ProviderConversationID = started.ProviderConversationID
+			targetRecord.Metadata.ControllerGeneration = started.ControllerGeneration
+			targetRecord.Metadata.Model, targetRecord.Metadata.Effort = request.Model, request.Effort
+			targetRecord.UpdatedAt = s.now()
+			return s.store.CommitProviderSwitch(operationCtx, targetRecord, *started.ProviderBoundary, started.ControllerGeneration, started.Conversation.Settings, switchActivity)
+		}); err != nil {
 			return ControllerCommit{}, err
 		}
 		committed := started.Conversation

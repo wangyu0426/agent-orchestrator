@@ -386,6 +386,42 @@ func (s failingProviderSwitchStore) CommitProviderSwitch(context.Context, domain
 	return s.err
 }
 
+// racingProviderSwitchStore lets the user change a setting between the
+// switch's read of the session and its commit.
+type racingProviderSwitchStore struct {
+	*store.Store
+	race func()
+}
+
+func (s *racingProviderSwitchStore) CommitProviderSwitch(ctx context.Context, rec domain.SessionRecord, branch domain.ConversationBranch, generation string, settings domain.ConversationSettings, activity domain.ConversationActivity) error {
+	if race := s.race; race != nil {
+		s.race = nil
+		race()
+	}
+	return s.Store.CommitProviderSwitch(ctx, rec, branch, generation, settings, activity)
+}
+
+func TestProviderSwitchCommitKeepsAFactWrittenMeanwhile(t *testing.T) {
+	ctx := context.Background()
+	racing := &racingProviderSwitchStore{}
+	h, _, _ := newEditHarnessWithStore(t, false, func(st *store.Store) chatsvc.Store {
+		racing.Store = st
+		return racing
+	})
+	racing.race = func() {
+		if changed, err := h.st.SetSessionTerminateOnPRMerge(ctx, testSession, true, time.Now()); err != nil || !changed {
+			t.Errorf("change the setting: changed=%v err=%v", changed, err)
+		}
+	}
+	if err := h.svc.SwitchProvider(ctx, testSession, domain.ProviderSwitchRequest{TargetHarness: domain.HarnessClaudeCode}); err != nil {
+		t.Fatal(err)
+	}
+	got, _, err := h.st.GetSession(ctx, testSession)
+	if err != nil || got.Harness != domain.HarnessClaudeCode || !got.TerminateOnPRMerge {
+		t.Fatalf("harness=%s terminate on merge=%v err=%v", got.Harness, got.TerminateOnPRMerge, err)
+	}
+}
+
 var errProviderSwitchTarget = ports.ErrChatDriverUnavailable
 
 // lastStart is the newest provider start the driver saw.
