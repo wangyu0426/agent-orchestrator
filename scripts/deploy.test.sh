@@ -732,6 +732,26 @@ test_build_tmp_base_permissions() {
   assert_eq "$(stat -c %a "${sb}/shared/base")" "775" "refused base left alone" || return 1
   assert_eq "$(ls -A "${sb}/shared/base")" "" "nothing created under refused base" || return 1
 
+  # The filesystem root is never a base.
+  code=0
+  out="$(AO_BUILD_TMP_BASE=/ run_deploy "${sb}" --check 2>&1)" || code=$?
+  assert_eq "${code}" "1" "filesystem root refused" || return 1
+  assert_contains "${out}" "must not be the filesystem root" "explains the root refusal" || return 1
+
+  # As root, system directories such as /var pass the ownership check, so an
+  # existing base's mode is never changed. A fake id simulates the root deploy.
+  printf '#!/bin/sh\n[ "$*" = -u ] && { echo 0; exit; }\nexec %s "$@"\n' "$(command -v id)" > "${sb}/bin/id"
+  chmod 755 "${sb}/bin/id"
+  mkdir "${sb}/system"
+  chmod 755 "${sb}/system"
+  code=0
+  out="$(AO_BUILD_TMP_BASE="${sb}/system" run_deploy "${sb}" --check 2>&1)" || code=$?
+  assert_eq "${code}" "1" "root refuses a non-private existing base" || return 1
+  assert_contains "${out}" "must already be mode 0700" "explains the mode refusal" || return 1
+  assert_eq "$(stat -c %a "${sb}/system")" "755" "existing mode unchanged as root" || return 1
+  out="$(AO_BUILD_TMP_BASE="${sb}/root-new" run_deploy "${sb}" --check 2>&1)" || return 1
+  rm "${sb}/bin/id"
+
   # A shared directory is refused and left alone.
   local tmp_mode
   tmp_mode="$(stat -c %a /tmp)"

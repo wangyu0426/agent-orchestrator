@@ -348,6 +348,7 @@ setup_build_tmp() {
   if ! CFG_BUILD_TMP_BASE="$(cd -P -- "${CFG_BUILD_TMP_BASE}" && pwd -P)"; then
     die "cannot resolve build temp base directory"
   fi
+  [[ ! "${CFG_BUILD_TMP_BASE}" -ef / ]] || die "build temp base directory must not be the filesystem root (set AO_BUILD_TMP_BASE to a private directory)"
   require_safe_ancestors "${CFG_BUILD_TMP_BASE}"
 
   # A pre-existing base may be group-writable. Tighten it, but never a directory
@@ -355,7 +356,12 @@ setup_build_tmp() {
   if [[ ! -O "${CFG_BUILD_TMP_BASE}" || -k "${CFG_BUILD_TMP_BASE}" ]]; then
     die "build temp base directory must be a private directory owned by $(id -un): ${CFG_BUILD_TMP_BASE} (set AO_BUILD_TMP_BASE to such a path)"
   fi
-  if ! err_out="$(chmod 700 "${CFG_BUILD_TMP_BASE}" 2>&1)"; then
+  # Root owns the system directories, so ownership does not show that a base is
+  # ours to change: as root, require 0700 rather than altering an existing mode.
+  if [[ "$(id -u)" == "0" ]]; then
+    [[ "$(stat -c %a -- "${CFG_BUILD_TMP_BASE}")" == "700" ]] ||
+      die "as root, an existing build temp base must already be mode 0700: ${CFG_BUILD_TMP_BASE} (chmod 700 it if it is dedicated to builds, or set AO_BUILD_TMP_BASE to a new path)"
+  elif ! err_out="$(chmod 700 "${CFG_BUILD_TMP_BASE}" 2>&1)"; then
     die "cannot set mode 700 on build temp base directory: ${CFG_BUILD_TMP_BASE} (${err_out})"
   fi
 
