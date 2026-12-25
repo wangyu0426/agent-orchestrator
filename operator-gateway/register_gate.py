@@ -144,6 +144,8 @@ def validate_body(raw: bytes) -> tuple[dict | None, str]:
 class RegisterGate:
     """Audit log and serialization for DAG root registration requests."""
 
+    audit_label = "register"
+
     def __init__(
         self, config: RegisterConfig | None = None, state_dir: str | None = None
     ) -> None:
@@ -176,7 +178,7 @@ class RegisterGate:
                 os.fsync(handle.fileno())
         except OSError as exc:
             print(
-                f"register audit write failed: {type(exc).__name__}",
+                f"{self.audit_label} audit write failed: {type(exc).__name__}",
                 file=sys.stderr,
                 flush=True,
             )
