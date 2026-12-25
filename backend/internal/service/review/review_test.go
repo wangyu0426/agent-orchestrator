@@ -30,6 +30,7 @@ type fakeStore struct {
 	prComments              map[string][]domain.PullRequestComment
 	sessionAutoInjectReview *bool
 	autoInjectSets          []bool
+	sessionProject          domain.ProjectID
 
 	updateCalls       int
 	assessmentCalls   int
@@ -170,7 +171,7 @@ func (f *fakeStore) GetSession(_ context.Context, id domain.SessionID) (domain.S
 	if f.sessionAutoInjectReview != nil {
 		enabled = *f.sessionAutoInjectReview
 	}
-	return domain.SessionRecord{ID: id, AutoInjectReview: enabled}, true, nil
+	return domain.SessionRecord{ID: id, ProjectID: f.sessionProject, AutoInjectReview: enabled}, true, nil
 }
 
 func (f *fakeStore) SetSessionAutoInjectReview(_ context.Context, _ domain.SessionID, autoInject bool, _ time.Time) (bool, error) {

@@ -94,3 +94,17 @@ func TestCheckGatedNeedsEverySource(t *testing.T) {
 		t.Fatalf("err = %v", err)
 	}
 }
+
+func TestScopeForProjectEmptyIsUnknownAndHeld(t *testing.T) {
+	for _, id := range []string{"", "  "} {
+		if got := ScopeForProject(id); got != "" || !Covers(ProjectScope("p"), got) {
+			t.Fatalf("ScopeForProject(%q) = %q, not held by a project barrier", id, got)
+		}
+	}
+	if !Covers(ProjectScope("p"), ProjectScope("")) {
+		t.Fatal("malformed project: scope escaped a project barrier")
+	}
+	if ScopeForProject("p") != ProjectScope("p") {
+		t.Fatal("non-empty project scope changed")
+	}
+}

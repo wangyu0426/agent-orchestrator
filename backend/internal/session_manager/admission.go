@@ -17,11 +17,7 @@ var ErrAdmissionHeld = drainbarrier.ErrHeld
 // scope, which every barrier holds. The caller ends the section when the work
 // it admitted has settled. With no guard installed it admits.
 func (m *Manager) admit(ctx context.Context, project domain.ProjectID, def drainbarrier.Source) (func(), error) {
-	scope := ""
-	if project != "" {
-		scope = drainbarrier.ProjectScope(string(project))
-	}
-	release, err := drainbarrier.Admit(ctx, m.admission, scope, drainbarrier.SourceFrom(ctx, def))
+	release, err := drainbarrier.Admit(ctx, m.admission, drainbarrier.ScopeForProject(string(project)), drainbarrier.SourceFrom(ctx, def))
 	if err != nil {
 		return nil, fmt.Errorf("admission: %w", err)
 	}

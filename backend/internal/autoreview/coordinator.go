@@ -344,7 +344,7 @@ func (c *Coordinator) EvaluateSession(ctx context.Context, id domain.SessionID) 
 		}, nil
 	}
 	// A held review starts nothing; the next sweep evaluates it again.
-	releaseAdmission, err := drainbarrier.Admit(ctx, c.admission, drainbarrier.ProjectScope(string(session.ProjectID)), drainbarrier.SourceReview)
+	releaseAdmission, err := drainbarrier.Admit(ctx, c.admission, drainbarrier.ScopeForProject(string(session.ProjectID)), drainbarrier.SourceReview)
 	if err != nil {
 		if errors.Is(err, drainbarrier.ErrHeld) {
 			return Result{Reason: "drain_barrier_held"}, nil

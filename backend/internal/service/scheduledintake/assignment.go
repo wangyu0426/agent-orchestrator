@@ -62,7 +62,7 @@ func (s *Service) assign(ctx context.Context, entry domain.TrackerScheduledIntak
 	}
 
 	// A held assignment changes nothing on GitHub and stays pending.
-	releaseAdmission, err := drainbarrier.Admit(ctx, s.admission, drainbarrier.ProjectScope(string(persisted.ProjectID)), drainbarrier.SourceResolverAssign)
+	releaseAdmission, err := drainbarrier.Admit(ctx, s.admission, drainbarrier.ScopeForProject(string(persisted.ProjectID)), drainbarrier.SourceResolverAssign)
 	if err != nil {
 		if errors.Is(err, drainbarrier.ErrHeld) {
 			persisted.StatusReason = "assignment pending: a drain barrier holds new admissions; repeat the same request"
