@@ -212,7 +212,7 @@ element under `internal/`, or `pkg`.
 | `internal/launchclaim` | dormant | workerquota |
 | `internal/launchsettle` | dormant | - |
 | `internal/legacyimport` | live | domain, process |
-| `internal/lifecycle` | live | deliverytelemetry, domain, ports, reqid, service, sessionartifacts, sessionguard, structuredreview |
+| `internal/lifecycle` | live | deliverytelemetry, domain, ports, reqid, service, sessionartifacts, sessionguard, sessionwrite, structuredreview |
 | `internal/lifecyclelog` | live | - |
 | `internal/mobilebridge` | live | process |
 | `internal/notify` | live | domain, ports |
@@ -257,7 +257,7 @@ element under `internal/`, or `pkg`.
 | `internal/service/automation` | live | domain, httpd, ports |
 | `internal/service/awake` | live | domain, mobilebridge, process |
 | `internal/service/browser` | live | browserruntime, domain, httpd |
-| `internal/service/chat` | live | attachmentstore, domain, filesnapshot, observe, ports, preview, process, renderpage, service, sessionartifacts, storage |
+| `internal/service/chat` | live | attachmentstore, domain, filesnapshot, observe, ports, preview, process, renderpage, service, sessionartifacts, sessionwrite, storage |
 | `internal/service/computeruse` | live | httpd, ports |
 | `internal/service/cue` | live | domain, httpd, ports, service |
 | `internal/service/dependencygraph` | live | dagmanifest, domain, httpd, ports |
@@ -291,15 +291,16 @@ element under `internal/`, or `pkg`.
 | `internal/service/systeminstall` | live | adapters, domain, mobilebridge, observe, ports |
 | `internal/service/terminaltitle` | live | cdc, domain, ports |
 | `internal/service/usage` | live | domain, httpd, ports, pricing, procmem |
-| `internal/session_manager` | live | adapters, agentlaunch, attachmentstore, clienttz, codexops, config, domain, drainbarrier, observe, pkg, ports, process, processalive, providerkeys, service, sessionartifacts, sessionguard, sessiontemp, skillassets, termtheme, tmuxbin, workerquota |
+| `internal/session_manager` | live | adapters, agentlaunch, attachmentstore, clienttz, codexops, config, domain, drainbarrier, observe, pkg, ports, process, processalive, providerkeys, service, sessionartifacts, sessionguard, sessiontemp, sessionwrite, skillassets, termtheme, tmuxbin, workerquota |
 | `internal/sessionartifacts` | live | domain |
 | `internal/sessionguard` | live | domain, ports |
 | `internal/sessiontemp` | live | datadirlock |
+| `internal/sessionwrite` | live | domain, ports |
 | `internal/skillassets` | live | - |
 | `internal/storage/sqlite` | live | storage |
 | `internal/storage/sqlite/gen` | live | cdc, domain |
 | `internal/storage/sqlite/searchtext` | live | - |
-| `internal/storage/sqlite/sqlitetest` | unreached | storage |
+| `internal/storage/sqlite/sqlitetest` | unreached | domain, storage |
 | `internal/storage/sqlite/store` | live (dormant files: boot_epoch_store.go, command_intent_store.go, drain_admission.go, drain_barrier_store.go, launch_claim_store.go, launch_settlement_store.go, pr_pending_reaction_store.go, task_ledger_store.go) | bootepoch, cdc, cifailure, cmdoutbox, domain, drainbarrier, launchclaim, launchsettle, ports, reactpending, reviewauthority, reviewcontract, reviewledger, service, storage, structuredreview, telemetrymeta, workerquota |
 | `internal/structuredreview` | live | domain |
 | `internal/telemetrymeta` | live | domain, httpd |
