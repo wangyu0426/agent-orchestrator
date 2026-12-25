@@ -726,6 +726,13 @@ func (l *fakeLCM) changeControllerEpoch(
 	return true, nil
 }
 
+func (l *fakeLCM) MarkLaunchTerminated(ctx context.Context, id domain.SessionID, launchID string) error {
+	if current := l.store.sessions[id].Metadata.RuntimeLaunchID; current != "" && current != launchID {
+		return ports.ErrSessionLaunchSuperseded
+	}
+	return l.MarkTerminated(ctx, id)
+}
+
 // MarkTerminated mirrors the real lifecycle.Manager, which refuses to write on
 // a dead context. The fake used to ignore ctx entirely, which hid the fact that
 // Kill was recording terminal intent on its own expiring teardown budget.

@@ -252,6 +252,9 @@ type lifecycleRecorder interface {
 	RestoreControllerEpoch(ctx context.Context, id domain.SessionID, source, target domain.SessionMode, nativeConversationID string, startFresh bool) (bool, error)
 	ApplyActivitySignal(ctx context.Context, id domain.SessionID, signal ports.ActivitySignal) error
 	MarkTerminated(ctx context.Context, id domain.SessionID) error
+	// MarkLaunchTerminated ends the session only while launchID, or no launch,
+	// owns it; otherwise it returns ports.ErrSessionLaunchSuperseded.
+	MarkLaunchTerminated(ctx context.Context, id domain.SessionID, launchID string) error
 }
 
 // ShellTerminalCloser gates a session's scoped shell terminals around every
@@ -2745,15 +2748,18 @@ func (m *Manager) rollbackPreparedSpawnWorkspaceAfterFailure(ctx context.Context
 func (m *Manager) markSpawnFailedTerminatedAfterFailure(ctx context.Context, failed domain.SessionRecord, withoutWorkspace bool) {
 	cleanupCtx, cancel := spawnRollbackContext(ctx)
 	defer cancel()
-	if current, ok, err := m.store.GetSession(cleanupCtx, failed.ID); err == nil && ok && launchSuperseded(current, failed) {
-		m.logger.Warn("spawn rollback: a newer launch owns the session", "sessionID", failed.ID, "launch", current.Metadata.RuntimeLaunchID)
+	err := m.markLaunchTerminated(cleanupCtx, failed.ID, failed.Metadata.RuntimeLaunchID)
+	if errors.Is(err, ports.ErrSessionLaunchSuperseded) {
+		m.logger.Warn("spawn rollback: a newer launch owns the session", "sessionID", failed.ID, "error", err)
 		return
 	}
+	if err != nil {
+		m.logger.Error("spawn rollback: failed to mark session terminated", "sessionID", failed.ID, "error", err)
+	}
+	m.cleanupSystemPromptDir(failed.ID)
 	if withoutWorkspace {
-		m.markSpawnFailedTerminatedWithoutWorkspace(cleanupCtx, failed)
-		return
+		m.clearDestroyedLaunch(cleanupCtx, failed)
 	}
-	m.markSpawnFailedTerminated(cleanupCtx, failed.ID)
 }
 
 func (m *Manager) rollbackSeedSpawnWorkspace(ctx context.Context, rec domain.SessionRecord, ws ports.WorkspaceInfo, workspaceProject *ports.WorkspaceProjectInfo, prepared, published bool) {
@@ -3063,12 +3069,10 @@ func (m *Manager) markSpawnFailedTerminated(ctx context.Context, id domain.Sessi
 	m.cleanupSystemPromptDir(id)
 }
 
-// markSpawnFailedTerminatedWithoutWorkspace parks a spawn failure after the
-// runtime row had become observable, but clears launch handles for resources
-// that were destroyed during rollback. This keeps later restore/cleanup paths
-// from treating a removed worktree as reusable state.
-func (m *Manager) markSpawnFailedTerminatedWithoutWorkspace(ctx context.Context, failed domain.SessionRecord) {
-	m.markSpawnFailedTerminated(ctx, failed.ID)
+// clearDestroyedLaunch clears a failed launch's handles for resources that were
+// destroyed during rollback. This keeps later restore/cleanup paths from
+// treating a removed worktree as reusable state.
+func (m *Manager) clearDestroyedLaunch(ctx context.Context, failed domain.SessionRecord) {
 	m.logCleanupWrite("spawn rollback: clear destroyed launch", failed.ID, m.mutateSession(ctx, failed.ID, "clear destroyed launch", func(rec *domain.SessionRecord) bool {
 		if launchSuperseded(*rec, failed) {
 			return false
@@ -4757,7 +4761,7 @@ func (m *Manager) relaunchSessionWithPolicyAndGeneration(ctx context.Context, op
 			// must not be ended here.
 			if !switching {
 				cleanupCtx, cancel := spawnRollbackContext(ctx)
-				if termErr := m.markTerminated(cleanupCtx, rec.ID); termErr != nil {
+				if termErr := m.markLaunchTerminated(cleanupCtx, rec.ID, launchID); termErr != nil {
 					err = errors.Join(err, fmt.Errorf("mark terminated: %w", termErr))
 				}
 				cancel()
@@ -7712,6 +7716,16 @@ func normalizeGitHubBaseBranch(raw string) string {
 
 func (m *Manager) markTerminated(ctx context.Context, id domain.SessionID) error {
 	if err := m.lcm.MarkTerminated(ctx, id); err != nil {
+		return err
+	}
+	m.revokeGitHubBrokerSession(id)
+	return nil
+}
+
+// markLaunchTerminated is markTerminated for the cleanup of a failed launch. A
+// newer launch keeps the session, and its GitHub access.
+func (m *Manager) markLaunchTerminated(ctx context.Context, id domain.SessionID, launchID string) error {
+	if err := m.lcm.MarkLaunchTerminated(ctx, id, launchID); err != nil {
 		return err
 	}
 	m.revokeGitHubBrokerSession(id)

@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+	"github.com/aoagents/agent-orchestrator/backend/internal/lifecycle"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 )
 
@@ -68,6 +69,30 @@ func TestFailedLaunchCleanupLeavesANewerLaunchAlone(t *testing.T) {
 	m.markSpawnFailedTerminatedAfterFailure(ctx, failed, true)
 	if got := st.sessions["mer-1"]; !got.IsTerminated || got.Metadata.WorkspacePath != "" || got.Metadata.RuntimeHandleID != "" {
 		t.Fatalf("failed launch was not cleaned up: %+v", got)
+	}
+}
+
+// The newer launch may take over after the cleanup has read the session but
+// before it writes. The cleanup must still not end it.
+func TestFailedLaunchCleanupDoesNotEndALaunchThatTookOverMeanwhile(t *testing.T) {
+	ctx := context.Background()
+	m, st, id := newRaceManager(t, func(rec *domain.SessionRecord) { rec.Metadata.RuntimeLaunchID = "failed-launch" })
+	m.lcm = lifecycle.New(st, nil)
+	failed, _, err := st.Store.GetSession(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.between = func() {
+		newer := failed
+		newer.Metadata.RuntimeLaunchID, newer.Metadata.RuntimeHandleID = "newer-launch", "newer-handle"
+		if err := st.UpdateSession(ctx, newer); err != nil {
+			t.Fatal(err)
+		}
+	}
+	m.markSpawnFailedTerminatedAfterFailure(ctx, failed, true)
+	got, _, err := st.Store.GetSession(ctx, id)
+	if err != nil || got.IsTerminated || got.Metadata.RuntimeLaunchID != "newer-launch" || got.Metadata.RuntimeHandleID != "newer-handle" {
+		t.Fatalf("newer launch was changed: terminated=%v %+v err=%v", got.IsTerminated, got.Metadata, err)
 	}
 }
 
