@@ -5498,6 +5498,157 @@ paths:
         never written)
       tags:
       - projects
+  /api/v1/owner/projects/{id}/issues:
+    post:
+      operationId: ownerCreateProjectIssue
+      parameters:
+      - description: Project identifier (registry key).
+        in: path
+        name: id
+        required: true
+        schema:
+          description: Project identifier (registry key).
+          type: string
+      - description: Bearer operator gateway token. The daemon checks it against the
+          gateway's stored SHA-256.
+        in: header
+        name: Authorization
+        required: true
+        schema:
+          description: Bearer operator gateway token. The daemon checks it against
+            the gateway's stored SHA-256.
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/OwnerCreateIssueRequest'
+        required: true
+      responses:
+        "201":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CreatedIssueResponse'
+          description: Created
+        "400":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Bad Request
+        "403":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Forbidden
+        "404":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Found
+        "500":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Internal Server Error
+        "501":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Implemented
+        "502":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Bad Gateway
+        "503":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Service Unavailable
+      summary: Create one unassigned issue in the project's GitHub repository; a 502
+        means the outcome is unknown
+      tags:
+      - projects
+  /api/v1/owner/scheduled-intakes:
+    post:
+      operationId: ownerCreateScheduledIntake
+      parameters:
+      - description: Bearer operator gateway token. The daemon checks it against the
+          gateway's stored SHA-256.
+        in: header
+        name: Authorization
+        required: true
+        schema:
+          description: Bearer operator gateway token. The daemon checks it against
+            the gateway's stored SHA-256.
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/OwnerScheduleIntakeRequest'
+        required: true
+      responses:
+        "201":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TrackerScheduledIntake'
+          description: Created
+        "400":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Bad Request
+        "403":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Forbidden
+        "404":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Found
+        "409":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Conflict
+        "500":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Internal Server Error
+        "501":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Implemented
+        "503":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Service Unavailable
+      summary: Schedule an existing project issue with an explicit worker route; an
+        identical repeat returns the existing schedule
+      tags:
+      - projects
   /api/v1/projects:
     get:
       operationId: listProjects
@@ -23033,6 +23184,16 @@ components:
       - issue
       - notBefore
       type: object
+    CreatedIssueResponse:
+      properties:
+        number:
+          type: integer
+        url:
+          type: string
+      required:
+      - number
+      - url
+      type: object
     CueDefinitionRequest:
       properties:
         command:
@@ -25521,6 +25682,21 @@ components:
       - id
       - projectId
       type: object
+    OwnerCreateIssueRequest:
+      properties:
+        body:
+          type: string
+        labels:
+          items:
+            type: string
+          type: array
+        title:
+          minLength: 1
+          type: string
+      required:
+      - title
+      - body
+      type: object
     OwnerReviewPolicy:
       properties:
         acceptance:
@@ -25640,6 +25816,40 @@ components:
       - authorization
       - createdAt
       - active
+      type: object
+    OwnerScheduleIntakeRequest:
+      properties:
+        assign:
+          type: boolean
+        effort:
+          type: string
+        harness:
+          minLength: 1
+          type: string
+        issue:
+          minimum: 1
+          type: integer
+        model:
+          type: string
+        noFallback:
+          description: 'Defaults to true: the schedule never spills over to another
+            worker route.'
+          type:
+          - "null"
+          - boolean
+        notBefore:
+          minLength: 1
+          type: string
+        projectId:
+          minLength: 1
+          type: string
+        timeZone:
+          type: string
+      required:
+      - projectId
+      - issue
+      - notBefore
+      - harness
       type: object
     PRAttachmentAccessResponse:
       properties:

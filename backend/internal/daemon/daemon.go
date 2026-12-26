@@ -83,6 +83,7 @@ import (
 	importsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/importer"
 	linkpreviewsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/linkpreview"
 	notificationsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/notification"
+	operatorintakesvc "github.com/aoagents/agent-orchestrator/backend/internal/service/operatorintake"
 	orderbooksvc "github.com/aoagents/agent-orchestrator/backend/internal/service/orderbook"
 	"github.com/aoagents/agent-orchestrator/backend/internal/service/panes"
 	prsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/pr"
@@ -959,6 +960,8 @@ func Run(buildVersion string) (retErr error) {
 	}
 	roadmapSvc := roadmapsvc.New(dependencyGraphSvc, store)
 	scheduledIntakes := scheduledintakesvc.New(store, cfg.ProjectDefaults, nil)
+	operatorIssues, _ := tracker.(ports.GitHubOperatorIssues)
+	operatorIntake := operatorintakesvc.New(store, cfg.ProjectDefaults, scheduledIntakes, operatorIssues)
 	var dependencyGraphPlanner *dependencygraphsvc.Planner
 	if graphWriter, ok := tracker.(ports.GitHubDependencyGraphWriter); ok {
 		scheduledIntakes.SetIssueAssigner(graphWriter, ghAuth.operatorLogin)
@@ -1460,6 +1463,7 @@ func Run(buildVersion string) (retErr error) {
 		OrderBook:               orderbooksvc.New(store, dependencyGraphSvc, tracker, cfg.ProjectDefaults),
 		DependencyGraphPlans:    dependencyGraphPlanner,
 		DependencyGraphOwner:    dependencyGraphPlanner,
+		OperatorIntake:          operatorIntake,
 		OwnerCredential:         config.OperatorTokenDigest,
 		Roadmap:                 roadmapSvc,
 		ScheduledIntakes:        scheduledIntakes,

@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+	"github.com/aoagents/agent-orchestrator/backend/internal/service/operatorintake"
 	"github.com/aoagents/agent-orchestrator/backend/internal/service/sessionimport"
 
 	jsonschema "github.com/swaggest/jsonschema-go"
@@ -387,6 +388,9 @@ var schemaNames = map[string]string{ //nolint:gosec // Public OpenAPI type names
 	"DomainTrackerDependencyGraphView":               "TrackerDependencyGraphView",
 	"DomainTrackerScheduledIntake":                   "TrackerScheduledIntake",
 	"DomainTrackerScheduledIntakeStatus":             "TrackerScheduledIntakeStatus",
+	"OperatorintakeScheduleRequest":                  "OwnerScheduleIntakeRequest",
+	"OperatorintakeCreateIssueRequest":               "OwnerCreateIssueRequest",
+	"ControllersCreatedIssueResponse":                "CreatedIssueResponse",
 	"ControllersCreateScheduledIntakeRequest":        "CreateScheduledIntakeRequest",
 	"ControllersCancelScheduledIntakeRequest":        "CancelScheduledIntakeRequest",
 	"ControllersScheduledIntakeListResponse":         "ScheduledIntakeListResponse",
@@ -3756,6 +3760,36 @@ func projectOperations() []operation {
 			pathParams: []any{controllers.ProjectIDParam{}, controllers.DependencyGraphOperationIDParam{}},
 			resps: []respUnit{
 				{http.StatusForbidden, envelope.APIError{}},
+			},
+		}, {
+			method: http.MethodPost, path: "/api/v1/owner/scheduled-intakes", id: "ownerCreateScheduledIntake", tag: "projects",
+			summary:    "Schedule an existing project issue with an explicit worker route; an identical repeat returns the existing schedule",
+			pathParams: []any{controllers.OperatorTokenHeader{}},
+			reqBody:    operatorintake.ScheduleRequest{},
+			resps: []respUnit{
+				{http.StatusCreated, domain.TrackerScheduledIntake{}},
+				{http.StatusBadRequest, envelope.APIError{}},
+				{http.StatusForbidden, envelope.APIError{}},
+				{http.StatusNotFound, envelope.APIError{}},
+				{http.StatusConflict, envelope.APIError{}},
+				{http.StatusNotImplemented, envelope.APIError{}},
+				{http.StatusInternalServerError, envelope.APIError{}},
+				{http.StatusServiceUnavailable, envelope.APIError{}},
+			},
+		}, {
+			method: http.MethodPost, path: "/api/v1/owner/projects/{id}/issues", id: "ownerCreateProjectIssue", tag: "projects",
+			summary:    "Create one unassigned issue in the project's GitHub repository; a 502 means the outcome is unknown",
+			pathParams: []any{controllers.ProjectIDParam{}, controllers.OperatorTokenHeader{}},
+			reqBody:    operatorintake.CreateIssueRequest{},
+			resps: []respUnit{
+				{http.StatusCreated, controllers.CreatedIssueResponse{}},
+				{http.StatusBadRequest, envelope.APIError{}},
+				{http.StatusForbidden, envelope.APIError{}},
+				{http.StatusNotFound, envelope.APIError{}},
+				{http.StatusNotImplemented, envelope.APIError{}},
+				{http.StatusInternalServerError, envelope.APIError{}},
+				{http.StatusBadGateway, envelope.APIError{}},
+				{http.StatusServiceUnavailable, envelope.APIError{}},
 			},
 		}, {
 			method: http.MethodPost, path: "/api/v1/owner/projects/{id}/dependency-graph/manifest-approval", id: "ownerApproveProjectDependencyManifest", tag: "projects",

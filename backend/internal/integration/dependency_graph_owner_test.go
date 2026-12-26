@@ -393,7 +393,7 @@ func TestGenericConfigWriteKeepsRegisteredRoots(t *testing.T) {
 }
 
 // startOperatorGateway runs the real Python gateway against daemonURL with every
-// DAG switch on, and returns its origin and state directory.
+// DAG and intake switch on, and returns its origin and state directory.
 func startOperatorGateway(t *testing.T, daemonURL, credential string) (origin, state string) {
 	t.Helper()
 	python, err := exec.LookPath("python3")
@@ -411,6 +411,8 @@ func startOperatorGateway(t *testing.T, daemonURL, credential string) (origin, s
 	dir := t.TempDir()
 	for name, content := range map[string]string{
 		"register.json": `{"enabled":true}`,
+		"schedule.json": `{"enabled":true}`,
+		"issue.json":    `{"enabled":true}`,
 		"dag.json":      `{"approveManifest":true,"apply":true,"recover":true,"removeRoot":true}`,
 	} {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o600); err != nil {
@@ -430,6 +432,8 @@ server.serve_forever()
 		"AO_GATEWAY_MERGE_CONFIG="+credential,
 		"AO_GATEWAY_REGISTER_CONFIG="+filepath.Join(dir, "register.json"),
 		"AO_GATEWAY_DAG_CONFIG="+filepath.Join(dir, "dag.json"),
+		"AO_GATEWAY_SCHEDULE_CONFIG="+filepath.Join(dir, "schedule.json"),
+		"AO_GATEWAY_ISSUE_CONFIG="+filepath.Join(dir, "issue.json"),
 		"AO_GATEWAY_STATE_DIR="+state,
 	)
 	stdout, err := cmd.StdoutPipe()

@@ -898,7 +898,7 @@ def read_release_files_from_commit(sha):
 
 release_files = read_release_files_from_commit(target_sha) or {
     "VERSION", "gateway.py", "policy.py", "merge_gate.py",
-    "register_gate.py", "send_gate.py", "allowlist.json",
+    "register_gate.py", "send_gate.py", "dag_gate.py", "intake_gate.py", "allowlist.json",
     "ao-operator-gateway.service", "README.md",
 }
 

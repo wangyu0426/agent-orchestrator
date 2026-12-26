@@ -1006,6 +1006,11 @@ func trackerRepo(project domain.ProjectRecord, cfg domain.TrackerIntakeConfig) (
 	return domain.TrackerRepo{Provider: provider, Native: native, Host: host}, true
 }
 
+// ProjectRepo returns the tracker repository that intake uses for project.
+func ProjectRepo(project domain.ProjectRecord, cfg domain.TrackerIntakeConfig) (domain.TrackerRepo, bool) {
+	return trackerRepo(project, cfg)
+}
+
 // parseRepoNative extracts the provider-native repo identifier ("owner/repo"
 // or "group/subgroup/repo") from a remote URL. For GitHub it accepts
 // github.com, *.github.com, and *.ghe.io hosts. For GitLab it accepts any
