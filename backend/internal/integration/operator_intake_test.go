@@ -126,7 +126,7 @@ func TestOperatorIntakeWritesEndToEndThroughTheGateway(t *testing.T) {
 	if status != http.StatusCreated || first["status"] != "scheduled" || first["allowFallback"] != false || first["issueId"] != "github:acme/demo#7" {
 		t.Fatalf("schedule = %d %v", status, first)
 	}
-	if status, again := post(gateway, schedules, body("demo", 7, "codex", `,"noFallback":true`), graphTestToken); status != http.StatusCreated || again["id"] != first["id"] {
+	if status, again := post(gateway, schedules, body("demo", 7, "codex", `,"noFallback":null`), graphTestToken); status != http.StatusCreated || again["id"] != first["id"] {
 		t.Errorf("identical repeat = %d %v, want schedule %v", status, again, first["id"])
 	}
 	if status, out := post(gateway, schedules, body("demo", 7, "codex", `,"noFallback":false`), graphTestToken); status != http.StatusConflict || out["code"] != "SCHEDULED_INTAKE_CONFLICT" {

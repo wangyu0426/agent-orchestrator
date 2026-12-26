@@ -143,6 +143,13 @@ class IntakeGateTests(unittest.TestCase):
         [(_, _, forwarded, _)] = self.upstream.calls
         self.assertEqual(forwarded, raw)
 
+    def test_null_no_fallback_is_forwarded(self):
+        body = {**SCHEDULE, "noFallback": None}
+        self.assertEqual(self.send("POST", SCHEDULE_PATH, body)[0], 201)
+        [(_, _, forwarded, _)] = self.upstream.calls
+        self.assertEqual(json.loads(forwarded), body)
+        self.assertEqual(self.send("POST", SCHEDULE_PATH, {**SCHEDULE, "noFallback": "no"})[0], 400)
+
     def test_daemon_refusals_pass_through(self):
         for status in (400, 404, 409, 501, 503):
             with self.subTest(status):

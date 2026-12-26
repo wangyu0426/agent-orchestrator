@@ -61,9 +61,11 @@ def _check_schedule(body: dict) -> str:
     for name, reason in (("timeZone", "invalid_time_zone"), ("model", "invalid_model"), ("effort", "invalid_effort")):
         if name in body and not _text(body[name], 128):
             return reason
-    for name, reason in (("assign", "invalid_assign"), ("noFallback", "invalid_no_fallback")):
-        if name in body and not isinstance(body[name], bool):
-            return reason
+    if "assign" in body and not isinstance(body["assign"], bool):
+        return "invalid_assign"
+    # Nullable in the API schema: null means omitted, so the default applies.
+    if body.get("noFallback") is not None and not isinstance(body["noFallback"], bool):
+        return "invalid_no_fallback"
     return ""
 
 

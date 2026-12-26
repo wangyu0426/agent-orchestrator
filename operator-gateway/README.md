@@ -510,7 +510,7 @@ on, or assigns an issue by itself.
 
 `projectId`, `issue` (a number), `notBefore` and `harness` are required. Without
 `timeZone`, `notBefore` must be RFC3339 with an offset. `noFallback` defaults to
-`true` (no spillover); `false` is `--allow-fallback`. The project needs tracker
+`true` (no spillover), also when `null`; `false` is `--allow-fallback`. The project needs tracker
 intake enabled and a GitHub repository, and the number must be an issue there,
 not a pull request. `model` and `effort` are passed on as scheduled intake
 accepts them.
