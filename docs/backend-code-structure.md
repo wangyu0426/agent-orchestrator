@@ -752,7 +752,6 @@ type Manager interface {
 - Core (`session_manager`, `lifecycle`, `observe`) must not import `service` or `cli`.
 - `storage` and `adapters` must not import `service`, core or `httpd`.
 - `terminal` must not import `httpd`.
-- Production code must not import `internal/lab/`; lab packages may import each other.
 - `domain` and `ports` must not import feature packages (service, core, `httpd`, `cli`, `daemon`, `storage`, `adapters`).
 
 Violations that predate the check are listed pair by pair in `directionExceptions`. The list only shrinks: the change that fixes one deletes its line.

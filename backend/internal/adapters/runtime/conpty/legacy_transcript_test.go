@@ -5,8 +5,6 @@ import (
 	"encoding/json"
 	"testing"
 	"time"
-
-	"github.com/aoagents/agent-orchestrator/backend/internal/lab/compatwire"
 )
 
 // TestLegacyFrameTranscript pins one frame of every existing type. Hosts
@@ -64,10 +62,17 @@ func TestLegacyHostSkipsCompatwireFrames(t *testing.T) {
 	c := newTestClient(t, f.addr)
 	defer c.close()
 
-	for _, frameType := range []compatwire.FrameType{
-		compatwire.FrameHello, compatwire.FrameReject, compatwire.FrameRequest, compatwire.FrameReply,
+	// The new-protocol hello, reject, request and reply frames, each with
+	// payload {"cols":1,"rows":1}. The bytes were captured from
+	// compatwire.EncodeFrame at tag archive/execution-os-v2 (commit 7b66eb962),
+	// before that package was deleted.
+	for _, wire := range []string{
+		"a1000000137b22636f6c73223a312c22726f7773223a317d",
+		"a2000000137b22636f6c73223a312c22726f7773223a317d",
+		"a3000000137b22636f6c73223a312c22726f7773223a317d",
+		"a4000000137b22636f6c73223a312c22726f7773223a317d",
 	} {
-		frame, err := compatwire.EncodeFrame(compatwire.Frame{Type: frameType, Payload: []byte(`{"cols":1,"rows":1}`)})
+		frame, err := hex.DecodeString(wire)
 		if err != nil {
 			t.Fatal(err)
 		}

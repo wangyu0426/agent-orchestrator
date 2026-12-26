@@ -2,7 +2,6 @@ package pkggraph
 
 import (
 	"slices"
-	"strings"
 	"testing"
 )
 
@@ -75,19 +74,10 @@ func TestDependencyDirection(t *testing.T) {
 }
 
 // directionViolations lists the forbidden non-test imports on any platform.
-// Lab code is not production code: it may import anything, but no production
-// package may import it.
 func directionViolations(g *graph) []string {
 	var found []string
 	for name, p := range g.pkgs {
-		if strings.HasPrefix(name, "internal/lab/") {
-			continue
-		}
 		for imp := range p.imports {
-			if strings.HasPrefix(imp, "internal/lab/") {
-				found = append(found, name+" -> "+imp)
-				continue
-			}
 			for _, rule := range directionRules {
 				if slices.Contains(rule.from, area(name)) && slices.Contains(rule.to, area(imp)) {
 					found = append(found, name+" -> "+imp)
@@ -112,20 +102,14 @@ func TestDirectionRulesCatchReverseImports(t *testing.T) {
 	add("internal/domain", "internal/adapters/x")
 	add("internal/ports", "internal/observe/scm")
 	add("internal/httpd", "internal/service/a")
-	add("internal/lab/y", "internal/service/a")
-	add("internal/lab/z", "internal/lab/y")
-	add("internal/daemon", "internal/lab/y")
-	add(".", "internal/lab/z")
 	add("internal/terminal", "internal/httpd")
 	add("internal/storage/other", "internal/httpd/apierr")
 	add("internal/adapters/y", "internal/httpd/controllers")
 	add("internal/observe/x", "internal/cli")
 
 	want := []string{
-		". -> internal/lab/z",
 		"internal/adapters/x -> internal/service/a",
 		"internal/adapters/y -> internal/httpd/controllers",
-		"internal/daemon -> internal/lab/y",
 		"internal/domain -> internal/adapters/x",
 		"internal/lifecycle -> internal/service/a",
 		"internal/observe/x -> internal/cli",

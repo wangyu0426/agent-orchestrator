@@ -20,7 +20,6 @@ Status:
 
 - **live**: the daemon or the ` + "`ao`" + ` CLI depends on it on at least one platform.
 - **dormant**: labelled ` + "`//ao:lifecycle dormant`" + `. It stays in place but nothing activates it.
-- **lab**: under ` + "`internal/lab/`" + `. Frozen; production code must not depend on it.
 - **unreached**: none of the above. Developer tools, test support and code that
   neither shipped binary depends on.
 
@@ -82,9 +81,6 @@ func renderInventory(g *graph) (string, error) {
 }
 
 func status(g *graph, name string) (string, error) {
-	if strings.HasPrefix(name, "internal/lab/") {
-		return "lab", nil
-	}
 	files, wholePackage, err := dormantFiles(g.pkgs[name])
 	if err != nil {
 		return "", err
