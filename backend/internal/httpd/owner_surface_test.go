@@ -29,6 +29,8 @@ func TestDependencyGraphWriteRoutesDeclareTheirSurface(t *testing.T) {
 		"POST " + owner + graph + "/manifest-approval":                controllers.RouteSurfaceOwner,
 		"POST " + owner + graph + "/apply":                            controllers.RouteSurfaceOwner,
 		"POST " + owner + graph + "/operations/{operationID}/recover": controllers.RouteSurfaceOwner,
+		"POST " + owner + "scheduled-intakes":                         controllers.RouteSurfaceOwner,
+		"POST " + owner + "projects/{id}/issues":                      controllers.RouteSurfaceOwner,
 		"POST /api/v1/" + graph + "/preview":                          controllers.RouteSurfaceAgent,
 		"POST /api/v1/" + graph + "/manifest-approval/preview":        controllers.RouteSurfaceAgent,
 		"POST /api/v1/" + graph + "/roots/{root}/register":            controllers.RouteSurfaceRetired,

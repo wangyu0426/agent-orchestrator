@@ -138,6 +138,36 @@ func (m *Tracker) CreateDependencyIssue(ctx context.Context, repo domain.Tracker
 	return writer.CreateDependencyIssue(ctx, repo, title, body)
 }
 
+// FindIssue delegates the operator's issue lookup to GitHub.
+func (m *Tracker) FindIssue(ctx context.Context, repo domain.TrackerRepo, issue int) (ports.GitHubDependencyIssue, bool, error) {
+	issues, err := m.githubOperatorIssues()
+	if err != nil {
+		return ports.GitHubDependencyIssue{}, false, err
+	}
+	return issues.FindIssue(ctx, repo, issue)
+}
+
+// CreateIssue delegates the operator's issue creation to GitHub.
+func (m *Tracker) CreateIssue(ctx context.Context, repo domain.TrackerRepo, title, body string, labels []string) (ports.CreatedTrackerIssue, error) {
+	issues, err := m.githubOperatorIssues()
+	if err != nil {
+		return ports.CreatedTrackerIssue{}, fmt.Errorf("%w: %w", ports.ErrTrackerIssueNotCreated, err)
+	}
+	return issues.CreateIssue(ctx, repo, title, body, labels)
+}
+
+func (m *Tracker) githubOperatorIssues() (ports.GitHubOperatorIssues, error) {
+	sub, err := m.resolve(string(domain.TrackerProviderGitHub))
+	if err != nil {
+		return nil, err
+	}
+	issues, ok := sub.(ports.GitHubOperatorIssues)
+	if !ok {
+		return nil, errors.New("tracker multi: github tracker cannot manage issues")
+	}
+	return issues, nil
+}
+
 // FindDependencyIssuesByMarker reconciles an ambiguous GitHub issue create.
 func (m *Tracker) FindDependencyIssuesByMarker(ctx context.Context, repo domain.TrackerRepo, marker string) ([]ports.GitHubDependencyIssue, error) {
 	writer, err := m.githubGraphWriter()

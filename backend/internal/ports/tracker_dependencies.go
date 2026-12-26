@@ -106,6 +106,25 @@ type GitHubDependencyGraphWriter interface {
 	FindDependencyIssuesByMarker(ctx context.Context, repo domain.TrackerRepo, marker string) ([]GitHubDependencyIssue, error)
 }
 
+// ErrTrackerIssueNotCreated marks an issue creation that the provider refused,
+// so no issue exists. Any other creation error leaves the outcome unknown.
+var ErrTrackerIssueNotCreated = errors.New("tracker did not create the issue")
+
+// GitHubOperatorIssues is the GitHub capability behind the operator's issue
+// routes. It can read one issue and create one unassigned issue.
+type GitHubOperatorIssues interface {
+	// FindIssue reports false when the repository has no such issue or pull
+	// request number.
+	FindIssue(ctx context.Context, repo domain.TrackerRepo, issue int) (GitHubDependencyIssue, bool, error)
+	CreateIssue(ctx context.Context, repo domain.TrackerRepo, title, body string, labels []string) (CreatedTrackerIssue, error)
+}
+
+// CreatedTrackerIssue identifies an issue the provider confirmed it created.
+type CreatedTrackerIssue struct {
+	Number int
+	URL    string
+}
+
 // GitHubNativeGraphReader exposes GitHub's native sub-issue and blocked-by
 // relationships read-only. It exists solely for the one-time migration
 // export/audit utility; the scheduler, release, intake and publication paths

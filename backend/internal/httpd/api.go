@@ -41,6 +41,8 @@ type APIDeps struct {
 	OrderBook            controllers.OrderBookService
 	DependencyGraphPlans controllers.DependencyGraphPlannerService
 	DependencyGraphOwner controllers.DependencyGraphOwnerService
+	// OperatorIntake serves the owner's schedule and issue creation routes.
+	OperatorIntake controllers.OperatorIntakeService
 	// OwnerCredential returns the SHA-256 of the operator token that owner routes
 	// require. Nil refuses every owner request.
 	OwnerCredential         func() ([32]byte, error)
@@ -179,6 +181,7 @@ type API struct {
 	agentAccounts *controllers.AgentAccountsController
 	projects      *controllers.ProjectsController
 	ownerGraph    *controllers.OwnerDependencyGraphController
+	ownerIntake   *controllers.OwnerIntakeController
 	sessions      *controllers.SessionsController
 	sessionForks  *controllers.SessionForksController
 	automations   *controllers.AutomationsController
@@ -243,6 +246,10 @@ func newAPIWithLogger(cfg config.Config, deps APIDeps, log *slog.Logger) *API {
 		},
 		ownerGraph: &controllers.OwnerDependencyGraphController{
 			Svc:   deps.DependencyGraphOwner,
+			Entry: controllers.OwnerEntry{Credential: deps.OwnerCredential},
+		},
+		ownerIntake: &controllers.OwnerIntakeController{
+			Svc:   deps.OperatorIntake,
 			Entry: controllers.OwnerEntry{Credential: deps.OwnerCredential},
 		},
 		sessionForks: &controllers.SessionForksController{Svc: deps.SessionForks},
@@ -413,6 +420,7 @@ func (a *API) Register(root chi.Router) {
 			a.agentAccounts.Register(r)
 			a.projects.Register(r)
 			a.ownerGraph.Register(r)
+			a.ownerIntake.Register(r)
 			a.sessions.Register(r)
 			a.sessionForks.Register(r)
 			a.automations.Register(r)

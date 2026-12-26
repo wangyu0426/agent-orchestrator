@@ -245,6 +245,7 @@ element under `internal/`, or `pkg`.
 | `internal/service/importer` | live | domain, gitdefault, httpd, legacyimport, process |
 | `internal/service/linkpreview` | live | httpd, observe, telemetrymeta |
 | `internal/service/notification` | live | domain, httpd |
+| `internal/service/operatorintake` | live | domain, observe, ports, service |
 | `internal/service/orderbook` | live | domain, httpd, observe, ports |
 | `internal/service/panes` | live | - |
 | `internal/service/pr` | live | deliverytelemetry, domain, ports, telemetrymeta |

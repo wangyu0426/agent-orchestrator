@@ -34,15 +34,17 @@ RELEASE_FILES = {
     "register_gate.py",
     "send_gate.py",
     "dag_gate.py",
+    "intake_gate.py",
 }
 # Accepted file sets for already-installed releases during upgrade or rollback:
 # 1.1.0 and earlier (read-only), 1.2.0 (+ merge_gate.py), 1.3.x (+ register_gate.py),
-# 1.4.x (+ send_gate.py), and 1.5.0+ (+ dag_gate.py).
+# 1.4.x (+ send_gate.py), 1.5.x (+ dag_gate.py), and 1.6.0+ (+ intake_gate.py).
 COMPATIBLE_RELEASE_FILE_SETS = (
     _BASE_RELEASE_FILES,
     _BASE_RELEASE_FILES | {"merge_gate.py"},
     _BASE_RELEASE_FILES | {"merge_gate.py", "register_gate.py"},
     _BASE_RELEASE_FILES | {"merge_gate.py", "register_gate.py", "send_gate.py"},
+    _BASE_RELEASE_FILES | {"merge_gate.py", "register_gate.py", "send_gate.py", "dag_gate.py"},
     frozenset(RELEASE_FILES),
 )
 VERSION_PATTERN = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+(?:[-+][A-Za-z0-9.-]+)?\Z")

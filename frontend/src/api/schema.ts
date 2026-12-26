@@ -2128,6 +2128,40 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/owner/projects/{id}/issues": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Create one unassigned issue in the project's GitHub repository; a 502 means the outcome is unknown */
+        post: operations["ownerCreateProjectIssue"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/owner/scheduled-intakes": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Schedule an existing project issue with an explicit worker route; an identical repeat returns the existing schedule */
+        post: operations["ownerCreateScheduledIntake"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/projects": {
         parameters: {
             query?: never;
@@ -7858,6 +7892,10 @@ export interface components {
             notBefore: string;
             timeZone?: string;
         };
+        CreatedIssueResponse: {
+            number: number;
+            url: string;
+        };
         CueDefinitionRequest: {
             /** @description Shell command for a command cue. At most 4096 bytes; cleared when saving agent cues. */
             command?: string;
@@ -8778,6 +8816,11 @@ export interface components {
             projectId: string;
             projectName?: string;
         };
+        OwnerCreateIssueRequest: {
+            body: string;
+            labels?: string[];
+            title: string;
+        };
         OwnerReviewPolicy: {
             acceptance: components["schemas"]["ReviewPolicyAcceptanceClause"][];
             attentionRules: components["schemas"]["ReviewPolicyAttentionRule"][];
@@ -8814,6 +8857,18 @@ export interface components {
             /** Format: int64 */
             sequence: number;
             sourceId: string;
+        };
+        OwnerScheduleIntakeRequest: {
+            assign?: boolean;
+            effort?: string;
+            harness: string;
+            issue: number;
+            model?: string;
+            /** @description Defaults to true: the schedule never spills over to another worker route. */
+            noFallback?: null | boolean;
+            notBefore: string;
+            projectId: string;
+            timeZone?: string;
         };
         PRAttachmentAccessResponse: {
             allowed: boolean;
@@ -19142,6 +19197,189 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["TrackerDependencyRootRegisterResult"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Not Implemented */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+        };
+    };
+    ownerCreateProjectIssue: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Bearer operator gateway token. The daemon checks it against the gateway's stored SHA-256. */
+                Authorization: string;
+            };
+            path: {
+                /** @description Project identifier (registry key). */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["OwnerCreateIssueRequest"];
+            };
+        };
+        responses: {
+            /** @description Created */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CreatedIssueResponse"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Not Implemented */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Bad Gateway */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+        };
+    };
+    ownerCreateScheduledIntake: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Bearer operator gateway token. The daemon checks it against the gateway's stored SHA-256. */
+                Authorization: string;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["OwnerScheduleIntakeRequest"];
+            };
+        };
+        responses: {
+            /** @description Created */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TrackerScheduledIntake"];
                 };
             };
             /** @description Bad Request */

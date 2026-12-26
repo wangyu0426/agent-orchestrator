@@ -1,4 +1,4 @@
-# AO operator gateway (read-only plus merge, session-send, and dependency-graph owner routes)
+# AO operator gateway (read-only plus merge, session-send, dependency-graph, and work-intake routes)
 
 This is the repository-managed source for the small Python gateway used by the
 operator-facing Muse integration. It stays a separate process and preserves
@@ -12,7 +12,7 @@ Muse client → operator-managed Tailscale HTTPS :8443
 
 The gateway does not configure Tailscale, change its HTTPS exposure or
 authentication, manage the AO daemon, or expose daemon write routes other than
-the seven routes below sharing one operator bearer token:
+the nine routes below sharing one operator bearer token:
 
 - `POST /api/v1/prs/{n}/merge`
 - `POST /api/v1/sessions/{sessionId}/send`
@@ -21,6 +21,8 @@ the seven routes below sharing one operator bearer token:
 - `POST /api/v1/projects/{id}/dependency-graph/manifest-approval`
 - `POST /api/v1/projects/{id}/dependency-graph/apply`
 - `POST /api/v1/projects/{id}/dependency-graph/operations/{operationId}/recover`
+- `POST /api/v1/scheduled-intakes`
+- `POST /api/v1/projects/{id}/issues`
 
 The
 operator owns production installation and the tailnet. The daemon owns API
@@ -67,7 +69,7 @@ without a handler keep `BaseHTTPRequestHandler` behavior (501) and are never
 forwarded. Encoded segments, dot segments, repeated separators, fragments, and
 unapproved suffixes do not match. Deliberately not exposed: conversation,
 history, workspace, events/streams, credential/account/settings/system routes,
-and every non-GET route other than the seven above.
+and every non-GET route other than the nine above.
 
 ### Query-string policy
 
@@ -479,6 +481,124 @@ curl -s -o /dev/null -w '%{http_code}\n' -X POST -d '{}' "http://127.0.0.1:3301$
 
 Then, in the owner's shell with `AO_OPERATOR_TOKEN` set, run one real approval
 and read back `configuredRoots[].approvedManifestHash`.
+
+## Trusted work-intake writes (issue #368)
+
+Version `1.6.0` adds two writes so an external operator can create a card and
+release it to a specific route. Both reuse the #284 bearer token, and each has
+its own switch. The gateway forwards them to the daemon's `/api/v1/owner/...`
+routes, which check the same token again. Neither route edits, closes, comments
+on, or assigns an issue by itself.
+
+### Schedule an existing issue
+
+`POST /api/v1/scheduled-intakes` is `ao intake schedule` with an explicit route.
+
+```json
+{
+  "projectId": "morphesis",
+  "issue": 217,
+  "notBefore": "2026-12-27T07:00:00",
+  "timeZone": "Australia/Sydney",
+  "assign": true,
+  "harness": "codex",
+  "model": "gpt-5.4",
+  "effort": "high",
+  "noFallback": true
+}
+```
+
+`projectId`, `issue` (a number), `notBefore` and `harness` are required. Without
+`timeZone`, `notBefore` must be RFC3339 with an offset. `noFallback` defaults to
+`true` (no spillover), also when `null`; `false` is `--allow-fallback`. The project needs tracker
+intake enabled and a GitHub repository, and the number must be an issue there,
+not a pull request. `model` and `effort` are passed on as scheduled intake
+accepts them.
+
+`201` returns the schedule as `GET /api/v1/scheduled-intakes` lists it:
+
+```json
+{"id":"sched_1a2b3c4d5e6f7a8b","projectId":"morphesis","issueId":"github:owner/repo#217",
+ "notBefore":"2026-12-26T20:00:00Z","harness":"codex","model":"gpt-5.4","effort":"high",
+ "allowFallback":false,"status":"scheduled","createdAt":"...","updatedAt":"..."}
+```
+
+With `assign`, also read `assignmentConfirmed` and `statusReason`.
+
+An issue is never scheduled twice:
+
+- An identical request returns the existing schedule, with the same `id`. This
+  includes one already `dispatched` or `cancelled`, so read `status`. It also
+  retries an unconfirmed assignment.
+- A different request while a schedule is active returns `409`
+  `SCHEDULED_INTAKE_CONFLICT`. So does reusing a past schedule's `notBefore`
+  with a different route.
+- A live worker session on the issue returns `409`
+  `SCHEDULED_INTAKE_SESSION_EXISTS`.
+
+Because of this, retrying an identical request after a timeout is safe.
+
+### Create an issue
+
+`POST /api/v1/projects/{id}/issues` creates one issue in the project's tracker
+repository (GitHub only).
+
+```json
+{"title": "Short title", "body": "Markdown, may be empty", "labels": ["bug"]}
+```
+
+`title` (1-256 characters) and `body` (up to 65536) are required; `labels` is
+optional (up to 20 of 50 characters). GitHub creates unknown labels, or drops
+them, according to the daemon credential's repository permission. `201` returns:
+
+```json
+{"number": 123, "url": "https://github.com/owner/repo/issues/123"}
+```
+
+Each accepted request sends at most one create call to GitHub, and there is no
+idempotency key: repeating a successful request creates a second issue.
+
+### Errors and ambiguous outcomes
+
+| Response | Meaning |
+| --- | --- |
+| `400` `{"error":"invalid_request","reason":...}` | rejected by the gateway |
+| `401`, `403` `{"error":...}` | bad token, or the route's switch is off |
+| `400`/`404`/`409`/`503` with a daemon `code` | refused; nothing was written |
+| `503` `{"error":"audit_unavailable"}` | not attempted |
+| `502` `{"error":"upstream_unavailable"}` | the daemon was not reached; nothing was written |
+| `502` `{"error":"outcome_unknown"}` | **the write may have happened** |
+
+After `outcome_unknown`, a dropped connection, or a client-side timeout, **check
+GitHub for the issue before creating it again**. The gateway waits up to 70
+seconds.
+
+### Switches, audit and deploy
+
+Each route is **off** until its file holds `{"enabled": true}`. Both are re-read
+on every request. Override the paths with `AO_GATEWAY_SCHEDULE_CONFIG` and
+`AO_GATEWAY_ISSUE_CONFIG`.
+
+```bash
+umask 077; mkdir -p ~/.config/ao-operator-gateway
+printf '{"enabled": true}\n' > ~/.config/ao-operator-gateway/schedule.json
+printf '{"enabled": true}\n' > ~/.config/ao-operator-gateway/issue.json
+```
+
+Deploy the daemon before the gateway (`scripts/deploy.sh` does); an older daemon
+answers these routes with 404 and nothing is written. Attempts are fsynced to
+`~/.local/state/ao-operator-gateway/intake-audit.jsonl` (mode `0600`, or under
+`AO_GATEWAY_STATE_DIR`) before the daemon is called. Records never hold the
+token, and hold only SHA-256 digests of an issue's title and body.
+
+Post-deploy check, before enabling either switch: both routes return 403. After
+enabling them, both return 401 without a token.
+
+```bash
+for path in /api/v1/scheduled-intakes /api/v1/projects/<project>/issues; do
+  curl -s -o /dev/null -w "$path %{http_code}\n" -X POST -d '{}' "$GATEWAY_HTTPS_URL$path"
+done
+```
 
 ## Trusted session send write path (issue #295)
 

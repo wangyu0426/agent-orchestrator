@@ -5094,6 +5094,12 @@ type CreateScheduledIntakeRequest struct {
 	Assign        bool                `json:"assign,omitempty"`
 }
 
+// CreatedIssueResponse is the response of POST /owner/projects/{id}/issues.
+type CreatedIssueResponse struct {
+	Number int    `json:"number"`
+	URL    string `json:"url"`
+}
+
 // CancelScheduledIntakeRequest is the optional body of POST /projects/{id}/scheduled-intakes/{scheduleID}/cancel.
 type CancelScheduledIntakeRequest struct {
 	Reason string `json:"reason,omitempty"`

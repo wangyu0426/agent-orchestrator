@@ -71,6 +71,13 @@ including schedules created without `--assign`. An exact retry returns the
 completed or cancelled schedule. A changed request needs a new deadline, even
 if you change the route, assignment option, or project.
 
+### Schedule through the operator gateway
+
+An external operator can create a schedule with an explicit route through
+`POST /api/v1/scheduled-intakes` on the operator gateway. It uses the operator
+gateway token, not the capability above. See
+[Trusted work-intake writes](../operator-gateway/README.md#trusted-work-intake-writes-issue-368).
+
 ### List scheduled intakes
 
 ```bash
