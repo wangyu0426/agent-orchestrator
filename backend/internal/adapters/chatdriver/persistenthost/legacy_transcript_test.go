@@ -2,6 +2,7 @@ package persistenthost
 
 import (
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -9,8 +10,6 @@ import (
 	"os"
 	"testing"
 	"time"
-
-	"github.com/aoagents/agent-orchestrator/backend/internal/lab/compatwire"
 )
 
 // TestLegacyControlTranscript pins the version 1 control lines. Hosts running
@@ -35,6 +34,12 @@ func TestLegacyControlTranscript(t *testing.T) {
 	}
 }
 
+// compatwireHello is a new-protocol hello frame with payload
+// {"hello_version":1}. The bytes were captured from compatwire.EncodeFrame at
+// tag archive/execution-os-v2 (commit 7b66eb962), before that package was
+// deleted.
+const compatwireHello = "a1000000137b2268656c6c6f5f76657273696f6e223a317d"
+
 // TestLegacyHostSurvivesCompatwireHello sends a new-protocol hello to a host
 // that predates it. The host must drop only that connection.
 func TestLegacyHostSurvivesCompatwireHello(t *testing.T) {
@@ -51,7 +56,7 @@ func TestLegacyHostSurvivesCompatwireHello(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = conn.Close() }()
-	frame, err := compatwire.EncodeFrame(compatwire.Frame{Type: compatwire.FrameHello, Payload: []byte(`{"hello_version":1}`)})
+	frame, err := hex.DecodeString(compatwireHello)
 	if err != nil {
 		t.Fatal(err)
 	}

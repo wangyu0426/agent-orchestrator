@@ -1,5 +1,7 @@
 # Architecture V2 — independently deployable Agent Execution OS
 
+> **已放弃，代码已删除，仅作历史记录。** Execution OS V2 was abandoned and will not be completed. The lab packages (`backend/internal/lab/`) and their CI check were deleted ([#363](https://github.com/wangyu0426/agent-orchestrator/issues/363)); the last tree that contains them is tag `archive/execution-os-v2`. Dormant production code is still in the tree. Everything below is kept as written and does not describe current behaviour, including statements about code under `lab/`.
+
 **Decision requested** — review the architecture and proposed issue boundaries for [#186](https://github.com/wangyu0426/agent-orchestrator/issues/186). This is a documentation proposal. #186 remains an unassigned planning and owner acceptance tracker outside automatic intake. Approval to implement, create issues, register a graph, deploy or merge is separate.
 
 ## Executive summary

@@ -15,8 +15,8 @@ long-term goal: deterministic task execution and recovery without requiring an
 orchestrator LLM to remain online. It is a vision, not shipped functionality or
 a mandate to rewrite the existing architecture.
 
-[Architecture V2 proposal](execution-os-v2/README.md) audits restart behavior and
-proposes deployment boundaries, recovery gates and a draft delivery graph.
+[Architecture V2 proposal](execution-os-v2/README.md) is abandoned and kept only
+as a historical record; its lab code has been deleted.
 
 ## Reference docs
 

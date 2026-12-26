@@ -7,7 +7,6 @@ Status:
 
 - **live**: the daemon or the `ao` CLI depends on it on at least one platform.
 - **dormant**: labelled `//ao:lifecycle dormant`. It stays in place but nothing activates it.
-- **lab**: under `internal/lab/`. Frozen; production code must not depend on it.
 - **unreached**: none of the above. Developer tools, test support and code that
   neither shipped binary depends on.
 
@@ -191,24 +190,6 @@ element under `internal/`, or `pkg`.
 | `internal/httpd/envelope` | live | httpd, observe, ports, telemetrymeta |
 | `internal/httpd/requestscope` | live | - |
 | `internal/integration` | unreached | - |
-| `internal/lab/backupplan` | lab | - |
-| `internal/lab/buildplan` | lab | lab, process |
-| `internal/lab/chatadopt` | lab | bootepoch |
-| `internal/lab/compatwire` | lab | - |
-| `internal/lab/crashcampaign` | lab | - |
-| `internal/lab/execevents` | lab | - |
-| `internal/lab/execlab` | lab | process, processidentity |
-| `internal/lab/observe/scmjobs` | lab | ports |
-| `internal/lab/observe/scmpoller` | lab | lab, ports |
-| `internal/lab/ptyowner` | lab | bootepoch, processidentity |
-| `internal/lab/rehearse` | lab | dagmanifest |
-| `internal/lab/releasedossier` | lab | lab |
-| `internal/lab/releaseguard` | lab | domain, observe, workerquota |
-| `internal/lab/reviewfeedback` | lab | cmdoutbox, domain |
-| `internal/lab/skewmatrix` | lab | - |
-| `internal/lab/soakqual` | lab | - |
-| `internal/lab/switchexec` | lab | drainbarrier |
-| `internal/lab/verifyexec` | lab | drainbarrier, lab |
 | `internal/launchclaim` | dormant | workerquota |
 | `internal/launchsettle` | dormant | - |
 | `internal/legacyimport` | live | domain, process |

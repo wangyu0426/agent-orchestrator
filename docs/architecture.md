@@ -1345,6 +1345,6 @@ Agent Orchestrator's architecture is designed around:
 
 This architecture enables parallel AI agents to work safely while maintaining complete visibility and control.
 
-## Frozen Execution OS V2 code
+## Dormant Execution OS V2 code
 
-Packages under `backend/internal/lab/` are frozen V2 work: tested in CI but never imported by production code (`scripts/check-lab-isolation.sh` enforces this in CI, in the `lab-isolation` job of `go.yml`). Dormant production packages carry a `//ao:lifecycle dormant` marker. See [execution-os-v2/README.md](execution-os-v2/README.md#freeze-status-what-is-live-dormant-or-lab).
+Execution OS V2 is abandoned. Its dormant production packages, marked `//ao:lifecycle dormant`, are compiled in but not activated. Its lab packages were deleted; tag `archive/execution-os-v2` keeps them. See [execution-os-v2/README.md](execution-os-v2/README.md) for the historical record.
