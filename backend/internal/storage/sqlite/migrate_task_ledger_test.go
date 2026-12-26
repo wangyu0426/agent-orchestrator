@@ -1,11 +1,9 @@
 package sqlite
 
 import (
-	"context"
 	"database/sql"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/pressly/goose/v3"
 )
@@ -59,14 +57,17 @@ func TestTaskLedgerMigrationRoundTrip(t *testing.T) {
 		t.Fatalf("migrate up again: %v", err)
 	}
 
-	// The migration writes no mapping. The backfill does, and Down then refuses.
-	store, err := Open(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	batch, err := store.BackfillTaskLedger(context.Background(), 10, time.Now())
-	if closeErr := store.Close(); err != nil || closeErr != nil || batch.SessionsBound != 1 || batch.PRsBound != 1 || batch.WorktreesBound != 1 {
-		t.Fatalf("backfill = %+v, %v, %v", batch, err, closeErr)
+	// The migration writes no mapping. Once one exists, Down refuses.
+	for _, query := range []string{
+		`INSERT INTO task_ledger_tasks (id, project_id, origin_kind, origin_key, created_at) VALUES ('t', 'p', 'session', 'p-1', CURRENT_TIMESTAMP)`,
+		`INSERT INTO task_ledger_attempts (id, task_id, ordinal, session_id, reason, created_at) VALUES ('a', 't', 1, 'p-1', 'backfill', CURRENT_TIMESTAMP)`,
+		`UPDATE sessions SET task_attempt_id = 'a'`,
+		`UPDATE session_worktrees SET task_attempt_id = 'a'`,
+		`UPDATE pr SET task_attempt_id = 'a'`,
+	} {
+		if _, err := db.Exec(query); err != nil {
+			t.Fatalf("%s: %v", query, err)
+		}
 	}
 	gooseMu.Lock()
 	err = goose.DownTo(db, "migrations", taskLedgerPriorMigration)

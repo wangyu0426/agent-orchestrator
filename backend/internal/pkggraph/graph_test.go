@@ -5,22 +5,15 @@ package pkggraph
 import (
 	"bytes"
 	"encoding/json"
-	"go/ast"
-	"go/parser"
-	"go/token"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"slices"
 	"strings"
 	"sync"
 	"testing"
 )
 
-const (
-	module        = "github.com/aoagents/agent-orchestrator/backend"
-	dormantMarker = "//ao:lifecycle dormant"
-)
+const module = "github.com/aoagents/agent-orchestrator/backend"
 
 var platforms = []string{"linux", "darwin", "windows"}
 
@@ -28,7 +21,6 @@ var platforms = []string{"linux", "darwin", "windows"}
 // the module; "." is the daemon's root package.
 type pkg struct {
 	imports map[string]bool // non-test imports of other backend packages
-	files   map[string]string
 }
 
 type graph struct {
@@ -47,16 +39,13 @@ var load = sync.OnceValues(func() (*graph, error) {
 		for _, p := range all {
 			merged := g.pkgs[rel(p.ImportPath)]
 			if merged == nil {
-				merged = &pkg{imports: map[string]bool{}, files: map[string]string{}}
+				merged = &pkg{imports: map[string]bool{}}
 				g.pkgs[rel(p.ImportPath)] = merged
 			}
 			for _, imp := range p.Imports {
 				if imp == module || strings.HasPrefix(imp, module+"/") {
 					merged.imports[rel(imp)] = true
 				}
-			}
-			for _, name := range slices.Concat(p.GoFiles, p.CgoFiles) {
-				merged.files[name] = filepath.Join(p.Dir, name)
 			}
 		}
 		deps, err := goList(goos, "-deps", ".", "./cmd/ao")
@@ -73,12 +62,12 @@ var load = sync.OnceValues(func() (*graph, error) {
 })
 
 type listed struct {
-	ImportPath, Dir            string
-	GoFiles, CgoFiles, Imports []string
+	ImportPath string
+	Imports    []string
 }
 
 func goList(goos string, args ...string) ([]listed, error) {
-	cmd := exec.Command("go", append([]string{"list", "-json=ImportPath,Dir,GoFiles,CgoFiles,Imports"}, args...)...)
+	cmd := exec.Command("go", append([]string{"list", "-json=ImportPath,Imports"}, args...)...)
 	cmd.Dir = filepath.Join("..", "..")
 	// Pin what would otherwise follow the host, so every machine gets the
 	// same graph.
@@ -123,28 +112,4 @@ func mustLoad(t *testing.T) *graph {
 		t.Fatal(err)
 	}
 	return g
-}
-
-// dormantFiles reports the package's files carrying the dormant marker, and
-// whether that makes the whole package dormant: the marker is in its package
-// documentation, or every file has it.
-func dormantFiles(p *pkg) (files []string, wholePackage bool, err error) {
-	for name, path := range p.files {
-		f, err := parser.ParseFile(token.NewFileSet(), path, nil, parser.ParseComments)
-		if err != nil {
-			return nil, false, err
-		}
-		for _, group := range f.Comments {
-			if !slices.ContainsFunc(group.List, func(c *ast.Comment) bool { return c.Text == dormantMarker }) {
-				continue
-			}
-			files = append(files, name)
-			if group == f.Doc {
-				wholePackage = true
-			}
-			break
-		}
-	}
-	slices.Sort(files)
-	return files, wholePackage || (len(files) > 0 && len(files) == len(p.files)), nil
 }

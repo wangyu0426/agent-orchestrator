@@ -13,8 +13,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/aoagents/agent-orchestrator/backend/internal/drainbarrier"
-	"github.com/aoagents/agent-orchestrator/backend/internal/launchclaim"
 	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite/gen"
 	"github.com/aoagents/agent-orchestrator/backend/internal/structuredreview"
 )
@@ -27,15 +25,12 @@ import (
 // CDC is captured by DB triggers (migration 0001), NOT by this layer: the store
 // never writes change_log, it only reads it for the CDC poller.
 type Store struct {
-	writeDB              *sql.DB
-	readDB               *sql.DB
-	qw                   *gen.Queries // bound to the single writer connection
-	qr                   *gen.Queries // bound to the reader pool
-	writeMu              *contextMutex
-	dependencyGraphGates *dependencyGraphGateRegistry
-	// drainSources holds each admission source's live inventory provider.
-	drainSources          *drainSourceRegistry
-	admission             *drainAdmission
+	writeDB               *sql.DB
+	readDB                *sql.DB
+	qw                    *gen.Queries // bound to the single writer connection
+	qr                    *gen.Queries // bound to the reader pool
+	writeMu               *contextMutex
+	dependencyGraphGates  *dependencyGraphGateRegistry
 	usageTelemetryAllowed func() bool
 	// The session search index lives in its own file, search.db
 	// (storage/sqlite/search_db.go), and is optional: nothing outside search
@@ -49,12 +44,6 @@ type Store struct {
 	// searchErr is why the index could not be opened, when it could not.
 	searchErr        error
 	structuredReview structuredreview.Policy
-	// taskClaimsEnabled gates new task ledger claims. Off unless a caller opts in.
-	taskClaimsEnabled *atomic.Bool
-	// launchReceiptVerifier authenticates receiver no-launch receipts. Nil
-	// until trusted wiring configures the receiver key once, which holds every
-	// ambiguous launch claim. It cannot be replaced afterwards.
-	launchReceiptVerifier *atomic.Pointer[launchclaim.HMACVerifier]
 }
 
 // SetStructuredReviewPolicy configures the opt-in structured review-body policy
@@ -217,23 +206,15 @@ func (s *Store) conversationReader(ctx context.Context) *gen.Queries {
 }
 
 // NewStore wraps an opened writer + reader *sql.DB (see Open) as a Store.
-func NewStore(writeDB, readDB *sql.DB, opts ...Option) *Store {
-	s := &Store{
-		writeDB:               writeDB,
-		readDB:                readDB,
-		qw:                    gen.New(writeDB),
-		qr:                    gen.New(readDB),
-		writeMu:               newContextMutex(),
-		dependencyGraphGates:  &dependencyGraphGateRegistry{gates: make(map[string]*sync.RWMutex)},
-		drainSources:          &drainSourceRegistry{fns: make(map[drainbarrier.Source]DrainInventoryFunc)},
-		admission:             newDrainAdmission(),
-		taskClaimsEnabled:     new(atomic.Bool),
-		launchReceiptVerifier: new(atomic.Pointer[launchclaim.HMACVerifier]),
+func NewStore(writeDB, readDB *sql.DB) *Store {
+	return &Store{
+		writeDB:              writeDB,
+		readDB:               readDB,
+		qw:                   gen.New(writeDB),
+		qr:                   gen.New(readDB),
+		writeMu:              newContextMutex(),
+		dependencyGraphGates: &dependencyGraphGateRegistry{gates: make(map[string]*sync.RWMutex)},
 	}
-	for _, opt := range opts {
-		opt(s)
-	}
-	return s
 }
 
 // Close closes every pool.

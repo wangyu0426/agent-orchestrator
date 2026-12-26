@@ -1345,6 +1345,6 @@ Agent Orchestrator's architecture is designed around:
 
 This architecture enables parallel AI agents to work safely while maintaining complete visibility and control.
 
-## Dormant Execution OS V2 code
+## Execution OS V2 leftovers
 
-Execution OS V2 is abandoned. Its dormant production packages, marked `//ao:lifecycle dormant`, are compiled in but not activated. Its lab packages were deleted; tag `archive/execution-os-v2` keeps them. See [execution-os-v2/README.md](execution-os-v2/README.md) for the historical record.
+Execution OS V2 is abandoned. Its production packages, drain checkpoints and lab packages have been deleted; tag `archive/execution-os-v2` keeps the lab packages. The database tables its merged migrations created remain and are unused. See [execution-os-v2/README.md](execution-os-v2/README.md) for the historical record.

@@ -6,8 +6,7 @@ run `npm run inventory` and commit the result.
 Status:
 
 - **live**: the daemon or the `ao` CLI depends on it on at least one platform.
-- **dormant**: labelled `//ao:lifecycle dormant`. It stays in place but nothing activates it.
-- **unreached**: none of the above. Developer tools, test support and code that
+- **unreached**: not live. Developer tools, test support and code that
   neither shipped binary depends on.
 
 "Depends on" lists the areas a package's non-test code imports: the first path
@@ -157,8 +156,7 @@ element under `internal/`, or `pkg`.
 | `internal/agentlaunch` | live | - |
 | `internal/artifactversions` | live | attachmentstore, domain, preview, sessionartifacts |
 | `internal/attachmentstore` | live | domain |
-| `internal/autoreview` | live | domain, drainbarrier, review, workerquota |
-| `internal/bootepoch` | dormant | - |
+| `internal/autoreview` | live | domain, review, workerquota |
 | `internal/browserchrome` | live | browserruntime |
 | `internal/browserruntime` | live | domain |
 | `internal/browserstream` | live | - |
@@ -167,10 +165,9 @@ element under `internal/`, or `pkg`.
 | `internal/cifailure` | live | - |
 | `internal/cli` | live | adapters, agentlaunch, browserchrome, caller, config, daemon, daemonmeta, datadirlock, devimport, domain, legacyimport, lifecyclelog, ports, pricing, process, processalive, reviewcontract, runfile, service, skillassets, storage, telemetrymeta, tmuxbin |
 | `internal/clienttz` | live | - |
-| `internal/cmdoutbox` | dormant | - |
 | `internal/codexops` | live | ports |
 | `internal/config` | live | domain, reviewauthority, reviewcontract, structuredreview, workerquota |
-| `internal/daemon` | live | adapters, agentlaunch, artifactversions, attachmentstore, autoreview, browserchrome, browserruntime, browserstream, caller, cdc, clienttz, codexops, config, daemon, daemonmeta, datadirlock, deliverytelemetry, domain, drainbarrier, httpd, lifecycle, lifecyclelog, mobilebridge, notify, observe, ports, presence, preview, previewserver, pricing, process, providerkeys, push, review, reviewauthority, reviewcontract, reviewreceipt, runfile, service, session_manager, sessionartifacts, skillassets, storage, structuredreview, telemetrymeta, terminal, workerquota |
+| `internal/daemon` | live | adapters, agentlaunch, artifactversions, attachmentstore, autoreview, browserchrome, browserruntime, browserstream, caller, cdc, clienttz, codexops, config, daemon, daemonmeta, datadirlock, deliverytelemetry, domain, httpd, lifecycle, lifecyclelog, mobilebridge, notify, observe, ports, presence, preview, previewserver, pricing, process, providerkeys, push, review, reviewauthority, reviewcontract, reviewreceipt, runfile, service, session_manager, sessionartifacts, skillassets, storage, structuredreview, telemetrymeta, terminal, workerquota |
 | `internal/daemon/supervisor` | live | observe |
 | `internal/daemonmeta` | live | - |
 | `internal/dagmanifest` | live | - |
@@ -179,7 +176,6 @@ element under `internal/`, or `pkg`.
 | `internal/deliverytelemetry` | live | domain, ports, reqid, telemetrymeta |
 | `internal/devimport` | live | domain |
 | `internal/domain` | live | pkg, reviewcontract |
-| `internal/drainbarrier` | dormant | - |
 | `internal/filesnapshot` | live | domain, process |
 | `internal/gitdefault` | live | process |
 | `internal/httpd` | live | attachmentstore, browserstream, caller, cdc, clienttz, config, daemonmeta, domain, httpd, mobilebridge, observe, ports, presence, preview, reviewauthority, runfile, service, telemetrymeta, terminal |
@@ -190,8 +186,6 @@ element under `internal/`, or `pkg`.
 | `internal/httpd/envelope` | live | httpd, observe, ports, telemetrymeta |
 | `internal/httpd/requestscope` | live | - |
 | `internal/integration` | unreached | - |
-| `internal/launchclaim` | dormant | workerquota |
-| `internal/launchsettle` | dormant | - |
 | `internal/legacyimport` | live | domain, process |
 | `internal/lifecycle` | live | deliverytelemetry, domain, ports, reqid, service, sessionartifacts, sessionguard, sessionwrite, structuredreview |
 | `internal/lifecyclelog` | live | - |
@@ -221,7 +215,6 @@ element under `internal/`, or `pkg`.
 | `internal/procmem` | live | process |
 | `internal/providerkeys` | live | process |
 | `internal/push` | live | domain, mobilebridge |
-| `internal/reactpending` | dormant | - |
 | `internal/renderpage` | live | - |
 | `internal/reqid` | live | - |
 | `internal/review` | live | agentlaunch, domain, pkg, ports, process, providerkeys, reviewadmission, reviewauthority, reviewcontract, reviewledger, session_manager |
@@ -243,7 +236,6 @@ element under `internal/`, or `pkg`.
 | `internal/service/cue` | live | domain, httpd, ports, service |
 | `internal/service/dependencygraph` | live | dagmanifest, domain, httpd, ports |
 | `internal/service/devimport` | live | devimport, httpd |
-| `internal/service/drainops` | dormant | bootepoch, drainbarrier |
 | `internal/service/fsbrowser` | live | httpd |
 | `internal/service/githubapp` | live | ports |
 | `internal/service/githubbroker` | live | domain, process, service |
@@ -258,11 +250,11 @@ element under `internal/`, or `pkg`.
 | `internal/service/pr` | live | deliverytelemetry, domain, ports, telemetrymeta |
 | `internal/service/project` | live | config, domain, gitdefault, httpd, ports, process, reqid, workerquota |
 | `internal/service/report` | live | domain, httpd |
-| `internal/service/review` | live | domain, drainbarrier, ports, process, reqid, review, reviewauthority, reviewcontract, reviewledger, reviewreceipt, service, telemetrymeta |
+| `internal/service/review` | live | domain, ports, process, reqid, review, reviewauthority, reviewcontract, reviewledger, reviewreceipt, service, telemetrymeta |
 | `internal/service/roadmap` | live | domain, httpd |
-| `internal/service/scheduledintake` | live | domain, drainbarrier, httpd, observe, ports, storage |
-| `internal/service/session` | live | adapters, caller, cifailure, deliverytelemetry, domain, drainbarrier, gitdefault, httpd, observe, pkg, ports, preview, process, reqid, service, session_manager, sessionartifacts, structuredreview, telemetrymeta, workerquota |
-| `internal/service/sessionfork` | live | domain, drainbarrier, ports |
+| `internal/service/scheduledintake` | live | domain, httpd, observe, ports, storage |
+| `internal/service/session` | live | adapters, caller, cifailure, deliverytelemetry, domain, gitdefault, httpd, observe, pkg, ports, preview, process, reqid, service, session_manager, sessionartifacts, structuredreview, telemetrymeta, workerquota |
+| `internal/service/sessionfork` | live | domain, ports |
 | `internal/service/sessionimport` | live | adapters, domain, httpd |
 | `internal/service/sessionsearch` | live | domain, httpd |
 | `internal/service/settings` | live | config, domain, httpd, ports |
@@ -272,7 +264,7 @@ element under `internal/`, or `pkg`.
 | `internal/service/systeminstall` | live | adapters, domain, mobilebridge, observe, ports |
 | `internal/service/terminaltitle` | live | cdc, domain, ports |
 | `internal/service/usage` | live | domain, httpd, ports, pricing, procmem |
-| `internal/session_manager` | live | adapters, agentlaunch, attachmentstore, clienttz, codexops, config, domain, drainbarrier, observe, pkg, ports, process, processalive, providerkeys, service, sessionartifacts, sessionguard, sessiontemp, sessionwrite, skillassets, termtheme, tmuxbin, workerquota |
+| `internal/session_manager` | live | adapters, agentlaunch, attachmentstore, clienttz, codexops, config, domain, observe, pkg, ports, process, processalive, providerkeys, service, sessionartifacts, sessionguard, sessiontemp, sessionwrite, skillassets, termtheme, tmuxbin, workerquota |
 | `internal/sessionartifacts` | live | domain |
 | `internal/sessionguard` | live | domain, ports |
 | `internal/sessiontemp` | live | datadirlock |
@@ -282,7 +274,7 @@ element under `internal/`, or `pkg`.
 | `internal/storage/sqlite/gen` | live | cdc, domain |
 | `internal/storage/sqlite/searchtext` | live | - |
 | `internal/storage/sqlite/sqlitetest` | unreached | domain, storage |
-| `internal/storage/sqlite/store` | live (dormant files: boot_epoch_store.go, command_intent_store.go, drain_admission.go, drain_barrier_store.go, launch_claim_store.go, launch_settlement_store.go, pr_pending_reaction_store.go, task_ledger_store.go) | bootepoch, cdc, cifailure, cmdoutbox, domain, drainbarrier, launchclaim, launchsettle, ports, reactpending, reviewauthority, reviewcontract, reviewledger, service, storage, structuredreview, telemetrymeta, workerquota |
+| `internal/storage/sqlite/store` | live | cdc, cifailure, domain, ports, reviewauthority, reviewcontract, reviewledger, service, storage, structuredreview, telemetrymeta, workerquota |
 | `internal/structuredreview` | live | domain |
 | `internal/telemetrymeta` | live | domain, httpd |
 | `internal/terminal` | live | cdc, domain, ports, sessionguard |

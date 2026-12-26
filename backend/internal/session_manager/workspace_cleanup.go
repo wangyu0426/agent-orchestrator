@@ -13,7 +13,6 @@ import (
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/agentlaunch"
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
-	"github.com/aoagents/agent-orchestrator/backend/internal/drainbarrier"
 	aoprocess "github.com/aoagents/agent-orchestrator/backend/internal/process"
 )
 
@@ -348,12 +347,6 @@ func (m *Manager) ReconcileWorkspaceCleanup(ctx context.Context) error {
 	if !ok {
 		return nil
 	}
-	// A background sweep that is held is retried on the next tick.
-	releaseAdmission, err := m.admit(ctx, "", drainbarrier.SourceDestructiveCleanup)
-	if err != nil {
-		return fmt.Errorf("reconcile workspace cleanup: %w", err)
-	}
-	defer releaseAdmission()
 	ids, err := lister.ListTerminalCleanupCandidates(ctx, m.clock())
 	if err != nil {
 		return fmt.Errorf("list cleanup candidates: %w", err)
@@ -468,11 +461,6 @@ type terminatedSessionDeleter interface {
 // Branches and PRs are not touched, and the store keeps the session's spend in
 // the agent account usage totals.
 func (m *Manager) DeleteSession(ctx context.Context, id domain.SessionID, cleanup bool) error {
-	releaseAdmission, err := m.admitSession(ctx, id, drainbarrier.SourceDestructiveCleanup)
-	if err != nil {
-		return fmt.Errorf("delete %s: %w", id, err)
-	}
-	defer releaseAdmission()
 	deleter, ok := m.store.(terminatedSessionDeleter)
 	if !ok {
 		return fmt.Errorf("delete %s: session deletion is not supported by this store", id)

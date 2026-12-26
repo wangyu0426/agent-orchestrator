@@ -386,7 +386,6 @@ func startSessionWithReviewReceipts(ctx context.Context, cfg config.Config, ghAu
 		Projects: store,
 	})
 	mgr := sessionmanager.New(sessionmanager.Deps{
-		Admission:           store,
 		WorkerQuota:         cfg.WorkerQuota,
 		OrchestratorQuota:   cfg.OrchestratorQuota,
 		Runtime:             runtime,
@@ -582,7 +581,6 @@ func startSessionWithReviewReceipts(ctx context.Context, cfg config.Config, ghAu
 	if reviewRefresher != nil {
 		reviewOpts = append(reviewOpts, reviewsvc.WithThreadRefresher(reviewRefresher))
 	}
-	reviewOpts = append(reviewOpts, reviewsvc.WithAdmission(store))
 	reviewSvc := reviewsvc.New(reviewEngine, store, reviewOpts...)
 	mgr.SetReviewerTerminator(reviewSvc)
 	return sessionSvc, reviewSvc, mgr, nil

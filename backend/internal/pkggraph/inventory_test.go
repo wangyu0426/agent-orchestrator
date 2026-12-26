@@ -19,8 +19,7 @@ run ` + "`npm run inventory`" + ` and commit the result.
 Status:
 
 - **live**: the daemon or the ` + "`ao`" + ` CLI depends on it on at least one platform.
-- **dormant**: labelled ` + "`//ao:lifecycle dormant`" + `. It stays in place but nothing activates it.
-- **unreached**: none of the above. Developer tools, test support and code that
+- **unreached**: not live. Developer tools, test support and code that
   neither shipped binary depends on.
 
 "Depends on" lists the areas a package's non-test code imports: the first path
@@ -62,10 +61,6 @@ func renderInventory(g *graph) (string, error) {
 	}
 	slices.Sort(names)
 	for _, name := range names {
-		status, err := status(g, name)
-		if err != nil {
-			return "", err
-		}
 		var areas []string
 		for imp := range g.pkgs[name].imports {
 			areas = append(areas, area(imp))
@@ -75,27 +70,16 @@ func renderInventory(g *graph) (string, error) {
 		if deps == "" {
 			deps = "-"
 		}
-		out.WriteString("| `" + name + "` | " + status + " | " + deps + " |\n")
+		out.WriteString("| `" + name + "` | " + status(g, name) + " | " + deps + " |\n")
 	}
 	return out.String(), nil
 }
 
-func status(g *graph, name string) (string, error) {
-	files, wholePackage, err := dormantFiles(g.pkgs[name])
-	if err != nil {
-		return "", err
-	}
-	if wholePackage {
-		return "dormant", nil
-	}
-	status := "unreached"
+func status(g *graph, name string) string {
 	if g.shipped[name] {
-		status = "live"
+		return "live"
 	}
-	if len(files) > 0 {
-		status += " (dormant files: " + strings.Join(files, ", ") + ")"
-	}
-	return status, nil
+	return "unreached"
 }
 
 func area(name string) string {

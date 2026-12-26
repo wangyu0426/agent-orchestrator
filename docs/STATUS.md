@@ -296,7 +296,7 @@ surface (`npm run sqlc`, `npm run api`).
   `ao session get` ([#111](https://github.com/Untrivial-ai/agent-orchestrator/issues/111))
   is still open.
 
-**Execution OS V2 is abandoned** (2026-12-26): its lab packages and the `lab-isolation` check were deleted, and tag `archive/execution-os-v2` keeps the last tree with them. Dormant V2 code (marked `//ao:lifecycle dormant`) is still compiled in and not activated. [execution-os-v2/](execution-os-v2/README.md) is a historical record.
+**Execution OS V2 is abandoned** (2026-12-26): its lab packages and the `lab-isolation` check were deleted, and tag `archive/execution-os-v2` keeps the last tree with them. The dormant V2 packages and drain checkpoints have been removed from the daemon; their database tables remain, unused, because merged migrations created them. [execution-os-v2/](execution-os-v2/README.md) is a historical record.
 
 Tracking milestone:
 [`rewrite`](https://github.com/Untrivial-ai/agent-orchestrator/milestone/1).
