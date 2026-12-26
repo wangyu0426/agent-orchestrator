@@ -25,7 +25,6 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/agentlaunch"
 	"github.com/aoagents/agent-orchestrator/backend/internal/attachmentstore"
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
-	"github.com/aoagents/agent-orchestrator/backend/internal/drainbarrier"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 	aoprocess "github.com/aoagents/agent-orchestrator/backend/internal/process"
 	"github.com/aoagents/agent-orchestrator/backend/internal/providerkeys"
@@ -440,7 +439,6 @@ type conversationSettingsStore interface {
 // Manager coordinates internal session spawn, restore, kill, and cleanup over
 // the outbound ports. User-facing read-model assembly lives in the service package.
 type Manager struct {
-	admission         drainbarrier.Guard
 	workerQuota       *workerquota.Policy
 	orchestratorQuota *workerquota.Policy
 	projectDefaults   domain.ProjectDefaults
@@ -932,9 +930,6 @@ const (
 
 // Deps are the collaborators a Session Manager needs; New wires them together.
 type Deps struct {
-	// Admission gates every path that creates, retries or transfers work
-	// behind the drain barrier. Nil admits everything.
-	Admission         drainbarrier.Guard
 	WorkerQuota       *workerquota.Policy
 	OrchestratorQuota *workerquota.Policy
 	Runtime           runtimeController
@@ -1024,7 +1019,6 @@ func (m *Manager) WaitAgentSwitchWorkers(ctx context.Context) error {
 func New(d Deps) *Manager {
 	mergePolicyDefaults, _ := d.Defaults.(SessionMergePolicyDefaults)
 	m := &Manager{
-		admission:                      d.Admission,
 		workerQuota:                    d.WorkerQuota,
 		orchestratorQuota:              d.OrchestratorQuota,
 		runtime:                        d.Runtime,
@@ -1146,18 +1140,6 @@ func (m *Manager) Spawn(ctx context.Context, cfg ports.SpawnConfig) (result doma
 			return rec, 0, 0, err
 		}
 	}
-	// A replay above is not a new admission. Everything below is, and stays in
-	// flight for the barrier's inventory until the launch settles.
-	releaseAdmission, err := m.admit(ctx, cfg.ProjectID, drainbarrier.SourceManualLaunch)
-	if err != nil {
-		return domain.SessionRecord{}, 0, 0, fmt.Errorf("spawn: %w", err)
-	}
-	// An asynchronous Chat start hands the section to its background worker.
-	defer func() {
-		if releaseAdmission != nil {
-			releaseAdmission()
-		}
-	}()
 	project, err := m.loadProject(ctx, cfg.ProjectID)
 	if err != nil {
 		return domain.SessionRecord{}, 0, 0, fmt.Errorf("spawn: %w", err)
@@ -1605,11 +1587,9 @@ func (m *Manager) Spawn(ctx context.Context, cfg ports.SpawnConfig) (result doma
 			systemPromptBytes: systemPromptBytes,
 			preparation:       prep,
 			releaseHarness:    releaseHarness,
-			releaseAdmission:  releaseAdmission,
 		})
 		if err == nil {
 			releaseHarness = nil // background start now owns the installer guard
-			releaseAdmission = nil
 			if cfg.ClientRequestID != "" {
 				if commitErr := m.store.CommitClientRequestSession(ctx, started.ID); commitErr != nil {
 					return domain.SessionRecord{}, 0, 0, wrapSpawnStage(started.ID, ErrSpawnCommit, commitErr)
@@ -3677,11 +3657,6 @@ func (m *Manager) retireWorkspaceProjectForReplacement(ctx context.Context, rec 
 // or destroys the worktree (it may hold the agent's prior work).
 func (m *Manager) RestoreWithMode(ctx context.Context, id domain.SessionID) (result RestoreResult, err error) {
 	defer func() { m.logRelaunchFailure("restore", id, err) }()
-	releaseAdmission, err := m.admitSession(ctx, id, drainbarrier.SourceRetry)
-	if err != nil {
-		return RestoreResult{}, fmt.Errorf("restore %s: %w", id, err)
-	}
-	defer releaseAdmission()
 	if err := m.beginAgentOperation(ctx, id, agentOperationRestore); err != nil {
 		if errors.Is(err, errAgentOperationInProgress) {
 			err = ErrOperationInProgress
@@ -4137,7 +4112,6 @@ func (m *Manager) hibernateEligibleChat(ctx context.Context, id domain.SessionID
 // the native provider conversation when there is no live Chat controller. This
 // also retries a failed wake after its durable marker was cleared.
 func (m *Manager) WakeHibernatedChat(ctx context.Context, id domain.SessionID) error {
-	ctx = drainbarrier.WithSource(ctx, drainbarrier.SourceQuotaWake)
 	waitCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
 	ticker := time.NewTicker(20 * time.Millisecond)
@@ -4189,16 +4163,6 @@ func (m *Manager) ResumeAgentWithMode(ctx context.Context, id domain.SessionID) 
 // retries, including update stops that have no stale-binary failure marker.
 func (m *Manager) resumeAgentWithMode(ctx context.Context, id domain.SessionID, requireNativeHistory bool) (result RestoreResult, err error) {
 	defer func() { m.logRelaunchFailure("resume agent", id, err) }()
-	releaseAdmission, err := m.admitSession(ctx, id, drainbarrier.SourceRetry)
-	if err != nil {
-		return RestoreResult{}, fmt.Errorf("resume agent %s: %w", id, err)
-	}
-	// A failed Chat start retried in the background keeps the section.
-	defer func() {
-		if releaseAdmission != nil {
-			releaseAdmission()
-		}
-	}()
 	if err := m.beginAgentResume(ctx, id); err != nil {
 		return RestoreResult{}, fmt.Errorf("resume agent %s: %w", id, err)
 	}
@@ -4249,10 +4213,9 @@ func (m *Manager) resumeAgentWithMode(ctx context.Context, id domain.SessionID, 
 		return RestoreResult{}, fmt.Errorf("resume agent %s: %w", id, ErrResumeInProgress)
 	}
 	if rec.ProvisionState == domain.SessionProvisionFailed {
-		result, handedOff, err := m.retryFailedChatSpawn(ctx, rec, releaseHarness, releaseAdmission)
+		result, handedOff, err := m.retryFailedChatSpawn(ctx, rec, releaseHarness)
 		if handedOff {
 			releaseHarness = nil
-			releaseAdmission = nil
 			resumeHandedOff = true
 		}
 		return result, err
@@ -6502,11 +6465,6 @@ type CleanupResult struct {
 // whose teardown is refused (uncommitted work) is never forced; it is reported
 // in Skipped with the reason so the refusal is visible instead of silent.
 func (m *Manager) Cleanup(ctx context.Context, project domain.ProjectID) (CleanupResult, error) {
-	releaseAdmission, err := m.admit(ctx, project, drainbarrier.SourceDestructiveCleanup)
-	if err != nil {
-		return CleanupResult{}, fmt.Errorf("cleanup %s: %w", project, err)
-	}
-	defer releaseAdmission()
 	recs, err := m.cleanupRecords(ctx, project)
 	if err != nil {
 		return CleanupResult{}, fmt.Errorf("cleanup %s: %w", project, err)

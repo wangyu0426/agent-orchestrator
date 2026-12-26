@@ -28,7 +28,7 @@ func startTrackerIntake(ctx context.Context, cfg config.Config, store *sqlite.St
 	resolver := trackerintake.SingleTrackerResolver{
 		Adapter: tracker,
 	}
-	observer := trackerintake.New(resolver, store, intakeSessions{sessions}, trackerintake.Config{
+	observer := trackerintake.New(resolver, store, sessions, trackerintake.Config{
 		Logger:          logger,
 		ProjectDefaults: cfg.ProjectDefaults,
 	})

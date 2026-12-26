@@ -127,7 +127,7 @@ func checkLegacyDatabasePath(dataDir string) error {
 //     that hasn't caught up to the commit and read NULL.
 //   - a READER pool (readDB, MaxOpenConns=maxReaders): all reads scale across
 //     it; WAL readers see the latest committed snapshot.
-func Open(dataDir string, opts ...sqlitestore.Option) (*Store, error) {
+func Open(dataDir string) (*Store, error) {
 	if err := os.MkdirAll(dataDir, 0o750); err != nil {
 		return nil, fmt.Errorf("create data dir: %w", err)
 	}
@@ -146,7 +146,7 @@ func Open(dataDir string, opts ...sqlitestore.Option) (*Store, error) {
 		_ = writeDB.Close()
 		return nil, err
 	}
-	store, err := withSearchIndex(dataDir, dsn, writeDB, opts...)
+	store, err := withSearchIndex(dataDir, dsn, writeDB)
 	if err != nil {
 		_ = writeDB.Close()
 		return nil, err
@@ -160,14 +160,14 @@ func Open(dataDir string, opts ...sqlitestore.Option) (*Store, error) {
 // The index never decides whether the store opens: one that cannot be opened
 // is recorded on the store (SessionSearchUnavailable) and search stays off,
 // while every other read and write works as usual.
-func withSearchIndex(dataDir, dsn string, writeDB *sql.DB, opts ...sqlitestore.Option) (*Store, error) {
+func withSearchIndex(dataDir, dsn string, writeDB *sql.DB) (*Store, error) {
 	readDB, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite reader: %w", err)
 	}
 	readDB.SetMaxOpenConns(maxReaders)
 	readDB.SetMaxIdleConns(maxReaders)
-	store := sqlitestore.NewStore(writeDB, readDB, opts...)
+	store := sqlitestore.NewStore(writeDB, readDB)
 
 	if sessionSearchSwitchedOff() {
 		store.SetSearchUnavailable(errSessionSearchOff)
@@ -281,7 +281,7 @@ func computeExpectedMigrationVersion() error {
 //
 // Migration tests and any code that needs the production startup path must
 // continue to call Open, not this function.
-func OpenPreMigrated(dataDir string, opts ...sqlitestore.Option) (*Store, error) {
+func OpenPreMigrated(dataDir string) (*Store, error) {
 	want, err := expectedMigrationVersion()
 	if err != nil {
 		return nil, fmt.Errorf("determine expected migration version: %w", err)
@@ -312,7 +312,7 @@ func OpenPreMigrated(dataDir string, opts ...sqlitestore.Option) (*Store, error)
 		)
 	}
 
-	store, err := withSearchIndex(dataDir, dsn, writeDB, opts...)
+	store, err := withSearchIndex(dataDir, dsn, writeDB)
 	if err != nil {
 		_ = writeDB.Close()
 		return nil, err

@@ -21,11 +21,6 @@ type AgentAccount struct {
 	CreatedAt time.Time
 }
 
-type AgentAccountDefault struct {
-	Provider  string
-	AccountID string
-}
-
 type AgentInstallJob struct {
 	Target              string
 	Status              string
@@ -67,114 +62,6 @@ type AgentModelCatalog struct {
 	RetryCount       int64
 	RetryAt          sql.NullTime
 	Generation       int64
-}
-
-type AgentNativeSession struct {
-	ID               string
-	AoSessionID      string
-	Harness          string
-	ConfigDir        string
-	NativeSessionID  string
-	TranscriptPath   string
-	LastGenerationID string
-	CreatedAt        time.Time
-	LastUsedAt       time.Time
-}
-
-type AgentSwitch struct {
-	ID                      string
-	SessionID               string
-	IdempotencyKey          string
-	RequestFingerprint      string
-	FromHarness             string
-	TargetHarness           string
-	TargetNativeSessionRef  sql.NullString
-	TargetStartMode         string
-	State                   string
-	AgentHandoffStatus      string
-	SourceTranscriptStatus  string
-	SemanticHandoffIncluded int64
-	AgentHandoffPath        string
-	AgentHandoffHash        string
-	SourceGenerationID      string
-	TargetGenerationID      string
-	TargetRuntimeHandleID   string
-	TargetAcknowledgedAt    sql.NullTime
-	ErrorCode               string
-	RequestedAt             time.Time
-	UpdatedAt               time.Time
-	FinalHandoffPath        string
-	FinalHandoffHash        string
-	FailurePoint            string
-}
-
-type AgentSwitchFailureDeliveryState struct {
-	DestinationFingerprint string
-	ErrorNotBefore         sql.NullTime
-	AllNotBefore           sql.NullTime
-}
-
-type AgentSwitchFailureOutbox struct {
-	ID                      string
-	SchemaVersion           int64
-	EnvelopeEncodingVersion int64
-	DedupeKey               string
-	DestinationFingerprint  string
-	SwitchID                sql.NullString
-	ReportKind              string
-	Scope                   string
-	FailurePoint            string
-	ClassifierCallsite      string
-	Phase                   string
-	ErrorCode               string
-	FaultCode               string
-	Execution               string
-	ExecutionAttemptID      string
-	Mode                    string
-	FromHarness             string
-	TargetHarness           string
-	TargetStartMode         string
-	RuntimeBackend          string
-	CallOutcome             string
-	Ownership               string
-	Compensation            string
-	UserImpact              string
-	SourceStopConfirmed     string
-	TargetOwnerCommitted    string
-	GateRetained            string
-	RequestedAt             sql.NullTime
-	OccurredAt              time.Time
-	SanitizedStack          []byte
-	StackFingerprint        string
-	CanonicalEventJson      []byte
-	ExpiresAt               time.Time
-	AvailableAt             time.Time
-	AttemptCount            int64
-	LastAttemptAt           sql.NullTime
-	LeaseToken              sql.NullString
-	LeaseConsentGeneration  sql.NullString
-	LeaseDeliveryEpoch      sql.NullInt64
-	LeaseExpiresAt          sql.NullTime
-	DeliveredAt             sql.NullTime
-	DiscardedAt             sql.NullTime
-	LastDeliveryErrorClass  string
-}
-
-type AgentSwitchFailurePolicy struct {
-	Singleton              int64
-	Enabled                int64
-	ConsentGeneration      string
-	DestinationFingerprint string
-	UpdatedAt              time.Time
-}
-
-type AgentSwitchFailureReceipt struct {
-	DedupeKey               string
-	SwitchID                sql.NullString
-	ReportKind              string
-	DurableStateFingerprint string
-	RecordedAt              time.Time
-	RetainUntil             sql.NullTime
 }
 
 type AppSetting struct {
@@ -228,43 +115,6 @@ type AutomationRun struct {
 	UpdatedAt      time.Time
 }
 
-type AwakeState struct {
-	ID       int64
-	Document string
-}
-
-type BootEpochState struct {
-	ID           int64
-	Epoch        int64
-	Incarnation  string
-	FenceVersion int64
-	BootedAt     time.Time
-}
-
-type BootRecoveryScope struct {
-	Scope     string
-	State     string
-	Epoch     int64
-	Reason    string
-	UpdatedAt time.Time
-}
-
-type CIInfraIncident struct {
-	PRURL         string
-	HeadSha       string
-	CheckName     string
-	State         string
-	Class         string
-	Reason        string
-	JobID         string
-	RerunJobID    string
-	Attempts      int64
-	LastAttemptAt sql.NullTime
-	NextRetryAt   sql.NullTime
-	RunURL        string
-	UpdatedAt     time.Time
-}
-
 type ChangeLog struct {
 	Seq       int64
 	ProjectID *domain.ProjectID
@@ -288,26 +138,6 @@ type CodexAccountSwitch struct {
 	SourceKind             string
 }
 
-type CodexEfficiencyCursor struct {
-	FileKey   string
-	StateJson string
-}
-
-type CodexEfficiencyEvent struct {
-	EventKey        string
-	NativeID        string
-	TurnID          string
-	Model           string
-	Effort          string
-	ObservedAt      string
-	Kind            string
-	InputTokens     sql.NullInt64
-	CachedTokens    sql.NullInt64
-	OutputTokens    sql.NullInt64
-	ReasoningTokens sql.NullInt64
-	DurationMs      sql.NullInt64
-}
-
 type CodexEfficiencyQuotum struct {
 	SnapshotKey   string
 	ObservedAt    string
@@ -316,37 +146,6 @@ type CodexEfficiencyQuotum struct {
 	WindowMinutes sql.NullInt64
 	ResetsAt      sql.NullInt64
 	UsedPercent   float64
-}
-
-type CodexEfficiencyWatermark struct {
-	NativeID  string
-	StateJson string
-}
-
-type CommandIntent struct {
-	Seq            int64
-	ID             string
-	Origin         string
-	OriginSeq      int64
-	EffectKind     string
-	Target         string
-	Revision       string
-	PayloadRef     string
-	PayloadDigest  string
-	State          string
-	ClaimToken     string
-	ClaimEpoch     int64
-	Attempts       int64
-	Receipt        string
-	LastError      string
-	CreatedAt      time.Time
-	ClaimedAt      sql.NullTime
-	AcknowledgedAt sql.NullTime
-}
-
-type CommandIntentWatermark struct {
-	Origin     string
-	AppliedSeq int64
 }
 
 type Conversation struct {
@@ -409,26 +208,6 @@ type ConversationActivity struct {
 	BranchID               string
 }
 
-type ConversationBranch struct {
-	ID                     string
-	ConversationID         string
-	SessionID              sql.NullString
-	ProviderConversationID string
-	ParentBranchID         sql.NullString
-	ForkAfterTurnID        sql.NullString
-	ReplacedTurnID         sql.NullString
-	ReplacementTurnID      sql.NullString
-	ForkAfterSequence      int64
-	CreatedAt              time.Time
-	Strategy               string
-	ReplayCutoffSequence   int64
-	ReplayTruncated        int64
-	ProviderScopeID        string
-	ProviderIdsScoped      int64
-	ReviewID               sql.NullString
-	HandoffNote            string
-}
-
 type ConversationEditDelivery struct {
 	ConversationID      string
 	ClientMessageID     string
@@ -472,10 +251,6 @@ type ConversationMessage struct {
 	AuthoredByUser      int64
 }
 
-type ConversationMessagesFt struct {
-	Text string
-}
-
 type ConversationProviderEvent struct {
 	ID              int64
 	ConversationID  string
@@ -486,13 +261,6 @@ type ConversationProviderEvent struct {
 	ReceivedAt      time.Time
 	BranchID        string
 	ReviewID        sql.NullString
-}
-
-type ConversationQueuedEditDelivery struct {
-	ConversationID  string
-	ClientMessageID string
-	RequestHash     string
-	CreatedAt       time.Time
 }
 
 type ConversationSteerDelivery struct {
@@ -559,87 +327,6 @@ type DeletedSessionAccountUsage struct {
 	EstimatedCostNanos int64
 }
 
-type DrainAck struct {
-	PlanID  string
-	Source  string
-	AckedAt time.Time
-}
-
-type DrainBarrier struct {
-	PlanID      string
-	Scope       string
-	Epoch       int64
-	State       string
-	OwnerDigest string
-	Reason      string
-	CreatedAt   time.Time
-	UpdatedAt   time.Time
-}
-
-type DrainBridge struct {
-	ID          int64
-	LastEpoch   int64
-	ActivatedAt time.Time
-}
-
-type LaunchAdmissionGate struct {
-	ID        int64
-	Open      int64
-	UpdatedAt time.Time
-}
-
-type LaunchClaim struct {
-	ID                 string
-	RequestKey         string
-	Variant            string
-	SessionID          string
-	AttemptID          string
-	IntentID           string
-	PolicyVersion      string
-	QuotaDecision      string
-	QuotaEvidence      string
-	EvidenceObservedAt sql.NullTime
-	EvidenceValidUntil sql.NullTime
-	CapacityMode       string
-	State              string
-	Receipt            string
-	ReleaseReason      string
-	NoLaunchReceipt    string
-	CreatedAt          time.Time
-	SettledAt          sql.NullTime
-}
-
-type LaunchJournal struct {
-	ClaimID     string
-	Step        string
-	Seq         int64
-	Facts       string
-	FactsDigest string
-	RecordedAt  time.Time
-}
-
-type LaunchNoLaunchReceipt struct {
-	IntentID       string
-	Receiver       string
-	Receipt        string
-	CoversAttempts int64
-	RecordedAt     time.Time
-}
-
-type LaunchSettlement struct {
-	ClaimID   string
-	State     string
-	Owner     string
-	Reason    string
-	UpdatedAt time.Time
-}
-
-type ManagedHarnessRelease struct {
-	Harness   string
-	Release   string
-	UpdatedAt time.Time
-}
-
 type ModelUsageEvent struct {
 	ID                    int64
 	BindingID             int64
@@ -678,57 +365,6 @@ type Notification struct {
 	ResolvedAt  sql.NullTime
 	DismissedAt sql.NullTime
 	SourceKey   string
-}
-
-type OwnerReviewPolicyCurrent struct {
-	ProjectID    string
-	SourceID     string
-	Sequence     int64
-	PolicyDigest string
-	Status       string
-	UpdatedAt    time.Time
-}
-
-type OwnerReviewPolicyEvent struct {
-	ProjectID              string
-	SourceID               string
-	Sequence               int64
-	EventType              string
-	PolicyDigest           string
-	ExpectedPreviousDigest string
-	AuthorizationJson      string
-	CreatedAt              time.Time
-}
-
-type OwnerReviewPolicyRevision struct {
-	ProjectID            string
-	SourceID             string
-	Sequence             int64
-	OwnerID              string
-	PolicyRevision       string
-	PolicyDigest         string
-	AcceptanceDigest     string
-	PreviousPolicyDigest string
-	LineageDigest        string
-	PolicyJson           string
-	AcceptanceJson       string
-	AuthorizationJson    string
-	CreatedAt            time.Time
-}
-
-type OwnerReviewRunAuthorityPin struct {
-	RunID            string
-	PRURL            string
-	TargetSha        string
-	ProjectID        string
-	SourceID         string
-	Sequence         int64
-	PolicyDigest     string
-	AcceptanceDigest string
-	LineageDigest    string
-	PinDigest        string
-	SnapshotJson     string
-	PinnedAt         time.Time
 }
 
 type PR struct {
@@ -830,39 +466,6 @@ type PRConversationFeedbackState struct {
 	InitializedAt time.Time
 }
 
-type PRDetail struct {
-	PRURL                string
-	Description          string
-	DescriptionTruncated int64
-	Labels               string
-	RequestedReviewers   string
-	Commits              string
-	CommitCount          int64
-	ObservedAt           time.Time
-	Conversation         string
-	ProviderUpdatedAt    sql.NullTime
-}
-
-type PRPendingReaction struct {
-	PRURL      string
-	SessionID  string
-	Revision   int64
-	State      string
-	Signature  string
-	HeadSha    string
-	ObservedAt time.Time
-	Partial    int64
-	Blockers   string
-	HoldReason string
-	UpdatedAt  time.Time
-	ConsumedAt sql.NullTime
-}
-
-type PRReactionScanState struct {
-	ID           int64
-	ReconciledAt time.Time
-}
-
 type PRReview struct {
 	PRURL            string
 	ReviewID         string
@@ -876,252 +479,6 @@ type PRReview struct {
 	TargetSha        string
 }
 
-type PRReviewFinding struct {
-	ID                      string
-	Provider                string
-	Host                    string
-	Repository              string
-	PRNumber                int64
-	Origin                  string
-	OriginRunID             string
-	OriginHeadSha           string
-	OriginPolicyOwnerID     string
-	OriginPolicyRevision    string
-	OriginPolicyDigest      string
-	RuleID                  string
-	State                   string
-	Disposition             string
-	FindingJson             string
-	EvidenceJson            string
-	ResolutionEvidenceJson  string
-	PreviousFindingID       string
-	RecurrenceCount         int64
-	LatestRunID             string
-	LatestHeadSha           string
-	LatestPolicyRevision    string
-	LatestPolicyDigest      string
-	DeferralPolicyID        string
-	DeferralPredicate       string
-	DeferralContainment     string
-	DeferralExpiry          string
-	DeferralAccountableRole string
-	DeferralExpiresAt       sql.NullTime
-	CreatedAt               time.Time
-	UpdatedAt               time.Time
-}
-
-type PRReviewFindingAdmission struct {
-	ReservationID   string
-	Provider        string
-	Host            string
-	Repository      string
-	PRNumber        int64
-	AllowanceID     string
-	Ordinal         int64
-	ConfiguredLimit int64
-	RunID           string
-	TargetSha       string
-	PolicyOwnerID   string
-	PolicyRevision  string
-	PolicyDigest    string
-	PacketDigest    string
-	State           string
-	LedgerRevision  int64
-	CreatedAt       time.Time
-}
-
-type PRReviewFindingDecisionRequest struct {
-	Provider          string
-	Host              string
-	Repository        string
-	PRNumber          int64
-	RequestRevision   int64
-	ExpectedRevision  int64
-	LedgerRevision    int64
-	TargetSha         string
-	PolicyOwnerID     string
-	PolicyRevision    string
-	PolicyDigest      string
-	CoverageRevision  int64
-	PlanDigest        string
-	PayloadDigest     string
-	PayloadJson       string
-	DecisionBasisJson string
-	CreatedAt         time.Time
-}
-
-type PRReviewFindingLedger struct {
-	Provider                  string
-	Host                      string
-	Repository                string
-	PRNumber                  int64
-	Revision                  int64
-	BaseSha                   string
-	TargetSha                 string
-	PolicyOwnerID             string
-	PolicyRevision            string
-	PolicyDigest              string
-	PolicyJson                string
-	CoverageRevision          int64
-	PlanDigest                string
-	HoldActive                int64
-	HoldReason                string
-	DecisionBasisJson         string
-	OwnerRequestRevision      int64
-	OwnerRequestPayloadDigest string
-	LegacyHistoryUnknown      int64
-	UpdatedAt                 time.Time
-	VerifiedCoverageHeadSha   string
-}
-
-type PRReviewFindingOwnerDisposition struct {
-	DispositionID           string
-	Provider                string
-	Host                    string
-	Repository              string
-	PRNumber                int64
-	FindingID               string
-	RequestRevision         int64
-	ExpectedRevision        int64
-	LedgerRevision          int64
-	TargetSha               string
-	PolicyOwnerID           string
-	PolicyRevision          string
-	PolicyDigest            string
-	CoverageRevision        int64
-	PlanDigest              string
-	Disposition             string
-	RequestDigest           string
-	EvidenceJson            string
-	DecisionBasisJson       string
-	Reason                  string
-	Actor                   string
-	DeferralPolicyID        string
-	DeferralPredicate       string
-	DeferralContainment     string
-	DeferralExpiry          string
-	DeferralAccountableRole string
-	DeferralExpiresAt       sql.NullTime
-	CreatedAt               time.Time
-}
-
-type PRReviewFindingSubmission struct {
-	RunID            string
-	Provider         string
-	Host             string
-	Repository       string
-	PRNumber         int64
-	BaseSha          string
-	TargetSha        string
-	PolicyOwnerID    string
-	PolicyRevision   string
-	PolicyDigest     string
-	CoverageRevision int64
-	PlanDigest       string
-	ExpectedRevision int64
-	LedgerRevision   int64
-	RequestDigest    string
-	ResultStatus     string
-	ResultVerdict    string
-	AssessmentJson   string
-	ReceiptJson      string
-	CreatedAt        time.Time
-}
-
-type PRReviewFindingTransition struct {
-	TransitionID              string
-	Provider                  string
-	Host                      string
-	Repository                string
-	PRNumber                  int64
-	LedgerRevision            int64
-	Ordinal                   int64
-	FindingID                 string
-	Transition                string
-	PreviousFindingID         string
-	RunID                     string
-	Actor                     string
-	BaseSha                   string
-	HeadSha                   string
-	PolicyOwnerID             string
-	PolicyRevision            string
-	PolicyDigest              string
-	CoverageRevision          int64
-	PlanDigest                string
-	FromState                 string
-	ToState                   string
-	EvidenceJson              string
-	Reason                    string
-	DecisionBasisJson         string
-	OwnerRequestRevision      int64
-	OwnerRequestPayloadDigest string
-	TransitionPayloadJson     string
-	CreatedAt                 time.Time
-}
-
-type PRReviewHoldAdjudication struct {
-	AdjudicationID      string
-	Provider            string
-	Host                string
-	Repository          string
-	PRNumber            int64
-	ExpectedRevision    int64
-	LedgerRevision      int64
-	TargetSha           string
-	CurrentHeadSha      string
-	PreviousHoldReason  string
-	PolicyOwnerID       string
-	PolicyRevision      string
-	PolicyDigest        string
-	CoverageRevision    int64
-	PlanDigest          string
-	Action              string
-	EvidenceJson        string
-	DecisionBasisJson   string
-	Reason              string
-	Actor               string
-	AcknowledgeExposure int64
-	RequestDigest       string
-	CreatedAt           time.Time
-}
-
-type PRReviewRound struct {
-	PRURL       string
-	RoundNumber int64
-	ReviewRunID string
-	TargetSha   string
-	Verdict     string
-	CreatedAt   time.Time
-}
-
-type PRReviewRoundAuthorization struct {
-	ID             string
-	PRURL          string
-	PreviousLimit  sql.NullInt64
-	RequestedLimit sql.NullInt64
-	RoundsUsed     int64
-	Reason         string
-	Actor          string
-	CreatedAt      time.Time
-}
-
-type PRReviewRoundBudget struct {
-	PRURL             string
-	RoundsUsed        int64
-	LimitOverride     sql.NullInt64
-	EffectiveLimit    int64
-	LimitSource       string
-	Exhausted         int64
-	ExhaustionReason  string
-	LatestRunID       string
-	LatestHeadSha     string
-	LatestVerdict     string
-	ActiveRunID       string
-	ActiveHeadSha     string
-	ActiveRoundNumber int64
-	UpdatedAt         time.Time
-}
-
 type PRReviewThread struct {
 	PRURL        string
 	ThreadID     string
@@ -1131,42 +488,6 @@ type PRReviewThread struct {
 	IsBot        int64
 	SemanticHash string
 	UpdatedAt    time.Time
-}
-
-type PRReviewTrustedReceipt struct {
-	RunID                string
-	Provider             string
-	Host                 string
-	Repository           string
-	PRNumber             int64
-	PRURL                string
-	BaseSha              string
-	TargetSha            string
-	PlanDigest           string
-	PolicyDigest         string
-	EvidencePlanID       string
-	ProducerID           string
-	ProducerKind         string
-	KeyID                string
-	ReceiptSha256        string
-	SubjectSha256        string
-	FindingDigest        string
-	ComparisonDigest     string
-	CoverageUnitIdsJson  string
-	VerifiedEvidenceJson string
-	EvidenceIdsJson      string
-	ActiveExposure       int64
-	Contained            int64
-	SignatureAlg         string
-	SignatureBase64      string
-	PayloadJson          string
-	SourceKind           string
-	CreatedAt            time.Time
-}
-
-type PRURLAlias struct {
-	AliasURL     string
-	CanonicalURL string
 }
 
 type Project struct {
@@ -1208,34 +529,10 @@ type ReportOutput struct {
 	Label     string
 }
 
-type ReportWorkerInterrupt struct {
-	SessionID         string
-	LastInterruptedAt time.Time
-}
-
 type RepositoryRename struct {
 	Host    string
 	OldName string
 	Name    string
-}
-
-type Review struct {
-	ID                     string
-	SessionID              domain.SessionID
-	ProjectID              domain.ProjectID
-	Harness                domain.ReviewerHarness
-	PRURL                  string
-	ReviewerHandleID       string
-	AgentSessionID         string
-	CreatedAt              time.Time
-	UpdatedAt              time.Time
-	ReviewerActivityState  string
-	ReviewerLaunchID       string
-	InterfaceMode          string
-	ProviderConversationID string
-	ControllerGeneration   string
-	ControllerError        string
-	IsArchived             bool
 }
 
 type ReviewEvidenceCaptureState struct {
@@ -1283,128 +580,6 @@ type ReviewRun struct {
 	ReviewEvidenceJson             string
 }
 
-type ReviewRunAssessment struct {
-	RunID          string
-	AssessmentJson string
-	CreatedAt      string
-}
-
-type ReviewRunShadowEvaluation struct {
-	RunID         string
-	Version       int64
-	Kind          string
-	MissingReason string
-	RecordedAt    time.Time
-}
-
-type ReviewerQuotaDeferral struct {
-	SessionID string
-	PRURL     string
-	TargetSha string
-	RetryAt   int64
-	Reason    string
-	UpdatedAt int64
-}
-
-type Session struct {
-	ID                               domain.SessionID
-	ProjectID                        *domain.ProjectID
-	Num                              int64
-	IssueID                          domain.IssueID
-	Kind                             domain.SessionKind
-	Harness                          domain.AgentHarness
-	ActivityState                    domain.ActivityState
-	ActivityLastAt                   time.Time
-	IsTerminated                     bool
-	Branch                           string
-	WorkspacePath                    string
-	RuntimeHandleID                  string
-	AgentSessionID                   string
-	Prompt                           string
-	CreatedAt                        time.Time
-	UpdatedAt                        time.Time
-	DisplayName                      string
-	FirstSignalAt                    sql.NullTime
-	PreviewURL                       string
-	PreviewRevision                  int64
-	CleanupGeneration                int64
-	RuntimeLaunchID                  string
-	WorkspaceRepoPath                string
-	TerminateOnPRMerge               bool
-	DiffBaseSha                      string
-	DiffBaseRef                      string
-	ReviewerHarness                  domain.ReviewerHarness
-	IsPinned                         bool
-	PinnedAt                         sql.NullTime
-	SessionMode                      domain.SessionMode
-	ProviderConversationID           string
-	ControllerGeneration             string
-	BrowserCapabilityVerifier        string
-	AutoInjectReview                 bool
-	LatestUserPrompt                 string
-	LatestAssistantUpdate            string
-	NativeTranscriptPath             string
-	AutoInjectCI                     bool
-	AutoReviewEnabled                bool
-	AgentSessionIDLaunchID           string
-	Model                            string
-	LatestUserPromptAt               sql.NullTime
-	ReviewerAgentConfig              string
-	SessionPermissions               string
-	ConversationCheckpointState      domain.ConversationCheckpointState
-	ConversationCheckpointGeneration string
-	ConversationCheckpointNativeID   string
-	ConversationCheckpointUnsettled  bool
-	ConversationCheckpointTurnID     string
-	Revision                         int64
-	NativeCheckpointEvidence         string
-	LatestAssistantUpdateAt          sql.NullTime
-	NativeIdentityObservedAt         sql.NullTime
-	Effort                           string
-	ProvisionState                   domain.SessionProvisionState
-	ProvisionError                   string
-	IsTaskPreparation                bool
-	AutomationRunID                  *domain.AutomationRunID
-	AutomationLaunchCompleted        bool
-	ClientRequestID                  string
-	ClientRequestHash                string
-	ClientRequestCommitted           bool
-	CodexActivityFacts               string
-	ClaudeActivityFacts              string
-	ProvisionSteps                   string
-	ArtifactDir                      string
-	SessionOutputType                string
-	LatestInteractionAt              sql.NullTime
-	HibernatedAt                     sql.NullTime
-	BranchState                      string
-	RequestedOutput                  string
-	RuntimeReleasedLaunchID          string
-	StaleBinarySince                 sql.NullTime
-	StaleBinaryVersion               string
-	StaleBinaryLaunch                string
-	StaleBinarySwitchFailedAt        sql.NullTime
-	LaunchOptions                    string
-	BranchNaming                     bool
-	TemporaryBranch                  string
-	TerminatedAt                     sql.NullTime
-	ImportSource                     string
-	DisplayNameExplicit              bool
-	AcceptedDeliveryID               string
-	AcceptedDeliveryLaunchID         string
-	SessionSandbox                   string
-	ControllerReleasedGeneration     string
-	RuntimeTreeReleasedLaunchID      string
-	PublicationBlocked               string
-	TaskAttemptID                    sql.NullString
-}
-
-type SessionAgentAccount struct {
-	SessionID string
-	Provider  string
-	AccountID string
-	BoundAt   time.Time
-}
-
 type SessionArtifact struct {
 	ID             string
 	SessionID      domain.SessionID
@@ -1445,102 +620,6 @@ type SessionCleanupFact struct {
 	ReportOnly           bool
 }
 
-type SessionFork struct {
-	ForkSessionID   string
-	SourceSessionID string
-	RootSessionID   string
-	SourceTurnID    string
-	SourceTitle     string
-	ContextMode     string
-	ForkNumber      int64
-	CreatedAt       time.Time
-}
-
-type SessionHarnessRelease struct {
-	SessionID string
-	Launch    string
-	Harness   string
-	Release   string
-}
-
-type SessionImportMessage struct {
-	SessionID string
-	Sequence  int64
-	Role      string
-	Text      string
-	CreatedAt time.Time
-}
-
-type SessionInterfaceTransition struct {
-	ID                   string
-	SessionID            domain.SessionID
-	SourceMode           domain.SessionMode
-	TargetMode           domain.SessionMode
-	Policy               domain.SessionInterfaceTransitionPolicy
-	Phase                domain.SessionInterfaceTransitionPhase
-	NativeConversationID string
-	ErrorCode            string
-	ErrorDetail          string
-	CreatedAt            time.Time
-	UpdatedAt            time.Time
-	CompletedAt          sql.NullTime
-	NoticeAcknowledgedAt sql.NullTime
-	HistoryPolicy        domain.SessionInterfaceTransitionHistoryPolicy
-	SourceAccountID      string
-	TargetAccountID      string
-	DegradedKind         string
-}
-
-type SessionInterfaceTransitionMessage struct {
-	ID              int64
-	TransitionID    string
-	Message         string
-	CreatedAt       time.Time
-	DeliveredAt     sql.NullTime
-	ClientMessageID string
-	SenderSessionID string
-	AuthoredByUser  bool
-}
-
-type SessionNumFloor struct {
-	IDPrefix string
-	MaxNum   int64
-}
-
-type SessionSearchDeleted struct {
-	SessionID string
-}
-
-type SessionSearchOwner struct {
-	ID    int64
-	Token string
-}
-
-type SessionTelemetry struct {
-	SessionID         string
-	CreatedBy         string
-	WaitingInputCount int64
-	EndClaimed        int64
-}
-
-type SessionTerminalTitle struct {
-	SessionID string
-	Title     string
-	UpdatedAt time.Time
-}
-
-type SessionTerminalTurn struct {
-	ID              int64
-	SessionID       string
-	Harness         string
-	NativeSessionID string
-	UserRequest     string
-	AgentResponse   string
-	RequestedAt     time.Time
-	RespondedAt     sql.NullTime
-	ProviderTurnID  string
-}
-
 type SessionWorktree struct {
 	SessionID     domain.SessionID
 	RepoName      string
@@ -1569,58 +648,6 @@ type ShellTerminal struct {
 	AppTitle                  string
 }
 
-type StrictReviewPilotControl struct {
-	ID               int64
-	EnrollmentPaused int64
-	Reason           string
-	Actor            string
-	UpdatedAt        time.Time
-}
-
-type StrictReviewPilotEvent struct {
-	ID        int64
-	Action    string
-	Reason    string
-	Actor     string
-	CreatedAt time.Time
-}
-
-type TaskLedgerAttempt struct {
-	ID                   string
-	TaskID               string
-	Ordinal              int64
-	PredecessorAttemptID sql.NullString
-	SessionID            string
-	Reason               string
-	Evidence             string
-	CreatedAt            time.Time
-}
-
-type TaskLedgerClaim struct {
-	AttemptID       string
-	ResourceKind    string
-	ResourceKey     string
-	ClaimedAt       time.Time
-	ReleasedAt      sql.NullTime
-	ReleaseEvidence string
-}
-
-type TaskLedgerQuarantine struct {
-	SessionID  string
-	Reason     string
-	Detail     string
-	ObservedAt time.Time
-}
-
-type TaskLedgerTask struct {
-	ID          string
-	ProjectID   string
-	OriginKind  string
-	OriginKey   string
-	Incarnation int64
-	CreatedAt   time.Time
-}
-
 type TelemetryEvent struct {
 	ID          string
 	OccurredAt  time.Time
@@ -1631,18 +658,6 @@ type TelemetryEvent struct {
 	SessionID   sql.NullString
 	RequestID   string
 	PayloadJson string
-}
-
-type TelemetryLifetimeSession struct {
-	Singleton int64
-	Count     int64
-}
-
-type TrackerDependencyGraphObservation struct {
-	ProjectID     string
-	SnapshotJson  string
-	LastAttemptAt time.Time
-	LastScanError string
 }
 
 type TrackerDependencyGraphOperation struct {
@@ -1703,42 +718,6 @@ type UsageBinding struct {
 	ProviderHint   string
 }
 
-type UsageCodexPendingChild struct {
-	BindingID       int64
-	NativeSessionID string
-}
-
-type UsageCodexSourceDiscovery struct {
-	SourceID               int64
-	BindingID              int64
-	NativeSessionID        string
-	DiscoveredChildIdsJson string
-	HasMixedChildTypes     int64
-}
-
-type UsageMessageSummary struct {
-	SessionID    string
-	PendingCount int64
-	FirstAt      sql.NullTime
-	LastAt       sql.NullTime
-	SteerCount   int64
-	SendCount    int64
-	DesktopCount int64
-	MobileCount  int64
-	CliCount     int64
-}
-
-type UsagePRMeasurement struct {
-	PRKey              string
-	ProjectID          string
-	Historical         int64
-	HistoricalMerged   int64
-	AssociatedReported int64
-	MergedReported     int64
-	ClosedReported     int64
-	MergedVia          string
-}
-
 type UsagePriceOverride struct {
 	ModelID              string
 	InputUsdPerMtok      sql.NullString
@@ -1747,17 +726,6 @@ type UsagePriceOverride struct {
 	CacheWriteUsdPerMtok sql.NullString
 	PriceAs              sql.NullString
 	UpdatedAt            time.Time
-}
-
-type UsageProjectIdentity struct {
-	ProjectID   string
-	InstallID   string
-	TelemetryID string
-}
-
-type UsageSessionIntegrity struct {
-	SessionID  string
-	Incomplete int64
 }
 
 type UsageSource struct {
@@ -1779,15 +747,6 @@ type UsageSource struct {
 	UpdatedAt       time.Time
 }
 
-type UsageTierRepair struct {
-	UsageSourceID int64
-}
-
-type WorkerQuotaAutomationDeferral struct {
-	RunID   string
-	RetryAt time.Time
-}
-
 type WorkerQuotaSession struct {
 	SessionID       string
 	Harness         string
@@ -1802,14 +761,4 @@ type WorkerQuotaSession struct {
 	FailureHarness  string
 	FailureModel    string
 	RemainingRoutes string
-}
-
-type WorkspaceRepo struct {
-	ProjectID     domain.ProjectID
-	Name          string
-	RelativePath  string
-	RepoOriginURL string
-	RegisteredAt  time.Time
-	DefaultBranch string
-	GitStatus     string
 }

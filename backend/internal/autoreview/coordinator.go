@@ -4,14 +4,12 @@ package autoreview
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"log/slog"
 	"sync"
 	"time"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
-	"github.com/aoagents/agent-orchestrator/backend/internal/drainbarrier"
 	reviewcore "github.com/aoagents/agent-orchestrator/backend/internal/review"
 	"github.com/aoagents/agent-orchestrator/backend/internal/workerquota"
 )
@@ -88,7 +86,6 @@ type Coordinator struct {
 	quotaFailures   func(context.Context, time.Time) ([]workerquota.Failure, error)
 	routeReady      func(context.Context, workerquota.Target) bool
 	projectDefaults domain.ProjectDefaults
-	admission       drainbarrier.Guard
 
 	deferMu         sync.Mutex
 	deferredUntil   map[domain.SessionID]time.Time
@@ -106,8 +103,6 @@ type Config struct {
 	QuotaFailures   func(context.Context, time.Time) ([]workerquota.Failure, error)
 	RouteReady      func(context.Context, workerquota.Target) bool
 	ProjectDefaults domain.ProjectDefaults
-	// Admission holds new reviews behind the drain barrier. Nil admits.
-	Admission drainbarrier.Guard
 }
 
 // New constructs an auto-review coordinator.
@@ -123,7 +118,6 @@ func New(store Store, reviews Trigger, cfg Config) *Coordinator {
 		quotaFailures:   cfg.QuotaFailures,
 		routeReady:      cfg.RouteReady,
 		projectDefaults: cfg.ProjectDefaults,
-		admission:       cfg.Admission,
 		deferredUntil:   make(map[domain.SessionID]time.Time),
 		lastDeferralSig: make(map[domain.SessionID]string),
 		lastEvidenceSig: make(map[domain.SessionID]string),
@@ -343,15 +337,6 @@ func (c *Coordinator) EvaluateSession(ctx context.Context, id domain.SessionID) 
 			Detail:       detail,
 		}, nil
 	}
-	// A held review starts nothing; the next sweep evaluates it again.
-	releaseAdmission, err := drainbarrier.Admit(ctx, c.admission, drainbarrier.ScopeForProject(string(session.ProjectID)), drainbarrier.SourceReview)
-	if err != nil {
-		if errors.Is(err, drainbarrier.ErrHeld) {
-			return Result{Reason: "drain_barrier_held"}, nil
-		}
-		return Result{}, err
-	}
-	defer releaseAdmission()
 	var result reviewcore.TriggerResult
 	if selectedRoute != nil {
 		if optTrigger, ok := c.reviews.(OptionsTrigger); ok {

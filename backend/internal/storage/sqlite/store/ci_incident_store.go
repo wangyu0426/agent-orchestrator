@@ -11,7 +11,7 @@ import (
 
 const ciIncidentColumns = `pr_url, head_sha, check_name, state, class, reason, job_id, rerun_job_id, attempts, last_attempt_at, next_retry_at, run_url, updated_at`
 
-func scanCIIncident(r pendingScanner) (cifailure.Incident, error) {
+func scanCIIncident(r rowScanner) (cifailure.Incident, error) {
 	var (
 		inc        cifailure.Incident
 		state, cls string

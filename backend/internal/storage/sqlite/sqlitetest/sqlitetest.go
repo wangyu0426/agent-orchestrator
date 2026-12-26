@@ -10,7 +10,6 @@ import (
 	"testing"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite"
-	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite/store"
 )
 
 var databaseTemplate struct {
@@ -23,7 +22,7 @@ var databaseTemplate struct {
 // test binary. dataDir may contain unrelated fixture files, but it must not
 // already contain ao.db. Tests that exercise migration behavior should continue
 // to call sqlite.Open directly with an empty directory.
-func Open(dataDir string, opts ...store.Option) (*sqlite.Store, error) {
+func Open(dataDir string) (*sqlite.Store, error) {
 	template, err := templateDatabase()
 	if err != nil {
 		return nil, fmt.Errorf("build migrated template: %w", err)
@@ -39,7 +38,7 @@ func Open(dataDir string, opts ...store.Option) (*sqlite.Store, error) {
 	// Fast path: skip all Goose migration/repair/reconciliation — the cloned
 	// database was fully migrated by buildTemplateDatabase and its schema
 	// version is verified by OpenPreMigrated before opening the pools.
-	st, err := sqlite.OpenPreMigrated(dataDir, opts...)
+	st, err := sqlite.OpenPreMigrated(dataDir)
 	if err != nil {
 		return nil, fmt.Errorf("open cloned store: %w", err)
 	}
@@ -53,10 +52,10 @@ func MustOpen(t testing.TB) *sqlite.Store {
 }
 
 // MustOpenAt is MustOpen for callers that also use dataDir for other fixtures.
-func MustOpenAt(t testing.TB, dataDir string, opts ...store.Option) *sqlite.Store {
+func MustOpenAt(t testing.TB, dataDir string) *sqlite.Store {
 	t.Helper()
 
-	st, err := Open(dataDir, opts...)
+	st, err := Open(dataDir)
 	if err != nil {
 		t.Fatalf("open cloned SQLite test store: %v", err)
 	}

@@ -11,6 +11,7 @@ sql:
         emit_prepared_queries: false
         emit_interface: false
         emit_empty_slices: true
+        omit_unused_structs: true
         initialisms:
           - id
           - url
