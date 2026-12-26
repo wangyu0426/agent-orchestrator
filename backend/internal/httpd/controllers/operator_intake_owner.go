@@ -17,8 +17,9 @@ import (
 
 const (
 	maxOwnerScheduleBody = 4 << 10
-	// Room for a 65536-rune issue body with every byte JSON-escaped.
-	maxOwnerIssueBody = 512 << 10
+	// Holds a maximum-length issue with every character escaped as a surrogate
+	// pair (12 bytes each, about 800 KB). The gateway has the same cap.
+	maxOwnerIssueBody = 1 << 20
 )
 
 // OperatorIntakeService holds the owner's two work-intake writes.

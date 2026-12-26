@@ -135,6 +135,14 @@ class IntakeGateTests(unittest.TestCase):
                 self.assertEqual(self.send("POST", path, body)[0], 400)
         self.assertEqual(self.upstream.calls, [])
 
+    def test_maximum_issue_fits_when_fully_escaped(self):
+        wide = "\U0001F600"
+        issue = {"title": wide * 256, "body": wide * 65536, "labels": [wide * 50] * 20}
+        raw = json.dumps(issue).encode("ascii")
+        self.assertEqual(self.send("POST", ISSUE_PATH, raw)[0], 201)
+        [(_, _, forwarded, _)] = self.upstream.calls
+        self.assertEqual(forwarded, raw)
+
     def test_daemon_refusals_pass_through(self):
         for status in (400, 404, 409, 501, 503):
             with self.subTest(status):

@@ -36,6 +36,9 @@ MAX_TITLE_LENGTH = 256
 MAX_BODY_LENGTH = 65536
 MAX_LABELS = 20
 MAX_LABEL_LENGTH = 50
+# Holds a maximum-length issue with every character escaped as a surrogate pair
+# (12 bytes each, about 800 KB). The daemon's owner route has the same cap.
+MAX_ISSUE_BODY_BYTES = 1024 * 1024
 
 
 def _text(value: object, limit: int) -> bool:
@@ -110,7 +113,7 @@ ROUTES = (
         _check_schedule, _audit_schedule,
     ),
     IntakeRoute(
-        "issue", re.compile(rf"/api/v1/projects/(?P<project>{PROJECT_ID})/issues"), 512 * 1024,
+        "issue", re.compile(rf"/api/v1/projects/(?P<project>{PROJECT_ID})/issues"), MAX_ISSUE_BODY_BYTES,
         frozenset({"title", "body"}), frozenset({"labels"}),
         _check_issue, _audit_issue,
     ),

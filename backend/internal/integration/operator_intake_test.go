@@ -145,6 +145,13 @@ func TestOperatorIntakeWritesEndToEndThroughTheGateway(t *testing.T) {
 		t.Fatalf("created = %q, want %q", github.created, want)
 	}
 
+	// A maximum-length body passes both raw caps with every rune escaped.
+	escaped := strings.Repeat(`\ud83d\ude00`, operatorintake.MaxBodyRunes)
+	if status, out := post(gateway, issues, `{"title":"wide","body":"`+escaped+`"}`, graphTestToken); status != http.StatusCreated {
+		t.Fatalf("maximum escaped body = %d %v", status, out)
+	}
+	github.created = github.created[:1]
+
 	github.createErr = fmt.Errorf("%w: validation failed", ports.ErrTrackerIssueNotCreated)
 	if status, out := post(gateway, issues, `{"title":"t","body":""}`, graphTestToken); status != http.StatusBadRequest || out["code"] != "ISSUE_NOT_CREATED" {
 		t.Errorf("refused create = %d %v", status, out)
