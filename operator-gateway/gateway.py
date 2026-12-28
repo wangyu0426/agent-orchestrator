@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import http.client
 import json
+from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from dag_gate import DagGate, DagRoute, match_route, validate_body as validate_dag_body
@@ -101,6 +102,29 @@ class GatewayHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+
+    def send_error(self, code, message=None, explain=None) -> None:
+        """Answer in the daemon's JSON error shape, never the stdlib HTML page.
+
+        The stdlib calls this too, for malformed requests and unsupported
+        methods. Those messages can echo request text, so they are only logged.
+        """
+        status = HTTPStatus(code)
+        self.log_error("code %d, message %s", status, message or status.phrase)
+        self._send_error_json(status, status.name, status.phrase)
+
+    def _send_error_json(self, status: HTTPStatus, code: str, message: str) -> None:
+        body = json.dumps(
+            {"error": status.name.lower(), "code": code, "message": message}
+        ).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Connection", "close")
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
 
     def do_POST(self) -> None:
         # Every POST other than merge, session send, the DAG owner writes, and the
@@ -678,19 +702,35 @@ class GatewayHandler(BaseHTTPRequestHandler):
             conn.request("GET", self.path)
             response = conn.getresponse()
             body = _read_complete(response)
-            if len(body) > MAX_RESPONSE_BYTES:
-                self.send_error(502)
-                return
-            self.send_response(response.status)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Cache-Control", "no-store")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+        except TimeoutError:
+            self._send_error_json(
+                HTTPStatus.BAD_GATEWAY, "UPSTREAM_TIMEOUT", "The AO daemon did not respond in time"
+            )
+            return
         except (OSError, http.client.HTTPException):
-            self.send_error(502)
+            self._send_error_json(
+                HTTPStatus.BAD_GATEWAY,
+                "UPSTREAM_UNAVAILABLE",
+                "The AO daemon could not be reached or did not complete its response",
+            )
+            return
         finally:
             conn.close()
+        if len(body) > MAX_RESPONSE_BYTES:
+            self._send_error_json(
+                HTTPStatus.BAD_GATEWAY,
+                "UPSTREAM_RESPONSE_TOO_LARGE",
+                "The AO daemon response exceeded the gateway size limit",
+            )
+            return
+        # Outside the try: a client that hangs up mid-response is not an
+        # upstream failure and must not get a second response.
+        self.send_response(response.status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
 
 
 class GatewayServer(ThreadingHTTPServer):
