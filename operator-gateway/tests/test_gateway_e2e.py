@@ -1,5 +1,6 @@
 import http.client
 import json
+import socket
 import sys
 import threading
 import time
@@ -92,6 +93,16 @@ class GatewayEndToEndTests(unittest.TestCase):
             return response.status, dict(response.getheaders()), response.read()
         finally:
             connection.close()
+
+    def assert_json_error(self, response, status, error, code):
+        actual_status, headers, body = response
+        self.assertEqual(actual_status, status)
+        self.assertEqual(headers["Content-Type"], "application/json")
+        self.assertEqual(headers["Cache-Control"], "no-store")
+        self.assertEqual(headers["Content-Length"], str(len(body)))
+        payload = json.loads(body)
+        self.assertEqual((payload["error"], payload["code"]), (error, code))
+        self.assertTrue(payload["message"])
 
     def test_gateway_forwards_fixture_graphs_for_accepted_project_ids(self):
         project_ids = ("agent-orchestrator", "path-of-reasoning", "webpob")
@@ -242,8 +253,9 @@ class GatewayEndToEndTests(unittest.TestCase):
         )
         for path in paths:
             with self.subTest(path=path):
-                status, _, _ = self.request("GET", path)
-                self.assertEqual(status, 403)
+                self.assert_json_error(
+                    self.request("GET", path), 403, "forbidden", "FORBIDDEN"
+                )
         self.assertEqual(self.upstream.requests, [])
 
     def test_leading_double_slash_is_rejected_before_stdlib_normalization(self):
@@ -260,9 +272,26 @@ class GatewayEndToEndTests(unittest.TestCase):
         path = "/api/v1/projects/agent-orchestrator/dependency-graph"
         for method in ("HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"):
             with self.subTest(method=method):
-                status, _, _ = self.request(method, path)
-                self.assertEqual(status, 501)
+                response = self.request(method, path)
+                if method == "HEAD":
+                    self.assertEqual(response[0], 501)
+                    self.assertEqual(response[1]["Content-Type"], "application/json")
+                    self.assertEqual(response[2], b"")
+                    continue
+                self.assert_json_error(
+                    response, 501, "not_implemented", "NOT_IMPLEMENTED"
+                )
         self.assertEqual(self.upstream.requests, [])
+
+    def test_malformed_request_gets_json_without_echoing_it(self):
+        with socket.create_connection(self.gateway.server_address, timeout=3) as client:
+            client.sendall(b"GET /secret-text extra HTTP/1.1\r\n\r\n")
+            with client.makefile("rb") as stream:
+                head, _, body = stream.read().partition(b"\r\n\r\n")
+        self.assertIn(b" 400 ", head.splitlines()[0])
+        self.assertIn(b"Content-Type: application/json", head)
+        self.assertNotIn(b"secret-text", head + body)
+        self.assertEqual(json.loads(body)["code"], "BAD_REQUEST")
 
     def test_scheduled_intake_mutations_are_not_forwarded(self):
         path = "/api/v1/projects/agent-orchestrator/scheduled-intakes"
@@ -276,9 +305,20 @@ class GatewayEndToEndTests(unittest.TestCase):
         path = "/api/v1/projects/agent-orchestrator/dependency-graph"
         self.upstream.delays[path] = 0.3
 
-        status, _, _ = self.request("GET", path)
+        self.assert_json_error(
+            self.request("GET", path), 502, "bad_gateway", "UPSTREAM_TIMEOUT"
+        )
 
-        self.assertEqual(status, 502)
+    def test_unreachable_upstream_maps_to_502(self):
+        self.upstream.shutdown()
+        self.upstream.server_close()
+
+        self.assert_json_error(
+            self.request("GET", "/api/v1/sessions"),
+            502,
+            "bad_gateway",
+            "UPSTREAM_UNAVAILABLE",
+        )
 
     def test_response_size_limit_returns_502_only_above_eight_mib(self):
         path = "/api/v1/projects/agent-orchestrator/dependency-graph"
@@ -288,8 +328,9 @@ class GatewayEndToEndTests(unittest.TestCase):
         self.assertEqual(len(body), MAX_RESPONSE_BYTES)
 
         self.upstream.responses[path] = (200, b"x" * (MAX_RESPONSE_BYTES + 1), {})
-        status, _, _ = self.request("GET", path)
-        self.assertEqual(status, 502)
+        self.assert_json_error(
+            self.request("GET", path), 502, "bad_gateway", "UPSTREAM_RESPONSE_TOO_LARGE"
+        )
 
 
 if __name__ == "__main__":

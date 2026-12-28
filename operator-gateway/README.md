@@ -65,8 +65,7 @@ from issue #89; the rest were added for issue #282.
 
 Exact literal routes and full-match regexes are in
 [`allowlist.json`](allowlist.json). Every other GET path returns 403. Methods
-without a handler keep `BaseHTTPRequestHandler` behavior (501) and are never
-forwarded. Encoded segments, dot segments, repeated separators, fragments, and
+without a handler return 501 and are never forwarded. Encoded segments, dot segments, repeated separators, fragments, and
 unapproved suffixes do not match. Deliberately not exposed: conversation,
 history, workspace, events/streams, credential/account/settings/system routes,
 and every non-GET route other than the nine above.
@@ -95,6 +94,21 @@ malformed pairs return 403):
 `prUrl`/`sourceUrl` must decode (once) to exactly
 `https://github.com/<owner>/<repo>/pull/<number>`; they may be percent-encoded.
 Routes whose daemon contract requires `prUrl` are denied without it.
+
+### Error bodies
+
+Denied reads, unsupported methods, malformed requests and failed upstream reads
+return JSON with the daemon's `error`, `code` and `message` fields, never HTML.
+There is no `requestId`, because these requests are not audited. A 502 on a read
+route has one of these codes:
+
+| Code | Meaning |
+| --- | --- |
+| `UPSTREAM_TIMEOUT` | the daemon did not answer within the timeout |
+| `UPSTREAM_UNAVAILABLE` | connection refused, dropped, or an incomplete response |
+| `UPSTREAM_RESPONSE_TOO_LARGE` | the response was over 8 MiB |
+
+Write routes keep the `{"error":...}` bodies documented in their own sections.
 
 ### Deferred: `sessions/{id}/reviews/hold`
 
