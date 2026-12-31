@@ -415,6 +415,36 @@ func TestLostMergeResultIsReconciled(t *testing.T) {
 	}
 }
 
+// A request that never reached GitHub leaves the PR open: it is tried again,
+// ever less often, and only the attempt that lands is recorded as merged.
+func TestUnknownOutcomeOnAnOpenPRIsRetriedWithBackoff(t *testing.T) {
+	f := newFixture(t, enabled())
+	f.addPR(1)
+	f.gh.mergeErr = errors.New("connection reset")
+	attempt := func(after time.Duration, want int) {
+		t.Helper()
+		f.now = f.now.Add(after)
+		_ = f.engine.Sweep(f.ctx)
+		if got := len(f.records()); got != want {
+			t.Fatalf("after %s: attempts = %d, want %d", after, got, want)
+		}
+	}
+	attempt(0, 1)
+	attempt(29*time.Second, 1)
+	attempt(time.Second, 2)
+	attempt(59*time.Second, 2)
+	f.gh.mergeErr = nil
+	attempt(time.Second, 3)
+
+	outcomes := map[domain.AutoMergeOutcome]int{}
+	for _, record := range f.records() {
+		outcomes[record.Outcome]++
+	}
+	if outcomes[domain.AutoMergeFailed] != 2 || outcomes[domain.AutoMergeMerged] != 1 {
+		t.Fatalf("records = %+v", f.records())
+	}
+}
+
 func TestGreenPRsMergeSeriallyAgainstTheNewBase(t *testing.T) {
 	f := newFixture(t, enabled())
 	f.addPR(1)

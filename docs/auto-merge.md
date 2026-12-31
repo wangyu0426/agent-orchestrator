@@ -70,6 +70,9 @@ gateway merge route, so its preconditions apply too.
   computing, and failed reads, are retried with backoff. A held PR is re-read
   every five minutes, because a label on its issue is not otherwise observed.
 - A refused merge is recorded and not repeated for the same facts.
+- A merge whose result was lost (`unknown`) is retried with the same backoff, up
+  to ten minutes apart, after reading the PR again. If it is still open, the
+  earlier record becomes `failed`.
 - One goroutine merges, at most one PR per project per pass.
 - Every attempt writes an audit record before the merge call. An `unknown` or
   `attempting` record becomes `merged` once AO observes the PR merged, even if

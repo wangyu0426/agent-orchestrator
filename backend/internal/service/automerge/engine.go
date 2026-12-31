@@ -237,6 +237,28 @@ func (e *Engine) reconcile(ctx context.Context, project domain.ProjectID) error 
 	return nil
 }
 
+// settleStillOpen closes attempts whose result was lost once a fresh read shows
+// the PR still open: they did not merge it, and it is judged again.
+func (e *Engine) settleStillOpen(ctx context.Context, evaluation domain.AutoMergeEvaluation) error {
+	records, err := e.store.ListUnsettledAutoMergeRecords(ctx, evaluation.ProjectID)
+	if err != nil {
+		return err
+	}
+	for _, record := range records {
+		if record.PRURL != evaluation.PRURL {
+			continue
+		}
+		message := "not merged: the pull request was still open when read again"
+		if record.Error != "" {
+			message += "; " + record.Error
+		}
+		if err := e.store.SettleAutoMergeRecord(ctx, record.ID, domain.AutoMergeFailed, "", message); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // evaluate judges one open PR if anything that can change a gate has changed,
 // and merges it when all pass. attempted reports that a merge was tried.
 func (e *Engine) evaluate(ctx context.Context, project domain.ProjectRecord, policy domain.AutoMergeConfig, c candidate, base []string) (attempted bool, err error) {
@@ -280,15 +302,22 @@ func (e *Engine) evaluate(ctx context.Context, project domain.ProjectRecord, pol
 		gates := []domain.AutoMergeGateState{fail(domain.AutoMergeGateEligible, "could not read the pull request: %v", err)}
 		return false, errors.Join(err, e.record(ctx, evaluation, gates))
 	}
+	if facts.Open {
+		if err := e.settleStillOpen(ctx, evaluation); err != nil {
+			return false, err
+		}
+	}
 	gates, pending := evaluateGates(gateInput{
 		policy: policy, session: c.session,
 		workspace: project.Kind.WithDefault() == domain.ProjectKindWorkspace,
 		pr:        c.pr, runs: runs, facts: facts,
 	})
 	green := !slices.ContainsFunc(gates, func(g domain.AutoMergeGateState) bool { return !g.Passed })
-	if pending {
+	// A green PR keeps its delay until the merge's outcome is known.
+	switch {
+	case pending:
 		e.backoff(c.pr.URL, now)
-	} else {
+	case !green:
 		delete(e.retries, c.pr.URL)
 	}
 	stored := evaluation
@@ -368,6 +397,7 @@ func (e *Engine) merge(ctx context.Context, evaluation domain.AutoMergeEvaluatio
 	// The provider may already have merged: record it even during shutdown.
 	ctx = context.WithoutCancel(ctx)
 	if mergeErr == nil {
+		delete(e.retries, evaluation.PRURL)
 		e.logger.Info("auto-merged pull request", "pr", evaluation.PRURL, "head", evaluation.HeadSHA)
 		return true, e.store.SettleAutoMergeRecord(ctx, record.ID, domain.AutoMergeMerged, result.MergeCommitSHA, "")
 	}
@@ -376,6 +406,13 @@ func (e *Engine) merge(ctx context.Context, evaluation domain.AutoMergeEvaluatio
 		if errors.Is(mergeErr, refusal) {
 			outcome = domain.AutoMergeFailed
 		}
+	}
+	if outcome == domain.AutoMergeUnknown {
+		// The request may never have arrived: read the PR again later.
+		evaluation.Fingerprint = unsettled + evaluation.Fingerprint
+		e.backoff(evaluation.PRURL, e.clock().UTC())
+	} else {
+		delete(e.retries, evaluation.PRURL)
 	}
 	gates = append(gates, fail(domain.AutoMergeGateMergeable, "merge was not completed: %v", mergeErr))
 	return true, errors.Join(
