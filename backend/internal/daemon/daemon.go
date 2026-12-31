@@ -69,6 +69,7 @@ import (
 	agentsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/agent"
 	"github.com/aoagents/agent-orchestrator/backend/internal/service/agentaccounts"
 	"github.com/aoagents/agent-orchestrator/backend/internal/service/agentauth"
+	automergesvc "github.com/aoagents/agent-orchestrator/backend/internal/service/automerge"
 	awakesvc "github.com/aoagents/agent-orchestrator/backend/internal/service/awake"
 	browsersvc "github.com/aoagents/agent-orchestrator/backend/internal/service/browser"
 	chatsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/chat"
@@ -1326,6 +1327,11 @@ func Run(buildVersion string) (retErr error) {
 		},
 	})
 	lcStack.autoReviewDone = autoReview.Start(ctx)
+	if prActions != nil {
+		lcStack.autoMergeDone = automergesvc.NewEngine(automergesvc.Deps{
+			Store: store, Reader: prReader, Merger: prActions, Logger: log,
+		}).Start(ctx)
+	}
 	if ghAuth.nativeReviewer != nil {
 		lcStack.nativeReviewDone = startNativeReviewRecovery(ctx, reviewSvc, reviewerChatsRecovered, log)
 	}
@@ -1464,6 +1470,7 @@ func Run(buildVersion string) (retErr error) {
 		DependencyGraphPlans:    dependencyGraphPlanner,
 		DependencyGraphOwner:    dependencyGraphPlanner,
 		OperatorIntake:          operatorIntake,
+		AutoMerge:               automergesvc.New(store),
 		OwnerCredential:         config.OperatorTokenDigest,
 		Roadmap:                 roadmapSvc,
 		ScheduledIntakes:        scheduledIntakes,

@@ -1,6 +1,7 @@
 """Trusted, bearer-authenticated work-intake writes for the gateway.
 
-Two routes: schedule an existing issue with an explicit worker route
+Three routes: change a project's auto-merge policy
+(``POST /api/v1/projects/{id}/auto-merge``), schedule an existing issue with an explicit worker route
 (``POST /api/v1/scheduled-intakes``) and create a tracker issue
 (``POST /api/v1/projects/{id}/issues``). They share the operator bearer token in
 ``merge.json``. Each has its own kill switch file, default off.
@@ -30,12 +31,15 @@ from register_gate import (
 
 SCHEDULE_CONFIG_PATH = "~/.config/ao-operator-gateway/schedule.json"
 ISSUE_CONFIG_PATH = "~/.config/ao-operator-gateway/issue.json"
+AUTO_MERGE_CONFIG_PATH = "~/.config/ao-operator-gateway/auto-merge.json"
 AUDIT_FILE = "intake-audit.jsonl"
 
 MAX_TITLE_LENGTH = 256
 MAX_BODY_LENGTH = 65536
 MAX_LABELS = 20
 MAX_LABEL_LENGTH = 50
+MAX_REQUIRED_CHECKS = 50
+MAX_CHECK_NAME_LENGTH = 255
 # Holds a maximum-length issue with every character escaped as a surrogate pair
 # (12 bytes each, about 800 KB). The daemon's owner route has the same cap.
 MAX_ISSUE_BODY_BYTES = 1024 * 1024
@@ -84,6 +88,26 @@ def _check_issue(body: dict) -> str:
     return ""
 
 
+def _check_auto_merge(body: dict) -> str:
+    if not body:
+        return "invalid_fields"
+    for name in ("enabled", "paused"):
+        if name in body and not isinstance(body[name], bool):
+            return f"invalid_{name}"
+    checks = body.get("requiredChecks", [])
+    if (
+        not isinstance(checks, list)
+        or len(checks) > MAX_REQUIRED_CHECKS
+        or not all(_text(check, MAX_CHECK_NAME_LENGTH) for check in checks)
+    ):
+        return "invalid_required_checks"
+    return ""
+
+
+def _audit_auto_merge(body: dict) -> dict:
+    return {name: body.get(name) for name in ("enabled", "paused", "requiredChecks")}
+
+
 def _audit_schedule(body: dict) -> dict:
     names = ("projectId", "issue", "notBefore", "timeZone", "assign", "harness", "model", "effort", "noFallback")
     return {name: body.get(name) for name in names}
@@ -98,7 +122,7 @@ def _audit_issue(body: dict) -> dict:
 
 
 class IntakeRoute(NamedTuple):
-    action: str  # "schedule" or "issue"
+    action: str  # "schedule", "issue" or "autoMerge"
     path: re.Pattern
     max_body: int
     required: frozenset
@@ -118,6 +142,11 @@ ROUTES = (
         "issue", re.compile(rf"/api/v1/projects/(?P<project>{PROJECT_ID})/issues"), MAX_ISSUE_BODY_BYTES,
         frozenset({"title", "body"}), frozenset({"labels"}),
         _check_issue, _audit_issue,
+    ),
+    IntakeRoute(
+        "autoMerge", re.compile(rf"/api/v1/projects/(?P<project>{PROJECT_ID})/auto-merge"), 32 * 1024,
+        frozenset(), frozenset({"enabled", "paused", "requiredChecks"}),
+        _check_auto_merge, _audit_auto_merge,
     ),
 )
 
@@ -165,6 +194,7 @@ class IntakeGate(RegisterGate):
         schedule_config: RegisterConfig | None = None,
         issue_config: RegisterConfig | None = None,
         state_dir: str | None = None,
+        auto_merge_config: RegisterConfig | None = None,
     ) -> None:
         schedule_config = schedule_config or RegisterConfig(
             os.environ.get("AO_GATEWAY_SCHEDULE_CONFIG", SCHEDULE_CONFIG_PATH)
@@ -174,6 +204,8 @@ class IntakeGate(RegisterGate):
             "schedule": schedule_config,
             "issue": issue_config
             or RegisterConfig(os.environ.get("AO_GATEWAY_ISSUE_CONFIG", ISSUE_CONFIG_PATH)),
+            "autoMerge": auto_merge_config
+            or RegisterConfig(os.environ.get("AO_GATEWAY_AUTO_MERGE_CONFIG", AUTO_MERGE_CONFIG_PATH)),
         }
         self.audit_path = self.audit_path.with_name(AUDIT_FILE)
 

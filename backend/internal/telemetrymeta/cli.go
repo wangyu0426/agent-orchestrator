@@ -184,6 +184,7 @@ var legacyActorlessUserCLICommands = map[string]struct{}{
 	"ao project dependency-graph":           {},
 	"ao project dependency-graph preview":   {},
 	"ao project dependency-graph apply":     {},
+	"ao project auto-merge":                 {},
 	"ao project dependency-graph operation": {},
 	"ao project dependency-graph recover":   {},
 	"ao project dependency-graph approve-manifest": {},

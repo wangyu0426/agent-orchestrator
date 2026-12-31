@@ -1473,6 +1473,17 @@ func candidatesForHeadRepo(candidates []sessionRepo, headRepo string) []sessionR
 	return out
 }
 
+// SessionOwnsBranch reports whether sourceBranch is one of the session's own AO
+// branches, by the rules that attribute discovered PRs. Branches the session
+// merely checked out or claimed outside the ao/ namespace do not count.
+func SessionOwnsBranch(sess domain.SessionRecord, sourceBranch string, workspace bool) bool {
+	if !strings.HasPrefix(sourceBranch, "ao/") {
+		return false
+	}
+	_, ok := matchSession([]sessionRepo{{session: sess, branch: sess.Metadata.Branch, workspace: workspace}}, sourceBranch)
+	return ok
+}
+
 // matchSession prefers exact branches, then the longest owned prefix. Root
 // leaves own slash siblings. Legacy workspace branches are bare refs, so they
 // also own hyphen siblings, but only under the validated AO session branch.

@@ -94,6 +94,10 @@ type ProjectConfig struct {
 	// PRCommentFeedback controls opt-in ingestion of explicit top-level PR
 	// conversation feedback commands (`/ao review-feedback`). Default is off.
 	PRCommentFeedback PRCommentFeedbackConfig `json:"prCommentFeedback,omitempty"`
+
+	// AutoMerge is the owner-only opt-in to merge tracked PRs once every gate
+	// is green. Nil means off.
+	AutoMerge *AutoMergeConfig `json:"autoMerge,omitempty"`
 }
 
 // ContainerReapConfig is the project-level opt-out for #2652's Docker
@@ -291,6 +295,11 @@ func (c ProjectConfig) Validate() error {
 	}
 	if err := c.PRCommentFeedback.Validate(); err != nil {
 		return err
+	}
+	if c.AutoMerge != nil {
+		if err := c.AutoMerge.Validate(); err != nil {
+			return err
+		}
 	}
 	return nil
 }

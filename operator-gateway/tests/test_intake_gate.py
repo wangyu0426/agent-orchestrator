@@ -31,6 +31,7 @@ SCHEDULE = {
 }
 ISSUE = {"title": "Secret title", "body": "Secret body", "labels": ["bug"]}
 ROUTES = {"schedule": (SCHEDULE_PATH, SCHEDULE), "issue": (ISSUE_PATH, ISSUE)}
+AUTO_MERGE_PATH = "/api/v1/projects/demo/auto-merge"
 SCHEDULE_REPLY = b'{"id":"sched_1","status":"scheduled"}'
 
 
@@ -60,6 +61,7 @@ class IntakeGateTests(unittest.TestCase):
                 RegisterConfig(str(self.switches["schedule"])),
                 RegisterConfig(str(self.switches["issue"])),
                 str(self.state),
+                RegisterConfig(str(self.dir / "autoMerge.json")),
             ),
         )
         for server in (self.upstream, self.gateway):
@@ -89,6 +91,23 @@ class IntakeGateTests(unittest.TestCase):
         for secret in (TOKEN, ISSUE["title"], ISSUE["body"]):
             self.assertNotIn(secret, log)
         self.assertIn('"resultId": "sched_1"', log)
+
+    def test_auto_merge_policy_write(self):
+        body = {"enabled": True, "paused": False, "requiredChecks": ["go test"]}
+        self.assertEqual(self.send("POST", AUTO_MERGE_PATH, body)[0], 403)  # default off
+        self.switch_path(self.dir / "autoMerge.json", True)
+        for bad in ({}, {"enabled": "yes"}, {"paused": 1}, {"requiredChecks": [""]}, {"other": True}):
+            with self.subTest(bad=bad):
+                self.assertEqual(self.send("POST", AUTO_MERGE_PATH, bad)[0], 400)
+        self.assertEqual(self.send("POST", AUTO_MERGE_PATH, body, authorization="Bearer wrong")[0], 401)
+        self.assertEqual(self.upstream.calls, [])
+        self.assertEqual(self.send("POST", AUTO_MERGE_PATH, body)[0], 201)
+        [(_, upstream_path, raw, _)] = self.upstream.calls
+        self.assertEqual(upstream_path, "/api/v1/owner/projects/demo/auto-merge")
+        self.assertEqual(json.loads(raw), body)
+
+    def switch_path(self, path, on):
+        path.write_text(json.dumps({"enabled": on}))
 
     def test_auth_rejection(self):
         for name, (path, body) in ROUTES.items():

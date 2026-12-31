@@ -43,6 +43,8 @@ type APIDeps struct {
 	DependencyGraphOwner controllers.DependencyGraphOwnerService
 	// OperatorIntake serves the owner's schedule and issue creation routes.
 	OperatorIntake controllers.OperatorIntakeService
+	// AutoMerge serves auto-merge status and the owner's policy route.
+	AutoMerge controllers.AutoMergeService
 	// OwnerCredential returns the SHA-256 of the operator token that owner routes
 	// require. Nil refuses every owner request.
 	OwnerCredential         func() ([32]byte, error)
@@ -182,6 +184,7 @@ type API struct {
 	projects      *controllers.ProjectsController
 	ownerGraph    *controllers.OwnerDependencyGraphController
 	ownerIntake   *controllers.OwnerIntakeController
+	autoMerge     *controllers.AutoMergeController
 	sessions      *controllers.SessionsController
 	sessionForks  *controllers.SessionForksController
 	automations   *controllers.AutomationsController
@@ -250,6 +253,10 @@ func newAPIWithLogger(cfg config.Config, deps APIDeps, log *slog.Logger) *API {
 		},
 		ownerIntake: &controllers.OwnerIntakeController{
 			Svc:   deps.OperatorIntake,
+			Entry: controllers.OwnerEntry{Credential: deps.OwnerCredential},
+		},
+		autoMerge: &controllers.AutoMergeController{
+			Svc:   deps.AutoMerge,
 			Entry: controllers.OwnerEntry{Credential: deps.OwnerCredential},
 		},
 		sessionForks: &controllers.SessionForksController{Svc: deps.SessionForks},
@@ -421,6 +428,7 @@ func (a *API) Register(root chi.Router) {
 			a.projects.Register(r)
 			a.ownerGraph.Register(r)
 			a.ownerIntake.Register(r)
+			a.autoMerge.Register(r)
 			a.sessions.Register(r)
 			a.sessionForks.Register(r)
 			a.automations.Register(r)

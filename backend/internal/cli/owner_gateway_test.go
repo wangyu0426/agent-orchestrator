@@ -39,6 +39,7 @@ func ownerCommands(t *testing.T) map[string][]string {
 		"POST " + base + "/apply":                   append(graph[:2:2], "apply", "demo", "--plan-file", plan, "--approved-identity", "alice", "--approved-plan-hash", hash, "--idempotency-key", "dag-key-00000001"),
 		"POST " + base + "/operations/op-1/recover": append(graph[:2:2], "recover", "demo", "--operation-id", "op-1", "--plan-hash", hash, "--idempotency-key", "dag-key-00000001", "--reason", "checked", "--quarantine"),
 		"DELETE " + base + "/roots/100":             append(graph[:2:2], "remove-root", "demo", "--root", "100"),
+		"POST /api/v1/projects/demo/auto-merge":     {"project", "auto-merge", "demo", "--enable", "--require-check", "go test"},
 	}
 }
 

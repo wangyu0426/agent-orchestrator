@@ -456,7 +456,7 @@ func (m *Service) Add(ctx context.Context, in AddInput) (Project, error) {
 		})
 	}
 	row.RepoOriginURL = originURL
-	row.Config = pinApprovedManifestHashes(domain.ProjectConfig{}, row.Config)
+	row.Config = pinOwnerConfig(domain.ProjectConfig{}, row.Config)
 	if err := row.Config.ValidateCanonicalRepository(row.RepoOriginURL); err != nil {
 		return Project{}, apierr.Invalid("INVALID_PROJECT_CONFIG", err.Error(), nil)
 	}
@@ -875,7 +875,7 @@ func (m *Service) UpdateSettings(ctx context.Context, id domain.ProjectID, in Up
 	if !ok || !row.ArchivedAt.IsZero() {
 		return Project{}, apierr.NotFound("PROJECT_NOT_FOUND", "Unknown project")
 	}
-	in.Config = pinApprovedManifestHashes(row.Config, preserveProjectDependencyRoots(row.Config, in.Config))
+	in.Config = pinOwnerConfig(row.Config, preserveProjectDependencyRoots(row.Config, in.Config))
 	if err := in.Config.Validate(); err != nil {
 		return Project{}, apierr.Invalid("INVALID_PROJECT_CONFIG", err.Error(), nil)
 	}
@@ -919,7 +919,7 @@ func (m *Service) SetConfig(ctx context.Context, id domain.ProjectID, in SetConf
 	if !ok || !row.ArchivedAt.IsZero() {
 		return Project{}, apierr.NotFound("PROJECT_NOT_FOUND", "Unknown project")
 	}
-	in.Config = pinApprovedManifestHashes(row.Config, preserveProjectDependencyRoots(row.Config, in.Config))
+	in.Config = pinOwnerConfig(row.Config, preserveProjectDependencyRoots(row.Config, in.Config))
 	if err := in.Config.Validate(); err != nil {
 		return Project{}, apierr.Invalid("INVALID_PROJECT_CONFIG", err.Error(), nil)
 	}
@@ -943,6 +943,13 @@ func (m *Service) SetConfig(ctx context.Context, id domain.ProjectID, in SetConf
 	}
 	row.Config = in.Config
 	return m.projectFromRow(ctx, row), nil
+}
+
+// pinOwnerConfig keeps the owner-only parts of a config through generic writes:
+// approved manifest revisions and the auto-merge policy.
+func pinOwnerConfig(current, requested domain.ProjectConfig) domain.ProjectConfig {
+	requested.AutoMerge = current.AutoMerge
+	return pinApprovedManifestHashes(current, requested)
 }
 
 // pinApprovedManifestHashes makes the owner-approved manifest revision of every

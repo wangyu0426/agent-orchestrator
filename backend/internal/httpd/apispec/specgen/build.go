@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+	automergesvc "github.com/aoagents/agent-orchestrator/backend/internal/service/automerge"
 	"github.com/aoagents/agent-orchestrator/backend/internal/service/operatorintake"
 	"github.com/aoagents/agent-orchestrator/backend/internal/service/sessionimport"
 
@@ -162,6 +163,12 @@ func schemaName(_ reflect.Type, defaultName string) string {
 // by projectOperations(). Add an entry when a new contract type is introduced;
 // the drift test fails until the spec is regenerated, which flags the gap.
 var schemaNames = map[string]string{ //nolint:gosec // Public OpenAPI type names include reset-credit contracts; no credential value is stored here.
+	"AutomergeStatus":                                      "AutoMergeStatus",
+	"AutomergePolicyUpdate":                                "AutoMergePolicyUpdate",
+	"DomainAutoMergeConfig":                                "AutoMergeConfig",
+	"DomainAutoMergeEvaluation":                            "AutoMergeEvaluation",
+	"DomainAutoMergeGateState":                             "AutoMergeGateState",
+	"DomainAutoMergeRecord":                                "AutoMergeRecord",
 	"DomainAutoSpawnPause":                                 "AutoSpawnPause",
 	"DomainChatExcerptSnapshot":                            "ChatExcerptSnapshot",
 	"DomainChatExcerptRange":                               "ChatExcerptRange",
@@ -3775,6 +3782,30 @@ func projectOperations() []operation {
 				{http.StatusNotImplemented, envelope.APIError{}},
 				{http.StatusInternalServerError, envelope.APIError{}},
 				{http.StatusServiceUnavailable, envelope.APIError{}},
+			},
+		}, {
+			method: http.MethodGet, path: "/api/v1/projects/{id}/auto-merge", id: "getProjectAutoMerge", tag: "projects",
+			summary:    "Read a project's auto-merge policy, why each open PR has not merged, and the audit records",
+			pathParams: []any{controllers.ProjectIDParam{}},
+			resps: []respUnit{
+				{http.StatusOK, automergesvc.Status{}},
+				{http.StatusNotFound, envelope.APIError{}},
+				{http.StatusNotImplemented, envelope.APIError{}},
+				{http.StatusInternalServerError, envelope.APIError{}},
+			},
+		}, {
+			method: http.MethodPost, path: "/api/v1/owner/projects/{id}/auto-merge", id: "ownerSetProjectAutoMerge", tag: "projects",
+			summary:    "Set a project's auto-merge opt-in, kill switch and required checks",
+			pathParams: []any{controllers.ProjectIDParam{}, controllers.OperatorTokenHeader{}},
+			reqBody:    automergesvc.PolicyUpdate{},
+			resps: []respUnit{
+				{http.StatusOK, domain.AutoMergeConfig{}},
+				{http.StatusBadRequest, envelope.APIError{}},
+				{http.StatusForbidden, envelope.APIError{}},
+				{http.StatusNotFound, envelope.APIError{}},
+				{http.StatusConflict, envelope.APIError{}},
+				{http.StatusNotImplemented, envelope.APIError{}},
+				{http.StatusInternalServerError, envelope.APIError{}},
 			},
 		}, {
 			method: http.MethodPost, path: "/api/v1/owner/projects/{id}/issues", id: "ownerCreateProjectIssue", tag: "projects",

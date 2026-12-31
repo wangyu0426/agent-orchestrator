@@ -2043,6 +2043,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/owner/projects/{id}/auto-merge": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Set a project's auto-merge opt-in, kill switch and required checks */
+        post: operations["ownerSetProjectAutoMerge"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/owner/projects/{id}/dependency-graph/apply": {
         parameters: {
             query?: never;
@@ -2194,6 +2211,23 @@ export interface paths {
         post?: never;
         /** Remove a project; stops sessions, cleans workspaces, unregisters */
         delete: operations["removeProject"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/projects/{id}/auto-merge": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Read a project's auto-merge policy, why each open PR has not merged, and the audit records */
+        get: operations["getProjectAutoMerge"];
+        put?: never;
+        post?: never;
+        delete?: never;
         options?: never;
         head?: never;
         patch?: never;
@@ -6313,6 +6347,54 @@ export interface components {
         AuthorizePRReviewRoundsResponse: {
             budget: components["schemas"]["AutoReviewRoundBudget"];
         };
+        AutoMergeConfig: {
+            enabled: boolean;
+            paused?: boolean;
+            requiredChecks?: string[];
+        };
+        AutoMergeEvaluation: {
+            detail?: string;
+            /** Format: date-time */
+            evaluatedAt: string;
+            failingGate?: string;
+            gates: components["schemas"]["AutoMergeGateState"][];
+            headSha: string;
+            prNumber: number;
+            prUrl: string;
+            projectId: string;
+            sessionId: string;
+        };
+        AutoMergeGateState: {
+            detail?: string;
+            gate: string;
+            passed: boolean;
+        };
+        AutoMergePolicyUpdate: {
+            enabled?: null | boolean;
+            paused?: null | boolean;
+            requiredChecks?: string[];
+        };
+        AutoMergeRecord: {
+            /** Format: date-time */
+            createdAt: string;
+            error?: string;
+            gates: components["schemas"]["AutoMergeGateState"][];
+            headSha: string;
+            id: string;
+            mergeCommitSha?: string;
+            /** @enum {string} */
+            outcome: "attempting" | "merged" | "failed" | "unknown";
+            prNumber: number;
+            prUrl: string;
+            projectId: string;
+            sessionId: string;
+        };
+        AutoMergeStatus: {
+            policy: components["schemas"]["AutoMergeConfig"];
+            projectId: string;
+            pullRequests: components["schemas"]["AutoMergeEvaluation"][];
+            records: components["schemas"]["AutoMergeRecord"][];
+        };
         AutoReviewRoundBudget: {
             effectiveLimit: number;
             exhausted: boolean;
@@ -8993,6 +9075,7 @@ export interface components {
             agentConfig?: components["schemas"]["AgentConfig"];
             agentRules?: string;
             agentRulesFile?: string;
+            autoMerge?: components["schemas"]["AutoMergeConfig"];
             autoReview?: boolean;
             autoReviewOverride?: null | boolean;
             autoReviewRoundLimit?: null | number;
@@ -18788,6 +18871,90 @@ export interface operations {
             };
         };
     };
+    ownerSetProjectAutoMerge: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Bearer operator gateway token. The daemon checks it against the gateway's stored SHA-256. */
+                Authorization: string;
+            };
+            path: {
+                /** @description Project identifier (registry key). */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AutoMergePolicyUpdate"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AutoMergeConfig"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Not Implemented */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+        };
+    };
     ownerApplyProjectDependencyGraph: {
         parameters: {
             query?: never;
@@ -19663,6 +19830,56 @@ export interface operations {
             };
             /** @description Internal Server Error */
             500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+        };
+    };
+    getProjectAutoMerge: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Project identifier (registry key). */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AutoMergeStatus"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Not Implemented */
+            501: {
                 headers: {
                     [name: string]: unknown;
                 };
