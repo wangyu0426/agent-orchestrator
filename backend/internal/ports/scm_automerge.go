@@ -17,6 +17,9 @@ type SCMAutoMergeFacts struct {
 	BaseBranch      string
 	DefaultBranch   string
 	Body            string
+	// ChangesRequested is true when the provider's review decision, or any
+	// writer's latest opinionated review, requests changes.
+	ChangesRequested bool
 	// Mergeable and MergeState are the provider's own verdicts (GitHub's
 	// MERGEABLE/CONFLICTING/UNKNOWN and CLEAN/BLOCKED/BEHIND/...).
 	Mergeable  string

@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
 )
 
@@ -20,7 +21,8 @@ const autoMergeQuery = `query($owner:String!,$repo:String!,$number:Int!){
     defaultBranchRef{ name }
     pullRequest(number:$number){
       state isDraft isCrossRepository mergeable mergeStateStatus
-      headRefName headRefOid baseRefName body
+      headRefName headRefOid baseRefName body reviewDecision
+      latestOpinionatedReviews(first:100,writersOnly:true){ nodes{ state } pageInfo{ hasNextPage } }
       labels(first:100){ nodes{ name } pageInfo{ hasNextPage } }
       closingIssuesReferences(first:50){ nodes{
         number repository{ nameWithOwner }
@@ -76,6 +78,18 @@ func (p *Provider) AutoMergeFacts(ctx context.Context, ref ports.SCMPRRef) (port
 		Body:            str(pr["body"]),
 		Mergeable:       str(pr["mergeable"]),
 		MergeState:      str(pr["mergeStateStatus"]),
+	}
+
+	// reviewDecision alone can be empty where no review is required.
+	out.ChangesRequested = reviewDecisionFromGraphQL(pr) == domain.ReviewChangesRequest
+	reviews, ok := pr["latestOpinionatedReviews"].(map[string]any)
+	if !ok || pageInfoHasMore(reviews) {
+		return out, fmt.Errorf("github scm: reviews could not be inspected completely")
+	}
+	for _, review := range nodes(reviews["nodes"]) {
+		if strings.EqualFold(str(review["state"]), "CHANGES_REQUESTED") {
+			out.ChangesRequested = true
+		}
 	}
 
 	addLabels := func(owner map[string]any) error {

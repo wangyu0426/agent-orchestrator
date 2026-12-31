@@ -22,7 +22,9 @@ Generic config writes (`ao project set-config`) keep the stored `autoMerge`,
 because agents can write project config.
 
 Owner routes need the operator token. They also have their own kill switch,
-off unless the file holds `{"enabled": true}`, read on every write:
+read on every write. Enabling, unpausing and changing `requiredChecks` are
+refused unless the file holds `{"enabled": true}`. A write that only disables
+or pauses (`enabled: false`, `paused: true`) is always accepted:
 
 ```bash
 umask 077
@@ -35,8 +37,7 @@ curl -H "$auth" -d '{"enabled":true}' "$api"
 curl -H "$auth" -d '{"paused":true}' "$api"    # kill switch; dispatch and review continue
 ```
 
-Leave that file on while any project auto-merges, so the kill switch stays
-reachable. Every change records who (a fingerprint of the token), when, and the
+Every change records who (a fingerprint of the token), when, and the
 state before and after. The change and its record commit together.
 
 The operator gateway does not expose these routes yet.
@@ -50,7 +51,7 @@ All are read fresh from GitHub for the merge, and reported by name.
 | `eligible` | open, not a draft, same repository, on a branch of the tracking worker session, targeting the default branch |
 | `head` | the head is the one AO observed and reviewed |
 | `ci` | every required check ran and passed; no other check is failed or unfinished |
-| `review` | the AO reviewer approved this head, none is running or requesting changes on it, and no human requests changes |
+| `review` | the AO reviewer approved this head, none is running or requesting changes on it, and no human requests changes, both as observed and as GitHub reports it now |
 | `threads` | no unresolved review thread, bot threads included |
 | `closes_issue` | the body says `Closes #n` (or another closing keyword) for the session's issue, and GitHub lists it as closing |
 | `mergeable` | GitHub reports `MERGEABLE` and `CLEAN` |

@@ -17,8 +17,8 @@ import (
 const statusRecordLimit = 100
 
 // WriteSwitchFile is the policy write routes' own kill switch, in the data
-// dir. They are refused unless it holds {"enabled": true}; it is read on every
-// write, so turning it off needs no restart.
+// dir. Unless it holds {"enabled": true} they accept only writes that disable
+// or pause; it is read on every write, so turning it off needs no restart.
 const WriteSwitchFile = "auto-merge-policy-write.json"
 
 // The refusals a caller can act on. Anything else is an internal failure.
@@ -57,7 +57,8 @@ func New(store SettingsStore, switchPath string) *Service {
 type Status struct {
 	ProjectID domain.ProjectID      `json:"projectId"`
 	Policy    domain.AutoMergeState `json:"policy"`
-	// PolicyWritesEnabled reports the write routes' own kill switch.
+	// PolicyWritesEnabled reports the write routes' own kill switch. Disabling
+	// and pausing are accepted either way.
 	PolicyWritesEnabled bool `json:"policyWritesEnabled"`
 	// PullRequests is empty while the policy is off.
 	PullRequests []domain.AutoMergeEvaluation `json:"pullRequests"`
@@ -115,7 +116,7 @@ func (s *Service) Status(ctx context.Context, id domain.ProjectID) (Status, erro
 func (s *Service) SetSwitch(ctx context.Context, id domain.ProjectID, actor string, update SwitchUpdate) (domain.AutoMergeState, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	row, override, err := s.writable(ctx, id)
+	row, override, err := s.writable(ctx, id, onlyStops(update.Enabled, update.Paused))
 	if err != nil {
 		return domain.AutoMergeState{}, err
 	}
@@ -151,7 +152,8 @@ func (s *Service) SetSwitch(ctx context.Context, id domain.ProjectID, actor stri
 func (s *Service) SetConfig(ctx context.Context, id domain.ProjectID, actor string, update ConfigUpdate) (domain.AutoMergeState, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	row, override, err := s.writable(ctx, id)
+	stop := update.RequiredChecks == nil && onlyStops(update.Enabled, update.Paused)
+	row, override, err := s.writable(ctx, id, stop)
 	if err != nil {
 		return domain.AutoMergeState{}, err
 	}
@@ -168,8 +170,11 @@ func (s *Service) SetConfig(ctx context.Context, id domain.ProjectID, actor stri
 	if update.RequiredChecks != nil {
 		policy.RequiredChecks = update.RequiredChecks
 	}
-	if err := validatePolicy(row, policy); err != nil {
-		return domain.AutoMergeState{}, err
+	// As for the switch, stopping must work whatever the stored config holds.
+	if !stop {
+		if err := validatePolicy(row, policy); err != nil {
+			return domain.AutoMergeState{}, err
+		}
 	}
 	before := domain.EffectiveAutoMerge(row, override)
 	next := row
@@ -214,8 +219,18 @@ func (s *Service) writesEnabled() bool {
 	return json.Unmarshal(data, &file) == nil && file.Enabled
 }
 
-func (s *Service) writable(ctx context.Context, id domain.ProjectID) (domain.ProjectRecord, domain.AutoMergeOverride, error) {
-	if !s.writesEnabled() {
+// onlyStops reports an update that disables or pauses and does nothing else.
+func onlyStops(enabled, paused *bool) bool {
+	if enabled == nil && paused == nil {
+		return false
+	}
+	return (enabled == nil || !*enabled) && (paused == nil || *paused)
+}
+
+// writable loads a project for a write. A stop is never blocked by the write
+// kill switch: it must not leave auto-merge running.
+func (s *Service) writable(ctx context.Context, id domain.ProjectID, stop bool) (domain.ProjectRecord, domain.AutoMergeOverride, error) {
+	if !stop && !s.writesEnabled() {
 		return domain.ProjectRecord{}, domain.AutoMergeOverride{}, ErrWritesDisabled
 	}
 	return s.load(ctx, id)

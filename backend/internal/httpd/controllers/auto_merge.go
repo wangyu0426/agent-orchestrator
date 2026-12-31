@@ -108,7 +108,7 @@ func writeAutoMergeError(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
 	case errors.Is(err, automerge.ErrWritesDisabled):
 		err = apierr.Forbidden("AUTO_MERGE_POLICY_WRITES_DISABLED",
-			"auto-merge policy writes are off; the owner enables them with "+automerge.WriteSwitchFile+" in the daemon's data dir")
+			"only disabling or pausing auto-merge is allowed; the owner enables other policy writes with "+automerge.WriteSwitchFile+" in the daemon's data dir")
 	case errors.Is(err, automerge.ErrProjectNotFound):
 		err = apierr.NotFound("PROJECT_NOT_FOUND", "Unknown project")
 	case errors.Is(err, automerge.ErrInvalidPolicy):

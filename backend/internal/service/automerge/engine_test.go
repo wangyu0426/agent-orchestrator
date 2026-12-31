@@ -254,6 +254,7 @@ func TestEachGateBlocks(t *testing.T) {
 		{"red optional check", facts(func(f *ports.SCMAutoMergeFacts) {
 			f.Checks = append(f.Checks, ports.SCMCheckObservation{Name: "lint", Status: "failed"})
 		}), domain.AutoMergeGateCI},
+		{"fresh changes requested over stored approval", facts(func(f *ports.SCMAutoMergeFacts) { f.ChangesRequested = true }), domain.AutoMergeGateReview},
 		{"unresolved thread", facts(func(f *ports.SCMAutoMergeFacts) { f.UnresolvedThreads = 1 }), domain.AutoMergeGateThreads},
 		{"reference only", facts(func(f *ports.SCMAutoMergeFacts) { f.Body = "Refs #101" }), domain.AutoMergeGateCloses},
 		{"closes another issue", facts(func(f *ports.SCMAutoMergeFacts) { f.Body = "Closes #1010" }), domain.AutoMergeGateCloses},
@@ -293,6 +294,20 @@ func TestEachGateBlocks(t *testing.T) {
 				t.Fatalf("failing gate = %q, want %q", got, tc.gate)
 			}
 		})
+	}
+}
+
+// A dismissal AO never observed must not leave the PR blocked.
+func TestDismissedFreshChangesRequestMerges(t *testing.T) {
+	f := newFixture(t, enabled())
+	f.addPR(1)
+	f.gh.facts[1].ChangesRequested = true
+	f.sweep()
+	f.gh.facts[1].ChangesRequested = false
+	f.now = f.now.Add(time.Hour)
+	f.sweep()
+	if len(f.gh.merges) != 1 {
+		t.Fatalf("failing gate = %q", f.failingGate(1))
 	}
 }
 

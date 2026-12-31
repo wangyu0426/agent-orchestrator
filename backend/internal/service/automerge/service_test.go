@@ -89,24 +89,64 @@ func TestSwitchEnablesOverDisabledConfigAndAudits(t *testing.T) {
 
 func TestSwitchWriteKillSwitchAndRefusals(t *testing.T) {
 	f := newFixture(t, nil)
-	api, path := switchService(f)
+	api, _ := switchService(f)
 	if _, err := api.SetSwitch(f.ctx, "mer", "operator:abc", automerge.SwitchUpdate{Enabled: flag(true)}); !errors.Is(err, automerge.ErrInvalidPolicy) {
 		t.Fatalf("enabled with no required checks: %v", err)
 	}
 	// Turning it off needs no configuration.
 	f.setSwitch(api, automerge.SwitchUpdate{Paused: flag(true)})
-	if err := os.Remove(path); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := api.SetSwitch(f.ctx, "mer", "operator:abc", automerge.SwitchUpdate{Paused: flag(false)}); !errors.Is(err, automerge.ErrWritesDisabled) {
-		t.Fatalf("write with its kill switch off: %v", err)
-	}
-	if _, err := api.SetConfig(f.ctx, "mer", "operator:abc", automerge.ConfigUpdate{Enabled: flag(false)}); !errors.Is(err, automerge.ErrWritesDisabled) {
-		t.Fatalf("config write with the kill switch off: %v", err)
-	}
-	status := f.status(api)
-	if !status.Policy.Paused || status.PolicyWritesEnabled || len(status.PolicyChanges) != 1 {
-		t.Fatalf("status = %+v", status)
+}
+
+// With the write kill switch off, a running auto-merge can still be stopped and
+// nothing can be loosened.
+func TestWriteKillSwitchStillAllowsStopping(t *testing.T) {
+	for name, contents := range map[string]string{"absent": "", "off": `{"enabled":false}`, "unreadable": "nonsense"} {
+		t.Run(name, func(t *testing.T) {
+			f := newFixture(t, enabled())
+			f.addPR(1)
+			path := filepath.Join(t.TempDir(), automerge.WriteSwitchFile)
+			if contents != "" {
+				if err := os.WriteFile(path, []byte(contents), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			api := automerge.New(f.store, path)
+
+			f.setSwitch(api, automerge.SwitchUpdate{Paused: flag(true)})
+			f.setSwitch(api, automerge.SwitchUpdate{Enabled: flag(false)})
+			f.setSwitch(api, automerge.SwitchUpdate{Enabled: flag(false), Paused: flag(true)})
+			f.sweep()
+			if len(f.gh.merges) != 0 {
+				t.Fatal("merged after being stopped")
+			}
+			for _, update := range []automerge.ConfigUpdate{{Paused: flag(true)}, {Enabled: flag(false)}} {
+				if _, err := api.SetConfig(f.ctx, "mer", "operator:abc", update); err != nil {
+					t.Fatalf("config stop: %v", err)
+				}
+			}
+
+			for _, update := range []automerge.SwitchUpdate{
+				{}, {Enabled: flag(true)}, {Paused: flag(false)},
+				{Enabled: flag(false), Paused: flag(false)}, {Enabled: flag(true), Paused: flag(true)},
+			} {
+				if _, err := api.SetSwitch(f.ctx, "mer", "operator:abc", update); !errors.Is(err, automerge.ErrWritesDisabled) {
+					t.Fatalf("switch %+v: %v", update, err)
+				}
+			}
+			for _, update := range []automerge.ConfigUpdate{
+				{}, {Enabled: flag(true)}, {Paused: flag(false)}, {RequiredChecks: []string{"other"}},
+				{Enabled: flag(false), RequiredChecks: []string{}},
+				{Enabled: flag(false), Paused: flag(false)}, {Enabled: flag(true), Paused: flag(true)},
+			} {
+				if _, err := api.SetConfig(f.ctx, "mer", "operator:abc", update); !errors.Is(err, automerge.ErrWritesDisabled) {
+					t.Fatalf("config %+v: %v", update, err)
+				}
+			}
+			status := f.status(api)
+			if status.Policy.Enabled || !status.Policy.Paused || status.PolicyWritesEnabled || len(status.PolicyChanges) != 5 {
+				t.Fatalf("status = %+v", status)
+			}
+		})
 	}
 }
 

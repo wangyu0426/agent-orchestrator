@@ -26,7 +26,8 @@ func TestAutoMergeFactsReadsEveryPageOrFails(t *testing.T) {
 			switch {
 			case strings.Contains(req.Query, "closingIssuesReferences"):
 				pr = `{"state":"OPEN","headRefName":"ao/x-1/t","headRefOid":"` + head + `","baseRefName":"main","body":"Closes #3",
-					"mergeable":"MERGEABLE","mergeStateStatus":"CLEAN","labels":{"nodes":[{"name":"a"}]},
+					"mergeable":"MERGEABLE","mergeStateStatus":"CLEAN","reviewDecision":null,
+					"latestOpinionatedReviews":{"nodes":[{"state":"APPROVED"},{"state":"CHANGES_REQUESTED"}]},"labels":{"nodes":[{"name":"a"}]},
 					"closingIssuesReferences":{"nodes":[{"number":3,"repository":{"nameWithOwner":"Octo/Hello"},"labels":{"nodes":[{"name":"hold"}]}}]}}`
 			case strings.Contains(req.Query, "comments(") && first:
 				pr = `{"page":{"nodes":[{"body":"/ao hold","authorAssociation":"NONE"}],"pageInfo":{"hasNextPage":true,"endCursor":"c1"}}}`
@@ -52,7 +53,7 @@ func TestAutoMergeFactsReadsEveryPageOrFails(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.HeadSHA != head || !got.Open || got.DefaultBranch != "main" || got.UnresolvedThreads != 1 ||
+	if got.HeadSHA != head || !got.Open || !got.ChangesRequested || got.DefaultBranch != "main" || got.UnresolvedThreads != 1 ||
 		len(got.Labels) != 2 || len(got.ClosingIssues) != 1 || got.ClosingIssues[0] != "octo/hello#3" ||
 		len(got.Comments) != 2 || got.Comments[0].Trusted || !got.Comments[1].Trusted ||
 		len(got.Checks) != 1 || got.Checks[0].Status != "skipped" {

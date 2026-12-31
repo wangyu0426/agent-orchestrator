@@ -82,14 +82,20 @@ type gateInput struct {
 }
 
 // evaluateGates checks every gate against fresh provider facts. pending reports
-// that the only unknown is one the provider is still computing.
+// that a result can change without AO observing it, so it must be read again.
 func evaluateGates(in gateInput) (gates []domain.AutoMergeGateState, pending bool) {
 	mergeable, pending := mergeableGate(in.facts)
+	review := reviewGate(in.pr, in.runs)
+	// The observer may not have synced a new review, or its dismissal, yet.
+	if review.Passed && in.facts.ChangesRequested {
+		review = fail(domain.AutoMergeGateReview, "changes are requested on the pull request")
+		pending = true
+	}
 	return []domain.AutoMergeGateState{
 		eligibleGate(in),
 		headGate(in),
 		ciGate(in.policy, in.facts),
-		reviewGate(in.pr, in.runs),
+		review,
 		threadsGate(in.facts),
 		closesGate(in),
 		mergeable,
