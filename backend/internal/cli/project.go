@@ -290,6 +290,8 @@ type projectConfig struct {
 	WorkersRequestReview bool                     `json:"workersRequestReview,omitempty"`
 	PRCommentFeedback    *prCommentFeedbackConfig `json:"prCommentFeedback,omitempty"`
 	Reviewers            []reviewerConfig         `json:"reviewers,omitempty"`
+	// AutoMerge is shown by `project get`; set-config cannot change it.
+	AutoMerge *autoMergePolicyDTO `json:"autoMerge,omitempty"`
 }
 
 // setConfigRequest mirrors the daemon's SetConfigInput body for
@@ -410,6 +412,7 @@ func newProjectCommand(ctx *commandContext) *cobra.Command {
 	cmd.AddCommand(newProjectListCommand(ctx))
 	cmd.AddCommand(newProjectGetCommand(ctx))
 	cmd.AddCommand(newProjectDependencyGraphCommand(ctx))
+	cmd.AddCommand(newProjectAutoMergeCommand(ctx))
 	cmd.AddCommand(newProjectAddCommand(ctx))
 	cmd.AddCommand(newProjectSetConfigCommand(ctx))
 	cmd.AddCommand(newProjectRemoveCommand(ctx))

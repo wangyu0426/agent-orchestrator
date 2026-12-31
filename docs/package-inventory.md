@@ -229,6 +229,7 @@ element under `internal/`, or `pkg`.
 | `internal/service/agentaccounts` | live | adapters, domain, ports, service |
 | `internal/service/agentauth` | live | adapters, domain, httpd, process, processalive, providerkeys, service |
 | `internal/service/automation` | live | domain, httpd, ports |
+| `internal/service/automerge` | live | domain, observe, ports, service |
 | `internal/service/awake` | live | domain, mobilebridge, process |
 | `internal/service/browser` | live | browserruntime, domain, httpd |
 | `internal/service/chat` | live | attachmentstore, domain, filesnapshot, observe, ports, preview, process, renderpage, service, sessionartifacts, sessionwrite, storage |

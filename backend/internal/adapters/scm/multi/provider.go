@@ -374,6 +374,23 @@ func (m *Provider) HeadChecks(ctx context.Context, repo ports.SCMRepo, sha strin
 	return reader.HeadChecks(ctx, repo, sha)
 }
 
+// AutoMergeFacts delegates to the sub-provider matching ref.Repo.Provider when
+// that provider can read the auto-merge facts.
+func (m *Provider) AutoMergeFacts(ctx context.Context, ref ports.SCMPRRef) (ports.SCMAutoMergeFacts, error) {
+	if m == nil {
+		return ports.SCMAutoMergeFacts{}, fmt.Errorf("%w: auto-merge provider is unavailable", ports.ErrSCMUnsupported)
+	}
+	p, err := m.resolve(ref.Repo.Provider)
+	if err != nil {
+		return ports.SCMAutoMergeFacts{}, err
+	}
+	reader, ok := p.(ports.SCMAutoMergeReader)
+	if !ok {
+		return ports.SCMAutoMergeFacts{}, fmt.Errorf("%w: auto-merge for provider %q", ports.ErrSCMUnsupported, ref.Repo.Provider)
+	}
+	return reader.AutoMergeFacts(ctx, ref)
+}
+
 // PostComment delegates to the sub-provider matching request.PR.Repo.Provider
 // when that provider supports posting comments.
 func (m *Provider) PostComment(ctx context.Context, request ports.SCMCommentRequest) (ports.SCMCommentResult, error) {

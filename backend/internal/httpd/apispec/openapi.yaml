@@ -5079,6 +5079,151 @@ paths:
       summary: Start a worker task and refine its title in the background
       tags:
       - sessions
+  /api/v1/owner/projects/{id}/auto-merge:
+    post:
+      operationId: ownerSetProjectAutoMerge
+      parameters:
+      - description: Project identifier (registry key).
+        in: path
+        name: id
+        required: true
+        schema:
+          description: Project identifier (registry key).
+          type: string
+      - description: Bearer operator gateway token. The daemon checks it against the
+          gateway's stored SHA-256.
+        in: header
+        name: Authorization
+        required: true
+        schema:
+          description: Bearer operator gateway token. The daemon checks it against
+            the gateway's stored SHA-256.
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AutomergeSwitchUpdate'
+        required: true
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DomainAutoMergeState'
+          description: OK
+        "400":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Bad Request
+        "403":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Forbidden
+        "404":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Found
+        "409":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Conflict
+        "500":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Internal Server Error
+        "501":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Implemented
+      summary: Set a project's auto-merge enabled and kill switch; persists over config
+      tags:
+      - projects
+  /api/v1/owner/projects/{id}/auto-merge/config:
+    post:
+      operationId: ownerSetProjectAutoMergeConfig
+      parameters:
+      - description: Project identifier (registry key).
+        in: path
+        name: id
+        required: true
+        schema:
+          description: Project identifier (registry key).
+          type: string
+      - description: Bearer operator gateway token. The daemon checks it against the
+          gateway's stored SHA-256.
+        in: header
+        name: Authorization
+        required: true
+        schema:
+          description: Bearer operator gateway token. The daemon checks it against
+            the gateway's stored SHA-256.
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AutomergeConfigUpdate'
+        required: true
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DomainAutoMergeState'
+          description: OK
+        "400":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Bad Request
+        "403":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Forbidden
+        "404":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Found
+        "409":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Conflict
+        "500":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Internal Server Error
+        "501":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Implemented
+      summary: Set a project's auto-merge config boot default, including required
+        checks
+      tags:
+      - projects
   /api/v1/owner/projects/{id}/dependency-graph/apply:
     post:
       operationId: ownerApplyProjectDependencyGraph
@@ -5817,6 +5962,46 @@ paths:
                 $ref: '#/components/schemas/APIError'
           description: Internal Server Error
       summary: Atomically replace a project's display name and config
+      tags:
+      - projects
+  /api/v1/projects/{id}/auto-merge:
+    get:
+      operationId: getProjectAutoMerge
+      parameters:
+      - description: Project identifier (registry key).
+        in: path
+        name: id
+        required: true
+        schema:
+          description: Project identifier (registry key).
+          type: string
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AutoMergeStatus'
+          description: OK
+        "404":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Found
+        "500":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Internal Server Error
+        "501":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Implemented
+      summary: Read a project's auto-merge policy, why each open PR has not merged,
+        and the audit records
       tags:
       - projects
   /api/v1/projects/{id}/config:
@@ -19019,6 +19204,134 @@ components:
       required:
       - budget
       type: object
+    AutoMergeConfig:
+      properties:
+        enabled:
+          type: boolean
+        paused:
+          type: boolean
+        requiredChecks:
+          items:
+            type: string
+          type: array
+      required:
+      - enabled
+      type: object
+    AutoMergeEvaluation:
+      properties:
+        detail:
+          type: string
+        evaluatedAt:
+          format: date-time
+          type: string
+        failingGate:
+          type: string
+        gates:
+          items:
+            $ref: '#/components/schemas/AutoMergeGateState'
+          type: array
+        headSha:
+          type: string
+        prNumber:
+          type: integer
+        prUrl:
+          type: string
+        projectId:
+          type: string
+        sessionId:
+          type: string
+      required:
+      - prUrl
+      - projectId
+      - sessionId
+      - prNumber
+      - headSha
+      - gates
+      - evaluatedAt
+      type: object
+    AutoMergeGateState:
+      properties:
+        detail:
+          type: string
+        gate:
+          type: string
+        passed:
+          type: boolean
+      required:
+      - gate
+      - passed
+      type: object
+    AutoMergeRecord:
+      properties:
+        createdAt:
+          format: date-time
+          type: string
+        error:
+          type: string
+        gates:
+          items:
+            $ref: '#/components/schemas/AutoMergeGateState'
+          type: array
+        headSha:
+          type: string
+        id:
+          type: string
+        mergeCommitSha:
+          type: string
+        outcome:
+          enum:
+          - attempting
+          - merged
+          - failed
+          - unknown
+          type: string
+        prNumber:
+          type: integer
+        prUrl:
+          type: string
+        projectId:
+          type: string
+        sessionId:
+          type: string
+      required:
+      - id
+      - projectId
+      - sessionId
+      - prUrl
+      - prNumber
+      - headSha
+      - gates
+      - outcome
+      - createdAt
+      type: object
+    AutoMergeStatus:
+      properties:
+        policy:
+          $ref: '#/components/schemas/DomainAutoMergeState'
+        policyChanges:
+          items:
+            $ref: '#/components/schemas/DomainAutoMergePolicyChange'
+          type: array
+        policyWritesEnabled:
+          type: boolean
+        projectId:
+          type: string
+        pullRequests:
+          items:
+            $ref: '#/components/schemas/AutoMergeEvaluation'
+          type: array
+        records:
+          items:
+            $ref: '#/components/schemas/AutoMergeRecord'
+          type: array
+      required:
+      - projectId
+      - policy
+      - policyWritesEnabled
+      - pullRequests
+      - records
+      - policyChanges
+      type: object
     AutoReviewRoundBudget:
       properties:
         effectiveLimit:
@@ -19267,6 +19580,32 @@ components:
       - id
       - status
       - scheduledFor
+      type: object
+    AutomergeConfigUpdate:
+      properties:
+        enabled:
+          type:
+          - "null"
+          - boolean
+        paused:
+          type:
+          - "null"
+          - boolean
+        requiredChecks:
+          items:
+            type: string
+          type: array
+      type: object
+    AutomergeSwitchUpdate:
+      properties:
+        enabled:
+          type:
+          - "null"
+          - boolean
+        paused:
+          type:
+          - "null"
+          - boolean
       type: object
     AwakeApplication:
       properties:
@@ -23567,6 +23906,62 @@ components:
       - state
       - lastActivityAt
       type: object
+    DomainAutoMergePolicyChange:
+      properties:
+        actor:
+          type: string
+        after:
+          $ref: '#/components/schemas/DomainAutoMergeState'
+        before:
+          $ref: '#/components/schemas/DomainAutoMergeState'
+        changedAt:
+          format: date-time
+          type: string
+        id:
+          type: string
+        projectId:
+          type: string
+        target:
+          enum:
+          - switch
+          - config
+          type: string
+      required:
+      - id
+      - projectId
+      - actor
+      - target
+      - before
+      - after
+      - changedAt
+      type: object
+    DomainAutoMergeState:
+      properties:
+        enabled:
+          type: boolean
+        enabledSource:
+          enum:
+          - default
+          - config
+          - api
+          type: string
+        paused:
+          type: boolean
+        pausedSource:
+          enum:
+          - default
+          - config
+          - api
+          type: string
+        requiredChecks:
+          items:
+            type: string
+          type: array
+      required:
+      - enabled
+      - enabledSource
+      - pausedSource
+      type: object
     DomainConversationBatchedDelivery:
       properties:
         deliveredWithTurnId:
@@ -26174,6 +26569,8 @@ components:
           type: string
         agentRulesFile:
           type: string
+        autoMerge:
+          $ref: '#/components/schemas/AutoMergeConfig'
         autoReview:
           type: boolean
         autoReviewOverride:

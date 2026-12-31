@@ -104,6 +104,16 @@ ao project get agent-orchestrator
 
 ---
 
+### ao project auto-merge
+
+Show a project's auto-merge policy and its source, the gate that is holding each open PR, and the audit records. Agents may read it.
+
+```bash
+ao project auto-merge <id> [--json]
+```
+
+Changes are **owner-only** daemon routes; the CLI cannot make them and generic config writes never change the policy. When on, AO squash-merges a tracked PR once, on one head: every required check passed, the AO reviewer approved, no review thread is unresolved, the body closes the session's issue (`Closes #n`), GitHub reports it mergeable, and there is no hold. A hold is a `hold` or `ao:hold` label on the PR or its issue, or a PR comment whose first line is `/ao hold` (released by `/ao unhold`). Do not add or lift a hold unless the owner asks.
+
 ### ao project dependency-graph
 
 Read a project's dependency scheduler status and last graph snapshot, including each root's manifest revision and parse errors; `preview` validates a new pipeline and the owner's `apply` publishes it. The scheduling graph is the `ao-dag/v1` manifest in each configured root issue body; native sub-issues, blocked-by links and prose are not scheduling inputs. Read [dependency-dag.md](dependency-dag.md) for the exact format, bounds, owner-approval rules, workflow and fail-closed behavior before planning issues for such a project or touching a root.

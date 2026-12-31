@@ -68,6 +68,7 @@ type lifecycleStack struct {
 	turnFailureDone  <-chan struct{}
 	artifactsDone    <-chan struct{}
 	autoReviewDone   <-chan struct{}
+	autoMergeDone    <-chan struct{}
 	nativeReviewDone <-chan struct{}
 	scmDone          <-chan struct{}
 	trackerDone      <-chan struct{}
@@ -235,6 +236,9 @@ func (l *lifecycleStack) Stop() {
 	}
 	if l.autoReviewDone != nil {
 		<-l.autoReviewDone
+	}
+	if l.autoMergeDone != nil {
+		<-l.autoMergeDone
 	}
 	if l.nativeReviewDone != nil {
 		<-l.nativeReviewDone

@@ -78,6 +78,50 @@ type AppSetting struct {
 	TerminateOnPRMergeDefault bool
 }
 
+type AutoMergeEvaluation struct {
+	PRURL       string
+	ProjectID   string
+	SessionID   string
+	PRNumber    int64
+	HeadSha     string
+	Gates       string
+	FailingGate string
+	Detail      string
+	Fingerprint string
+	EvaluatedAt time.Time
+}
+
+type AutoMergeOverride struct {
+	ProjectID           string
+	ProjectRegisteredAt time.Time
+	Enabled             sql.NullInt64
+	Paused              sql.NullInt64
+}
+
+type AutoMergePolicyChange struct {
+	ID          string
+	ProjectID   string
+	Actor       string
+	Target      string
+	BeforeState string
+	AfterState  string
+	ChangedAt   time.Time
+}
+
+type AutoMergeRecord struct {
+	ID             string
+	ProjectID      string
+	SessionID      string
+	PRURL          string
+	PRNumber       int64
+	HeadSha        string
+	Gates          string
+	Outcome        string
+	MergeCommitSha string
+	Error          string
+	CreatedAt      time.Time
+}
+
 type Automation struct {
 	ID          domain.AutomationID
 	ProjectID   domain.ProjectID
