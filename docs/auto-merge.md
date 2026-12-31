@@ -67,8 +67,9 @@ gateway merge route, so its preconditions apply too.
 
 - The daemon checks stored PR facts every 30 seconds and re-evaluates a PR only
   when something that can change a gate has changed. Results GitHub is still
-  computing, and failed reads, are retried with backoff. A held PR is re-read
-  every five minutes, because a label on its issue is not otherwise observed.
+  computing, and failed reads, are retried with backoff. An unchanged PR is also
+  re-read every five minutes, because some changes, like a label on its issue,
+  are not otherwise observed.
 - A refused merge is recorded and not repeated for the same facts.
 - A merge whose result was lost (`unknown`) is retried with the same backoff, up
   to ten minutes apart, after reading the PR again. If it is still open, the

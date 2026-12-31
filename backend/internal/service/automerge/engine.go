@@ -30,11 +30,13 @@ const (
 	// with this backoff.
 	firstRetryDelay   = 30 * time.Second
 	longestRetryDelay = 10 * time.Minute
-	// A hold label on the linked issue changes nothing AO observes on the PR,
-	// so a held PR is re-read on this cadence.
-	holdRecheck = 5 * time.Minute
+	// Some changes, like a hold label on the linked issue, alter nothing AO
+	// stores, so an unchanged PR is still re-read on this cadence.
+	providerRecheck = 5 * time.Minute
 	// unsettled marks a stored fingerprint whose result is not final.
 	unsettled = "unsettled:"
+	// refused marks a merge the provider turned down: time alone never repeats it.
+	refused = "refused:"
 )
 
 // Store is the durable state the engine reads and records.
@@ -275,11 +277,11 @@ func (e *Engine) evaluate(ctx context.Context, project domain.ProjectRecord, pol
 		return false, err
 	}
 	now := e.clock().UTC()
-	// Skipping here also skips any merge: one only follows the read below, so a
-	// change AO does not store, like a new issue label, cannot be merged over.
 	if seen {
-		held := previous.FailingGate == domain.AutoMergeGateHold && now.Sub(previous.EvaluatedAt) >= holdRecheck
-		if previous.Fingerprint == fingerprint && !held {
+		if previous.Fingerprint == refused+fingerprint {
+			return false, nil
+		}
+		if previous.Fingerprint == fingerprint && now.Sub(previous.EvaluatedAt) < providerRecheck {
 			return false, nil
 		}
 		// An unsettled result is retried when due, or at once after a restart.
@@ -414,6 +416,7 @@ func (e *Engine) merge(ctx context.Context, evaluation domain.AutoMergeEvaluatio
 		evaluation.Fingerprint = unsettled + evaluation.Fingerprint
 		e.backoff(evaluation.PRURL, e.clock().UTC())
 	} else {
+		evaluation.Fingerprint = refused + evaluation.Fingerprint
 		delete(e.retries, evaluation.PRURL)
 	}
 	gates = append(gates, fail(domain.AutoMergeGateMergeable, "merge was not completed: %v", mergeErr))

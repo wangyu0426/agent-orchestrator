@@ -312,29 +312,20 @@ func TestDismissedFreshChangesRequestMerges(t *testing.T) {
 }
 
 // A hold added to the linked issue after owner_hold passed changes nothing AO
-// stores. It is still seen, because every merge follows a read in the same pass.
+// stores. The periodic re-read still finds it.
 func TestHoldAddedAfterACleanEvaluationBlocks(t *testing.T) {
 	f := newFixture(t, enabled())
-	session := f.addPR(1)
+	f.addPR(1)
 	f.gh.facts[1].MergeState = "BEHIND"
 	f.sweep()
 	if got := f.failingGate(1); got != domain.AutoMergeGateMergeable {
 		t.Fatalf("failing gate before the hold = %q", got)
 	}
 
-	// The blocker clears and the hold lands, with no stored change yet.
+	// The blocker clears and the hold lands, with no stored change.
 	f.gh.facts[1].MergeState = "CLEAN"
 	f.gh.facts[1].Labels = []string{"hold"}
-	f.now = f.now.Add(time.Hour)
-	f.sweep()
-	if len(f.gh.merges) != 0 {
-		t.Fatal("merged without a new read")
-	}
-
-	// Whatever wakes the engine next reads the hold before any merge.
-	f.writePR(session.ID, 1, headB)
-	f.review(session.ID, 1, "run-b", headB, domain.VerdictApproved)
-	f.gh.facts[1].HeadSHA = headB
+	f.now = f.now.Add(5 * time.Minute)
 	f.sweep()
 	if len(f.gh.merges) != 0 || f.failingGate(1) != domain.AutoMergeGateHold {
 		t.Fatalf("merges=%d failing gate=%q", len(f.gh.merges), f.failingGate(1))
@@ -355,15 +346,20 @@ func TestReleasedHoldMerges(t *testing.T) {
 }
 
 // A failing gate is read once, then left until something that can change it does.
-func TestFailingGateIsNotRetried(t *testing.T) {
+func TestFailingGateIsRereadOnlyPeriodically(t *testing.T) {
 	f := newFixture(t, enabled())
 	session := f.addPR(1)
 	f.gh.facts[1].UnresolvedThreads = 1
 	f.sweep()
-	f.now = f.now.Add(time.Hour)
+	f.now = f.now.Add(5*time.Minute - time.Second)
 	f.sweep()
 	if f.gh.reads != 1 {
 		t.Fatalf("reads = %d, want 1", f.gh.reads)
+	}
+	f.now = f.now.Add(time.Second)
+	f.sweep()
+	if f.gh.reads != 2 || len(f.gh.merges) != 0 {
+		t.Fatalf("reads=%d merges=%d, want 2 and 0", f.gh.reads, len(f.gh.merges))
 	}
 	f.gh.facts[1].UnresolvedThreads = 0
 	f.review(session.ID, 1, "again", headA, domain.VerdictApproved)
