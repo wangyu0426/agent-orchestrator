@@ -31,6 +31,8 @@ class AllowlistContractTests(unittest.TestCase):
         "/api/v1/projects/agent-orchestrator/roadmap/issues/282",
         "/api/v1/projects/agent-orchestrator/scheduled-intakes",
         "/api/v1/orchestrators/orch-1",
+        "/api/v1/projects/agent-orchestrator/auto-merge",
+        "/api/v1/projects/my.project/auto-merge",
     )
 
     PR_URL = "https%3A%2F%2Fgithub.com%2Fowner%2Frepo.name%2Fpull%2F12"
@@ -151,6 +153,12 @@ class AllowlistContractTests(unittest.TestCase):
             "/api/v1/projects/p/roadmap/issues/1/extra",
             "/api/v1/projects/p/scheduled-intakes/s1/cancel",
             "/api/v1/projects/p/config",
+            "/api/v1/projects/../auto-merge",
+            "/api/v1/projects/.p/auto-merge",
+            "/api/v1/projects/a..b/auto-merge",
+            "/api/v1/projects/p/auto-merge/",
+            "/api/v1/projects/p/auto-merge/config",
+            "/api/v1/owner/projects/p/auto-merge",
             "/api/v1/prs/p1/merge",
             "/api/v1/prs/p1/stack/merge",
             "/api/v1/usage/prices",

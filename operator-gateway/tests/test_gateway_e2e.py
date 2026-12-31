@@ -172,6 +172,7 @@ class GatewayEndToEndTests(unittest.TestCase):
             "/api/v1/sessions/session_1/pr",
             "/api/v1/sessions/session-2/reviews",
             "/api/v1/projects/agent-orchestrator/dependency-graph",
+            "/api/v1/projects/agent-orchestrator/auto-merge",
         )
         for path in (*exact_paths, *pattern_paths):
             self.upstream.responses[path] = (202, b'{"forwarded":true}', {})

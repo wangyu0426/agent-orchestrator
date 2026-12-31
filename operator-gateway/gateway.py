@@ -3,9 +3,10 @@
 Read-only except for bearer-authenticated write routes sharing one operator token
 with independent per-route kill switches: PR merge (see merge_gate), DAG root
 registration (see register_gate), session send (see send_gate), the other four
-DAG owner writes (see dag_gate), and scheduled-intake and issue creation (see
-intake_gate). DAG and intake writes go to the daemon's owner routes, which check
-the same token again.
+DAG owner writes (see dag_gate), scheduled-intake and issue creation (see
+intake_gate), and the auto-merge switch and config (see auto_merge_gate). DAG,
+intake and auto-merge writes go to the daemon's owner routes, which check the
+same token again.
 """
 
 from __future__ import annotations
@@ -15,6 +16,12 @@ import json
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+from auto_merge_gate import (
+    AutoMergeGate,
+    AutoMergeRoute,
+    match_route as match_auto_merge_route,
+    validate_body as validate_auto_merge_body,
+)
 from dag_gate import DagGate, DagRoute, match_route, validate_body as validate_dag_body
 from intake_gate import (
     IntakeGate,
@@ -127,8 +134,8 @@ class GatewayHandler(BaseHTTPRequestHandler):
             self.wfile.write(body)
 
     def do_POST(self) -> None:
-        # Every POST other than merge, session send, the DAG owner writes, and the
-        # two intake writes is unsupported.
+        # Every POST other than merge, session send, the DAG owner writes, the
+        # two intake writes, and the two auto-merge writes is unsupported.
         if self.raw_target != self.path:
             self.send_error(501)
             return
@@ -147,7 +154,18 @@ class GatewayHandler(BaseHTTPRequestHandler):
             return
         intake = match_intake_route(self.path)
         if intake is not None:
-            self._intake_write(*intake)
+            route, match = intake
+            self._owner_write(
+                self.server.intake_gate, route, match, _owner_path(self.path), validate_intake_body
+            )
+            return
+        auto_merge = match_auto_merge_route(self.path)
+        if auto_merge is not None:
+            # This gateway path already is the daemon's owner route.
+            route, match = auto_merge
+            self._owner_write(
+                self.server.auto_merge_gate, route, match, self.path, validate_auto_merge_body
+            )
             return
         self.send_error(501)
 
@@ -159,8 +177,15 @@ class GatewayHandler(BaseHTTPRequestHandler):
             return
         self._dag_write(*dag)
 
-    def _intake_write(self, route: IntakeRoute, match) -> None:
-        gate: IntakeGate = self.server.intake_gate
+    def _owner_write(
+        self,
+        gate: IntakeGate | AutoMergeGate,
+        route: IntakeRoute | AutoMergeRoute,
+        match,
+        upstream_path: str,
+        validate,
+    ) -> None:
+        """Forward one validated, audited write to a daemon owner route."""
         audit = {"requestId": gate.new_request_id(), "route": route.action}
         audit.update({"projectId": value for value in match.groupdict().values()})
         enabled = gate.enabled(route.action)
@@ -178,7 +203,8 @@ class GatewayHandler(BaseHTTPRequestHandler):
         raw, reason = self._read_bounded_body(route.max_body)
         body = None
         if not reason:
-            body, reason = validate_intake_body(route, raw)
+            audit.update(route.audited_raw(raw))
+            body, reason = validate(route, raw)
         if reason:
             gate.audit(**audit, outcome="rejected", reason=reason, status=400)
             self._send_json(400, {"error": "invalid_request", "reason": reason})
@@ -208,7 +234,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 try:
                     conn.request(
                         "POST",
-                        _owner_path(self.path),
+                        upstream_path,
                         body=raw,
                         headers={
                             "Authorization": _owner_authorization(self.headers),
@@ -232,15 +258,14 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 self._try_send_json(502, {"error": "outcome_unknown"})
                 return
             result = {}
-            if response.status == 201:
+            if response.status == route.done_status and route.result_fields:
                 try:
                     parsed = json.loads(data.decode("utf-8"))
                 except (UnicodeDecodeError, ValueError):
                     parsed = None
                 if isinstance(parsed, dict):
-                    names = ("id", "status") if route.action == "schedule" else ("number", "url")
-                    result = {f"result{name.title()}": parsed.get(name) for name in names}
-            outcome = {201: "done", 404: "not_found", 409: "conflict"}.get(response.status, "refused")
+                    result = {f"result{name.title()}": parsed.get(name) for name in route.result_fields}
+            outcome = {route.done_status: "done", 404: "not_found", 409: "conflict"}.get(response.status, "refused")
             gate.audit(**audit, **result, outcome=outcome, status=response.status)
             try:
                 self.send_response(response.status)
@@ -750,12 +775,14 @@ class GatewayServer(ThreadingHTTPServer):
         send_gate: SendGate | None = None,
         dag_gate: DagGate | None = None,
         intake_gate: IntakeGate | None = None,
+        auto_merge_gate: AutoMergeGate | None = None,
     ) -> None:
         self.merge_gate = merge_gate or MergeGate()
         self.register_gate = register_gate or RegisterGate()
         self.send_gate = send_gate or SendGate()
         self.dag_gate = dag_gate or DagGate()
         self.intake_gate = intake_gate or IntakeGate()
+        self.auto_merge_gate = auto_merge_gate or AutoMergeGate()
         self.upstream_host = upstream_host
         self.upstream_port = upstream_port
         self.upstream_timeout_seconds = upstream_timeout_seconds
