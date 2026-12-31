@@ -112,7 +112,7 @@ Show a project's auto-merge policy and its source, the gate that is holding each
 ao project auto-merge <id> [--json]
 ```
 
-Changes are **owner-only** daemon routes; the CLI cannot make them and generic config writes never change the policy. When on, AO squash-merges a tracked PR once, on one head: every required check passed, the AO reviewer approved, no review thread is unresolved, the body closes the session's issue (`Closes #n`), GitHub reports it mergeable, and there is no hold. A hold is a `hold` or `ao:hold` label on the PR or its issue, or a PR comment whose first line is `/ao hold` (released by `/ao unhold`). Do not add or lift a hold unless the owner asks.
+Changes are **owner-only** daemon routes; the CLI cannot make them and generic config writes never change the policy. When on, AO squash-merges a tracked PR once, on one head: every reported check passed (only checks not listed as required may be skipped, at least one must pass, and a required check that never reports does not block), the AO reviewer approved, no review thread is unresolved, the body closes the session's issue (`Closes #n`), GitHub reports it mergeable, and there is no hold. A hold is a `hold` or `ao:hold` label on the PR or its issue, or a PR comment whose first line is `/ao hold` (released by `/ao unhold`). Do not add or lift a hold unless the owner asks.
 
 ### ao project dependency-graph
 

@@ -51,12 +51,17 @@ All are read fresh from GitHub for the merge, and reported by name.
 | --- | --- |
 | `eligible` | open, not a draft, same repository, on a branch of the tracking worker session, targeting the default branch |
 | `head` | the head is the one AO observed and reviewed |
-| `ci` | every required check ran and passed; every other check passed or was skipped |
+| `ci` | at least one check passed; every reported required check passed; every other reported check passed or was skipped |
 | `review` | the AO reviewer approved this head, none is running or requesting changes on it, and no human requests changes, both as observed and as GitHub reports it now |
 | `threads` | no unresolved review thread, bot threads included |
 | `closes_issue` | the body says `Closes #n` (or another closing keyword) for the session's issue, and GitHub lists it as closing |
 | `mergeable` | GitHub reports `MERGEABLE` and `CLEAN` |
 | `owner_hold` | no `hold` / `ao:hold` label on the PR or its issue, and no standing `/ao hold` comment |
+
+`requiredChecks` names checks that may not be skipped. One that never reports on
+the head, such as a path-filtered workflow that was not triggered, does not block
+(issue #389). Where a check must always run, require it in branch protection; its
+absence then fails `mergeable`.
 
 `/ao hold` and `/ao unhold` count on the first line of a PR conversation comment
 from a repository owner, member or collaborator.

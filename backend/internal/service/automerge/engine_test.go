@@ -250,7 +250,11 @@ func TestEachGateBlocks(t *testing.T) {
 	}{
 		{"red required check", facts(func(f *ports.SCMAutoMergeFacts) { f.Checks[0].Status = "failed" }), domain.AutoMergeGateCI},
 		{"skipped required check", facts(func(f *ports.SCMAutoMergeFacts) { f.Checks[0].Status = "skipped" }), domain.AutoMergeGateCI},
-		{"missing required check", facts(func(f *ports.SCMAutoMergeFacts) { f.Checks = nil }), domain.AutoMergeGateCI},
+		{"pending required check", facts(func(f *ports.SCMAutoMergeFacts) { f.Checks[0].Status = "in_progress" }), domain.AutoMergeGateCI},
+		{"no checks reported", facts(func(f *ports.SCMAutoMergeFacts) { f.Checks = nil }), domain.AutoMergeGateCI},
+		{"only skipped optional checks", facts(func(f *ports.SCMAutoMergeFacts) {
+			f.Checks = []ports.SCMCheckObservation{{Name: "mobile", Status: "skipped"}}
+		}), domain.AutoMergeGateCI},
 		{"red optional check", facts(func(f *ports.SCMAutoMergeFacts) {
 			f.Checks = append(f.Checks, ports.SCMCheckObservation{Name: "lint", Status: "failed"})
 		}), domain.AutoMergeGateCI},
@@ -345,6 +349,38 @@ func TestSkippedOptionalCheckDoesNotBlock(t *testing.T) {
 	f.sweep()
 	if len(f.gh.merges) != 1 {
 		t.Fatalf("failing gate = %q", f.failingGate(1))
+	}
+}
+
+// A path-filtered workflow never reports on a PR outside its paths.
+func TestAbsentRequiredCheckDoesNotBlock(t *testing.T) {
+	policy := enabled()
+	policy.RequiredChecks = append(policy.RequiredChecks, "replay")
+	f := newFixture(t, policy)
+	f.addPR(1)
+	f.sweep()
+	if len(f.gh.merges) != 1 {
+		t.Fatalf("failing gate = %q", f.failingGate(1))
+	}
+}
+
+func TestBlockingRequiredCheckIsNamed(t *testing.T) {
+	for _, status := range []string{"failed", "in_progress", "skipped"} {
+		t.Run(status, func(t *testing.T) {
+			policy := enabled()
+			policy.RequiredChecks = append(policy.RequiredChecks, "replay")
+			f := newFixture(t, policy)
+			f.addPR(1)
+			f.gh.facts[1].Checks = append(f.gh.facts[1].Checks, ports.SCMCheckObservation{Name: "replay", Status: status})
+			f.sweep()
+			evaluation, _, err := f.store.GetAutoMergeEvaluation(f.ctx, url(1))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(f.gh.merges) != 0 || evaluation.FailingGate != domain.AutoMergeGateCI || evaluation.Detail != "replay is "+status {
+				t.Fatalf("merges=%d gate=%q detail=%q", len(f.gh.merges), evaluation.FailingGate, evaluation.Detail)
+			}
+		})
 	}
 }
 
