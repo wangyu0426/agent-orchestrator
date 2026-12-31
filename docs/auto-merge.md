@@ -50,7 +50,7 @@ All are read fresh from GitHub for the merge, and reported by name.
 | --- | --- |
 | `eligible` | open, not a draft, same repository, on a branch of the tracking worker session, targeting the default branch |
 | `head` | the head is the one AO observed and reviewed |
-| `ci` | every required check ran and passed; no other check is failed or unfinished |
+| `ci` | every required check ran and passed; every other check passed or was skipped |
 | `review` | the AO reviewer approved this head, none is running or requesting changes on it, and no human requests changes, both as observed and as GitHub reports it now |
 | `threads` | no unresolved review thread, bot threads included |
 | `closes_issue` | the body says `Closes #n` (or another closing keyword) for the session's issue, and GitHub lists it as closing |

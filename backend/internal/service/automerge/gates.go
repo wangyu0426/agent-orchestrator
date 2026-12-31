@@ -152,7 +152,9 @@ func ciGate(policy domain.AutoMergeConfig, facts ports.SCMAutoMergeFacts) domain
 			continue
 		}
 		switch domain.PRCheckStatus(check.Status) {
-		case domain.PRCheckFailed, domain.PRCheckQueued, domain.PRCheckInProgress:
+		case domain.PRCheckPassed, domain.PRCheckSkipped:
+		default:
+			// Anything else, an unknown state included, is not known to be green.
 			problems = append(problems, check.Name+" is "+check.Status)
 		}
 	}

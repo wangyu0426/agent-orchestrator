@@ -255,6 +255,12 @@ func TestEachGateBlocks(t *testing.T) {
 			f.Checks = append(f.Checks, ports.SCMCheckObservation{Name: "lint", Status: "failed"})
 		}), domain.AutoMergeGateCI},
 		{"fresh changes requested over stored approval", facts(func(f *ports.SCMAutoMergeFacts) { f.ChangesRequested = true }), domain.AutoMergeGateReview},
+		{"unknown optional check", facts(func(f *ports.SCMAutoMergeFacts) {
+			f.Checks = append(f.Checks, ports.SCMCheckObservation{Name: "lint", Status: "unknown"})
+		}), domain.AutoMergeGateCI},
+		{"cancelled optional check", facts(func(f *ports.SCMAutoMergeFacts) {
+			f.Checks = append(f.Checks, ports.SCMCheckObservation{Name: "lint", Status: "cancelled"})
+		}), domain.AutoMergeGateCI},
 		{"unresolved thread", facts(func(f *ports.SCMAutoMergeFacts) { f.UnresolvedThreads = 1 }), domain.AutoMergeGateThreads},
 		{"reference only", facts(func(f *ports.SCMAutoMergeFacts) { f.Body = "Refs #101" }), domain.AutoMergeGateCloses},
 		{"closes another issue", facts(func(f *ports.SCMAutoMergeFacts) { f.Body = "Closes #1010" }), domain.AutoMergeGateCloses},
@@ -329,6 +335,16 @@ func TestHoldAddedAfterACleanEvaluationBlocks(t *testing.T) {
 	f.sweep()
 	if len(f.gh.merges) != 0 || f.failingGate(1) != domain.AutoMergeGateHold {
 		t.Fatalf("merges=%d failing gate=%q", len(f.gh.merges), f.failingGate(1))
+	}
+}
+
+func TestSkippedOptionalCheckDoesNotBlock(t *testing.T) {
+	f := newFixture(t, enabled())
+	f.addPR(1)
+	f.gh.facts[1].Checks = append(f.gh.facts[1].Checks, ports.SCMCheckObservation{Name: "mobile", Status: "skipped"})
+	f.sweep()
+	if len(f.gh.merges) != 1 {
+		t.Fatalf("failing gate = %q", f.failingGate(1))
 	}
 }
 
