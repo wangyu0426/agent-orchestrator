@@ -16,9 +16,10 @@ type AutoMergeConfig struct {
 	// Paused is the kill switch: nothing auto-merges while it is set. Dispatch
 	// and review are unaffected.
 	Paused bool `json:"paused,omitempty"`
-	// RequiredChecks names the CI checks that must each have run and passed on
-	// the merged head. A skipped or missing one blocks. At least one is needed
-	// to enable, because a job that never ran is otherwise invisible.
+	// RequiredChecks names the CI checks that must pass when they report on the
+	// merged head: a skipped one blocks, unlike other checks. One that never
+	// reports, such as from a path-filtered workflow, does not block. At least
+	// one is needed to enable.
 	RequiredChecks []string `json:"requiredChecks,omitempty"`
 }
 
@@ -116,7 +117,7 @@ const (
 	AutoMergeGateEligible AutoMergeGate = "eligible"
 	// AutoMergeGateHead pins the head that was reviewed.
 	AutoMergeGateHead AutoMergeGate = "head"
-	// AutoMergeGateCI requires every required check green on that head.
+	// AutoMergeGateCI requires every check reported on that head to be green.
 	AutoMergeGateCI AutoMergeGate = "ci"
 	// AutoMergeGateReview requires the AO reviewer's approval of that head.
 	AutoMergeGateReview AutoMergeGate = "review"

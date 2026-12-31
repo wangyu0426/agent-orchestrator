@@ -127,32 +127,18 @@ func headGate(in gateInput) domain.AutoMergeGateState {
 	return pass(domain.AutoMergeGateHead)
 }
 
+// ciGate applies the Ready-to-merge rule to the checks GitHub reports on the
+// head: all green, and at least one passed. A required check that never reports,
+// such as one from a path-filtered workflow, does not block. One that does
+// report must pass: being skipped is enough only for the other checks.
 func ciGate(policy domain.AutoMergeConfig, facts ports.SCMAutoMergeFacts) domain.AutoMergeGateState {
 	var problems []string
-	for _, name := range policy.RequiredChecks {
-		found, bad := false, ""
-		for _, check := range facts.Checks {
-			if check.Name != name {
-				continue
-			}
-			found = true
-			if check.Status != string(domain.PRCheckPassed) {
-				bad = check.Status
-			}
-		}
-		switch {
-		case !found:
-			problems = append(problems, name+" never ran")
-		case bad != "":
-			problems = append(problems, name+" is "+bad)
-		}
-	}
+	passed := false
 	for _, check := range facts.Checks {
-		if slices.Contains(policy.RequiredChecks, check.Name) {
-			continue
-		}
-		switch domain.PRCheckStatus(check.Status) {
-		case domain.PRCheckPassed, domain.PRCheckSkipped:
+		switch status := domain.PRCheckStatus(check.Status); {
+		case status == domain.PRCheckPassed:
+			passed = true
+		case status == domain.PRCheckSkipped && !slices.Contains(policy.RequiredChecks, check.Name):
 		default:
 			// Anything else, an unknown state included, is not known to be green.
 			problems = append(problems, check.Name+" is "+check.Status)
@@ -160,6 +146,9 @@ func ciGate(policy domain.AutoMergeConfig, facts ports.SCMAutoMergeFacts) domain
 	}
 	if len(policy.RequiredChecks) == 0 {
 		problems = append(problems, "no required checks are configured")
+	}
+	if len(problems) == 0 && !passed {
+		problems = append(problems, "no check has passed on this head")
 	}
 	if len(problems) > 0 {
 		return fail(domain.AutoMergeGateCI, "%s", strings.Join(problems, "; "))
