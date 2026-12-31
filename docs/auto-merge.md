@@ -40,7 +40,8 @@ curl -H "$auth" -d '{"paused":true}' "$api"    # kill switch; dispatch and revie
 Every change records who (a fingerprint of the token), when, and the
 state before and after. The change and its record commit together.
 
-The operator gateway does not expose these routes yet.
+The operator gateway exposes all three, with its own kill switch for the writes;
+see [Auto-merge policy](../operator-gateway/README.md#auto-merge-policy-issue-387).
 
 ## Gates
 

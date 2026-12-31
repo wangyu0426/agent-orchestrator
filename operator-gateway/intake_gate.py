@@ -105,6 +105,11 @@ class IntakeRoute(NamedTuple):
     optional: frozenset
     check: Callable[[dict], str]
     audited: Callable[[dict], dict]
+    result_fields: tuple  # response fields recorded on success
+    done_status: int = 201
+
+    def audited_raw(self, _raw: bytes) -> dict:
+        return {}
 
 
 ROUTES = (
@@ -112,12 +117,12 @@ ROUTES = (
         "schedule", re.compile(r"/api/v1/scheduled-intakes"), 4096,
         frozenset({"projectId", "issue", "notBefore", "harness"}),
         frozenset({"timeZone", "assign", "model", "effort", "noFallback"}),
-        _check_schedule, _audit_schedule,
+        _check_schedule, _audit_schedule, ("id", "status"),
     ),
     IntakeRoute(
         "issue", re.compile(rf"/api/v1/projects/(?P<project>{PROJECT_ID})/issues"), MAX_ISSUE_BODY_BYTES,
         frozenset({"title", "body"}), frozenset({"labels"}),
-        _check_issue, _audit_issue,
+        _check_issue, _audit_issue, ("number", "url"),
     ),
 )
 

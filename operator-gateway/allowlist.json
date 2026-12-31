@@ -40,6 +40,10 @@
     },
     {
       "method": "GET",
+      "path": "/api/v1/projects/[A-Za-z0-9](?:\\.?[A-Za-z0-9_-])*\\.?/auto-merge"
+    },
+    {
+      "method": "GET",
       "path": "/api/v1/prs/[a-zA-Z0-9_-]+/stack"
     },
     {

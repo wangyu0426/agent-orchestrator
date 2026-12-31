@@ -1,4 +1,4 @@
-# AO operator gateway (read-only plus merge, session-send, dependency-graph, and work-intake routes)
+# AO operator gateway (read-only plus merge, session-send, dependency-graph, work-intake, and auto-merge routes)
 
 This is the repository-managed source for the small Python gateway used by the
 operator-facing Muse integration. It stays a separate process and preserves
@@ -12,7 +12,7 @@ Muse client → operator-managed Tailscale HTTPS :8443
 
 The gateway does not configure Tailscale, change its HTTPS exposure or
 authentication, manage the AO daemon, or expose daemon write routes other than
-the nine routes below sharing one operator bearer token:
+the eleven routes below sharing one operator bearer token:
 
 - `POST /api/v1/prs/{n}/merge`
 - `POST /api/v1/sessions/{sessionId}/send`
@@ -23,6 +23,8 @@ the nine routes below sharing one operator bearer token:
 - `POST /api/v1/projects/{id}/dependency-graph/operations/{operationId}/recover`
 - `POST /api/v1/scheduled-intakes`
 - `POST /api/v1/projects/{id}/issues`
+- `POST /api/v1/owner/projects/{id}/auto-merge`
+- `POST /api/v1/owner/projects/{id}/auto-merge/config`
 
 The
 operator owns production installation and the tailnet. The daemon owns API
@@ -62,13 +64,14 @@ from issue #89; the rest were added for issue #282.
 | `GET` | `/api/v1/usage/report`, `/api/v1/usage/limit-windows`, `/api/v1/usage/sessions` | usage and quota |
 | `GET` | `/api/v1/agents`, `/api/v1/agents/readiness` | harness availability |
 | `GET` | `/api/v1/notifications` | attention queue |
+| `GET` | `/api/v1/projects/{id}/auto-merge` | [auto-merge](#auto-merge-policy-issue-387) policy, gates and audit records; `{id}` may contain dots |
 
 Exact literal routes and full-match regexes are in
 [`allowlist.json`](allowlist.json). Every other GET path returns 403. Methods
 without a handler return 501 and are never forwarded. Encoded segments, dot segments, repeated separators, fragments, and
 unapproved suffixes do not match. Deliberately not exposed: conversation,
 history, workspace, events/streams, credential/account/settings/system routes,
-and every non-GET route other than the nine above.
+and every non-GET route other than the eleven above.
 
 ### Query-string policy
 
@@ -613,6 +616,52 @@ for path in /api/v1/scheduled-intakes /api/v1/projects/<project>/issues; do
   curl -s -o /dev/null -w "$path %{http_code}\n" -X POST -d '{}' "$GATEWAY_HTTPS_URL$path"
 done
 ```
+
+## Auto-merge policy (issue #387)
+
+Version `1.7.0` exposes the daemon's [auto-merge](../docs/auto-merge.md) status
+and its two owner writes.
+
+| Route | Does | Body |
+| --- | --- | --- |
+| `GET /api/v1/projects/{id}/auto-merge` | policy, why each open PR has not merged, audit records | none |
+| `POST /api/v1/owner/projects/{id}/auto-merge` | the switch | `enabled`, `paused` (booleans) |
+| `POST /api/v1/owner/projects/{id}/auto-merge/config` | the config boot default | `enabled`, `paused` (booleans), `requiredChecks` (array of strings) |
+
+Unlike the other write routes, the two POSTs keep the daemon's `/owner/` path.
+The same paths without `/owner` return 501.
+
+- The `GET` is an ordinary read: no token, and the kill switch does not affect it.
+- The POSTs need the #284 bearer token. The gateway forwards it and the daemon
+  checks it again.
+- Unknown fields, duplicate keys, wrong types (including `null`), a query string
+  and bodies over 32 KiB are rejected before the daemon is called. The daemon
+  validates the values.
+- **Kill switch:** both POSTs are off until
+  `~/.config/ao-operator-gateway/auto-merge.json` (override with
+  `AO_GATEWAY_AUTO_MERGE_CONFIG`) holds `{"enabled": true}`. It is read on every
+  request. Off, the gateway refuses every write with 403, **including disable
+  and pause**. To stop auto-merge then, call the daemon's owner route on
+  loopback `:3301`, which always accepts a stop.
+- This is an outer gate. The daemon still refuses enabling, unpausing and
+  `requiredChecks` changes (403 `AUTO_MERGE_POLICY_WRITES_DISABLED`) unless
+  `auto-merge-policy-write.json` in its data dir allows them.
+- **Audit:** every attempt is fsynced to
+  `~/.local/state/ao-operator-gateway/auto-merge-audit.jsonl` (mode `0600`, or
+  under `AO_GATEWAY_STATE_DIR`) before the daemon is called; if that fails the
+  route returns 503. Records hold the project, route, outcome, status and the
+  body's length and SHA-256, never the token.
+- After `502 {"error":"outcome_unknown"}` or a client timeout, read the status
+  back before retrying. `502 {"error":"upstream_unavailable"}` means nothing was
+  sent.
+
+```bash
+umask 077; mkdir -p ~/.config/ao-operator-gateway
+printf '{"enabled": true}\n' > ~/.config/ao-operator-gateway/auto-merge.json
+```
+
+Post-deploy check: with the switch off both POSTs return 403; with it on they
+return 401 without a token.
 
 ## Trusted session send write path (issue #295)
 
