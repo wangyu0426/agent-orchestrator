@@ -71,7 +71,8 @@ gateway merge route, so its preconditions apply too.
 - A refused merge is recorded and not repeated for the same facts.
 - One goroutine merges, at most one PR per project per pass.
 - Every attempt writes an audit record before the merge call. An `unknown` or
-  `attempting` record becomes `merged` once AO observes the PR merged.
+  `attempting` record becomes `merged` once AO observes the PR merged, even if
+  auto-merge has since been disabled or paused.
 - The issue is closed by GitHub's closing keyword, so dependency scheduling
   advances as for a manual merge.
 

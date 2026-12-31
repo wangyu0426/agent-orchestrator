@@ -122,7 +122,8 @@ func (e *Engine) Start(ctx context.Context) <-chan struct{} {
 }
 
 // Sweep evaluates every opted-in project once, merging at most one PR in each:
-// the next is judged against the new base on a later sweep.
+// the next is judged against the new base on a later sweep. Lost merge results
+// are settled for every project, whatever its policy says now.
 func (e *Engine) Sweep(ctx context.Context) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -133,6 +134,10 @@ func (e *Engine) Sweep(ctx context.Context) error {
 	var sessions []domain.SessionRecord
 	var errs []error
 	for _, project := range projects {
+		if err := e.reconcile(ctx, domain.ProjectID(project.ID)); err != nil {
+			errs = append(errs, fmt.Errorf("project %s: reconcile: %w", project.ID, err))
+			continue
+		}
 		if !project.ArchivedAt.IsZero() {
 			continue
 		}
@@ -172,9 +177,6 @@ func (e *Engine) policy(ctx context.Context, project domain.ProjectRecord) (doma
 
 func (e *Engine) sweepProject(ctx context.Context, project domain.ProjectRecord, policy domain.AutoMergeConfig, sessions []domain.SessionRecord) error {
 	projectID := domain.ProjectID(project.ID)
-	if err := e.reconcile(ctx, projectID); err != nil {
-		return err
-	}
 	var open []candidate
 	// base changes with every merge in the project, however it happened.
 	var base []string

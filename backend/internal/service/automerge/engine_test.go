@@ -369,22 +369,34 @@ func TestRefusedMergeIsRecordedOnceAndNotRetried(t *testing.T) {
 	}
 }
 
+// An owner who turns auto-merge off after a lost result still gets the record settled.
 func TestLostMergeResultIsReconciled(t *testing.T) {
-	f := newFixture(t, enabled())
-	f.addPR(1)
-	f.gh.mergeErr = errors.New("connection reset")
-	if err := f.engine.Sweep(f.ctx); err == nil {
-		t.Fatal("error not reported")
-	}
-	if got := f.records()[0].Outcome; got != domain.AutoMergeUnknown {
-		t.Fatalf("outcome = %q", got)
-	}
-	if err := f.store.MarkPRMerged(f.ctx, url(1), "landed", f.now); err != nil {
-		t.Fatal(err)
-	}
-	f.sweep()
-	if got := f.records()[0]; got.Outcome != domain.AutoMergeMerged || got.MergeCommitSHA != "landed" {
-		t.Fatalf("record = %+v", got)
+	for name, policy := range map[string]*domain.AutoMergeConfig{
+		"active":      enabled(),
+		"disabled":    {RequiredChecks: []string{"test"}},
+		"kill switch": {Enabled: true, Paused: true, RequiredChecks: []string{"test"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFixture(t, enabled())
+			f.addPR(1)
+			f.gh.mergeErr = errors.New("connection reset")
+			if err := f.engine.Sweep(f.ctx); err == nil {
+				t.Fatal("error not reported")
+			}
+			if got := f.records()[0].Outcome; got != domain.AutoMergeUnknown {
+				t.Fatalf("outcome = %q", got)
+			}
+			if _, err := f.store.UpdateProjectSettings(f.ctx, "mer", "", domain.ProjectConfig{AutoMerge: policy}); err != nil {
+				t.Fatal(err)
+			}
+			if err := f.store.MarkPRMerged(f.ctx, url(1), "landed", f.now); err != nil {
+				t.Fatal(err)
+			}
+			f.sweep()
+			if got := f.records()[0]; got.Outcome != domain.AutoMergeMerged || got.MergeCommitSHA != "landed" {
+				t.Fatalf("record = %+v", got)
+			}
+		})
 	}
 }
 
