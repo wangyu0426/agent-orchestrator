@@ -15,15 +15,24 @@ import (
 	"github.com/aoagents/agent-orchestrator/backend/internal/service/automerge"
 )
 
-type autoMergeFake struct{ writes int }
+type autoMergeFake struct {
+	writes int
+	actor  string
+}
 
 func (f *autoMergeFake) Status(context.Context, domain.ProjectID) (automerge.Status, error) {
 	return automerge.Status{}, nil
 }
 
-func (f *autoMergeFake) SetPolicy(context.Context, domain.ProjectID, automerge.PolicyUpdate) (domain.AutoMergeConfig, error) {
+func (f *autoMergeFake) SetSwitch(_ context.Context, _ domain.ProjectID, actor string, _ automerge.SwitchUpdate) (domain.AutoMergeState, error) {
 	f.writes++
-	return domain.AutoMergeConfig{}, nil
+	f.actor = actor
+	return domain.AutoMergeState{}, nil
+}
+
+func (f *autoMergeFake) SetConfig(context.Context, domain.ProjectID, string, automerge.ConfigUpdate) (domain.AutoMergeState, error) {
+	f.writes++
+	return domain.AutoMergeState{}, nil
 }
 
 func TestAutoMergePolicyWriteIsOwnerOnly(t *testing.T) {
@@ -40,7 +49,10 @@ func TestAutoMergePolicyWriteIsOwnerOnly(t *testing.T) {
 		{"/owner/projects/demo/auto-merge", "", `{"enabled":true}`, http.StatusForbidden},
 		{"/owner/projects/demo/auto-merge", "wrong", `{"enabled":true}`, http.StatusForbidden},
 		{"/projects/demo/auto-merge", "owner-token", `{"enabled":true}`, http.StatusMethodNotAllowed},
+		{"/owner/projects/demo/auto-merge/config", "wrong", `{"requiredChecks":["a"]}`, http.StatusForbidden},
 		{"/owner/projects/demo/auto-merge", "owner-token", `{"unknown":true}`, http.StatusBadRequest},
+		// The switch writes no other policy field.
+		{"/owner/projects/demo/auto-merge", "owner-token", `{"requiredChecks":["a"]}`, http.StatusBadRequest},
 		{"/owner/projects/demo/auto-merge", "owner-token", `{"paused":true}`, http.StatusOK},
 	} {
 		req := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(tc.body))
@@ -53,7 +65,7 @@ func TestAutoMergePolicyWriteIsOwnerOnly(t *testing.T) {
 			t.Errorf("%s token=%q: status %d, want %d", tc.path, tc.token, rec.Code, tc.want)
 		}
 	}
-	if svc.writes != 1 {
-		t.Fatalf("writes = %d, want 1", svc.writes)
+	if svc.writes != 1 || !strings.HasPrefix(svc.actor, "operator:") || strings.Contains(svc.actor, "owner-token") {
+		t.Fatalf("writes = %d actor = %q, want one write by a fingerprint", svc.writes, svc.actor)
 	}
 }

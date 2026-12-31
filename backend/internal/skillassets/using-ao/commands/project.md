@@ -106,15 +106,13 @@ ao project get agent-orchestrator
 
 ### ao project auto-merge
 
-Show a project's auto-merge policy, the gate that is holding each open PR, and the audit records of automatic merges. Agents may read it.
+Show a project's auto-merge policy and its source, the gate that is holding each open PR, and the audit records. Agents may read it.
 
 ```bash
 ao project auto-merge <id> [--json]
-ao project auto-merge <id> --enable --require-check <name> [--require-check <name>]
-ao project auto-merge <id> --pause | --resume | --disable
 ```
 
-Changes are **owner-only** (operator gateway and `AO_OPERATOR_TOKEN`); generic config writes never change the policy. When on, AO squash-merges a tracked PR once, on one head: every required check passed, the AO reviewer approved, no review thread is unresolved, the body closes the session's issue (`Closes #n`), GitHub reports it mergeable, and there is no hold. A hold is a `hold` or `ao:hold` label on the PR or its issue, or a PR comment whose first line is `/ao hold` (released by `/ao unhold`). Do not add or lift a hold unless the owner asks.
+Changes are **owner-only** daemon routes; the CLI cannot make them and generic config writes never change the policy. When on, AO squash-merges a tracked PR once, on one head: every required check passed, the AO reviewer approved, no review thread is unresolved, the body closes the session's issue (`Closes #n`), GitHub reports it mergeable, and there is no hold. A hold is a `hold` or `ao:hold` label on the PR or its issue, or a PR comment whose first line is `/ao hold` (released by `/ao unhold`). Do not add or lift a hold unless the owner asks.
 
 ### ao project dependency-graph
 

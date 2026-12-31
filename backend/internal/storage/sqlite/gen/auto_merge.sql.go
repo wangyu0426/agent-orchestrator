@@ -7,6 +7,7 @@ package gen
 
 import (
 	"context"
+	"database/sql"
 	"time"
 )
 
@@ -30,6 +31,50 @@ func (q *Queries) GetAutoMergeEvaluation(ctx context.Context, prUrl string) (Aut
 		&i.EvaluatedAt,
 	)
 	return i, err
+}
+
+const getAutoMergeOverride = `-- name: GetAutoMergeOverride :one
+SELECT project_id, project_registered_at, enabled, paused FROM auto_merge_overrides WHERE project_id = ?
+`
+
+func (q *Queries) GetAutoMergeOverride(ctx context.Context, projectID string) (AutoMergeOverride, error) {
+	row := q.db.QueryRowContext(ctx, getAutoMergeOverride, projectID)
+	var i AutoMergeOverride
+	err := row.Scan(
+		&i.ProjectID,
+		&i.ProjectRegisteredAt,
+		&i.Enabled,
+		&i.Paused,
+	)
+	return i, err
+}
+
+const insertAutoMergePolicyChange = `-- name: InsertAutoMergePolicyChange :exec
+INSERT INTO auto_merge_policy_changes (id, project_id, actor, target, before_state, after_state, changed_at)
+VALUES (?, ?, ?, ?, ?, ?, ?)
+`
+
+type InsertAutoMergePolicyChangeParams struct {
+	ID          string
+	ProjectID   string
+	Actor       string
+	Target      string
+	BeforeState string
+	AfterState  string
+	ChangedAt   time.Time
+}
+
+func (q *Queries) InsertAutoMergePolicyChange(ctx context.Context, arg InsertAutoMergePolicyChangeParams) error {
+	_, err := q.db.ExecContext(ctx, insertAutoMergePolicyChange,
+		arg.ID,
+		arg.ProjectID,
+		arg.Actor,
+		arg.Target,
+		arg.BeforeState,
+		arg.AfterState,
+		arg.ChangedAt,
+	)
+	return err
 }
 
 const insertAutoMergeRecord = `-- name: InsertAutoMergeRecord :exec
@@ -67,6 +112,49 @@ func (q *Queries) InsertAutoMergeRecord(ctx context.Context, arg InsertAutoMerge
 		arg.CreatedAt,
 	)
 	return err
+}
+
+const listAutoMergePolicyChanges = `-- name: ListAutoMergePolicyChanges :many
+SELECT id, project_id, actor, target, before_state, after_state, changed_at FROM auto_merge_policy_changes
+WHERE project_id = ?
+ORDER BY changed_at DESC, id DESC
+LIMIT ?
+`
+
+type ListAutoMergePolicyChangesParams struct {
+	ProjectID string
+	Limit     int64
+}
+
+func (q *Queries) ListAutoMergePolicyChanges(ctx context.Context, arg ListAutoMergePolicyChangesParams) ([]AutoMergePolicyChange, error) {
+	rows, err := q.db.QueryContext(ctx, listAutoMergePolicyChanges, arg.ProjectID, arg.Limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []AutoMergePolicyChange{}
+	for rows.Next() {
+		var i AutoMergePolicyChange
+		if err := rows.Scan(
+			&i.ID,
+			&i.ProjectID,
+			&i.Actor,
+			&i.Target,
+			&i.BeforeState,
+			&i.AfterState,
+			&i.ChangedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const listAutoMergeRecords = `-- name: ListAutoMergeRecords :many
@@ -260,6 +348,32 @@ func (q *Queries) UpsertAutoMergeEvaluation(ctx context.Context, arg UpsertAutoM
 		arg.Detail,
 		arg.Fingerprint,
 		arg.EvaluatedAt,
+	)
+	return err
+}
+
+const upsertAutoMergeOverride = `-- name: UpsertAutoMergeOverride :exec
+INSERT INTO auto_merge_overrides (project_id, project_registered_at, enabled, paused)
+VALUES (?, ?, ?, ?)
+ON CONFLICT (project_id) DO UPDATE SET
+    project_registered_at = excluded.project_registered_at,
+    enabled = excluded.enabled,
+    paused = excluded.paused
+`
+
+type UpsertAutoMergeOverrideParams struct {
+	ProjectID           string
+	ProjectRegisteredAt time.Time
+	Enabled             sql.NullInt64
+	Paused              sql.NullInt64
+}
+
+func (q *Queries) UpsertAutoMergeOverride(ctx context.Context, arg UpsertAutoMergeOverrideParams) error {
+	_, err := q.db.ExecContext(ctx, upsertAutoMergeOverride,
+		arg.ProjectID,
+		arg.ProjectRegisteredAt,
+		arg.Enabled,
+		arg.Paused,
 	)
 	return err
 }

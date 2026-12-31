@@ -3,6 +3,8 @@ package project_test
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -40,13 +42,16 @@ func TestManager_GenericConfigWritesCannotChangeAutoMerge(t *testing.T) {
 		t.Fatal("a generic write enabled auto-merge")
 	}
 
-	owner := automergesvc.New(store)
+	switchPath := filepath.Join(t.TempDir(), automergesvc.WriteSwitchFile)
+	if err := os.WriteFile(switchPath, []byte(`{"enabled":true}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	owner := automergesvc.New(store, switchPath)
 	yes := true
-	_, err := owner.SetPolicy(ctx, "demo", automergesvc.PolicyUpdate{Enabled: &yes})
-	if !errors.Is(err, automergesvc.ErrInvalidPolicy) {
+	if _, err := owner.SetConfig(ctx, "demo", "operator:test", automergesvc.ConfigUpdate{Enabled: &yes}); !errors.Is(err, automergesvc.ErrInvalidPolicy) {
 		t.Fatalf("enabling without a required check: %v", err)
 	}
-	if _, err := owner.SetPolicy(ctx, "demo", automergesvc.PolicyUpdate{Enabled: &yes, Paused: &yes, RequiredChecks: []string{"test"}}); err != nil {
+	if _, err := owner.SetConfig(ctx, "demo", "operator:test", automergesvc.ConfigUpdate{Enabled: &yes, Paused: &yes, RequiredChecks: []string{"test"}}); err != nil {
 		t.Fatal(err)
 	}
 	for _, attempt := range []*domain.AutoMergeConfig{nil, {Enabled: true, RequiredChecks: []string{"other"}}} {

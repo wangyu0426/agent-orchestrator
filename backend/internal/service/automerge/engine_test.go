@@ -85,11 +85,16 @@ func newFixture(t *testing.T, policy *domain.AutoMergeConfig) *fixture {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	f.restart()
+	return f
+}
+
+// restart replaces the engine, dropping everything it held in memory.
+func (f *fixture) restart() {
 	f.engine = automerge.NewEngine(automerge.Deps{
 		Store: f.store, Reader: f.gh, Clock: func() time.Time { return f.now },
 		Merger: prsvc.NewActionService(prsvc.ActionDeps{Store: f.store, Reader: f.gh, Merger: f.gh, MergeWriter: f.store}),
 	})
-	return f
 }
 
 func enabled() *domain.AutoMergeConfig {

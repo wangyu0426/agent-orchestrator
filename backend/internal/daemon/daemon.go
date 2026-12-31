@@ -1470,7 +1470,7 @@ func Run(buildVersion string) (retErr error) {
 		DependencyGraphPlans:    dependencyGraphPlanner,
 		DependencyGraphOwner:    dependencyGraphPlanner,
 		OperatorIntake:          operatorIntake,
-		AutoMerge:               automergesvc.New(store),
+		AutoMerge:               automergesvc.New(store, filepath.Join(cfg.DataDir, automergesvc.WriteSwitchFile)),
 		OwnerCredential:         config.OperatorTokenDigest,
 		Roadmap:                 roadmapSvc,
 		ScheduledIntakes:        scheduledIntakes,

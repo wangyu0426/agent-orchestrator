@@ -91,6 +91,23 @@ type AutoMergeEvaluation struct {
 	EvaluatedAt time.Time
 }
 
+type AutoMergeOverride struct {
+	ProjectID           string
+	ProjectRegisteredAt time.Time
+	Enabled             sql.NullInt64
+	Paused              sql.NullInt64
+}
+
+type AutoMergePolicyChange struct {
+	ID          string
+	ProjectID   string
+	Actor       string
+	Target      string
+	BeforeState string
+	AfterState  string
+	ChangedAt   time.Time
+}
+
 type AutoMergeRecord struct {
 	ID             string
 	ProjectID      string

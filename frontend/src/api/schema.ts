@@ -2052,8 +2052,25 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Set a project's auto-merge opt-in, kill switch and required checks */
+        /** Set a project's auto-merge enabled and kill switch; persists over config */
         post: operations["ownerSetProjectAutoMerge"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/owner/projects/{id}/auto-merge/config": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Set a project's auto-merge config boot default, including required checks */
+        post: operations["ownerSetProjectAutoMergeConfig"];
         delete?: never;
         options?: never;
         head?: never;
@@ -6369,11 +6386,6 @@ export interface components {
             gate: string;
             passed: boolean;
         };
-        AutoMergePolicyUpdate: {
-            enabled?: null | boolean;
-            paused?: null | boolean;
-            requiredChecks?: string[];
-        };
         AutoMergeRecord: {
             /** Format: date-time */
             createdAt: string;
@@ -6390,7 +6402,9 @@ export interface components {
             sessionId: string;
         };
         AutoMergeStatus: {
-            policy: components["schemas"]["AutoMergeConfig"];
+            policy: components["schemas"]["DomainAutoMergeState"];
+            policyChanges: components["schemas"]["DomainAutoMergePolicyChange"][];
+            policyWritesEnabled: boolean;
             projectId: string;
             pullRequests: components["schemas"]["AutoMergeEvaluation"][];
             records: components["schemas"]["AutoMergeRecord"][];
@@ -6490,6 +6504,15 @@ export interface components {
             startedAt?: null | string;
             /** @enum {string} */
             status: "pending" | "spawning" | "running" | "completed" | "failed";
+        };
+        AutomergeConfigUpdate: {
+            enabled?: null | boolean;
+            paused?: null | boolean;
+            requiredChecks?: string[];
+        };
+        AutomergeSwitchUpdate: {
+            enabled?: null | boolean;
+            paused?: null | boolean;
         };
         AwakeApplication: {
             id: string;
@@ -8105,6 +8128,26 @@ export interface components {
             /** Format: date-time */
             lastActivityAt: string;
             state: string;
+        };
+        DomainAutoMergePolicyChange: {
+            actor: string;
+            after: components["schemas"]["DomainAutoMergeState"];
+            before: components["schemas"]["DomainAutoMergeState"];
+            /** Format: date-time */
+            changedAt: string;
+            id: string;
+            projectId: string;
+            /** @enum {string} */
+            target: "switch" | "config";
+        };
+        DomainAutoMergeState: {
+            enabled: boolean;
+            /** @enum {string} */
+            enabledSource: "default" | "config" | "api";
+            paused?: boolean;
+            /** @enum {string} */
+            pausedSource: "default" | "config" | "api";
+            requiredChecks?: string[];
         };
         DomainConversationBatchedDelivery: {
             deliveredWithTurnId: string;
@@ -18886,7 +18929,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["AutoMergePolicyUpdate"];
+                "application/json": components["schemas"]["AutomergeSwitchUpdate"];
             };
         };
         responses: {
@@ -18896,7 +18939,91 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["AutoMergeConfig"];
+                    "application/json": components["schemas"]["DomainAutoMergeState"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+            /** @description Not Implemented */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
+        };
+    };
+    ownerSetProjectAutoMergeConfig: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Bearer operator gateway token. The daemon checks it against the gateway's stored SHA-256. */
+                Authorization: string;
+            };
+            path: {
+                /** @description Project identifier (registry key). */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AutomergeConfigUpdate"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DomainAutoMergeState"];
                 };
             };
             /** @description Bad Request */

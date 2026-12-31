@@ -496,22 +496,6 @@ curl -s -o /dev/null -w '%{http_code}\n' -X POST -d '{}' "http://127.0.0.1:3301$
 Then, in the owner's shell with `AO_OPERATOR_TOKEN` set, run one real approval
 and read back `configuredRoots[].approvedManifestHash`.
 
-## Trusted auto-merge policy write (issue #385)
-
-Version `1.7.0` adds `POST /api/v1/projects/{id}/auto-merge`, the owner's opt-in,
-kill switch and required-check list, forwarded to the daemon's owner route, and
-allowlists `GET` on the same path (policy, blocking gates and audit records).
-The body takes `enabled`, `paused` and `requiredChecks`, at least one of them.
-The route has its own switch, `~/.config/ao-operator-gateway/auto-merge.json`
-(`AO_GATEWAY_AUTO_MERGE_CONFIG`), **off** unless it holds `{"enabled": true}`:
-
-```bash
-umask 077; printf '{"enabled": true}\n' > ~/.config/ao-operator-gateway/auto-merge.json
-```
-
-Leave the switch on while any project auto-merges, so `ao project auto-merge
-<id> --pause` stays available. Attempts are audited in `intake-audit.jsonl`.
-
 ## Trusted work-intake writes (issue #368)
 
 Version `1.6.0` adds two writes so an external operator can create a card and

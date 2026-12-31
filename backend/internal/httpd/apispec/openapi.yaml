@@ -5103,14 +5103,14 @@ paths:
         content:
           application/json:
             schema:
-              $ref: '#/components/schemas/AutoMergePolicyUpdate'
+              $ref: '#/components/schemas/AutomergeSwitchUpdate'
         required: true
       responses:
         "200":
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/AutoMergeConfig'
+                $ref: '#/components/schemas/DomainAutoMergeState'
           description: OK
         "400":
           content:
@@ -5148,7 +5148,80 @@ paths:
               schema:
                 $ref: '#/components/schemas/APIError'
           description: Not Implemented
-      summary: Set a project's auto-merge opt-in, kill switch and required checks
+      summary: Set a project's auto-merge enabled and kill switch; persists over config
+      tags:
+      - projects
+  /api/v1/owner/projects/{id}/auto-merge/config:
+    post:
+      operationId: ownerSetProjectAutoMergeConfig
+      parameters:
+      - description: Project identifier (registry key).
+        in: path
+        name: id
+        required: true
+        schema:
+          description: Project identifier (registry key).
+          type: string
+      - description: Bearer operator gateway token. The daemon checks it against the
+          gateway's stored SHA-256.
+        in: header
+        name: Authorization
+        required: true
+        schema:
+          description: Bearer operator gateway token. The daemon checks it against
+            the gateway's stored SHA-256.
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AutomergeConfigUpdate'
+        required: true
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DomainAutoMergeState'
+          description: OK
+        "400":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Bad Request
+        "403":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Forbidden
+        "404":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Found
+        "409":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Conflict
+        "500":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Internal Server Error
+        "501":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
+          description: Not Implemented
+      summary: Set a project's auto-merge config boot default, including required
+        checks
       tags:
       - projects
   /api/v1/owner/projects/{id}/dependency-graph/apply:
@@ -19188,21 +19261,6 @@ components:
       - gate
       - passed
       type: object
-    AutoMergePolicyUpdate:
-      properties:
-        enabled:
-          type:
-          - "null"
-          - boolean
-        paused:
-          type:
-          - "null"
-          - boolean
-        requiredChecks:
-          items:
-            type: string
-          type: array
-      type: object
     AutoMergeRecord:
       properties:
         createdAt:
@@ -19249,7 +19307,13 @@ components:
     AutoMergeStatus:
       properties:
         policy:
-          $ref: '#/components/schemas/AutoMergeConfig'
+          $ref: '#/components/schemas/DomainAutoMergeState'
+        policyChanges:
+          items:
+            $ref: '#/components/schemas/DomainAutoMergePolicyChange'
+          type: array
+        policyWritesEnabled:
+          type: boolean
         projectId:
           type: string
         pullRequests:
@@ -19263,8 +19327,10 @@ components:
       required:
       - projectId
       - policy
+      - policyWritesEnabled
       - pullRequests
       - records
+      - policyChanges
       type: object
     AutoReviewRoundBudget:
       properties:
@@ -19514,6 +19580,32 @@ components:
       - id
       - status
       - scheduledFor
+      type: object
+    AutomergeConfigUpdate:
+      properties:
+        enabled:
+          type:
+          - "null"
+          - boolean
+        paused:
+          type:
+          - "null"
+          - boolean
+        requiredChecks:
+          items:
+            type: string
+          type: array
+      type: object
+    AutomergeSwitchUpdate:
+      properties:
+        enabled:
+          type:
+          - "null"
+          - boolean
+        paused:
+          type:
+          - "null"
+          - boolean
       type: object
     AwakeApplication:
       properties:
@@ -23813,6 +23905,62 @@ components:
       required:
       - state
       - lastActivityAt
+      type: object
+    DomainAutoMergePolicyChange:
+      properties:
+        actor:
+          type: string
+        after:
+          $ref: '#/components/schemas/DomainAutoMergeState'
+        before:
+          $ref: '#/components/schemas/DomainAutoMergeState'
+        changedAt:
+          format: date-time
+          type: string
+        id:
+          type: string
+        projectId:
+          type: string
+        target:
+          enum:
+          - switch
+          - config
+          type: string
+      required:
+      - id
+      - projectId
+      - actor
+      - target
+      - before
+      - after
+      - changedAt
+      type: object
+    DomainAutoMergeState:
+      properties:
+        enabled:
+          type: boolean
+        enabledSource:
+          enum:
+          - default
+          - config
+          - api
+          type: string
+        paused:
+          type: boolean
+        pausedSource:
+          enum:
+          - default
+          - config
+          - api
+          type: string
+        requiredChecks:
+          items:
+            type: string
+          type: array
+      required:
+      - enabled
+      - enabledSource
+      - pausedSource
       type: object
     DomainConversationBatchedDelivery:
       properties:

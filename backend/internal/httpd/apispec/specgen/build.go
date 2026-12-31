@@ -3795,11 +3795,25 @@ func projectOperations() []operation {
 			},
 		}, {
 			method: http.MethodPost, path: "/api/v1/owner/projects/{id}/auto-merge", id: "ownerSetProjectAutoMerge", tag: "projects",
-			summary:    "Set a project's auto-merge opt-in, kill switch and required checks",
+			summary:    "Set a project's auto-merge enabled and kill switch; persists over config",
 			pathParams: []any{controllers.ProjectIDParam{}, controllers.OperatorTokenHeader{}},
-			reqBody:    automergesvc.PolicyUpdate{},
+			reqBody:    automergesvc.SwitchUpdate{},
 			resps: []respUnit{
-				{http.StatusOK, domain.AutoMergeConfig{}},
+				{http.StatusOK, domain.AutoMergeState{}},
+				{http.StatusBadRequest, envelope.APIError{}},
+				{http.StatusForbidden, envelope.APIError{}},
+				{http.StatusNotFound, envelope.APIError{}},
+				{http.StatusConflict, envelope.APIError{}},
+				{http.StatusNotImplemented, envelope.APIError{}},
+				{http.StatusInternalServerError, envelope.APIError{}},
+			},
+		}, {
+			method: http.MethodPost, path: "/api/v1/owner/projects/{id}/auto-merge/config", id: "ownerSetProjectAutoMergeConfig", tag: "projects",
+			summary:    "Set a project's auto-merge config boot default, including required checks",
+			pathParams: []any{controllers.ProjectIDParam{}, controllers.OperatorTokenHeader{}},
+			reqBody:    automergesvc.ConfigUpdate{},
+			resps: []respUnit{
+				{http.StatusOK, domain.AutoMergeState{}},
 				{http.StatusBadRequest, envelope.APIError{}},
 				{http.StatusForbidden, envelope.APIError{}},
 				{http.StatusNotFound, envelope.APIError{}},

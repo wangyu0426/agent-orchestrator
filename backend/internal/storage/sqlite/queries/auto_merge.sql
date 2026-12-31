@@ -40,3 +40,24 @@ SELECT * FROM auto_merge_records
 WHERE project_id = ?
 ORDER BY created_at DESC, id DESC
 LIMIT ?;
+
+-- name: GetAutoMergeOverride :one
+SELECT * FROM auto_merge_overrides WHERE project_id = ?;
+
+-- name: UpsertAutoMergeOverride :exec
+INSERT INTO auto_merge_overrides (project_id, project_registered_at, enabled, paused)
+VALUES (?, ?, ?, ?)
+ON CONFLICT (project_id) DO UPDATE SET
+    project_registered_at = excluded.project_registered_at,
+    enabled = excluded.enabled,
+    paused = excluded.paused;
+
+-- name: InsertAutoMergePolicyChange :exec
+INSERT INTO auto_merge_policy_changes (id, project_id, actor, target, before_state, after_state, changed_at)
+VALUES (?, ?, ?, ?, ?, ?, ?);
+
+-- name: ListAutoMergePolicyChanges :many
+SELECT * FROM auto_merge_policy_changes
+WHERE project_id = ?
+ORDER BY changed_at DESC, id DESC
+LIMIT ?;

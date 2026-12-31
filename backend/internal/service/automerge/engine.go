@@ -41,6 +41,7 @@ const (
 type Store interface {
 	ListProjects(context.Context) ([]domain.ProjectRecord, error)
 	GetProject(context.Context, string) (domain.ProjectRecord, bool, error)
+	GetAutoMergeOverride(context.Context, domain.ProjectID) (domain.AutoMergeOverride, error)
 	ListAllSessions(context.Context) ([]domain.SessionRecord, error)
 	GetPR(context.Context, string) (domain.PullRequest, bool, error)
 	ListPRsBySession(context.Context, domain.SessionID) ([]domain.PullRequest, error)
@@ -132,7 +133,15 @@ func (e *Engine) Sweep(ctx context.Context) error {
 	var sessions []domain.SessionRecord
 	var errs []error
 	for _, project := range projects {
-		if !project.ArchivedAt.IsZero() || !project.Config.AutoMergeActive() {
+		if !project.ArchivedAt.IsZero() {
+			continue
+		}
+		policy, err := e.policy(ctx, project)
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		if !policy.Active() {
 			continue
 		}
 		if sessions == nil {
@@ -140,7 +149,7 @@ func (e *Engine) Sweep(ctx context.Context) error {
 				return err
 			}
 		}
-		if err := e.sweepProject(ctx, project, sessions); err != nil {
+		if err := e.sweepProject(ctx, project, policy, sessions); err != nil {
 			errs = append(errs, fmt.Errorf("project %s: %w", project.ID, err))
 		}
 	}
@@ -152,7 +161,16 @@ type candidate struct {
 	pr      domain.PullRequest
 }
 
-func (e *Engine) sweepProject(ctx context.Context, project domain.ProjectRecord, sessions []domain.SessionRecord) error {
+// policy is the one in force now: config under the switch API's override.
+func (e *Engine) policy(ctx context.Context, project domain.ProjectRecord) (domain.AutoMergeConfig, error) {
+	override, err := e.store.GetAutoMergeOverride(ctx, domain.ProjectID(project.ID))
+	if err != nil {
+		return domain.AutoMergeConfig{}, err
+	}
+	return domain.EffectiveAutoMerge(project, override).AutoMergeConfig, nil
+}
+
+func (e *Engine) sweepProject(ctx context.Context, project domain.ProjectRecord, policy domain.AutoMergeConfig, sessions []domain.SessionRecord) error {
 	projectID := domain.ProjectID(project.ID)
 	if err := e.reconcile(ctx, projectID); err != nil {
 		return err
@@ -186,7 +204,7 @@ func (e *Engine) sweepProject(ctx context.Context, project domain.ProjectRecord,
 	})
 	var errs []error
 	for _, c := range open {
-		attempted, err := e.evaluate(ctx, project, c, base)
+		attempted, err := e.evaluate(ctx, project, policy, c, base)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("%s: %w", c.pr.URL, err))
 		}
@@ -219,12 +237,12 @@ func (e *Engine) reconcile(ctx context.Context, project domain.ProjectID) error 
 
 // evaluate judges one open PR if anything that can change a gate has changed,
 // and merges it when all pass. attempted reports that a merge was tried.
-func (e *Engine) evaluate(ctx context.Context, project domain.ProjectRecord, c candidate, base []string) (attempted bool, err error) {
+func (e *Engine) evaluate(ctx context.Context, project domain.ProjectRecord, policy domain.AutoMergeConfig, c candidate, base []string) (attempted bool, err error) {
 	runs, err := e.store.ListReviewRunsBySession(ctx, c.session.ID)
 	if err != nil {
 		return false, err
 	}
-	fingerprint, err := e.fingerprint(ctx, project, c, runs, base)
+	fingerprint, err := e.fingerprint(ctx, policy, c, runs, base)
 	if err != nil {
 		return false, err
 	}
@@ -261,7 +279,7 @@ func (e *Engine) evaluate(ctx context.Context, project domain.ProjectRecord, c c
 		return false, errors.Join(err, e.record(ctx, evaluation, gates))
 	}
 	gates, pending := evaluateGates(gateInput{
-		policy: *project.Config.AutoMerge, session: c.session,
+		policy: policy, session: c.session,
 		workspace: project.Kind.WithDefault() == domain.ProjectKindWorkspace,
 		pr:        c.pr, runs: runs, facts: facts,
 	})
@@ -324,7 +342,11 @@ func (e *Engine) backoff(url string, now time.Time) {
 func (e *Engine) merge(ctx context.Context, evaluation domain.AutoMergeEvaluation, gates []domain.AutoMergeGateState) (bool, error) {
 	// The kill switch and opt-in are read again, last, so they act at once.
 	project, ok, err := e.store.GetProject(ctx, string(evaluation.ProjectID))
-	if err != nil || !ok || !project.Config.AutoMergeActive() {
+	if err != nil || !ok {
+		return false, err
+	}
+	policy, err := e.policy(ctx, project)
+	if err != nil || !policy.Active() {
 		return false, err
 	}
 	record := domain.AutoMergeRecord{
@@ -364,7 +386,7 @@ func (e *Engine) merge(ctx context.Context, evaluation domain.AutoMergeEvaluatio
 // fingerprint digests the stored facts that can change a gate: a new head, CI
 // results, review verdicts, threads, comments and labels, the policy, and the
 // base moving under another merge.
-func (e *Engine) fingerprint(ctx context.Context, project domain.ProjectRecord, c candidate, runs []domain.ReviewRun, base []string) (string, error) {
+func (e *Engine) fingerprint(ctx context.Context, policy domain.AutoMergeConfig, c candidate, runs []domain.ReviewRun, base []string) (string, error) {
 	checks, err := e.store.ListChecks(ctx, c.pr.URL)
 	if err != nil {
 		return "", err
@@ -394,7 +416,7 @@ func (e *Engine) fingerprint(ctx context.Context, project domain.ProjectRecord, 
 	slices.Sort(facts)
 	pr := c.pr
 	payload, err := json.Marshal([]any{
-		project.Config.AutoMerge, c.session.IssueID, c.session.Metadata.Branch,
+		policy, c.session.IssueID, c.session.Metadata.Branch,
 		pr.HeadSHA, pr.Draft, pr.CI, pr.Review, pr.Mergeability, pr.ProviderMergeable,
 		pr.ProviderMergeStateStatus, pr.TargetBranch, pr.BaseSHA, pr.UpdatedAtProvider,
 		details.Description, details.Labels, details.Conversation, facts, base,

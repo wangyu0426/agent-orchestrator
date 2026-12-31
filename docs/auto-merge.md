@@ -4,21 +4,42 @@ A per-project, owner-only opt-in that squash-merges AO's own PRs once every gate
 is green (issue #385). It is off by default. It does not change review criteria
 or the reviewer.
 
-## Turning it on and off
+## Policy state and API
+
+| Route | Who | Does |
+| --- | --- | --- |
+| `GET /api/v1/projects/{id}/auto-merge` | any local client | policy in force, `enabledSource` / `pausedSource` (`default`, `config`, `api`), blocking gates, both audit trails. Same as `ao project auto-merge <id>` |
+| `POST /api/v1/owner/projects/{id}/auto-merge` | owner | the switch: `enabled` and `paused` (kill switch) only |
+| `POST /api/v1/owner/projects/{id}/auto-merge/config` | owner | the config boot default: `enabled`, `paused`, `requiredChecks` |
+
+The boot default is the project config's `autoMerge`. A value set through the
+switch route is stored in the database, wins over config, and survives daemon
+restarts; a field the switch never set follows config. Changes apply to the next
+evaluation without a restart, and the kill switch is read again immediately
+before each merge. Removing a project and adding it again drops both.
+
+Generic config writes (`ao project set-config`) keep the stored `autoMerge`,
+because agents can write project config.
+
+Owner routes need the operator token. They also have their own kill switch,
+off unless the file holds `{"enabled": true}`, read on every write:
 
 ```bash
-export AO_OPERATOR_TOKEN=...   # trusted owner shell only
-ao project auto-merge <id> --enable --require-check "go test" --require-check frontend
-ao project auto-merge <id> --pause     # kill switch; dispatch and review continue
-ao project auto-merge <id> --resume
-ao project auto-merge <id> --disable
-ao project auto-merge <id>             # policy, blocking gates, audit records
+umask 077
+echo '{"enabled": true}' > "${AO_DATA_DIR:-$HOME/.ao/data}/auto-merge-policy-write.json"
+
+api=http://127.0.0.1:3301/api/v1/owner/projects/<id>/auto-merge
+auth="Authorization: Bearer $AO_OPERATOR_TOKEN"
+curl -H "$auth" -d '{"requiredChecks":["go test"]}' "$api/config"
+curl -H "$auth" -d '{"enabled":true}' "$api"
+curl -H "$auth" -d '{"paused":true}' "$api"    # kill switch; dispatch and review continue
 ```
 
-The policy is stored in project config (`autoMerge`), but only the owner route
-`POST /api/v1/owner/projects/{id}/auto-merge` writes it. Generic config writes
-keep the stored value. Through the operator gateway (1.7.0+) the route has its
-own switch; see [the gateway README](../operator-gateway/README.md).
+Leave that file on while any project auto-merges, so the kill switch stays
+reachable. Every change records who (a fingerprint of the token), when, and the
+state before and after. The change and its record commit together.
+
+The operator gateway does not expose these routes yet.
 
 ## Gates
 
