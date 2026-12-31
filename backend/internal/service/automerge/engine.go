@@ -275,6 +275,8 @@ func (e *Engine) evaluate(ctx context.Context, project domain.ProjectRecord, pol
 		return false, err
 	}
 	now := e.clock().UTC()
+	// Skipping here also skips any merge: one only follows the read below, so a
+	// change AO does not store, like a new issue label, cannot be merged over.
 	if seen {
 		held := previous.FailingGate == domain.AutoMergeGateHold && now.Sub(previous.EvaluatedAt) >= holdRecheck
 		if previous.Fingerprint == fingerprint && !held {

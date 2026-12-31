@@ -311,6 +311,36 @@ func TestDismissedFreshChangesRequestMerges(t *testing.T) {
 	}
 }
 
+// A hold added to the linked issue after owner_hold passed changes nothing AO
+// stores. It is still seen, because every merge follows a read in the same pass.
+func TestHoldAddedAfterACleanEvaluationBlocks(t *testing.T) {
+	f := newFixture(t, enabled())
+	session := f.addPR(1)
+	f.gh.facts[1].MergeState = "BEHIND"
+	f.sweep()
+	if got := f.failingGate(1); got != domain.AutoMergeGateMergeable {
+		t.Fatalf("failing gate before the hold = %q", got)
+	}
+
+	// The blocker clears and the hold lands, with no stored change yet.
+	f.gh.facts[1].MergeState = "CLEAN"
+	f.gh.facts[1].Labels = []string{"hold"}
+	f.now = f.now.Add(time.Hour)
+	f.sweep()
+	if len(f.gh.merges) != 0 {
+		t.Fatal("merged without a new read")
+	}
+
+	// Whatever wakes the engine next reads the hold before any merge.
+	f.writePR(session.ID, 1, headB)
+	f.review(session.ID, 1, "run-b", headB, domain.VerdictApproved)
+	f.gh.facts[1].HeadSHA = headB
+	f.sweep()
+	if len(f.gh.merges) != 0 || f.failingGate(1) != domain.AutoMergeGateHold {
+		t.Fatalf("merges=%d failing gate=%q", len(f.gh.merges), f.failingGate(1))
+	}
+}
+
 func TestReleasedHoldMerges(t *testing.T) {
 	f := newFixture(t, enabled())
 	f.addPR(1)
