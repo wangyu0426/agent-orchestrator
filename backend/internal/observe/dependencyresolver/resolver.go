@@ -1013,10 +1013,11 @@ func (m *Manifests) RecallMembership(repo domain.TrackerRepo, snapshot *domain.T
 	}
 }
 
-// gatingRoot returns the first invalid root that lists issue, or might list it.
-// A root never approved has no members beyond what its body claims. An approved
-// root whose membership was not recalled might claim any issue.
-func (m *Manifests) gatingRoot(issue int) (int, bool) {
+// gatingRoot returns the first invalid root that lists issue, in its body or its
+// recalled membership. For an issue no valid root owns it also returns a root
+// that might list it: an approved root whose membership was not recalled. A root
+// never approved has no members beyond what its body claims.
+func (m *Manifests) gatingRoot(issue int, owned bool) (int, bool) {
 	for _, root := range m.set.invalidRootNumbers() {
 		if _, listed := m.set.unapproved[root].manifest.Nodes[issue]; listed {
 			return root, true
@@ -1024,7 +1025,7 @@ func (m *Manifests) gatingRoot(issue int) (int, bool) {
 		if m.set.approved[root] == "" {
 			continue
 		}
-		if members, known := m.recalled[root]; !known || members[issue] {
+		if members, known := m.recalled[root]; members[issue] || (!known && !owned) {
 			return root, true
 		}
 	}
@@ -1053,8 +1054,9 @@ func CheckAdmission(ctx context.Context, dependencies ports.GitHubDependencyTrac
 // explicit no-PR completion policy. Prerequisites come only from the
 // configured roots' manifests. An issue no valid root lists is an ordinary
 // issue with no prerequisites. While a configured root's manifest is invalid,
-// admission fails closed for its members and for any issue that cannot be shown
-// not to be one (see Manifests.RecallMembership).
+// admission fails closed for its members, even those a valid root also lists,
+// and for any unowned issue that cannot be shown not to be one (see
+// Manifests.RecallMembership).
 func CheckAdmissionWithPolicy(ctx context.Context, dependencies ports.GitHubDependencyTracker, repo domain.TrackerRepo, manifests *Manifests, issue int, expectedBase string, active map[string]bool, noPRPolicy domain.TrackerNoPRCompletionPolicy) (Result, error) {
 	if issue <= 0 {
 		return Result{State: StateError, Reason: "issue number must be positive"}, nil
@@ -1067,10 +1069,10 @@ func CheckAdmissionWithPolicy(ctx context.Context, dependencies ports.GitHubDepe
 		return Result{State: StateError, Reason: "issue belongs to more than one configured root"}, nil
 	}
 	set := manifests.set
+	if root, gated := manifests.gatingRoot(issue, len(owners) == 1); gated {
+		return Result{State: StateError, Reason: "dependency membership cannot be verified: " + manifestFailure(root, set.invalid[root])}, nil
+	}
 	if len(owners) == 0 {
-		if root, gated := manifests.gatingRoot(issue); gated {
-			return Result{State: StateError, Reason: "dependency membership cannot be verified: " + manifestFailure(root, set.invalid[root])}, nil
-		}
 		// Shown not to belong to any invalid root: an ordinary issue. Only the
 		// candidate is exempt; the guard on unowned prerequisites stays.
 		set.nonMember = issue

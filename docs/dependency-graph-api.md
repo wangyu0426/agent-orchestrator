@@ -162,7 +162,8 @@ healthy root keeps progressing. An invalid root claims no issue, so its
 members cannot be released through another root. While a root is invalid,
 tracker intake (plain assigns and scheduled intakes) still gates its members:
 those its body lists, and those the last complete snapshot recorded for the
-currently approved revision. Other issues are admitted as ordinary issues. If no
+currently approved revision, even if a healthy root also lists them. Other
+issues are admitted as ordinary issues. If no
 snapshot records an approved root's current revision, its membership is unknown
 and intake of every issue no valid root owns fails closed. A root that was never
 approved has no members beyond those its body lists. An untrusted root also cannot unblock

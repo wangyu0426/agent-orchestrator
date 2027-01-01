@@ -67,6 +67,39 @@ func TestAdmissionWithDismantledRootGatesOnlyItsMembers(t *testing.T) {
 	}
 }
 
+// A member of a healthy root that a broken root also lists, in its body or in
+// its recorded membership, is not admitted on the healthy graph alone.
+func TestAdmissionGatesAHealthyMemberABrokenRootAlsoLists(t *testing.T) {
+	f := newCrossRootFixture(t)
+	roots := f.store.projects[0].Config.TrackerIntake.DependencyRoots
+	recorded := &domain.TrackerDependencyGraphSnapshot{
+		ResolverInputs: domain.TrackerDependencyGraphResolverInputs{Repository: testRepo().Native},
+		Roots:          []domain.TrackerDependencyGraphRoot{{Issue: 100, ManifestHash: roots[0].ApprovedManifestHash}},
+		Edges:          []domain.TrackerDependencyGraphEdge{{FromIssue: 100, ToIssue: 301, Kind: domain.TrackerDependencyGraphParentEdge}},
+	}
+	unapproved := manifestBodyOf(t, dagmanifest.Manifest{Nodes: map[int][]int{301: {}}})
+	for name, tc := range map[string]struct {
+		body string
+		last *domain.TrackerDependencyGraphSnapshot
+	}{
+		"recorded membership": {body: "dismantled", last: recorded},
+		"unapproved body":     {body: unapproved},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f.tracker.rootBodies[100] = tc.body
+			manifests, err := ReadManifests(context.Background(), f.tracker, testRepo(), roots)
+			if err != nil {
+				t.Fatal(err)
+			}
+			manifests.RecallMembership(testRepo(), tc.last)
+			got, err := CheckAdmission(context.Background(), f.tracker, testRepo(), manifests, 301, "main", nil)
+			if err != nil || got.State != StateError || !strings.Contains(got.Reason, "root #100 manifest") {
+				t.Fatalf("#301 = %+v, err=%v; want gated by root #100", got, err)
+			}
+		})
+	}
+}
+
 func TestRemovingTheLastRootPublishesAFreshEmptySnapshot(t *testing.T) {
 	f := newCrossRootFixture(t)
 	now := time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
