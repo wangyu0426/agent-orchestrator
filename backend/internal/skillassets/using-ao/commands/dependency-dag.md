@@ -164,7 +164,10 @@ preview/apply pins its own approved revision.
   edits (an added member, a removed prerequisite) therefore never expand what
   AO dispatches, during observation, release or ordinary intake.
 - While any configured root is invalid, no new graph snapshot is published and
-  issues that no valid root owns are not admitted (membership cannot be proven).
+  ordinary intake refuses that root's members (listed in its body or in the last
+  complete snapshot of its approved revision). Other issues are admitted. If no
+  snapshot records the approved revision, every issue no valid root owns is
+  refused, because membership cannot be proven.
 - While a root is unapproved or invalid, another root's prerequisite that no
   approved manifest owns is held (`ERROR`, "prerequisite ownership cannot be
   verified") rather than treated as a free external, so an unauthorized edit

@@ -430,6 +430,13 @@ them. They reuse the #284 bearer token, and each has its own switch.
 | `POST /operations/{operationId}/recover` | `recover` | `action`, `expectedPlanHash`, `idempotencyKey`, `reason`; optional `confirmNoWrites` |
 | `DELETE /roots/{root}` | `removeRoot` | none; a body is rejected |
 
+`DELETE /roots/{root}` answers with the daemon's result: `removed`,
+`remainingRoots` and `rescanTriggered` (plus `projectId`, `root` and, when there
+was one, `previousApprovedManifestHash`). Removing a root that is not configured
+is a 200 with `"removed": false`, so a retry is safe; its audit outcome is
+`not_configured`. Read `configuredRoots` back from
+`GET /api/v1/projects/{id}/dependency-graph`.
+
 The owner normally runs these through the `ao` CLI (`approve-manifest`, `apply`,
 `recover`, `remove-root`), with the token in `AO_OPERATOR_TOKEN`. See
 [Owner writes](../docs/dependency-graph-api.md#owner-writes) for the request

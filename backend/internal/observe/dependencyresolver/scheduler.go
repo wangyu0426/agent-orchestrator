@@ -159,6 +159,7 @@ func readFreshRoots(ctx context.Context, dependencies ports.GitHubDependencyTrac
 			return freshRoots{}, fmt.Errorf("read root #%d: %w", root.Issue, err)
 		}
 		if issue.IsPullRequest {
+			fresh.manifests.approved[root.Issue] = root.ApprovedManifestHash
 			fresh.manifests.invalid[root.Issue] = "root is a pull request"
 			continue
 		}

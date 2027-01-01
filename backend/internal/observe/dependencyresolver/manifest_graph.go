@@ -34,6 +34,9 @@ type manifestSet struct {
 	unapproved map[int]rootManifest
 	// approved is each root's owner-approved revision hash ("" when none).
 	approved map[int]string
+	// nonMember is an admission candidate shown to belong to no invalid root
+	// (0 when none). It exempts that issue alone from unverifiedExternal.
+	nonMember int
 }
 
 func newManifestSet() manifestSet {
@@ -146,7 +149,7 @@ const unverifiedExternalReason = "prerequisite ownership cannot be verified"
 // evidence-only treatment. With every root valid this is always empty, so
 // declared externals keep working and independent healthy roots are unaffected.
 func (s manifestSet) unverifiedExternal(issue int) string {
-	if len(s.invalid) == 0 || len(s.owners(issue)) > 0 {
+	if len(s.invalid) == 0 || issue == s.nonMember || len(s.owners(issue)) > 0 {
 		return ""
 	}
 	if _, root := s.valid[issue]; root {

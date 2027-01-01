@@ -1623,9 +1623,10 @@ func TestRemoveRootClearsConfigApprovalAndTriggersRescanWithoutDispatch(t *testi
 	if !res.Removed || res.Root != 177 || res.PreviousApprovedManifestHash != nil || res.RemainingRoots != 1 || !res.RescanTriggered || rescans != 1 {
 		t.Fatalf("remove #177 result = %#v rescans=%d", res, rescans)
 	}
-	// Removing #177 again fails with 404.
-	if _, err := planner.RemoveRoot(ctx, "demo", 177); apiErrKind(err) != apierr.KindNotFound {
-		t.Fatalf("second remove #177 err=%v kind=%v, want KindNotFound", err, apiErrKind(err))
+	// Removing #177 again reports not configured and changes nothing.
+	again, err := planner.RemoveRoot(ctx, "demo", 177)
+	if err != nil || again.Removed || again.RemainingRoots != 1 || again.RescanTriggered || rescans != 1 {
+		t.Fatalf("second remove #177 = %#v rescans=%d err=%v, want not configured", again, rescans, err)
 	}
 
 	// Remove approved root #100 (which has member issues #101 and #102 — simulating in-flight members).

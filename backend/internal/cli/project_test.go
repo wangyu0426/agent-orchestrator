@@ -1135,3 +1135,17 @@ func TestProjectDependencyGraphRemoveRootCallsDeleteEndpoint(t *testing.T) {
 		t.Fatalf("json output = %s", out)
 	}
 }
+
+func TestProjectDependencyGraphRemoveRootReportsNotConfigured(t *testing.T) {
+	setConfigEnv(t)
+	srv, _ := projectServer(t, http.StatusOK, `{"projectId":"demo","root":177,"removed":false,"remainingRoots":2,"rescanTriggered":false}`)
+	useOwnerGateway(t, srv)
+
+	out, errOut, err := executeCLI(t, Deps{ProcessAlive: func(int) bool { return true }}, "project", "dependency-graph", "remove-root", "demo", "--root", "177")
+	if err != nil {
+		t.Fatalf("remove-root: %v\nstderr=%s", err, errOut)
+	}
+	if !strings.Contains(out, "#177 is not configured on demo; nothing removed (configured roots: 2)") {
+		t.Fatalf("output = %s", out)
+	}
+}
