@@ -1071,8 +1071,9 @@ func CheckAdmissionWithPolicy(ctx context.Context, dependencies ports.GitHubDepe
 		if root, gated := manifests.gatingRoot(issue); gated {
 			return Result{State: StateError, Reason: "dependency membership cannot be verified: " + manifestFailure(root, set.invalid[root])}, nil
 		}
-		// Shown not to belong to any invalid root: an ordinary issue.
-		set.invalid = nil
+		// Shown not to belong to any invalid root: an ordinary issue. Only the
+		// candidate is exempt; the guard on unowned prerequisites stays.
+		set.nonMember = issue
 	}
 	root := 0
 	if len(owners) == 1 {

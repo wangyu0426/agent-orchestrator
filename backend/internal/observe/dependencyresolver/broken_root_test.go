@@ -112,3 +112,17 @@ func TestProjectThatNeverHadRootsGetsNoSnapshot(t *testing.T) {
 		t.Fatalf("observations = %+v, want none", f.store.observations)
 	}
 }
+
+// Exempting an unrelated candidate must not lift the guard on any other issue
+// that no trusted manifest owns.
+func TestNonMemberExemptionCoversOnlyTheCandidate(t *testing.T) {
+	set := newManifestSet()
+	set.invalid[100] = "broken"
+	set.nonMember = 999
+	if got := set.unverifiedExternal(999); got != "" {
+		t.Fatalf("candidate = %q, want exempt", got)
+	}
+	if got := set.unverifiedExternal(998); !strings.HasPrefix(got, unverifiedExternalReason) {
+		t.Fatalf("other unowned issue = %q, want guarded", got)
+	}
+}
