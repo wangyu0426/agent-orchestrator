@@ -62,6 +62,12 @@ type ScheduledIntakeStore interface {
 	UpdateTrackerScheduledIntakeState(ctx context.Context, entry domain.TrackerScheduledIntake) error
 }
 
+// dependencySnapshotStore is an optional store capability exposing the last
+// complete dependency snapshot.
+type dependencySnapshotStore interface {
+	GetTrackerDependencyGraphObservation(context.Context, string) (domain.TrackerDependencyGraphObservation, bool, error)
+}
+
 // scheduledAdmissionGate serializes schedule mutations and ordinary/scheduled
 // intake admission in the daemon. The daemon's data-directory lock excludes
 // a second daemon; persisted schedule/session records survive restarts.
@@ -455,6 +461,9 @@ func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord
 			}
 			if rootManifests == nil && rootManifestsErr == nil {
 				rootManifests, rootManifestsErr = dependencyresolver.ReadManifests(ctx, dependencyTracker, repo, cfg.DependencyRoots)
+				if rootManifestsErr == nil && rootManifests.HasInvalidRoots() {
+					o.recallMembership(ctx, project.ID, repo, rootManifests)
+				}
 			}
 			var admission dependencyresolver.Result
 			err := rootManifestsErr
@@ -1107,4 +1116,19 @@ func cleanRepoPath(path string, provider domain.TrackerProvider) string {
 // for a project, so read models enumerate exactly the same issue set.
 func ProjectTrackerRepo(project domain.ProjectRecord, cfg domain.TrackerIntakeConfig) (domain.TrackerRepo, bool) {
 	return trackerRepo(project, cfg)
+}
+
+// recallMembership lets admission tell an invalid root's members from unrelated
+// issues. Without a readable snapshot admission stays fail-closed for both.
+func (o *Observer) recallMembership(ctx context.Context, projectID string, repo domain.TrackerRepo, manifests *dependencyresolver.Manifests) {
+	store, ok := o.store.(dependencySnapshotStore)
+	if !ok {
+		return
+	}
+	observation, _, err := store.GetTrackerDependencyGraphObservation(ctx, projectID)
+	if err != nil {
+		o.logger.Warn("tracker intake: last dependency snapshot unavailable", "project", projectID, "err", err)
+		return
+	}
+	manifests.RecallMembership(repo, observation.Snapshot)
 }

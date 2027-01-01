@@ -1606,3 +1606,58 @@ func TestWorkerQuotaAutoSpawnPausedStopsIssueLoopAndBacksOffWithoutDuplicateClai
 		t.Fatalf("spawn calls during backoff = %d, want still 1", spawner.calls)
 	}
 }
+
+type snapshotIntakeStore struct {
+	*scheduledFakeStore
+	observation domain.TrackerDependencyGraphObservation
+}
+
+func (s *snapshotIntakeStore) GetTrackerDependencyGraphObservation(context.Context, string) (domain.TrackerDependencyGraphObservation, bool, error) {
+	return s.observation, true, nil
+}
+
+type dismantledRootTracker struct{ *dependencyAdmissionTracker }
+
+func (dismantledRootTracker) GetDependencyIssue(context.Context, domain.TrackerRepo, int) (ports.GitHubDependencyIssue, error) {
+	return ports.GitHubDependencyIssue{Number: 100, State: "closed", Body: "root prose, no manifest\n"}, nil
+}
+
+func TestPollDismantledRootDispatchesUnrelatedIssueAndGatesMember(t *testing.T) {
+	root := approvedRoot100()
+	store := &snapshotIntakeStore{
+		scheduledFakeStore: newScheduledFakeStore([]domain.ProjectRecord{{
+			ID: "demo", RepoOriginURL: "https://github.com/acme/demo.git",
+			Config: domain.ProjectConfig{DefaultBranch: "main", TrackerIntake: domain.TrackerIntakeConfig{
+				Enabled: true, Assignee: "alice", DependencyRoots: []domain.TrackerDependencyRoot{root},
+			}},
+		}}, domain.TrackerScheduledIntake{
+			ID: "sched_member", ProjectID: "demo", IssueID: "github:acme/demo#101",
+			NotBefore: time.Now().Add(-time.Hour), Status: domain.TrackerScheduledIntakeScheduled,
+			AssignmentAssignee: "alice", AssignmentConfirmed: true, Harness: domain.HarnessCodex,
+		}),
+		observation: domain.TrackerDependencyGraphObservation{Snapshot: &domain.TrackerDependencyGraphSnapshot{
+			ResolverInputs: domain.TrackerDependencyGraphResolverInputs{Repository: "acme/demo"},
+			Roots:          []domain.TrackerDependencyGraphRoot{{Issue: 100, ManifestHash: root.ApprovedManifestHash}},
+			Edges:          []domain.TrackerDependencyGraphEdge{{FromIssue: 100, ToIssue: 101, Kind: domain.TrackerDependencyGraphParentEdge}},
+		}},
+	}
+	issue := func(native string) domain.Issue {
+		return domain.Issue{ID: domain.TrackerID{Provider: domain.TrackerProviderGitHub, Native: native}, State: domain.IssueOpen, Assignees: []string{"alice"}}
+	}
+	tracker := dismantledRootTracker{&dependencyAdmissionTracker{
+		fakeTracker:  &fakeTracker{issues: []domain.Issue{issue("acme/demo#101"), issue("acme/demo#88")}},
+		observations: map[int]ports.GitHubDependencyObservation{88: {Issue: ports.GitHubDependencyIssue{Number: 88, State: "open"}}},
+	}}
+	spawner := &fakeSpawner{}
+
+	if err := New(singleResolver(tracker), store, spawner, Config{Logger: discardLogger()}).Poll(context.Background()); err != nil {
+		t.Fatalf("Poll: %v", err)
+	}
+
+	if len(spawner.calls) != 1 || spawner.calls[0].IssueID != "github:acme/demo#88" {
+		t.Fatalf("spawn calls = %+v, want only unrelated #88", spawner.calls)
+	}
+	if got := store.getSchedule("sched_member"); !strings.Contains(got.StatusReason, "dependency membership cannot be verified: root #100 manifest") {
+		t.Fatalf("member schedule = %+v, want the named-root gate reason", got)
+	}
+}

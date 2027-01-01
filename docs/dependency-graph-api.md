@@ -121,7 +121,8 @@ root's frozen manifest.
   added, a prerequisite removed, a changed external, any edit), is
   *unapproved*: it fails closed exactly like an invalid root. It releases
   nothing, claims no issue, publishes no project snapshot, and ordinary intake
-  of issues no approved root owns is refused; scheduler status reports
+  of its members is refused (see [Failure modes](#failure-modes)); scheduler
+  status reports
   `manifest_invalid` and `lastCycle.manifests[]` shows the observed `hash`
   next to the `approvedHash`. Independent approved roots keep progressing.
 - The owner approves a revision with `POST .../dependency-graph/manifest-approval/preview`
@@ -145,7 +146,9 @@ root's frozen manifest.
   `approvedManifestHash`: each root keeps its stored value and a root new to the
   config starts unapproved. They cannot remove a registered root either: an
   omitted, partial or empty `dependencyRoots` keeps every stored root. Use
-  `ao project dependency-graph remove-root`.
+  `ao project dependency-graph remove-root`. Removing the last root publishes
+  an empty snapshot, which the resolver keeps current on each cycle. Removing a
+  root that is not configured succeeds with `removed: false`.
 - Appending to a published manifest has no plan workflow yet (#173); it is a
   human edit of the body followed by `approve-manifest`.
 
@@ -156,10 +159,13 @@ affected root only: that root releases nothing, no new project snapshot is
 published while it is invalid (the last complete graph stays readable as stale),
 the scheduler reports `manifest_invalid` with the safe parse error, and every
 healthy root keeps progressing. An invalid root claims no issue, so its
-members cannot be released through another root. Tracker intake treats a
-non-member as an ordinary issue only while every configured root is valid; if
-any root manifest is invalid, intake admission of non-members fails closed
-because membership cannot be proven. An untrusted root also cannot unblock
+members cannot be released through another root. While a root is invalid,
+tracker intake (plain assigns and scheduled intakes) still gates its members:
+those its body lists, and those the last complete snapshot recorded for the
+currently approved revision. Other issues are admitted as ordinary issues. If no
+snapshot records an approved root's current revision, its membership is unknown
+and intake of every issue no valid root owns fails closed. A root that was never
+approved has no members beyond those its body lists. An untrusted root also cannot unblock
 another root: while any configured root is invalid or unapproved, a prerequisite
 that no trusted (approved) manifest owns is not treated as an edge-less
 evidence-only external, because the untrusted root might own it and its edges

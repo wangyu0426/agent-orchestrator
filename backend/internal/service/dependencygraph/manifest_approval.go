@@ -3,7 +3,6 @@ package dependencygraph
 import (
 	"context"
 	"errors"
-	"fmt"
 	"strconv"
 	"strings"
 
@@ -275,7 +274,8 @@ func (p *Planner) RegisterRootManifest(
 // RemoveRoot atomically removes a configured dependency root and clears its
 // approved manifest hash from AO project configuration. It never writes to
 // GitHub, never dispatches or releases issues, and leaves any in-flight member
-// sessions running untouched.
+// sessions running untouched. A root that is not configured yields
+// Removed=false and changes nothing.
 func (p *Planner) RemoveRoot(
 	ctx context.Context,
 	projectID domain.ProjectID,
@@ -303,14 +303,15 @@ func (p *Planner) RemoveRoot(
 	if err != nil {
 		return domain.TrackerDependencyRootRemoveResult{}, apierr.InternalCause("DEPENDENCY_ROOT_REMOVE_WRITE", "Could not remove the dependency root", err)
 	}
-	if !removed {
-		return domain.TrackerDependencyRootRemoveResult{}, apierr.NotFound("DEPENDENCY_ROOT_NOT_FOUND", fmt.Sprintf("Issue #%d is not a configured dependency root of this project", rootNumber))
-	}
 	result := domain.TrackerDependencyRootRemoveResult{
 		ProjectID:      projectID,
 		Root:           rootNumber,
-		Removed:        true,
+		Removed:        removed,
 		RemainingRoots: remaining,
+	}
+	// Removing an unconfigured root is not a failure, so a retry is safe.
+	if !removed {
+		return result, nil
 	}
 	if prevHash != "" {
 		prev := prevHash

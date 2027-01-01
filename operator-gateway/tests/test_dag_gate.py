@@ -190,6 +190,21 @@ class DagGateTests(unittest.TestCase):
             self.assertEqual(self.send(method, path, body)[0], 403)
         self.assertEqual(len(self.upstream.calls), calls)
 
+    def test_remove_root_audits_the_result(self):
+        method, path, body = WRITES["removeRoot"]
+        for removed, outcome in ((True, "done"), (False, "not_configured")):
+            with self.subTest(removed=removed):
+                self.upstream.reply = json.dumps(
+                    {"removed": removed, "remainingRoots": 2, "rescanTriggered": removed}
+                ).encode()
+                status, data = self.send(method, path, body)
+                self.assertEqual((status, data), (200, self.upstream.reply))
+                record = self.last_audit()
+                self.assertEqual(
+                    (record["root"], record["outcome"], record["removed"], record["remainingRoots"]),
+                    (737, outcome, removed, 2),
+                )
+
     def test_token_revocation_rotation_and_merge_switch(self):
         method, path, body = WRITES["removeRoot"]
         self.write_token(TOKEN, enabled=False)  # merge kill switch only

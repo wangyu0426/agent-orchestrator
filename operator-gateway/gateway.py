@@ -350,7 +350,20 @@ class GatewayHandler(BaseHTTPRequestHandler):
             outcome = {200: "done", 202: "accepted", 404: "not_found", 409: "conflict"}.get(
                 response.status, "refused"
             )
-            gate.audit(**audit, outcome=outcome, status=response.status)
+            result = {}
+            if route.action == "removeRoot" and response.status == 200:
+                try:
+                    parsed = json.loads(data.decode("utf-8"))
+                except (UnicodeDecodeError, ValueError):
+                    parsed = None
+                if isinstance(parsed, dict):
+                    result = {
+                        "removed": parsed.get("removed"),
+                        "remainingRoots": parsed.get("remainingRoots"),
+                    }
+                    if parsed.get("removed") is False:
+                        outcome = "not_configured"
+            gate.audit(**audit, **result, outcome=outcome, status=response.status)
             self.send_response(response.status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Cache-Control", "no-store")

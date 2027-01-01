@@ -231,7 +231,14 @@ func (o *Observer) Poll(ctx context.Context) error {
 		}
 		cfg, _ := project.Config.EffectiveTrackerIntake(o.projectDefaults)
 		cfg = cfg.WithDefaults()
-		if !cfg.Enabled || cfg.Disabled || len(cfg.DependencyRoots) == 0 {
+		if len(cfg.DependencyRoots) == 0 {
+			if err := o.publishEmptySnapshot(ctx, project, cfg); err != nil {
+				o.logger.Error("tracker dependency resolver: could not publish empty graph snapshot", "project", project.ID, "err", err)
+				o.recordScanFailure(ctx, project.ID, o.clock().UTC(), err)
+			}
+			continue
+		}
+		if !cfg.Enabled || cfg.Disabled {
 			continue
 		}
 		now := o.clock().UTC()
@@ -251,6 +258,61 @@ func (o *Observer) Poll(ctx context.Context) error {
 		o.finishProjectCycle(ctx, project.ID, cycle, err)
 	}
 	return nil
+}
+
+// publishEmptySnapshot keeps the graph of a project whose last root was removed
+// current. Without it the last scan of the removed roots, including its error,
+// would stand forever. A project that never had an observation gets none.
+func (o *Observer) publishEmptySnapshot(ctx context.Context, project domain.ProjectRecord, cfg domain.TrackerIntakeConfig) error {
+	store, ok := o.store.(interface {
+		SnapshotStore
+		GetTrackerDependencyGraphObservation(context.Context, string) (domain.TrackerDependencyGraphObservation, bool, error)
+	})
+	if !ok {
+		return nil
+	}
+	observation, found, err := store.GetTrackerDependencyGraphObservation(ctx, project.ID)
+	if err != nil || !found {
+		return err
+	}
+	repo, err := trackerRepo(project, cfg)
+	if err != nil {
+		return err
+	}
+	configured := strings.TrimSpace(project.Config.WithDefaults().DefaultBranch)
+	expectedBase := configured
+	if configured == "" || strings.EqualFold(configured, domain.DefaultBranchAuto) {
+		configured, expectedBase = domain.DefaultBranchAuto, ""
+		// Reuse the branch the last scan resolved, so an idle project costs no
+		// provider request per cycle.
+		if last := observation.Snapshot; last != nil && sameRepo(last.ResolverInputs.Repository, repo.Native) {
+			expectedBase = last.ResolverInputs.ExpectedBase
+		}
+	}
+	if expectedBase == "" {
+		tracker, err := o.resolver.Resolve(domain.TrackerProviderGitHub)
+		if err != nil {
+			return err
+		}
+		dependencies, ok := tracker.(ports.GitHubDependencyTracker)
+		if !ok {
+			return errors.New("GitHub tracker does not support dependency resolution")
+		}
+		scanCtx, cancel := o.withTimeout(ctx, o.scanTimeout)
+		defer cancel()
+		if expectedBase, err = dependencies.DefaultBranch(scanCtx, repo); err != nil {
+			return err
+		}
+	}
+	now := o.clock().UTC()
+	return store.SaveTrackerDependencyGraphSnapshot(ctx, project.ID, makeGraphSnapshot(
+		project.ID, now.Format(time.RFC3339Nano), now, nil, nil, nil, nil, nil, nil,
+		domain.TrackerDependencyGraphResolverInputs{
+			Repository:           repo.Native,
+			DefaultBranch:        configured,
+			ExpectedBase:         expectedBase,
+			NoPRCompletionPolicy: cfg.NoPRCompletionPolicy,
+		}))
 }
 
 func (o *Observer) pollProject(ctx context.Context, project domain.ProjectRecord, cfg domain.TrackerIntakeConfig, active map[string]bool, sessions []domain.SessionRecord, now time.Time, cycle *cycleRecord) error {
@@ -920,7 +982,54 @@ func validCommitSHA(value string) bool {
 }
 
 // Manifests is one observation of every configured root's ao-dag manifest.
-type Manifests struct{ set manifestSet }
+type Manifests struct {
+	set manifestSet
+	// recalled holds, per root, the members of its currently approved revision
+	// as recorded by the last complete snapshot.
+	recalled map[int]map[int]bool
+}
+
+// HasInvalidRoots reports whether any configured root's manifest cannot be
+// trusted, so admission needs RecallMembership to tell members from others.
+func (m *Manifests) HasInvalidRoots() bool { return m != nil && len(m.set.invalid) > 0 }
+
+// RecallMembership takes root membership from the last complete snapshot. A
+// root is recalled only when the snapshot observed the same repository and the
+// revision the owner still approves; any other record proves nothing.
+func (m *Manifests) RecallMembership(repo domain.TrackerRepo, snapshot *domain.TrackerDependencyGraphSnapshot) {
+	if m == nil || snapshot == nil || !sameRepo(snapshot.ResolverInputs.Repository, repo.Native) {
+		return
+	}
+	m.recalled = make(map[int]map[int]bool, len(snapshot.Roots))
+	for _, root := range snapshot.Roots {
+		if root.ManifestHash != "" && root.ManifestHash == m.set.approved[root.Issue] {
+			m.recalled[root.Issue] = map[int]bool{}
+		}
+	}
+	for _, edge := range snapshot.Edges {
+		if members, ok := m.recalled[edge.FromIssue]; ok && edge.Kind == domain.TrackerDependencyGraphParentEdge {
+			members[edge.ToIssue] = true
+		}
+	}
+}
+
+// gatingRoot returns the first invalid root that lists issue, or might list it.
+// A root never approved has no members beyond what its body claims. An approved
+// root whose membership was not recalled might claim any issue.
+func (m *Manifests) gatingRoot(issue int) (int, bool) {
+	for _, root := range m.set.invalidRootNumbers() {
+		if _, listed := m.set.unapproved[root].manifest.Nodes[issue]; listed {
+			return root, true
+		}
+		if m.set.approved[root] == "" {
+			continue
+		}
+		if members, known := m.recalled[root]; !known || members[issue] {
+			return root, true
+		}
+	}
+	return 0, false
+}
 
 // ReadManifests reads each configured root once and parses its manifest. A
 // transport failure is returned as an error (callers fail closed); a missing
@@ -943,8 +1052,9 @@ func CheckAdmission(ctx context.Context, dependencies ports.GitHubDependencyTrac
 // CheckAdmissionWithPolicy applies dependency admission using the project's
 // explicit no-PR completion policy. Prerequisites come only from the
 // configured roots' manifests. An issue no valid root lists is an ordinary
-// issue with no prerequisites, unless some configured root's manifest is
-// invalid: that root might claim the issue, so admission fails closed.
+// issue with no prerequisites. While a configured root's manifest is invalid,
+// admission fails closed for its members and for any issue that cannot be shown
+// not to be one (see Manifests.RecallMembership).
 func CheckAdmissionWithPolicy(ctx context.Context, dependencies ports.GitHubDependencyTracker, repo domain.TrackerRepo, manifests *Manifests, issue int, expectedBase string, active map[string]bool, noPRPolicy domain.TrackerNoPRCompletionPolicy) (Result, error) {
 	if issue <= 0 {
 		return Result{State: StateError, Reason: "issue number must be positive"}, nil
@@ -953,12 +1063,16 @@ func CheckAdmissionWithPolicy(ctx context.Context, dependencies ports.GitHubDepe
 		return Result{}, errors.New("root manifests were not read")
 	}
 	owners := manifests.set.owners(issue)
-	switch {
-	case len(owners) > 1:
+	if len(owners) > 1 {
 		return Result{State: StateError, Reason: "issue belongs to more than one configured root"}, nil
-	case len(owners) == 0 && len(manifests.set.invalid) > 0:
-		invalid := manifests.set.invalidRootNumbers()
-		return Result{State: StateError, Reason: "dependency membership cannot be verified: " + manifestFailure(invalid[0], manifests.set.invalid[invalid[0]])}, nil
+	}
+	set := manifests.set
+	if len(owners) == 0 {
+		if root, gated := manifests.gatingRoot(issue); gated {
+			return Result{State: StateError, Reason: "dependency membership cannot be verified: " + manifestFailure(root, set.invalid[root])}, nil
+		}
+		// Shown not to belong to any invalid root: an ordinary issue.
+		set.invalid = nil
 	}
 	root := 0
 	if len(owners) == 1 {
@@ -971,7 +1085,7 @@ func CheckAdmissionWithPolicy(ctx context.Context, dependencies ports.GitHubDepe
 			return Result{}, err
 		}
 	}
-	graph, err := loadGraph(ctx, manifests.set.attach(root, repo.Native, directObserver(dependencies, repo, expectedBase)), repo, []int{issue})
+	graph, err := loadGraph(ctx, set.attach(root, repo.Native, directObserver(dependencies, repo, expectedBase)), repo, []int{issue})
 	if err != nil {
 		return Result{}, err
 	}

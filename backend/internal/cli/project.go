@@ -747,6 +747,11 @@ func newProjectDependencyGraphRemoveRootCommand(ctx *commandContext) *cobra.Comm
 			if opts.json {
 				return writeJSON(cmd.OutOrStdout(), response)
 			}
+			if !response.Removed {
+				_, err := fmt.Fprintf(cmd.OutOrStdout(), "Dependency root #%d is not configured on %s; nothing removed (configured roots: %d).\n",
+					response.Root, response.ProjectID, response.RemainingRoots)
+				return err
+			}
 			prev := ""
 			if response.PreviousApprovedManifestHash != nil {
 				prev = *response.PreviousApprovedManifestHash
